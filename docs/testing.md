@@ -19,25 +19,27 @@ changed case IDs must be updated in the same change.
 
 ## Implementation status
 
-Development scaffolds exist for C#, TypeScript, Rust, Go, and Python. Their
-package managers, builds, linters, formatters, and test runners are wired, but no
-Limitful behavior has been implemented. Consequently, none of these scaffolds is
-an implemented binding and the business-test matrix still has no language
-coverage columns.
+C# has a local `RateController` and `RateLimiter` implementation. TypeScript,
+Rust, Go, and Python have development scaffolds. The matrix below remains the
+portability contract. A successful scaffold build does not establish business
+coverage.
 
-Consequences, and they are deliberate:
+The local C# suite exercises these matrix cases through the public API. Case IDs
+are recorded next to the tests in
+[`RateControllerTests.cs`](../csharp/Limitful.Core.Tests/RateControllerTests.cs).
 
-- **Do not add fake behavior or placeholder business tests** to make a scaffold
-  look implemented. Tooling checks and packaging smoke tests prove only that the
-  development environment works.
-- The [test matrix](#test-matrix) below is the **portability contract**. It is
-  written now so that the first binding has a definition of done, and so later
-  bindings have a parity checklist rather than a reading exercise.
-- The targets are C#, TypeScript, Rust, Go, and Python
-  ([D-101](./decisions.md#d-101-api-surfaces-are-idiomatic-per-language)). Nothing
-  here commits to an implementation order.
-- When a binding implements behavior, its matrix rows move from `—` to pass/fail.
-  Merely running the scaffold test command does not change matrix status.
+| Contract | Cases exercised |
+| --- | --- |
+| Rate control | RC-001 through RC-015 |
+| Queue and admission | QA-001 through QA-005, QA-007 through QA-017, QA-020, QA-021 |
+| Lifecycle | LC-001 through LC-004, LC-006, C# bounded and repeatable disposal |
+| Job options | JO-004, JO-008 through JO-011, JO-013, JO-014, JO-019 through JO-021, JO-029, JO-030 |
+| Errors | ER-001, ER-002, ER-004, ER-005 |
+
+The C# choice to cancel pre-admission waiters on shutdown also has a test.
+QA-019 remains open as a portability decision. See
+[local implementation scope](./csharp/rate-controller.md#implementation-status)
+for outstanding C# features.
 
 **Full TDD is expected for every binding**: write the failing test for the case ID
 first, implement, then refactor.
@@ -748,12 +750,12 @@ All timing and timeout cases use a virtual monotonic clock and manual scheduler.
 
 ## Per-binding commands
 
-These commands validate the development scaffolds. They do not claim behavioral
-coverage, integration coverage, or the 80% target described above.
+These commands run each binding's current suite. See
+[implementation status](#implementation-status) for verified C# behavior.
 
 | Binding | Runner | Command | Status |
 | --- | --- | --- | --- |
-| C# | xUnit v3 (`xunit.v3` 4.0.2) | `make test-csharp` | Scaffold only; no behavior tests |
+| C# | xUnit v3 (`xunit.v3` 4.0.2) | `make test-csharp` | Local rate-control behavior tests |
 | TypeScript | Vitest 5.0.3 | `make test-typescript` | Scaffold only; no behavior tests |
 | Rust | Built-in Rust test harness | `make test-rust` | Scaffold only; no behavior tests |
 | Go | Built-in `go test` harness | `make test-go` | Scaffold only; no behavior tests |

@@ -8,10 +8,9 @@ TypeScript, Rust, Go, and Python.
 work; those documents are what to build. When they disagree, the documents win —
 and the disagreement is a bug in this file.
 
-> **Status: development scaffolds.** C#, TypeScript, Rust, Go, and Python
-> workspaces exist and their toolchains run, but no Limitful behavior has been
-> implemented. A scaffold is not an implemented binding and does not satisfy any
-> business-test matrix row.
+> **Status: early implementation.** C# has a local rate-control implementation.
+> TypeScript, Rust, Go, and Python have development scaffolds. See
+> [implementation status](./docs/testing.md#implementation-status) for tested cases.
 
 ## Where things are
 

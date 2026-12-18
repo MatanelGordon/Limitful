@@ -4,12 +4,10 @@ Limitful is a load-leveling toolkit: a bounded job queue, a concurrency-based ra
 controller, parallel workers, batching accumulators, and a retry decorator —
 reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 
-> **Project status: development scaffolds.** Boilerplate workspaces now exist for
-> all five target languages, but no language binding implements Limitful behavior
-> yet. Every document below still describes *intended* behavior and the
-> portability contract implementations must satisfy. See
-> [testing.md § Implementation status](./testing.md#implementation-status) for
-> the distinction between a runnable scaffold and an implemented binding.
+> **Project status: early implementation.** C# has local rate control.
+> The other four language workspaces are development scaffolds. The documentation
+> defines the portability contract. See
+> [implementation status](./testing.md#implementation-status) for coverage.
 
 ## Documentation map
 
