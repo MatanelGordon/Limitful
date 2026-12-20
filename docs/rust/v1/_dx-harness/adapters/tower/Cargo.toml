@@ -1,0 +1,9 @@
+[package]
+name = "limitful-tower"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+limitful.workspace = true
+tower.workspace = true

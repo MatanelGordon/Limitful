@@ -1,0 +1,701 @@
+# Controllers: the shared surface
+
+Every controller — [`RateController`](./rate-controller.md),
+[`ThroughputController`](./throughput-controller.md), a
+[`GroupedRateController`](./grouped-rate-controller.md) group, a
+[`DynamicGroupController`](./dynamic-group-controller.md) group — accepts work
+the same way. This page is the Rust form of the
+[shared controller contract](../../subsystems/controller-contract.md); what a
+slot or a credit *means* stays on each controller's page.
+
+| You want to | Call |
+| --- | --- |
+| Run one job and await its outcome | `controller.run(future)` |
+| …with an id, priority, cost, deadline, or cancellation | `controller.run_with(JobOptions, future)` |
+| Give a limited operation a name and reuse it | `controller.wrap(f)` → `Controlled`, then `.call(input)` |
+| Let the job finish even if you stop waiting | `controller.spawn(future)` → `JobHandle` |
+| Shed load before submitting | `can_start_now(&opts)`, `estimated_start_at(&opts)` |
+| Read state | `snapshot()`; observe with `on_event` / `subscribe` |
+| Shut down | `close(Shutdown::Drain)`, then `closed().await` |
+
+## Submit work with `run`
+
+```rust
+use limitful::{Error, RateController};
+
+pub async fn load_invoice(
+    limit: &RateController,
+    db: &Db,
+    id: InvoiceId,
+) -> Result<Invoice, Error<DbError>> {
+    // The future borrows `db`; it starts only when admitted, in this task.
+    limit.run(db.invoice(id)).await
+}
+
+// --- application types assumed by this example ---
+pub struct Db;
+#[derive(Clone, Copy)]
+pub struct InvoiceId(pub u64);
+pub struct Invoice;
+#[derive(Debug, thiserror::Error)]
+#[error("database error")]
+pub struct DbError;
+impl Db {
+    async fn invoice(&self, id: InvoiceId) -> Result<Invoice, DbError> {
+        todo!()
+    }
+}
+```
+
+`run` accepts any `Future<Output = Result<T, E>>` and returns a named future,
+[`Run<F>`](#cancel-safety), whose output is `Result<T, limitful::Error<E>>`.
+There is no `Send` or `'static` requirement: the future is polled by the task
+that awaits `run`. Infallible work returns `Ok::<_, std::convert::Infallible>(value)`.
+
+`run` is lazy too. Calling it does nothing until the `Run` is awaited; the job
+is submitted on the first poll, which is when admission (queue bound,
+deadline, overflow) is decided. Your future is first polled only after it is
+admitted. Pass an `async fn` call or an `async { .. }` block; a plain function
+that returns a future may already have done work when it was called
+(reqwest's `send()` starts its timeout; `tokio::spawn` starts the task), so
+call it inside the block: `limit.run(async { client.get(url).send().await })`.
+
+## Per-call options: `JobOptions`
+
+```rust
+use limitful::{CancellationToken, Error, JobOptions, StartDeadline, ThroughputController};
+use std::time::Duration;
+
+pub async fn render_report(
+    pace: &ThroughputController,
+    renderer: &Renderer,
+    report: &ReportRequest,
+    request_cancelled: CancellationToken,
+) -> Result<Pdf, Error<RenderError>> {
+    let options = JobOptions::new()
+        .id(format!("report-{}", report.id)) // shows up in events; not a dedup key
+        .priority(5) // selection order among queued work only
+        .cost(report.pages) // ThroughputController: credits spent at launch
+        .deadline(StartDeadline::within(Duration::from_millis(500))) // must *start* within 500 ms
+        .cancellation(request_cancelled);
+    pace.run_with(options, renderer.render(report)).await
+}
+
+// --- application types assumed by this example ---
+pub struct Renderer;
+pub struct ReportRequest {
+    pub id: u64,
+    pub pages: u32,
+}
+pub struct Pdf;
+#[derive(Debug, thiserror::Error)]
+#[error("render failed")]
+pub struct RenderError;
+impl Renderer {
+    async fn render(&self, report: &ReportRequest) -> Result<Pdf, RenderError> {
+        todo!()
+    }
+}
+```
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `id` | `impl Into<JobId>` | generated | Correlation id in events and snapshots. Not an idempotency key |
+| `priority` | `i32` | neutral (FIFO) | Order among *queued* work only; never bypasses a gate ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)). Band count and aging policy are `Undecided` |
+| `cost` | `u32` | unset (counts as `1`) | `ThroughputController`: credits spent at launch, never refunded. Rate-limited controllers: see the table below ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
+| `deadline` | `StartDeadline::within(Duration)` or `::at(tokio::time::Instant)` | none | Latest acceptable **start** ([D-115](../../decisions.md#d-115-deadline-aware-admission-rejects-at-submission-with-controller-bounded-accuracy)). `within(d)` is measured from each submission, so a cloned `JobOptions` restarts it for every job or retry attempt; `at(instant)` is one absolute budget shared by every job that carries it |
+| `cancellation` | `CancellationToken` | none | Caller cancellation; see [below](#cancellation-and-deadlines) |
+
+Options are evaluated once, at submission, and never change afterwards. An
+invalid option returns `Err(Error::InvalidJobOptions { reason })` at
+submission — it is never silently ignored. `cost` is the sharpest case
+([controller contract](../../subsystems/controller-contract.md#cost-means-different-things)):
+
+| `cost` | `ThroughputController` (and throughput groups) | `RateController` (and rate groups) |
+| --- | --- | --- |
+| not set | Spends 1 credit | Accepted |
+| `.cost(1)` | Spends 1 credit | `InvalidJobOptions`: any explicit cost is refused until weighted concurrency is decided, as in TypeScript |
+| `.cost(0)` | `InvalidJobOptions` | `InvalidJobOptions` |
+| `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds `limit` or the quota's capacity, because it could never start | `InvalidJobOptions` |
+
+`StartDeadline::at` takes a `tokio::time::Instant`, the clock every Limitful
+timer reads ([RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested)).
+To give two gates or several attempts one budget, compute the instant once:
+`StartDeadline::at(Instant::now() + Duration::from_millis(250))`.
+
+## Wrap a function you call from many places
+
+`wrap` binds a function to the controller's budget and returns a
+[`Controlled`](#generic-code-the-controller-trait) value you can store, clone,
+and call. It shares the controller's queue: wrapping never creates a budget.
+
+```rust
+use limitful::{Error, RateController};
+
+pub struct Ledger {
+    db_limit: RateController,
+}
+
+impl Ledger {
+    pub async fn post_all(
+        &self,
+        db: &Db,
+        entries: Vec<Entry>,
+    ) -> Vec<Result<EntryId, Error<DbError>>> {
+        let post = self
+            .db_limit
+            .wrap(|entry: Entry| db.insert_entry(entry))
+            .name("post-entry") // appears in every event as `task`
+            .deduplicate_by(|entry| entry.idempotency_key.clone()); // a queued duplicate fails with AlreadyQueued
+        futures::future::join_all(entries.into_iter().map(|entry| post.call(entry))).await
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Db;
+pub struct Entry {
+    pub idempotency_key: String,
+}
+pub struct EntryId;
+#[derive(Debug, thiserror::Error)]
+#[error("database error")]
+pub struct DbError;
+impl Db {
+    async fn insert_entry(&self, entry: Entry) -> Result<EntryId, DbError> {
+        todo!()
+    }
+}
+```
+
+- The signature is
+  `fn wrap<I, F, Fut, T, E>(&self, f: F) -> Controlled<I, F> where F: Fn(I) -> Fut, Fut: Future<Output = Result<T, E>>`.
+  The wrapped function takes exactly one input `I`; several arguments become a
+  tuple or a struct ([RS-003](./decisions.md#rs-003-how-does-work-receive-its-input)).
+- `call(input)` and `call_with(input, JobOptions)` return the same `Run`
+  future as `run`. `spawn(input)` and `spawn_with` detach.
+- `deduplicate_by` covers **queued** work only. A duplicate is rejected, never
+  attached to the first call's result ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)).
+  Keys are namespaced by wrapper name, so two wrappers with equal keys do not
+  collide. Send the same idempotency key downstream: queue deduplication cannot
+  prove a request did not already reach the service.
+- `classify(|result| OutcomeClass)` tells an
+  [adaptive policy](./adaptive-capacity-policy.md) what each outcome meant. Only
+  a wrapper can classify, because only it knows `T` and `E`.
+
+### Storing a wrapper
+
+`Controlled<I, F>` is a named type, but `F` is your closure's type, which you
+cannot write in a struct field. Pick one of three shapes:
+
+```rust
+use limitful::{Controlled, Error, RateController, Run};
+use std::{future::Future, pin::Pin, sync::Arc};
+
+// 1. Keep the controller handle; wrap where you call. Wrappers are cheap, and
+//    two wrappers with the same name share one deduplication namespace.
+pub struct Ledger {
+    db: Arc<Db>,
+    db_limit: RateController,
+}
+
+impl Ledger {
+    pub async fn post(&self, entry: Entry) -> Result<EntryId, Error<DbError>> {
+        let db = Arc::clone(&self.db);
+        let post = self
+            .db_limit
+            .wrap(move |entry: Entry| {
+                let db = Arc::clone(&db);
+                async move { db.insert_entry(entry).await }
+            })
+            .name("post-entry")
+            .deduplicate_by(|entry| entry.idempotency_key.clone());
+        post.call(entry).await
+    }
+}
+
+// 2. A generic field: the closure type stays a type parameter.
+pub struct Poster<F> {
+    pub post: Controlled<Entry, F>,
+}
+
+impl<F, Fut> Poster<F>
+where
+    F: Fn(Entry) -> Fut,
+    Fut: Future<Output = Result<EntryId, DbError>>,
+{
+    pub fn post(&self, entry: Entry) -> Run<Fut> {
+        self.post.call(entry)
+    }
+}
+
+// 3. A boxed function: one concrete, nameable type, at one allocation per call.
+pub type PostFuture = Pin<Box<dyn Future<Output = Result<EntryId, DbError>> + Send>>;
+pub type PostFn = Box<dyn Fn(Entry) -> PostFuture + Send + Sync>;
+
+pub struct BoxedPoster {
+    pub post: Controlled<Entry, PostFn>,
+}
+
+pub fn boxed_poster(db_limit: &RateController, db: Arc<Db>) -> BoxedPoster {
+    let f: PostFn = Box::new(move |entry: Entry| {
+        let db = Arc::clone(&db);
+        Box::pin(async move { db.insert_entry(entry).await })
+    });
+    BoxedPoster {
+        post: db_limit.wrap(f).name("post-entry"),
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Db;
+pub struct Entry {
+    pub idempotency_key: String,
+}
+pub struct EntryId;
+#[derive(Debug, thiserror::Error)]
+#[error("database error")]
+pub struct DbError;
+impl Db {
+    async fn insert_entry(&self, entry: Entry) -> Result<EntryId, DbError> {
+        todo!()
+    }
+}
+```
+
+## Detached jobs: `spawn`
+
+```rust
+use limitful::{Error, JobHandle, RateController};
+use std::sync::Arc;
+
+pub fn send_receipt_email(
+    limit: &RateController,
+    mailer: Arc<Mailer>,
+    to: String,
+) -> JobHandle<(), MailError> {
+    // Runs as a tokio task: it completes even if nobody awaits the handle.
+    limit.spawn(async move { mailer.send_receipt(&to).await })
+}
+
+pub async fn checkout(limit: &RateController, mailer: Arc<Mailer>) -> Result<(), Error<MailError>> {
+    let email = send_receipt_email(limit, mailer, "ada@example.com".into());
+    email.await // or `email.detach()` to fire and forget; the outcome still appears in events
+}
+
+// --- application types assumed by this example ---
+pub struct Mailer;
+#[derive(Debug, thiserror::Error)]
+#[error("mail error")]
+pub struct MailError;
+impl Mailer {
+    async fn send_receipt(&self, to: &str) -> Result<(), MailError> {
+        todo!()
+    }
+}
+```
+
+`spawn<F, T, E>(&self, work: F) -> JobHandle<T, E>` requires
+`F: Future<Output = Result<T, E>> + Send + 'static` **and** `T: Send + 'static`,
+`E: Send + 'static`, because the output crosses from the spawned task to the
+handle. It needs a running tokio runtime (it panics outside one, like
+`tokio::spawn`). Dropping a `JobHandle` detaches it — the
+job is not cancelled. `JobHandle::cancel()` follows D-182: a queued job is
+removed; a running job finishes in the background while the handle resolves to
+`Err(Cancelled { stage: Executing })` immediately. A panic inside spawned work
+is resumed in the task that awaits the handle.
+
+## Cancellation and deadlines
+
+Two mechanisms, deliberately different ([RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182),
+**Proposed — needs owner decision**):
+
+| Stage | `JobOptions::cancellation(token)` with `run` | Same token with `spawn` / `JobHandle::cancel()` | Dropping the `run` future |
+| --- | --- | --- | --- |
+| Waiting for queue room | `Cancelled { stage: PreAdmission }`, never enters | Same | Removed, never enters |
+| Queued | Removed, never runs; `Cancelled { stage: Queued }` | Same | Removed, never runs |
+| Executing | Limitful keeps polling the work to completion; then `Cancelled { stage: Executing }`, value discarded | Handle resolves to `Cancelled { stage: Executing }` **now**; the task keeps running to completion, value discarded | Never polled again; slot released. Effects the work already started outside its own future (a spawned task, a blocking thread, a request the server received) may still complete |
+
+Dropping is the right tool for cancellation-safe work — a read, a search, a
+cache fill. For work with side effects, use the token (or `spawn`) so a started
+write is never abandoned half-way, and send an idempotency key downstream so a
+later retry cannot apply it twice.
+
+```rust
+use limitful::{
+    CancelStage, CancellationToken, Error, JobOptions, RateController, StartDeadline, TimeoutStage,
+};
+use std::time::Duration;
+
+pub async fn search(
+    limit: &RateController,
+    index: &Index,
+    query: &str,
+    client_gone: CancellationToken,
+) -> Result<Hits, String> {
+    let options = JobOptions::new()
+        .deadline(StartDeadline::within(Duration::from_millis(300))) // don't start a search the client won't wait for
+        .cancellation(client_gone);
+
+    match limit.run_with(options, index.search(query)).await {
+        Ok(hits) => Ok(hits),
+        Err(Error::DeadlineUnreachable) => Err("busy: rejected without queueing".into()),
+        Err(Error::TimedOut {
+            stage: TimeoutStage::QueueWait,
+        }) => Err("busy: waited past the deadline".into()),
+        Err(Error::Cancelled {
+            stage: CancelStage::Queued | CancelStage::PreAdmission,
+        }) => Err("client left before we started".into()),
+        Err(Error::Cancelled {
+            stage: CancelStage::Executing,
+        }) => Err("client left; the search finished and was discarded".into()),
+        Err(Error::Task(error)) => Err(format!("search failed: {error}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Index;
+pub struct Hits;
+#[derive(Debug, thiserror::Error)]
+#[error("index error")]
+pub struct IndexError;
+impl Index {
+    async fn search(&self, query: &str) -> Result<Hits, IndexError> {
+        todo!()
+    }
+}
+```
+
+Timeouts are per stage and configured on the controller, never as one bare
+`timeout` ([D-035](../../decisions.md#d-035-timeout-scopes-are-distinct-per-lifecycle-stage)):
+
+| Builder option | Window | On expiry |
+| --- | --- | --- |
+| `pre_admission_timeout` | Waiting for queue room (`Overflow::Wait`) | `TimedOut { stage: PreAdmission }`; never enters |
+| `queue_wait_timeout` | Queued | Removed permanently; `TimedOut { stage: QueueWait }` |
+| `execution_timeout` | Running | The work future is **dropped** (never polled again); `TimedOut { stage: Execution }`; slot released. The outcome of a write is then unknown: treat it as ambiguous and reconcile, as the [README's payments example](./README.md#advanced-the-same-controller-every-seam) does |
+
+A `deadline` is checked twice: at submission, where a controller rejects only
+when it can **prove** the start is too late (`DeadlineUnreachable`), and again
+just before launch, where an expired deadline is a `QueueWait` timeout. A
+`RateController` never rejects on a guess.
+
+## Errors and outcomes
+
+```rust
+use limitful::{Error, RateController};
+
+pub async fn sync_customer(limit: &RateController, crm: &Crm, id: &str) -> anyhow::Result<()> {
+    match limit.run(crm.sync(id)).await {
+        Ok(()) => Ok(()),
+        // Refused at admission: never queued, never polled. Shed it.
+        Err(error) if error.is_rejection() => {
+            eprintln!("shed {id}: {error}");
+            Ok(())
+        }
+        // Everything else (including your CrmError inside Error::Task) converts with `?`.
+        Err(error) => Err(error.into()),
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Crm;
+#[derive(Debug, thiserror::Error)]
+#[error("crm error")]
+pub struct CrmError;
+impl Crm {
+    async fn sync(&self, id: &str) -> Result<(), CrmError> {
+        todo!()
+    }
+}
+```
+
+| Variant | When | Did your future start? | `is_rejection()` | Worth retrying later? |
+| --- | --- | --- | --- | --- |
+| `QueueFull` | Queue full and overflow is `Reject` (the default) | No | `true` | Yes, after backoff |
+| `WaitingRoomFull` | `Overflow::Wait` and its `max_waiting` is also full | No | `true` | Yes, after backoff |
+| `DeadlineUnreachable` | The start deadline is provably unreachable | No | `true` | Only with a later deadline |
+| `AlreadyQueued { key }` | `deduplicate_by` found the key queued | No | `true` | No: the queued twin will run |
+| `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`) | No | `true` | No: a bug in the call |
+| `UnmatchedGroup { group }` | Grouped controllers: no group and no default | No | `true` | No: a routing bug |
+| `GroupCapacityReached { .. }` | `DynamicGroupController` at `max_active_groups` | No | `true` | Yes, after idle groups expire |
+| `Closed` | Submitted after `close` (INV-10) | No | `true` | No: this controller is shutting down for good |
+| `TimedOut { stage: PreAdmission }` | Waited for queue room too long | No | `false` | Yes, after backoff |
+| `TimedOut { stage: QueueWait }` | Queued too long, or the deadline passed before launch | No | `false` | Yes, after backoff |
+| `TimedOut { stage: Execution }` | Ran past `execution_timeout`; no longer polled | **Yes** — outcome unknown | `false` | Only if the work is idempotent |
+| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired, or `CancelPending` shutdown, before launch | No | `false` | No: cancellation is terminal (INV-5) |
+| `Cancelled { stage: Executing }` | Your token fired while it ran; the work finished and its value was discarded | **Yes** — and it completed | `false` | No: cancellation is terminal |
+| `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
+| `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
+| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): every attempt failed | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
+| `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
+
+`is_rejection()` is `true` exactly for the variants the controller refused at
+admission — the job was never queued — which are also the reasons a
+`JobRejected` event carries. A job that timed out or was cancelled while
+waiting also never started, but it is not a rejection.
+
+`RetryExhausted { errors }` keeps every attempt's error, oldest first, so you
+can tell "the service failed three times" from "we never got a slot":
+
+```rust
+use limitful::Error;
+
+pub fn describe(error: &Error<PaymentError>) -> String {
+    match error {
+        Error::RetryExhausted { errors } => {
+            let started = errors
+                .iter()
+                .filter(|e| matches!(e, Error::Task(_)))
+                .count();
+            let refused = errors.iter().filter(|e| e.is_rejection()).count();
+            format!(
+                "{} attempts: {started} reached the gateway, {refused} were refused at admission",
+                errors.len()
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
+// --- application types assumed by this example ---
+#[derive(Debug, thiserror::Error)]
+#[error("payment failed")]
+pub struct PaymentError;
+```
+
+`Error<E>` implements `std::error::Error` (with `source()` = your error) when
+`E` does, so `?` converts it into `anyhow::Error` or `Box<dyn Error>`.
+Configuration mistakes are a separate `ConfigError`, returned from `build()`.
+A panic in inline work unwinds through `run` into your task, exactly as it
+would without Limitful; the controller still releases the slot and reports
+`JobOutcome::Panicked`.
+
+## Shed load early
+
+Both queries are advisory: they reserve nothing, never block, and may be stale
+the moment they return ([D-113](../../decisions.md#d-113-admission-estimation-is-advisory-and-never-reserves-capacity)).
+
+```rust
+use limitful::{EstimateBasis, JobOptions, ThroughputController};
+use std::time::Duration;
+
+/// Returns `Some(seconds)` for a `Retry-After` header when the request should be shed.
+pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Option<u64> {
+    let options = JobOptions::new();
+    if pace.can_start_now(&options) {
+        return None;
+    }
+    match pace.estimated_start_at(&options) {
+        // ThroughputController computes eligibility from its schedule.
+        Some(estimate)
+            if estimate.basis == EstimateBasis::Computed
+                && estimate.starts_in() > client_timeout =>
+        {
+            // Round up: a 2.1 s wait is "Retry-After: 3", never 2.
+            let wait = estimate.starts_in();
+            Some(
+                wait.as_secs()
+                    .saturating_add(u64::from(wait.subsec_nanos() != 0))
+                    .max(1),
+            )
+        }
+        // No honest estimate (None) or a statistical one: let the request queue.
+        _ => None,
+    }
+}
+```
+
+`estimated_start_at` returns `None` when no honest estimate exists — always
+the case for a `RateController` without history — and never a made-up number
+([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
+
+## Snapshots and events
+
+```rust
+use limitful::{ControllerEvent, JobOutcome, RateController};
+
+pub fn report(limit: &RateController) {
+    let s = limit.snapshot(); // an owned value: no lock is held while you read it
+    println!(
+        "{:?}: {}/{} in flight, {} queued, {} waiting for queue room, {} rejected so far",
+        s.state,
+        s.in_flight,
+        s.effective_concurrency,
+        s.queued,
+        s.waiting_for_queue,
+        s.totals.rejected
+    );
+
+    // Listeners run synchronously after each transition; keep them cheap.
+    limit
+        .subscribe(|event| match event {
+            ControllerEvent::JobFinished {
+                outcome: JobOutcome::Failed,
+                job_id,
+                duration,
+                ..
+            } => {
+                eprintln!("job {job_id} failed after {duration:?}");
+            }
+            ControllerEvent::JobRejected { reason, .. } => eprintln!("rejected: {reason:?}"),
+            _ => {}
+        })
+        .detach(); // keep listening for the controller's lifetime
+}
+```
+
+Every controller emits the shared [`ControllerEvent`](./observability.md#controller-events)
+enum, so one listener (or one adapter crate) works for all of them.
+
+## Lifecycle and shutdown
+
+```rust
+use limitful::{RateController, Shutdown};
+use std::time::Duration;
+
+pub async fn on_sigterm(limit: RateController) {
+    limit.close(Shutdown::Drain); // new work fails with Error::Closed from now on
+    match tokio::time::timeout(Duration::from_secs(25), limit.closed()).await {
+        Ok(()) => println!("drained"),
+        Err(_) => eprintln!("still running after 25 s; exiting anyway"),
+    }
+}
+```
+
+| Mode | Queued jobs | Running jobs |
+| --- | --- | --- |
+| `Shutdown::Drain` | Still start, under normal admission | Finish |
+| `Shutdown::CancelPending` | Resolve `Err(Cancelled { stage: Queued })` | Finish (never cancelled mid-task) |
+
+**The creator closes; borrowers never do.** Every clone can call `close`,
+because a handle is one `Clone` type, so this is a convention, the same one
+`tokio_util::task::TaskTracker` and `Semaphore::close` rely on: the code that
+built the controller (usually `main` or the service's startup) owns shutdown,
+and code that receives a handle only submits work. Keep `close` out of request
+handlers and libraries.
+
+`close` is synchronous and idempotent; the first call's mode wins. From that
+moment every new submission fails with `Error::Closed` — the terminal
+shutdown refusal of INV-10, not a task failure and not worth retrying on this
+controller. Callers waiting for queue room when `close` is called get
+`Error::Closed` too.
+
+Shutdown belongs to the whole controller. A group handle
+(`groups.group(key)`, `tenants.group(key)`) has no `close`: whether one group
+can drain on its own is an open portable question
+([grouped-rate-controller.md](../../utilities/grouped-rate-controller.md#open-items)).
+A group handle's `snapshot()` reports that group only; `close` and events live
+on the owning controller. There is no
+async `Drop`: when the last handle drops, nothing is left to drain because
+every queued or running job holds a handle ([RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop)).
+
+## Compose two controllers
+
+Nesting is composition, and the nesting order is the admission order. Each
+layer adds one `Error` level; `Error::flatten` removes it.
+
+```rust
+use limitful::{ConfigError, Error, RateController, ThroughputController, ThroughputStrategy};
+use std::time::Duration;
+
+pub struct Vendor {
+    pace: ThroughputController, // 100 starts per second
+    slots: RateController,      // and never more than 32 in flight
+}
+
+impl Vendor {
+    pub fn new() -> Result<Self, ConfigError> {
+        Ok(Self {
+            pace: ThroughputController::builder(
+                100,
+                Duration::from_secs(1),
+                ThroughputStrategy::SlidingWindow,
+            )
+            .max_queued(1_000)
+            .build()?,
+            slots: RateController::builder(32).max_queued(1_000).build()?,
+        })
+    }
+
+    pub async fn call(&self, api: &Api, sku: &str) -> Result<Price, Error<ApiError>> {
+        // Throughput outside: no concurrency slot is held while waiting for time permission.
+        self.pace
+            .run(self.slots.run(api.price(sku)))
+            .await
+            .map_err(Error::flatten)
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Api;
+pub struct Price;
+#[derive(Debug, thiserror::Error)]
+#[error("vendor API error")]
+pub struct ApiError;
+impl Api {
+    async fn price(&self, sku: &str) -> Result<Price, ApiError> {
+        todo!()
+    }
+}
+```
+
+The inner queue can still delay the actual start after a credit is spent;
+reversing the order holds a slot while waiting for credit. Exact atomic
+enforcement of both gates would need a composite admission protocol that the
+spec has not defined ([throughput-controller.md](../../utilities/throughput-controller.md#unresolved-design-questions),
+question 22). Retry always goes outside both
+([retry-decorator.md](./retry-decorator.md#composition)).
+
+## Generic code: the `Controller` trait
+
+`limitful::Controller` is a sealed trait implemented by `RateController`,
+`ThroughputController`, `Group<G>`, and `DynamicGroup<K>`. Ordinary calls do
+not need it (the methods are also inherent); write generic code against it.
+
+```rust
+use limitful::{Controller, Error};
+
+pub async fn warm_cache<C: Controller>(limit: &C, cache: &Cache, keys: &[String]) -> usize {
+    let loads = keys.iter().map(|key| limit.run(cache.warm(key)));
+    let results: Vec<Result<(), Error<CacheError>>> = futures::future::join_all(loads).await;
+    results.iter().filter(|r| r.is_ok()).count()
+}
+
+// --- application types assumed by this example ---
+pub struct Cache;
+#[derive(Debug, thiserror::Error)]
+#[error("cache error")]
+pub struct CacheError;
+impl Cache {
+    async fn warm(&self, key: &str) -> Result<(), CacheError> {
+        todo!()
+    }
+}
+```
+
+The trait is not `dyn`-compatible (its methods are generic); store concrete
+handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust-trait)).
+
+## Cancel safety
+
+| Future | Dropped while… | Effect |
+| --- | --- | --- |
+| `Run<F>` | waiting for room or queued | Removed; never runs (INV-7); `JobFinished { outcome: Cancelled { .. } }` event |
+| `Run<F>` | executing | Your future is dropped at its current `.await` and never polled again; slot released. Effects it already started elsewhere are not undone |
+| `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
+| `closed()` | — | Nothing; shutdown continues |
+
+## Differences from TypeScript and C#
+
+| Topic | TypeScript | C# | Rust | Why |
+| --- | --- | --- | --- | --- |
+| Entry point | `wrap` only | `RunAsync` on controller or wrapper | `run(future)`; `wrap` is an adapter | Futures are lazy ([RS-001](./decisions.md#rs-001-what-is-the-primary-entry-point-and-which-shapes-are-adapters)) |
+| Shared budget | One controller | `RateLimiter` | One `Clone` handle | [RS-002](./decisions.md#rs-002-one-controller-handle-or-a-controller-plus-a-shared-limiter) |
+| Input | One readonly object | One reference type | Captured by the future; `wrap` takes one `I` | [RS-003](./decisions.md#rs-003-how-does-work-receive-its-input) |
+| Running-job cancellation | Caller settled at once; signal aborted | Caller settled at once; work continues | Token: eventual (`run`) or immediate (`spawn`); drop stops polling | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Execution timeout | Caller settled; slot held until the promise settles | Token cancelled | Work future dropped (no further polls); slot released | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Detached work | Not retaining the promise | Not awaiting the task | `spawn` → `JobHandle` (`Send + 'static`) | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Errors | `Outcome` union | `Result<T, LimitfulError>` | `Result<T, Error<E>>`, `Task(E)` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
+| Shutdown timeout | Close signal | `ShutdownTimeout` option | `tokio::time::timeout(d, closed())` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
+| Shared interface | Structural `Controller` | `ILimitfulController` | Sealed `Controller` trait | [RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust-trait) |

@@ -1,0 +1,8 @@
+{
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "strict",
+  "venvPath": ".",
+  "venv": ".venv",
+  "include": ["check.py", "limitful", "newcomer", "build/examples"],
+  "exclude": [".venv", "**/__pycache__"]
+}
