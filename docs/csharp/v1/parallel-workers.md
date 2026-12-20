@@ -1,6 +1,6 @@
 # ParallelWorkers in C#
 
-The C# surface of [ParallelWorkers](../utilities/parallel-workers.md). Behavior is
+The C# surface of [ParallelWorkers](../../utilities/parallel-workers.md). Behavior is
 defined there; this page defines how it looks in C#. Shared conventions (Result,
 `TimeProvider`, options, events) are in [README.md](./README.md).
 
@@ -24,7 +24,7 @@ runs that function over and over on several workers at the same time. The number
 workers can follow the load through a sampling function.
 
 It takes no items. There is no queue, no channel and no `Enqueue`
-([D-215](../decisions.md#d-215-c-parallelworkers-runs-a-recurring-function-and-takes-no-items)).
+([D-215](../../decisions.md#d-215-c-parallelworkers-runs-a-recurring-function-and-takes-no-items)).
 If the work needs input, the function fetches it itself (polls a queue, reads a
 table, calls an API). To hand in items one by one and get each one's result back,
 use [RateController](./rate-controller.md).
@@ -46,12 +46,12 @@ Eight workers each call `SyncNextBatch` again and again until `workers` is dispo
 That's the whole API for the simple user:
 
 - `8` is the maximum number of workers, the only required setting
-  ([D-173](../decisions.md#d-173-parallelworkers-requires-an-explicit-maximum-worker-count)).
+  ([D-173](../../decisions.md#d-173-parallelworkers-requires-an-explicit-maximum-worker-count)).
 - A call that throws never stops a worker. The worker just calls the function again
-  ([INV-12](../architecture.md#invariants)).
+  ([INV-12](../../architecture.md#invariants)).
 - `await using` stops cleanly. Each worker finishes its current call and stops; a
   call is never cut off in the middle
-  ([D-022](../decisions.md#d-022-workers-drain-gracefully-and-are-never-revived)).
+  ([D-022](../../decisions.md#d-022-workers-drain-gracefully-and-are-never-revived)).
   A call stuck for more than 30 seconds stops being waited for
   ([Lifecycle](#lifecycle)).
 
@@ -113,7 +113,7 @@ workers.Sampled += (_, e) => log.Debug($"sample {e.Desired} -> {e.Applied}");
 await workers.StartAsync(ct);
 ```
 
-`Create` starts nothing ([PW-014](../testing.md#parallelworkers-pw)), so every
+`Create` starts nothing ([PW-014](../../testing.md#parallelworkers-pw)), so every
 event subscribed before `StartAsync` is seen.
 
 ### The context each call receives
@@ -199,14 +199,14 @@ public enum WorkerStopReason { ScaledDown, Shutdown, Abandoned }
 `Sampler.From` accepts `Func<ParallelWorkersSnapshot, int?>` or
 `Func<ParallelWorkersSnapshot, CancellationToken, Task<int?>>`. Returning `null`
 keeps the current count, the same as an invalid value
-([D-183](../decisions.md#d-183-invalid-missing-failed-or-timed-out-samples-hold-worker-count)).
+([D-183](../../decisions.md#d-183-invalid-missing-failed-or-timed-out-samples-hold-worker-count)).
 
 Callbacks return `Task`, so existing async methods can be passed as method groups.
 Required values are constructor parameters
-([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
+([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
 
 `TState` must be a reference type, following the shared "objects, not primitives"
-rule ([D-211](../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
+rule ([D-211](../../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
 There are no items, so there is no item type to constrain.
 
 ## Lifecycle
@@ -224,9 +224,9 @@ stateDiagram-v2
 
 - **Scale-down and shutdown are graceful.** A worker chosen to stop isn't called
   again. It finishes the call in hand and stops; it's never cut off mid-call
-  ([D-022](../decisions.md#d-022-workers-drain-gracefully-and-are-never-revived)).
+  ([D-022](../../decisions.md#d-022-workers-drain-gracefully-and-are-never-revived)).
 - **Waiting is bounded**
-  ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+  ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
   If calls are still running when `ShutdownTimeout` elapses (for `DisposeAsync`), or
   when `StopAsync`'s token is cancelled:
   - each running call's `ct` is cancelled;
@@ -235,11 +235,11 @@ stateDiagram-v2
 
   `ShutdownTimeout = Timeout.InfiniteTimeSpan` waits forever.
 - **A stopped worker is never reused.** Scaling up starts a fresh worker with a new
-  `WorkerId` ([INV-8](../architecture.md#invariants)).
+  `WorkerId` ([INV-8](../../architecture.md#invariants)).
 - **No pending work to cancel.** There is no queue, so there is no cancel-pending
   mode. Stopping only waits for the calls already running.
 - `DisposeAsync` returns after every worker has stopped or been abandoned
-  ([PW-013](../testing.md#parallelworkers-pw); see
+  ([PW-013](../../testing.md#parallelworkers-pw); see
   [Decisions to confirm](#decisions-to-confirm)), and after synchronized membership
   has been removed. Calling it more than once is safe.
 
@@ -247,9 +247,9 @@ stateDiagram-v2
 
 | Situation | Surface |
 | --- | --- |
-| Invalid configuration (`maxWorkers <= 0`, `MinWorkers > MaxWorkers`, negative interval) | Throws `ArgumentOutOfRangeException` from `Start` / `Create` ([PW-029](../testing.md#parallelworkers-pw)) |
-| A call to the work function throws | `WorkerError` event with the exception; the worker calls the function again ([PW-010](../testing.md#parallelworkers-pw)) |
-| The sampler throws, times out, or returns `null` / an invalid value | Current count kept; a throw also raises `WorkerError` ([D-183](../decisions.md#d-183-invalid-missing-failed-or-timed-out-samples-hold-worker-count)) |
+| Invalid configuration (`maxWorkers <= 0`, `MinWorkers > MaxWorkers`, negative interval) | Throws `ArgumentOutOfRangeException` from `Start` / `Create` ([PW-029](../../testing.md#parallelworkers-pw)) |
+| A call to the work function throws | `WorkerError` event with the exception; the worker calls the function again ([PW-010](../../testing.md#parallelworkers-pw)) |
+| The sampler throws, times out, or returns `null` / an invalid value | Current count kept; a throw also raises `WorkerError` ([D-183](../../decisions.md#d-183-invalid-missing-failed-or-timed-out-samples-hold-worker-count)) |
 | An event handler throws | Isolated; never affects the pool |
 
 `ParallelWorkers` has no caller waiting for any single run, so it returns no
@@ -341,7 +341,7 @@ Assert.Equal(3, workers.Snapshot().CurrentWorkers);
 | Scaling delta | `MaxScalingDelta` (1) |
 | State snapshots | `State`, read between calls, exposed as `ctx.State` |
 | Clock / scheduler | `Time` (`TimeProvider`) |
-| Synchronization provider / scope | `Synchronization` (`null`); the scope is part of the provider ([synchronization.md](./synchronization.md)) |
+| Synchronization provider / scope | `Synchronization` (`null`); the scope is part of the provider ([synchronization-provider.md](./synchronization-provider.md)) |
 | Adaptive capacity policy | `AdaptiveCapacity` (`null`) |
 | `OnWorkerStart` / `OnWorkerStop` | `WorkerStarted` / `WorkerStopped` |
 | `OnWorkerError` | `WorkerError` |
@@ -366,4 +366,4 @@ Assert.Equal(3, workers.Snapshot().CurrentWorkers);
 5. **Bounded shutdown changes PW-013.** "Dispose returns only after every worker
    has stopped" becomes "...or after `ShutdownTimeout`". The shared spec needs the
    same change
-   ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+   ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).

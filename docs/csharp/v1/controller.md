@@ -1,9 +1,9 @@
 # Controllers in C#: the shared abstraction
 
-The C# version of the [shared controller contract](../subsystems/controller-contract.md)
+The C# version of the [shared controller contract](../../subsystems/controller-contract.md)
 defines two roles across the controller policies. A controller binds one
 operation. A limiter owns the scheduling state shared by several wrapped
-operations ([D-220](../decisions.md#d-220-c-separates-one-operation-controllers-from-shared-limiters)).
+operations ([D-220](../../decisions.md#d-220-c-separates-one-operation-controllers-from-shared-limiters)).
 
 > Local `RateController` and `RateLimiter` implement the controller call and
 > lifecycle surfaces below. Hosting, analyzers, and the other policies are design
@@ -66,8 +66,8 @@ Neither type has a public constructor. A static `Create` is the only way to get 
 
 A controlled function takes **exactly one input, and it must be an object**
 (`where TIn : class`), the C# form of TypeScript's rule
-([D-211](../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types),
-[D-217](../decisions.md#d-217-typescript-controlled-tasks-use-one-object-input)).
+([D-211](../../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types),
+[D-217](../../decisions.md#d-217-typescript-controlled-tasks-use-one-object-input)).
 The cancellation token does not count as an input.
 
 ```csharp
@@ -103,7 +103,7 @@ One shape per entry point means:
 - Result-returning functions get their own name (`Fallible`), because C# can't
   reliably choose between a `Task<TOut>` overload and a
   `Task<Result<TOut, TFailure>>` overload
-  ([D-224](../decisions.md#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures)).
+  ([D-224](../../decisions.md#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures)).
 
 Other shapes adapt in a one-line lambda:
 
@@ -179,7 +179,7 @@ public abstract record ControlledError<TFailure> where TFailure : class
 - `Match` has two arms and covers every case without a `_` arm.
 - Pattern matching works too: `ControlledError<NotFound>.Expected { Failure: var nf }`.
 - `TFailure` must be a reference type
-  ([D-211](../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
+  ([D-211](../../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
 
 ## Job options
 
@@ -217,12 +217,12 @@ use `waitCancellationToken: default` to select the token overload explicitly.
 ## Cancellation
 
 There are two tokens, and they are never the same token
-([D-226](../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work)):
+([D-226](../../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work)):
 
 | Token | Owned by | What cancelling it does |
 | --- | --- | --- |
-| The `waitCancellationToken` you pass to `RunAsync` | The caller | **While queued:** the call is removed and returns `CancelledError(Queued)`. **While running:** the call returns `CancelledError(Running)` immediately. The work keeps running and holds its slot until it returns, and its result is thrown away ([D-182](../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)) |
-| The execution token your function receives | The controller | Cancelled only when the call's execution timeout fires ([timeout stages](../subsystems/queue-and-admission.md#timeout-stages)), or when a shutdown stops waiting for running work ([Lifecycle](#lifecycle-and-shutdown)). Never because a caller cancelled |
+| The `waitCancellationToken` you pass to `RunAsync` | The caller | **While queued:** the call is removed and returns `CancelledError(Queued)`. **While running:** the call returns `CancelledError(Running)` immediately. The work keeps running and holds its slot until it returns, and its result is thrown away ([D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)) |
+| The execution token your function receives | The controller | Cancelled only when the call's execution timeout fires ([timeout stages](../../subsystems/queue-and-admission.md#timeout-stages)), or when a shutdown stops waiting for running work ([Lifecycle](#lifecycle-and-shutdown)). Never because a caller cancelled |
 
 Pass a request token by name when you want cancellation at the call site:
 
@@ -247,8 +247,8 @@ Whatever the function does afterwards shows up only in events.
 ## Outcomes and errors
 
 Every call returns `Task<Result<...>>` and never throws for an expected outcome
-([D-185](../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values),
-[D-209](../decisions.md#d-209-c-results-use-csharpfunctionalextensions)).
+([D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values),
+[D-209](../../decisions.md#d-209-c-results-use-csharpfunctionalextensions)).
 
 ```csharp
 var outcome = await loadUser.RunAsync(new LoadUser("user-42"), ct);
@@ -295,7 +295,7 @@ TypeScript's synchronous `TypeError`. They are bugs, not runtime outcomes.
 Every public resource is a **sealed class**: `RateController<TIn, TOut>`,
 `RateLimiter`, and so on. A few small interfaces let other utilities, and
 your own code, depend on "a controller" without knowing which policy it is (for
-example an [AsyncAccumulator](../utilities/async-accumulator.md) that takes an
+example an [AsyncAccumulator](../../utilities/async-accumulator.md) that takes an
 injected limiter). These are the `ILimitfulController` named by the
 shared contract.
 
@@ -366,7 +366,7 @@ Grouped types implement `IControlled` and `IAsyncDisposable` but not
 ([grouped-rate-controller.md](./grouped-rate-controller.md)).
 
 Admission queries are advisory and never reserve anything
-([D-113](../decisions.md#d-113-admission-estimation-is-advisory-and-never-reserves-capacity)).
+([D-113](../../decisions.md#d-113-admission-estimation-is-advisory-and-never-reserves-capacity)).
 `EstimatedStartAt` returns `null` when no honest estimate exists. The value says
 whether it was computed or statistical:
 
@@ -381,16 +381,16 @@ public sealed record StatisticalEstimate(TimeSpan StartsIn, int SampleSize) : St
 - **Lazy.** `Create` starts nothing. The first call does.
 - **`StopAsync(ShutdownMode.Drain)`** (also what `DisposeAsync` does):
   - stops accepting calls; new calls return `CancelledError(Shutdown)`
-    ([D-071](../decisions.md#d-071-enqueues-stop-immediately-once-shutdown-begins));
+    ([D-071](../../decisions.md#d-071-enqueues-stop-immediately-once-shutdown-begins));
   - runs everything already queued;
   - waits for running calls.
 - **`StopAsync(ShutdownMode.CancelPending)`**:
   - stops accepting calls;
   - returns `CancelledError(Shutdown)` to every queued call;
   - waits for running calls
-    ([D-070](../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)).
+    ([D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)).
 - **Shutdown doesn't wait forever**
-  ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+  ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
   Running calls are never cut off, but a stuck call must not hang the process:
   - **When `StopAsync`'s token is cancelled, shutdown escalates:**
     1. Queued calls are cancelled, as with `CancelPending`.
@@ -458,7 +458,7 @@ var limited = connections.Wrap(paced); // Controlled<CallApi, Response>, named "
 A `Fallible` function keeps its `ControlledError<TFailure>` through every layer.
 The outer layer's own errors arrive as `ControlledError<TFailure>.Library`.
 
-As in the [throughput spec](../utilities/throughput-controller.md#composition-and-chaining),
+As in the [throughput spec](../../utilities/throughput-controller.md#composition-and-chaining),
 the order matters, and neither order is one atomic gate. Here a rate slot is held
 while waiting for throughput credit.
 
@@ -466,7 +466,7 @@ while waiting for throughput credit.
 
 The core package ships Roslyn analyzers in its NuGet `analyzers` folder, so there's
 nothing extra to install
-([D-228](../decisions.md#d-228-c-ships-roslyn-analyzers-with-the-core-package)):
+([D-228](../../decisions.md#d-228-c-ships-roslyn-analyzers-with-the-core-package)):
 
 | ID | Severity | Catches |
 | --- | --- | --- |
@@ -524,15 +524,15 @@ health checks, and adapters.
    argument for its own reasons. In C#, an overload is the normal idiom and keeps
    the simple call unchanged.
 2. **Bounded shutdown**
-   ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+   ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
    A 30-second `ShutdownTimeout` adds to the shared shutdown rule (D-070), so the
    other languages need the same rule.
 3. **Returning `CancelledError(Running)` right away**
-   ([D-226](../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work)).
+   ([D-226](../../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work)).
    The shared rule (D-182) says cancellation wins the caller's outcome but doesn't
    say when that outcome is delivered. C# delivers it immediately, matching
    AsyncAccumulator
-   ([D-187](../decisions.md#d-187-accumulator-item-and-instance-signals-have-distinct-effects)).
+   ([D-187](../../decisions.md#d-187-accumulator-item-and-instance-signals-have-distinct-effects)).
 4. **Hosting package boundary.** The [DI proposal](./dependency-injection.md#project-and-host-lifetime)
-   bundles host coordination with registration. [D-234](../decisions.md#d-234-c-hosting-integration-registers-singletons-and-stops-them-with-the-host)
+   bundles host coordination with registration. [D-234](../../decisions.md#d-234-c-hosting-integration-registers-singletons-and-stops-them-with-the-host)
    sketches a separate hosting package.

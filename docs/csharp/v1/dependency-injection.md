@@ -255,6 +255,6 @@ disposal. [Core shutdown](./controller.md#lifecycle-and-shutdown) ·
 [Hosted services in ASP.NET Core](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/host/hosted-services?view=aspnetcore-8.0)
 
 This draft keeps the singleton and per-execution scope rules from
-[D-234](../decisions.md#d-234-c-hosting-integration-registers-singletons-and-stops-them-with-the-host).
+[D-234](../../decisions.md#d-234-c-hosting-integration-registers-singletons-and-stops-them-with-the-host).
 It proposes bundling the host coordinator with DI. The package split remains
 open.

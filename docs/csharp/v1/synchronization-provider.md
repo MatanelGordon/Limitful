@@ -1,11 +1,11 @@
 # Synchronization in C#
 
 The C# surface of the backend-neutral
-[SynchronizationProvider](../utilities/synchronization-provider.md) contract. It
+[SynchronizationProvider](../../utilities/synchronization-provider.md) contract. It
 mirrors the TypeScript design
-([typescript/synchronization-provider.md](../typescript/synchronization-provider.md)),
+([typescript/v1/synchronization-provider.md](../../typescript/v1/synchronization-provider.md)),
 and every difference is listed in [Differences from TypeScript](#differences-from-typescript)
-([D-232](../decisions.md#d-232-c-synchronization-mirrors-the-typescript-provider-model)).
+([D-232](../../decisions.md#d-232-c-synchronization-mirrors-the-typescript-provider-model)).
 The first backend is Redis: [redis-synchronization.md](./redis-synchronization.md).
 
 > Intended public surface. Illustrative until the binding exists.
@@ -50,8 +50,8 @@ await using var messages = RateController.Create<SendMessage>(messenger.SendAsyn
 ```
 
 There is no provider, nothing is created behind the scenes, and no synchronization
-call is ever made ([D-207](../decisions.md#d-207-no-synchronization-by-default),
-[SP-028](../testing.md#synchronizationprovider-sp)).
+call is ever made ([D-207](../../decisions.md#d-207-no-synchronization-by-default),
+[SP-028](../../testing.md#synchronizationprovider-sp)).
 
 ## The distributed user: one scope-bound provider
 
@@ -86,7 +86,7 @@ flight to Stripe.
   `Accurate = true` flag that could disagree with the provider actually passed in.
 - **Choosing the class chooses the behavior.** `RedisSynchronization` is accurate;
   `LooseRedisSynchronization` divides the limit locally
-  ([D-204](../decisions.md#d-204-every-backend-has-an-accurate-and-a-loose-synchronizer)).
+  ([D-204](../../decisions.md#d-204-every-backend-has-an-accurate-and-a-loose-synchronizer)).
 - **Sharing a provider means sharing a budget.** Several controllers given the same
   provider share one budget, deliberately. A controller given no provider stays
   local, even when another controller in the same process is coordinated.
@@ -368,7 +368,7 @@ tests and rarely chosen directly.
 
 A provider declares what it can do. A controller requires what it needs, and
 `Create` throws when they don't match
-([D-150](../decisions.md#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration)):
+([D-150](../../decisions.md#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration)):
 
 ```csharp
 [Flags]
@@ -388,7 +388,7 @@ public enum SynchronizationCapabilities
 
 `AtomicMultiLimitClaim` is separate from `AtomicClaim`, so a provider that can claim
 only one limit is rejected by `GroupedRateController`, which must check a group and
-the global ceiling together ([SP-014](../testing.md#synchronizationprovider-sp)).
+the global ceiling together ([SP-014](../../testing.md#synchronizationprovider-sp)).
 
 The capabilities each controller needs from an **accurate** provider (every
 coordinated controller also needs `Membership | HealthSignal`):
@@ -448,7 +448,7 @@ field.
 ## Outage and recovery
 
 Losing the backend never stops the application, and never fails a call
-([D-199](../decisions.md#d-199-losing-the-synchronization-backend-never-stops-the-application)):
+([D-199](../../decisions.md#d-199-losing-the-synchronization-backend-never-stops-the-application)):
 
 ```text
 Healthy, GloballyExact
@@ -464,10 +464,10 @@ Healthy, GloballyExact
   never an error returned from `RunAsync`.
 - A claim whose call timed out is *uncertain*. The call proceeds under the local
   share, and the claim is reconciled once with the same request ID after recovery
-  ([SP-034](../testing.md#synchronizationprovider-sp)).
+  ([SP-034](../../testing.md#synchronizationprovider-sp)).
 - An instance that starts during an outage has no last known share. It uses the
   provider's `OutageDefaultLimit`, or the controller's own limit when that's not set
-  ([SP-021](../testing.md#synchronizationprovider-sp)).
+  ([SP-021](../../testing.md#synchronizationprovider-sp)).
 
 ## Lifecycle
 
@@ -483,7 +483,7 @@ Shared resources are **borrowed, never owned**:
 - The healthcheck starts lazily, when the first provider first needs it. Nothing
   runs before then.
 - Disposing the healthcheck removes this instance's membership and its claims
-  before it returns ([RDS-009](../testing.md#redis-synchronization-rds)).
+  before it returns ([RDS-009](../../testing.md#redis-synchronization-rds)).
   `DisposeAsync` can be called more than once.
 
 ## Failure rules
@@ -570,10 +570,10 @@ public readonly record struct InstanceId(string Name, Guid Incarnation); // a ne
 
 - **What crosses the boundary.** A request carries only permission data: request
   ID, limits, cost and group name. Your input, your function and its result never
-  cross ([SP-016](../testing.md#synchronizationprovider-sp)).
+  cross ([SP-016](../../testing.md#synchronizationprovider-sp)).
 - **Retries reuse the request ID.** The same stable `RequestId` is reused whenever
   an uncertain operation is retried, and releasing the same token twice is
-  harmless ([SP-006 to SP-008](../testing.md#synchronizationprovider-sp)).
+  harmless ([SP-006 to SP-008](../../testing.md#synchronizationprovider-sp)).
 - **Hot path.** The SPI uses `ValueTask`. A loose provider answers in memory, so it
   allocates nothing on the hot path.
 
@@ -617,7 +617,7 @@ public abstract class SynchronizationHealthcheck : IAsyncDisposable
 
 `SynchronizationProvider` has no public members to override. A subclass only names
 the type and supplies the driver; behavior stays in the core
-([SP-017](../testing.md#synchronizationprovider-sp)). A loose provider for a new
+([SP-017](../../testing.md#synchronizationprovider-sp)). A loose provider for a new
 backend needs no admission driver at all: it derives from `InMemorySynchronization`
 and passes its healthcheck.
 
@@ -659,7 +659,7 @@ binding runs every `SP-xxx` case, plus compile-time tests that:
 | Identities | Branded strings with parser functions | `MembershipDomain` / `SynchronizationScope` record structs, converted implicitly from a string and validated by `Create` |
 | Retry time on denial | Absolute `CoordinationInstant` (`retryAt`) | Relative `TimeSpan? RetryAfter`, computed on the backend's clock, so no cross-machine clock comparison |
 | Driver results | `ResultAsync` | `ValueTask<Result<...>>` |
-| Shutdown | `shutdown()` returning `ResultAsync` | `IAsyncDisposable`; `DisposeAsync` is idempotent ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
+| Shutdown | `shutdown()` returning `ResultAsync` | `IAsyncDisposable`; `DisposeAsync` is idempotent ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
 | Events | `subscribe` | Named C# events |
 
 ## Decisions to confirm

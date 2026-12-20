@@ -1,9 +1,9 @@
 # Redis synchronization in C#
 
-The C# surface of [Redis synchronization](../subsystems/redis-synchronization.md),
-the first backend for the [synchronization contract](./synchronization.md). Neither
+The C# surface of [Redis synchronization](../../subsystems/redis-synchronization.md),
+the first backend for the [synchronization contract](./synchronization-provider.md). Neither
 binding had designed Redis before this page
-([D-233](../decisions.md#d-233-c-redis-synchronization-uses-a-script-only-adapter)).
+([D-233](../../decisions.md#d-233-c-redis-synchronization-uses-a-script-only-adapter)).
 
 > Intended public surface. Illustrative until the binding exists.
 
@@ -37,7 +37,7 @@ binding had designed Redis before this page
 | `Limitful.Redis.Testing` | `FakeRedis`, an in-memory adapter driven by `FakeTimeProvider` | Nothing Redis-related |
 
 Limitful still doesn't control which Redis client you use
-([D-085](../decisions.md#d-085-redis-access-goes-through-a-user-supplied-adapter)).
+([D-085](../../decisions.md#d-085-redis-access-goes-through-a-user-supplied-adapter)).
 `Limitful.Redis` talks only to `IRedisAdapter`. The StackExchange adapter is an
 optional convenience for the client almost every .NET service already uses, and
 any other client needs one small class.
@@ -85,10 +85,10 @@ makes no Redis call per item.
 
 `Scope` names the shared limit: every provider with the same scope, in any process,
 counts against one budget
-([synchronization.md § What a scope is](./synchronization.md#what-a-scope-is)).
+([synchronization-provider.md § What a scope is](./synchronization-provider.md#what-a-scope-is)).
 For worked examples at three levels (one service, several services with DI, and
 grouped limits with outages and observability), see
-[synchronization.md § Connecting providers to controllers](./synchronization.md#connecting-providers-to-controllers).
+[synchronization-provider.md § Connecting providers to controllers](./synchronization-provider.md#connecting-providers-to-controllers).
 
 ## Advanced user
 
@@ -130,7 +130,7 @@ SynchronizationProviderSnapshot s = stripeCalls.Snapshot();
 ```
 
 Both providers use the one healthcheck: one heartbeat, one membership entry, the
-same live count ([SP-031](../testing.md#synchronizationprovider-sp)).
+same live count ([SP-031](../../testing.md#synchronizationprovider-sp)).
 
 ## Choosing accurate or loose
 
@@ -205,7 +205,7 @@ public sealed class StackExchangeRedisAdapter : IRedisAdapter, IAsyncDisposable
   `AbortOnConnectFail = false`. A Redis that is down at startup is therefore just an
   outage: the application starts, and the providers run on their local share or
   `OutageDefaultLimit` until Redis answers
-  ([D-199](../decisions.md#d-199-losing-the-synchronization-backend-never-stops-the-application)).
+  ([D-199](../../decisions.md#d-199-losing-the-synchronization-backend-never-stops-the-application)).
   Connection attempts count against `CallTimeout` like any other call.
 - **Ownership.** An adapter that opened its connection closes it on `DisposeAsync`.
   An adapter given a multiplexer never closes it.
@@ -344,16 +344,16 @@ await builder.Build().RunAsync();
 ## Keys and cluster compliance
 
 Cluster compliance is a hard requirement
-([D-087](../decisions.md#d-087-cluster-compliance-requires-deliberate-selective-slotting-and-a-user-prefix)).
+([D-087](../../decisions.md#d-087-cluster-compliance-requires-deliberate-selective-slotting-and-a-user-prefix)).
 Every key starts with `KeyPrefix`.
 
 - **Membership:** one sorted set per membership domain. The member is the instance
   ID, and the score is Redis server time at its last heartbeat
-  ([D-201](../decisions.md#d-201-redis-membership-and-heartbeats-live-in-one-sorted-set)).
+  ([D-201](../../decisions.md#d-201-redis-membership-and-heartbeats-live-in-one-sorted-set)).
   It is touched on its own, so it slots naturally.
 - **Claims:** one claims key per scope. Each claim is the request ID, tagged with
   its owner instance. Counting is by cardinality, never `INCR`/`DECR`
-  ([D-082](../decisions.md#d-082-distributed-counting-is-set-based-never-increment-or-decrement)).
+  ([D-082](../../decisions.md#d-082-distributed-counting-is-set-based-never-increment-or-decrement)).
 - **Grouped claims:** the group's claims and the global claims of one scope are
   read together, so they share a hash tag built from the prefix and scope, as in
   `{billing:limitful:stripe:outbound-calls}:group:premium`. This is the one place
@@ -370,7 +370,7 @@ Both are listed under [Decisions to confirm](#decisions-to-confirm).
 
 ## Outage behavior
 
-As the [neutral contract](./synchronization.md#outage-and-recovery) defines:
+As the [neutral contract](./synchronization-provider.md#outage-and-recovery) defines:
 
 - **Detection.** A Redis call that fails or takes longer than `CallTimeout` marks
   Redis down. The provider then enforces the last known limit ÷ last known
@@ -379,7 +379,7 @@ As the [neutral contract](./synchronization.md#outage-and-recovery) defines:
   Redis recovers and reconciliation finishes. Then it returns to per-item claims.
 - **Frozen membership.** During the outage a share may shrink but never grow, and
   instances that appear add no capacity
-  ([D-084](../decisions.md#d-084-membership-during-an-outage-is-configurable-frozen-is-defined)).
+  ([D-084](../../decisions.md#d-084-membership-during-an-outage-is-configurable-frozen-is-defined)).
 - **Starting during an outage.** An instance that starts while Redis is down uses
   `OutageDefaultLimit`, or the controller's own limit.
 
@@ -414,16 +414,16 @@ Assert.Equal(2, redis.Members("svc").Count);
 
 Two healthchecks on one `FakeRedis` act as two processes. Every `RDS-xxx` case runs
 this way, with no real Redis
-([testing.md § Redis synchronization](../testing.md#redis-synchronization-rds)). A
+([testing.md § Redis synchronization](../../testing.md#redis-synchronization-rds)). A
 separate technical suite runs against a real Redis cluster.
 
 ## Defaults
 
 | Option | Default | Status |
 | --- | --- | --- |
-| Synchronization on a controller | `null` | Decided ([D-207](../decisions.md#d-207-no-synchronization-by-default)) |
-| `CallTimeout` | 500 ms | Decided ([D-208](../decisions.md#d-208-backend-calls-time-out-after-500-ms-and-a-timeout-means-the-backend-is-down)) |
-| `SamplingInterval` (loose) | 1 minute | Decided ([D-083](../decisions.md#d-083-a-redis-outage-fails-open-to-local-continuation)) |
+| Synchronization on a controller | `null` | Decided ([D-207](../../decisions.md#d-207-no-synchronization-by-default)) |
+| `CallTimeout` | 500 ms | Decided ([D-208](../../decisions.md#d-208-backend-calls-time-out-after-500-ms-and-a-timeout-means-the-backend-is-down)) |
+| `SamplingInterval` (loose) | 1 minute | Decided ([D-083](../../decisions.md#d-083-a-redis-outage-fails-open-to-local-continuation)) |
 | `KeyPrefix` | `limitful` | Proposed; undecided in the shared spec |
 | `HeartbeatInterval` | 5 seconds | Proposed; undecided in the shared spec |
 | `StalenessThreshold` | 20 seconds (4 missed heartbeats) | Proposed; undecided in the shared spec |

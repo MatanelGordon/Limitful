@@ -1,15 +1,15 @@
 # GroupedRateController in C#
 
-The C# surface of [GroupedRateController](../utilities/grouped-rate-controller.md):
+The C# surface of [GroupedRateController](../../utilities/grouped-rate-controller.md):
 different concurrency limits for a **fixed** set of groups. For example, premium
 work gets 8 slots and free work gets 2, with an optional limit on the total. The
 shared pieces are in [controller.md](./controller.md).
 
 This page mirrors the TypeScript design section by section
-([typescript/grouped-rate-controller.md](../typescript/grouped-rate-controller.md),
-[D-219](../decisions.md#d-219-typescript-grouped-rate-control-uses-a-common-static-routing-shape)).
+([typescript/v1/grouped-rate-controller.md](../../typescript/v1/grouped-rate-controller.md),
+[D-219](../../decisions.md#d-219-typescript-grouped-rate-control-uses-a-common-static-routing-shape)).
 Every difference is listed in [Differences from TypeScript](#differences-from-typescript)
-([D-221](../decisions.md#d-221-c-grouped-rate-control-mirrors-the-typescript-routing-shape)).
+([D-221](../../decisions.md#d-221-c-grouped-rate-control-mirrors-the-typescript-routing-shape)).
 
 > Intended public surface. Illustrative until the binding exists.
 
@@ -25,12 +25,12 @@ No type exposes both operations.
 ## Static groups, not dynamic keys
 
 Groups are declared once at creation and are never added, removed, or reconfigured
-([D-060](../decisions.md#d-060-groups-are-static)):
+([D-060](../../decisions.md#d-060-groups-are-static)):
 
 | Use | Appropriate utility |
 | --- | --- |
 | A known set such as premium, free and internal | `GroupedRateController` |
-| Unbounded runtime values such as tenant IDs, API keys, or IP addresses | [`DynamicGroupController`](../utilities/dynamic-group-controller-draft.md) |
+| Unbounded runtime values such as tenant IDs, API keys, or IP addresses | [`DynamicGroupController`](../../utilities/dynamic-group-controller-draft.md) |
 
 Routing is by **per-group predicate**. `groupBy`, a function that returns a key,
 belongs to `DynamicGroupController`, where the keys aren't known in advance.
@@ -278,7 +278,7 @@ await using var send = GroupedRateController.Create<SendMessage, Tier>(
 
 A grouped limiter uses an explicitly typed view, the C# form of TypeScript's
 `withDeduplication`
-([D-222](../decisions.md#d-222-typescript-factory-deduplication-uses-typed-configuration-views)).
+([D-222](../../decisions.md#d-222-typescript-factory-deduplication-uses-typed-configuration-views)).
 The selected input must extend the limiter's routing shape, so the resulting
 wrapper is still valid for the group predicates:
 
@@ -303,7 +303,7 @@ groups or scoped to each group, and whether they are coordinated across processe
 - `Groups` is empty or was never set. C# can't require a non-empty list at compile
   time, as TypeScript's tuple type does, so `Groups` is an ordinary initializer
   property, checked here, rather than a constructor parameter
-  ([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters));
+  ([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters));
 - a group name is duplicated, including the default group's name;
 - `TGroup` is a `[Flags]` enum;
 - a concurrency or queue bound is not a positive integer;
@@ -332,7 +332,7 @@ can change after creation.
     checked against.
 - The spec calls the second case "throw". C# returns it as an expected error, like
   TypeScript's `Err`. `.OrThrow()` is the opt-in throw
-  ([D-061](../decisions.md#d-061-unmatched-items-route-to-a-default-group-or-throw)).
+  ([D-061](../../decisions.md#d-061-unmatched-items-route-to-a-default-group-or-throw)).
 - A predicate that throws fails that call before it enters any queue, with
   `GroupMatcherFailedError<TGroup>`. Later predicates are not tried: that could
   silently route a call after a broken policy check.
@@ -406,14 +406,14 @@ controller reports only its bound function.
   step.
 - When the global limit is the bottleneck, the longest-waiting eligible call starts
   next, whatever its group
-  ([D-186](../decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention)).
+  ([D-186](../../decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention)).
 - A full group is skipped while other groups' calls proceed.
 - `StopAsync(Drain)` and `StopAsync(CancelPending)` apply to every group and, for a
   limiter, to every wrapped function. Shutdown is bounded the same way as the other
   controllers ([controller.md § Lifecycle](./controller.md#lifecycle-and-shutdown)).
 - Stopping a single group isn't offered, because what it would mean is still open.
 - Reserved shares aren't offered; the feature is deferred
-  ([D-132](../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)).
+  ([D-132](../../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)).
 
 ## With the Generic Host
 
@@ -490,7 +490,7 @@ public sealed class RequestProcessor(
 | Adaptive capacity | Not offered | Per-group versus global adaptation not defined |
 | Per-call `JobOptions` | Second `RunAsync` overload | TypeScript's attachment point is still open |
 | Queued deduplication | `DeduplicateBy` for a controller; `WithDeduplication<TIn>` view for a limiter | Scope across groups, in flight, and across processes is open |
-| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
+| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
 
 ## Differences from TypeScript
 

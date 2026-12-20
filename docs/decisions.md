@@ -24,8 +24,9 @@ direction is settled but named details are not. `Superseded` / `Rejected` — se
 - [Distributed coordination](#distributed-coordination)
 - [Observability](#observability)
 - [Project-wide](#project-wide)
+- [TypeScript binding](#typescript-binding)
 - [Shared controller contract](#shared-controller-contract)
-- [KeyedControllerRegistry](#keyedcontrollerregistry)
+- [DynamicGroupController](#dynamicgroupcontroller)
 - [Supervision, flushing, and shares](#supervision-flushing-and-shares)
 - [Outcome classification and adaptive presets](#outcome-classification-and-adaptive-presets)
 - [Provider capabilities](#provider-capabilities)
@@ -721,13 +722,15 @@ Parity rests entirely on [D-105](#d-105-business-tests-come-from-one-shared-mark
 
 ### D-101 API surfaces are idiomatic per language
 
-**Status:** Accepted · **Source:** `CLAUDE.md` § API Shape
+**Status:** Accepted, clarified by [D-216](#d-216-typescript-does-not-expose-parallelworkers) · **Source:** `CLAUDE.md` § API Shape
 
 **Decision.** Surfaces are hand-picked and custom to each language's conventions:
 `async`/`await` in C# and TypeScript, idiomatic futures in Rust, channels and
-contexts in Go, idiomatic Python. **Behavior is identical across all targets; only
-the surface differs.** A unified API that doesn't match a language's conventions
-would damage the codebase of the people adopting the library.
+contexts in Go, idiomatic Python. For every utility exposed across multiple
+targets, **behavior is identical and only the surface differs**. A binding may
+omit a utility only through an explicit recorded decision. A unified API that
+doesn't match a language's conventions would damage the codebase of the people
+adopting the library.
 
 **Consequences.** Planned targets are C#, TypeScript, Rust, Go, and Python. A
 target is not real until its binding exists
@@ -832,6 +835,199 @@ a link to a **Replit playground** where users can experiment with the classes.
 **Open.** The site's tooling, hosting, structure, and the playground's contents.
 The design documents in `docs/` are the content source, not the site itself.
 
+## TypeScript binding
+
+### D-216 TypeScript does not expose ParallelWorkers
+
+**Status:** Accepted · **Source:** User decision (2026-10-10)
+
+**Decision.** The TypeScript binding does not expose `ParallelWorkers` or a
+public factory for it. The utility's intended behavior is scheduled, recurring
+execution of one function across genuinely parallel workers. An ordinary
+TypeScript function running in one JavaScript runtime only provides asynchronous
+concurrency, while real worker-thread execution requires a separate environment
+and transport contract.
+
+`RateController` owns the public TypeScript experience for bounding concurrent
+function calls. A TypeScript implementation may reuse private scheduling
+machinery, but it must not expose that machinery as `ParallelWorkers`.
+
+**Consequences.** The TypeScript package has no `ParallelWorkers` export, worker
+module descriptor, or worker-thread adapter in its core package. TypeScript API
+design proceeds to `RateController`, the lowest-level public utility needed in
+that binding. Adding real worker execution later requires a new explicit
+environment-specific design rather than silently changing this contract.
+
+### D-217 TypeScript controlled tasks use one object input
+
+**Status:** Superseded in method ownership and arity by [D-218](#d-218-typescript-separates-one-function-controllers-from-shared-controller-factories), then [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers); the one-object input remains accepted · **Source:** User decision (2026-10-10)
+
+**Decision.** A TypeScript task controlled by `RateController` or
+`ThroughputController` accepts exactly one application input, constrained with
+`Input extends object`. Primitive inputs and positional argument lists are not
+part of the controller surface; callers adapt them into one readonly object.
+
+`run` and `wrap` each have exactly two positional arguments. `run` receives the
+task and one submission object containing the application input plus optional
+`JobOptions`. `wrap` receives the task and one required wrapper-options object,
+which may be `{}`. The function returned by `wrap` accepts exactly one object
+input. Result-returning and context-aware overloads keep the same arity.
+
+**Consequences.** Job metadata does not pollute the application input, adding a
+future option does not add a positional parameter, and multi-argument functions
+need an explicit object adapter. Advanced tasks opt into a single
+`TaskInvocation` object when they need controller context; ordinary tasks receive
+their application input object directly. The intended TypeScript surface is
+specified in [typescript/v1/controller.md](./typescript/v1/controller.md).
+
+The one-object input constraint remains accepted. D-237 supplies the current
+method ownership and arity: `wrap(task, options?)` returns a controlled function
+called as `controlled(input, callOptions?)`.
+
+### D-218 TypeScript separates one-function controllers from shared controller factories
+
+**Status:** Superseded by [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers) · **Source:** User decision (2026-10-10)
+
+**Decision.** Each TypeScript rate or throughput policy has two public resource
+classes with separate ownership:
+
+- `*Controller` is bound to exactly one function when created and exposes
+  `run(input)` with one object input.
+- `*ControllerFactory` owns one queue and one scheduling budget and exposes
+  `wrap(function)`. Every function wrapped by the same factory shares those
+  limits.
+
+No public object exposes both `run` and `wrap`. Both resource classes have
+private constructors and are returned by `create*Controller(...)` or
+`create*ControllerFactory(...)`; users never call `new`.
+
+Result-returning functions use overload inference rather than separate
+`runResult` or `wrapResult` method names. The one-object task-input rule from
+D-217 remains in force.
+
+**Consequences.** A controller's function type becomes part of the controller's
+type, while a controller factory remains generic per `wrap` call and can control
+heterogeneous functions. Factory snapshots, events, admission state, and
+shutdown aggregate every wrapper created by that factory. The exact
+TypeScript attachment point for per-invocation `JobOptions` and opt-in execution
+context is reopened; it must not add a second `run`/`wrap` argument or mix
+controller metadata into the business input.
+
+### D-219 TypeScript grouped rate control uses a common static routing shape
+
+**Status:** Superseded by [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers) · **Source:** TypeScript DX design (2026-10-10)
+
+**Decision.** The TypeScript binding applies D-218 to static grouped concurrency:
+`GroupedRateController` binds one function and exposes `run(input)`, while
+`GroupedRateControllerFactory` exposes `wrap(function)` and shares one grouped
+scheduling budget across all wrappers.
+
+Group definitions form a required non-empty readonly tuple. Names infer a
+string-literal union, every group has a required concurrency ceiling, and an
+optional default group has no predicate. A multi-function factory is generic
+over one common routing-input object; every wrapped function's input must extend
+that shape so the same group predicates can safely inspect heterogeneous calls.
+
+Grouped admission queries are named `canStartNowFor(group)` and
+`estimatedStartAtFor(group)` because an unqualified query has no group context.
+The canonical unmatched “throw” policy is expressed as a typed
+`unmatched-group` `Err` in TypeScript, consistent with D-185; explicit unwrapping
+is the opt-in throw.
+
+**Consequences.** Groups remain static as required by D-060, and factory
+wrappers share per-group and optional global ceilings across functions rather
+than receiving a fresh budget each. Functions without the common routing fields
+fail at compile time. Dynamic tenant/API-key/IP creation remains
+`DynamicGroupController`, not this utility. Predicate overlap order,
+individual group shutdown, queue storage, reserved shares, and per-invocation
+`JobOptions` remain unresolved in the canonical contracts.
+
+### D-222 TypeScript factory deduplication uses typed configuration views
+
+**Status:** Superseded by [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers) · **Source:** User decision (2026-10-10)
+
+**Decision.** A TypeScript controller factory enables queued-job deduplication
+for a wrapped function through
+`factory.withDeduplication<Input>(selector).wrap(function)`. The intermediate
+object is an immutable typed view over the original factory. It creates no new
+queue, budget, snapshot, lifecycle, or controller; every resulting wrapper still
+submits to the original factory's shared scheduling core.
+
+The explicit `Input` generic is part of the advanced API. Because the selector
+is supplied before `wrap(function)`, TypeScript cannot contextually infer its
+parameter from the later function. A view for `Input` may wrap functions whose
+input extends that shape. One-function controllers instead accept
+`deduplicateBy` in their generic creator options, where the preceding work
+function provides the input type.
+
+Selectors are synchronous functions from one readonly object input to an exact
+string key. Limitful does not automatically hash or serialize arbitrary input
+objects. This decision changes only the TypeScript attachment point: D-184's
+queued-only behavior, separate correlation ID, and unresolved in-flight
+semantics still apply.
+
+**Consequences.** `run(input)` and `wrap(function)` retain the one-argument
+surface required by D-218. The typed view exposes `wrap` but does not duplicate
+resource-management methods. Factory users pay one explicit generic annotation
+in exchange for a selector that is strongly typed for heterogeneous wrapped
+functions.
+
+### D-237 TypeScript controllers are reusable function wrappers
+
+**Status:** Accepted · **Source:** User decision (2026-10-28); supersedes
+[D-218](#d-218-typescript-separates-one-function-controllers-from-shared-controller-factories),
+[D-219](#d-219-typescript-grouped-rate-control-uses-a-common-static-routing-shape),
+and [D-222](#d-222-typescript-factory-deduplication-uses-typed-configuration-views)
+
+**Decision.** Each TypeScript scheduling policy exposes one creator-produced
+`*Controller`. `create*Controller(options)` creates one queue, scheduling budget,
+event stream, snapshot, synchronization scope, and lifecycle. Its
+`wrap(task, wrapOptions?)` method may wrap one function or many heterogeneous
+functions, all sharing that state. The returned function is called as
+`controlled(input, callOptions?)`.
+
+There is no TypeScript `*ControllerFactory`, direct `run(input)` operation,
+public constructor, or inheritance contract. Simple users wrap one function;
+advanced users retain the same controller and wrap several. The implementation
+may use classes internally, but public construction remains through `create*`
+functions and portable disposal uses idempotent `close(options?)`.
+
+Application input remains exactly one readonly object under D-217. The optional
+second call argument contains only Limitful metadata. A task may receive a
+second `TaskContext` callback parameter with its effective abort signal.
+Deduplication is configured per wrapper, where TypeScript can infer the task's
+input, and wrapper identities namespace otherwise-equal keys by default.
+
+Static grouped control uses one typed group record plus `groupBy`, avoiding
+ordered predicate overlap. Dynamic grouped control uses the same unified wrapper
+ownership. C# keeps its one-operation controller and shared limiter roles.
+
+**Consequences.** Controller identity is the shared-budget identity. Events,
+snapshots, admission state, synchronization, updates, and close behavior cover
+every wrapped function. Higher-order function composition replaces a parallel
+factory hierarchy and makes retry/controller ordering visible.
+
+### D-238 TypeScript core uses structural Outcome values
+
+**Status:** Accepted · **Source:** User decision (2026-10-28); TypeScript
+expression of [D-185](#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)
+
+**Decision.** TypeScript core owns a minimal readonly discriminated union,
+`Outcome<Value, Failure>`, and async operations return ordinary
+`Promise<Outcome<...>>`. Expected queue pressure, cancellation, deadlines,
+timeouts, task failures, and lifecycle failures use that value channel.
+Configuration mistakes throw synchronously before a resource exists.
+
+Core does not require neverthrow, Effect, or another result library. An optional
+`@limitful/neverthrow` adapter may expose `Result` and `ResultAsync` without
+changing scheduling behavior or core types. Thrown or rejected user work is
+caught and normalized to a typed task-failure variant whose cause remains
+`unknown`.
+
+**Consequences.** Result-library users keep composable adapters, while every
+consumer avoids a mandatory public dependency. Domain failures remain object-
+shaped discriminated unions and flatten into the controlled outcome.
+
 ## Shared controller contract
 
 ### D-110 A shared controller contract owns submission, job options, and admission queries
@@ -849,19 +1045,26 @@ admission, cancellation, stage deadlines, drain/cancel-pending disposal,
 snapshots, and raw events. The two controllers are **peers**; neither is
 secondary.
 
-**Consequences.** `KeyedControllerRegistry` can manage any controller without
-naming a concrete type ([D-120](#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key)).
-A shared interface must never imply that pacing and concurrency have the same
-semantics, so the contract document names every divergence explicitly.
+**Consequences.** The shared contract lets `DynamicGroupController` expose one
+surface while creating either a rate or throughput child for each dynamic group
+([D-230](#d-230-per-selects-each-dynamic-groups-controller-policy)). A shared
+interface must never imply that pacing and concurrency have the same semantics,
+so the contract document names every divergence explicitly.
 
 ### D-111 JobOptions is one shared envelope with per-controller cost semantics
 
-**Status:** Accepted, with open items · **Source:** Round-4 grooming
+**Status:** Accepted, with open items; TypeScript attachment resolved by [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers) · **Source:** Round-4 grooming
 
 **Decision.** One immutable submission envelope carries `id`, `priority`, `cost`,
 `cancellation`, and `deadline`. **Every field is optional and function-only
 submission remains the simple path.** Fields are evaluated once at submission and
 stored in the queued envelope, never recomputed inside a scheduling lock.
+
+TypeScript attaches this envelope as the optional `CallOptions` second argument
+of the function returned by `wrap`. Wrapper-level configuration remains the
+optional second argument of `wrap`, and neither object pollutes the application
+input. Context-aware tasks receive the effective signal through their optional
+second `TaskContext` callback parameter.
 
 **Consequences.** `cost` is shared in *name* only: `ThroughputController` spends
 credits at launch and never refunds them, while a `RateController` cost would mean
@@ -950,11 +1153,14 @@ rule exists. Until then `cost` on `RateController` is **rejected at submission
 with a clear error**, not silently ignored — shipping it as ignored would let
 callers build on a limit that is not being enforced.
 
-## KeyedControllerRegistry
+## DynamicGroupController
 
-### D-120 KeyedControllerRegistry creates one controller per dynamic key
+### D-120 DynamicGroupController creates one controller per dynamic key
 
-**Status:** Accepted, draft design · **Source:** Round-4 grooming; chosen over framework adapters and a QoS partition utility
+**Status:** Accepted, draft design; renamed by
+[D-229](#d-229-dynamic-keyed-grouping-is-named-dynamicgroupcontroller) ·
+**Source:** Round-4 grooming; chosen over framework adapters and a QoS partition
+utility
 
 **Context.** Groups are static and declared upfront
 ([D-060](#d-060-groups-are-static)), but tenants, API keys, and IP addresses are
@@ -962,28 +1168,30 @@ discovered at runtime and unbounded in principle. Per-tenant and per-API-key
 limiting is the most common real-world limiter requirement and Limitful could not
 express it. Rust's Governor validates the demand with a first-class keyed limiter.
 
-**Decision.** Build `KeyedControllerRegistry` first: a lifecycle manager that
-resolves each item to a key through a caller-supplied pure selector and creates one
-controller per key on first use. It holds no queue, no slots, and no pacing state
-of its own, so every existing admission guarantee is inherited unmodified. See
-[keyed-controller-registry-draft.md](./utilities/keyed-controller-registry-draft.md).
+**Decision.** Build `DynamicGroupController` first: a lifecycle manager that
+resolves each item to a group key through a caller-supplied pure selector and
+creates one controller per group on first use. The group's configuration selects
+rate or throughput behavior under [D-230](#d-230-per-selects-each-dynamic-groups-controller-policy).
+The outer controller holds no per-group queue, slot, or pacing state of its own,
+so the selected child owns those admission guarantees. See
+[dynamic-group-controller-draft.md](./utilities/dynamic-group-controller-draft.md).
 
 **Consequences.** Chosen over HTTP/gRPC adapters — which would couple core code to
 framework maintenance — and over a QoS partition utility, which needs a scheduler
 redesign. Reversible with effort. Doing nothing would leave Limitful strong for
 fixed groups and awkward for tenant, IP, and API-key limits.
 
-### D-121 Idle TTL and maximum active keys are mandatory
+### D-121 Idle TTL and maximum active groups are mandatory
 
 **Status:** Accepted · **Source:** Round-4 grooming
 
 **Context.** Keys are frequently attacker-controlled. A client sending a random
-API key per request would grow registry memory without bound.
+API key per request would grow the dynamic-group map without bound.
 
-**Decision.** `idleTimeToLive` and a finite `maxActiveKeys` are **required
+**Decision.** `idleTimeToLive` and a finite `maxActiveGroups` are **required
 configuration, not options**. There is no "never expire" value and no unbounded
-key count. Eviction counts, refusal counts, active-key count, and high-water mark
-are always observable, never debug-only.
+group count. Eviction counts, refusal counts, active-group count, and high-water
+mark are always observable, never debug-only.
 
 **Consequences.** This is the one Limitful utility that requires more than its
 limit, and the extra required inputs exist solely to make the memory bound
@@ -994,46 +1202,111 @@ explicit — a deliberate exception to maximizing defaults
 
 **Status:** Accepted · **Source:** Round-4 grooming
 
-**Decision.** Only a key whose controller has an **empty queue and nothing in
-flight** is idle, and only an idle key is evictable. Idle means *empty*, not merely
+**Decision.** Only a group whose controller has an **empty queue and nothing in
+flight** is idle, and only an idle group is evictable. Idle means *empty*, not merely
 quiet. Eviction disposes the controller through its normal disposal path, so there
 is nothing to drain by construction.
 
 **Consequences.** Forced by [INV-1](./architecture.md#invariants): evicting a
 controller with queued work would drop that work unannounced. Reaching
-`maxActiveKeys` therefore rejects the newcomer rather than evicting an incumbent.
+`maxActiveGroups` therefore rejects the newcomer rather than evicting an incumbent.
 
 ### D-123 At-capacity refusal is distinct from queue overflow
 
-**Status:** Accepted, with open items · **Source:** Round-4 grooming
+**Status:** Accepted, with open items; aggregate exposure clarified by
+[D-230](#d-230-per-selects-each-dynamic-groups-controller-policy) · **Source:**
+Round-4 grooming
 
-**Decision.** A submission refused because the registry is at `maxActiveKeys`
-carries its own reason code, distinct from a full queue, so an operator can tell
-"this tenant is overloaded" from "we are tracking too many tenants". Separately,
-**worst-case aggregate concurrency is `maxActiveKeys × perKeyLimit`** and must be
-reported in the snapshot, with an optional `globalCeiling` across all keys included
-in the first version.
+**Decision.** A submission refused because the dynamic group controller is at
+`maxActiveGroups` carries its own reason code, distinct from a full queue, so an
+operator can tell "this tenant is overloaded" from "we are tracking too many
+tenants". An optional `globalCeiling` across all groups is included in the first
+version and aggregate exposure is always reported in the snapshot.
 
-**Consequences.** Independent per-key controllers reproduce exactly the
-arrangement rejected for groups
+**Consequences.** Independent per-group controllers reproduce exactly the
+arrangement rejected for static groups
 ([S-005](#s-005-fully-independent-groups-summing-to-total-concurrency)); it is
-acceptable only because it is bounded, documented, and capped on request.
+acceptable only because it is documented and capped on request. Rate groups have
+a computable ceiling; a throughput group has no in-flight ceiling, so aggregate
+exposure is reported as unbounded when no `globalCeiling` exists
+([D-230](#d-230-per-selects-each-dynamic-groups-controller-policy)).
 
 **Open.** Whether `globalCeiling` should be mandatory rather than recommended. The
 argument for mandatory is safety; the argument against is ergonomic only.
 
-### D-124 Registry disposal propagates and evictions are observable
+### D-124 Dynamic group controller disposal propagates and evictions are observable
 
 **Status:** Accepted · **Source:** Round-4 grooming
 
-**Decision.** Disposing the registry stops accepting new keys and submissions
-immediately ([INV-10](./architecture.md#invariants)), disposes every live
-controller under the chosen shutdown mode, and returns only once all of them are
-disposed. Every key creation, eviction, and at-capacity refusal is an event.
+**Decision.** Disposing the dynamic group controller stops accepting new groups
+and submissions immediately ([INV-10](./architecture.md#invariants)), disposes
+every live controller under the chosen shutdown mode, and returns only once all
+of them are disposed. Every group creation, eviction, and at-capacity refusal is an
+event.
 
 **Consequences.** Raw keys may appear in events but **must not become unbounded
 metric labels** — an attacker-controlled key is the cardinality-explosion hazard
 that [observability.md](./subsystems/observability.md) warns about.
+
+### D-223 Dynamic keyed grouping is named DynamicGroupedRateController
+
+**Status:** Superseded by [D-229](#d-229-dynamic-keyed-grouping-is-named-dynamicgroupcontroller) · **Source:** User decision (2026-10-10)
+
+**Decision.** The public utility previously called `KeyedControllerRegistry` is
+named `DynamicGroupedRateController`. It is the runtime-key counterpart to the
+static `GroupedRateController`; its internal per-key registry is an
+implementation detail rather than the public abstraction. Documentation,
+filenames, binding symbols, and test IDs use the new name and the `DGRC`
+abbreviation. No compatibility alias is retained because the library is still in
+its design stage.
+
+**Consequences.** This is a naming change, not a behavior change. Mandatory key
+bounds, idle eviction, one child controller per live key, and compatibility with
+the shared controller contract remain unchanged. In TypeScript, the two public
+roles are `DynamicGroupedRateController` and
+`DynamicGroupedRateControllerFactory`.
+
+### D-229 Dynamic keyed grouping is named DynamicGroupController
+
+**Status:** Accepted; TypeScript controller/factory consequence superseded by [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers) · **Source:** User decision (2026-10-10); supersedes
+[D-223](#d-223-dynamic-keyed-grouping-is-named-dynamicgroupedratecontroller)
+
+**Decision.** The public utility is named `DynamicGroupController`. The shorter
+name is neutral between concurrency and throughput semantics while retaining its
+relationship to static grouped control. Documentation, filenames, binding
+symbols, and test IDs use the new name and the `DGC` abbreviation. The superseded
+name is not retained as an alias because the library is still in its design
+stage.
+
+**Consequences.** TypeScript exposes one `DynamicGroupController` that may wrap
+one function or many under D-237. Its public lifecycle vocabulary uses groups:
+`groupBy`, `configureGroup`, `maxActiveGroups`, and group-tagged snapshots and
+events. A selected group key remains the internal identity used for lookup and
+eviction.
+
+### D-230 Per selects each dynamic group's controller policy
+
+**Status:** Accepted; TypeScript retains per-group policy selection, while [D-236](#d-236-a-dynamic-group-controller-has-one-explicit-policy) remains a C#-only proposal · **Source:** User decision (2026-10-10)
+
+**Decision.** Each dynamic group is configured with a positive `limit` and a
+nullable `per`. When `per` is a duration, the group uses
+`ThroughputController` semantics: `limit` is its credit count and `per` is its
+period. When `per` is omitted or `null`, the group uses `RateController`
+semantics and `limit` is its concurrency ceiling.
+
+Both variants accept the options shared by rate and throughput controllers:
+queue, overflow, timeouts, clock, scheduler, synchronization, priority
+scheduling, and adaptive capacity. Owner-level clock and scheduler values are
+the child defaults, while a group may override them for its child. Throughput
+groups additionally accept throughput-only options and must select a throughput
+strategy; this decision introduces no hidden default strategy. The public
+surface accepts group configuration rather than an arbitrary child-controller
+factory.
+
+**Consequences.** `DynamicGroupController` creates only rate or throughput child
+controllers in its first version. Mandatory group-count and idle-lifetime bounds
+remain unchanged. TypeScript models the two configurations as a readonly union,
+so rate-only and throughput-only combinations are rejected at compile time.
 
 ## Supervision, flushing, and shares
 
@@ -1185,14 +1458,16 @@ single limit only" versus "multi-limit" — rather than as a boolean.
 
 ## Roadmap and scope
 
-### D-160 Roadmap order: keyed registry, then shared job options, then supervision, then outcome classification
+### D-160 Roadmap order: dynamic group controller, then shared job options, then supervision, then outcome classification
 
-**Status:** Accepted · **Source:** Round-4 grooming
+**Status:** Accepted; name updated by
+[D-229](#d-229-dynamic-keyed-grouping-is-named-dynamicgroupcontroller) ·
+**Source:** Round-4 grooming
 
 **Decision.** Build in this order:
 
-1. **`KeyedControllerRegistry`** — one new core utility plus tests
-   ([D-120](#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key)).
+1. **`DynamicGroupController`** — one new core utility plus tests
+   ([D-120](#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key)).
 2. **Shared `JobOptions` plus deadline estimation** — the shared controller
    contract, advisory queries, and deadline-aware admission
    ([D-110](#d-110-a-shared-controller-contract-owns-submission-job-options-and-admission-queries)
@@ -1202,8 +1477,8 @@ single limit only" versus "multi-limit" — rather than as a boolean.
 4. **Outcome classification**
    ([D-140](#d-140-callers-classify-outcomes-the-library-never-infers-capacity-pressure-from-generic-failures)).
 
-Then, in no committed order: keyed-registry safeguards hardening, accumulator
-flush controls
+Then, in no committed order: `DynamicGroupController` safeguard hardening,
+accumulator flush controls
 ([D-131](#d-131-batches-flush-on-size-weight-interval-manual-request-or-shutdown)),
 adaptive presets
 ([D-142](#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later)),
@@ -1212,10 +1487,11 @@ grouped QoS shares
 and provider capability checks
 ([D-150](#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration)).
 
-**Consequences.** The ordering is dependency-driven, not value-driven: the registry
-needs the shared contract to be useful across controller types, outcome
-classification needs to exist before a congestion preset can be trusted, and QoS
-shares need the grouped normalization algorithm first.
+**Consequences.** The ordering is dependency-driven, not value-driven: the
+dynamic group controller needs the shared contract to be useful across
+controller types, outcome classification needs to exist before a congestion
+preset can be trusted, and QoS shares need the grouped normalization algorithm
+first.
 
 ### D-161 Explicitly out of scope
 
@@ -1515,6 +1791,507 @@ reaches the backend again and recovery reconciles state.
 An item whose claim call timed out has an uncertain claim; it proceeds under the
 local share, and its claim ID is reconciled idempotently after recovery.
 
+### D-209 C# results use CSharpFunctionalExtensions
+
+**Status:** Accepted · **Source:** User decision (2026-10-10); applies [D-185](#d-185-expected-outcomes-use-semantic-library-errors-and-result-values) to C#
+
+**Decision.** The C# binding returns `Result<T, LimitfulError>` from
+CSharpFunctionalExtensions, a functional Result library with a `neverthrow`-style
+API. A call with no value returns `Result<Unit, LimitfulError>` with Limitful's own
+`Unit`, because the library has no `Unit` value type. `LimitfulError` is a closed
+abstract record (its constructor is `private protected`) with one sealed record per
+semantic error category. Typed expected failures use `ControlledError<TFailure>`
+([D-224](#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures)). `OrThrow()` (or `.Value`) is the opt-in throw.
+
+**Consequences.** The C# core package has a third-party dependency; it is no longer
+dependency-free. Zero *observability* dependencies still holds.
+
+### D-210 C# uses TimeProvider for time
+
+**Status:** Accepted · **Source:** User decision (2026-10-10); applies [D-103](#d-103-the-clock-is-public-api) to C#
+
+**Decision.** The C# binding defines no clock interface of its own. Every utility
+accepts `System.TimeProvider` (default `TimeProvider.System`) as both the clock and
+the scheduler seam; tests use `FakeTimeProvider`. The binding keeps targeting
+`net8.0` and `netstandard2.0`, accepting the first-party
+`Microsoft.Bcl.TimeProvider` package on `netstandard2.0`.
+
+### D-211 C# worker inputs and expected failures are reference types
+
+**Status:** Accepted · **Source:** User decision (2026-10-10)
+
+**Decision.** A C# utility's item input and expected-failure type parameters are
+constrained with `where ... : class`, so primitive inputs and primitive expected
+failures do not compile. Successful outputs may be any type. Primitive jobs are
+wrapped in a record. C# cannot exclude `string`, which is a reference type; the
+bundled analyzer warns on `string`, arrays and delegates
+([D-228](#d-228-c-ships-roslyn-analyzers-with-the-core-package)).
+
+### D-215 C# ParallelWorkers runs a recurring function and takes no items
+
+**Status:** Accepted, with open items · **Source:** User decision (2026-10-10)
+
+**Decision.** In C#, `ParallelWorkers` is scheduled parallel work: it is configured
+with one function and runs it repeatedly on a dynamically sampled number of
+workers. It takes no items and has no queue, channel, or `Enqueue`; a function that
+needs input fetches it itself. Handing in items one at a time and receiving each
+item's result is `RateController`'s job. `ParallelWorkers.Start(maxWorkers, work)`
+is the simple create-and-start call; `Create(options)` followed by `StartAsync`
+lets advanced callers subscribe to events first.
+
+**Consequences.** This keeps C# on the original language-neutral definition of
+`ParallelWorkers`. TypeScript does not expose this utility
+([D-216](#d-216-typescript-does-not-expose-parallelworkers)).
+
+**Open.** Whether workers call the function back-to-back (pacing inside the
+function) or wait an optional interval between calls.
+
+
+### D-220 C# separates one-operation controllers from shared limiters
+
+**Status:** Accepted, with open items · **Source:** C# API design (2026-10-10), revised in the C# design review (2026-10-10); C# counterpart of [D-218](#d-218-typescript-separates-one-function-controllers-from-shared-controller-factories)
+
+**Decision.** Each C# rate, throughput, and grouped-rate policy has two public
+sealed classes. `*Controller<TIn, TOut>` is bound to one function at creation and
+exposes `RunAsync(input)`. `*Limiter` owns one queue and one budget and
+exposes `Wrap(function, name)`. The limiter name reflects ownership of the
+shared scheduling state and its lifetime. No type exposes both operations, and neither has a
+public constructor: static `Create` methods are the only entry point. Controlled
+functions take one reference-type input ([D-211](#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
+
+`Wrap` returns a `Controlled<TIn, TOut>` object, not a delegate. Like a controller,
+it has two `RunAsync` overloads, `(input, waitCancellationToken)` and
+`(input, JobOptions, waitCancellationToken)`, so the common call needs no named
+argument. It also carries a `Name` that every event it
+causes reports. Controllers and wrapped functions both implement
+`IControlled<TIn, TOut>`, and `Wrap` accepts one for composition, merging errors
+instead of nesting Results.
+
+The shared interfaces exist only for code that needs "any controller": `IControlled`,
+the non-generic `IControllerResource`, `ILimitfulController<TIn, TOut>` and
+`ILimitfulLimiter`. There are no per-policy interfaces. Each concrete
+type returns its specific snapshot from a public `Snapshot()` and implements
+`IControllerResource.Snapshot()` explicitly, so no member is hidden with `new`.
+Grouped types implement `IControlled` but not `IControllerResource`, because their
+admission queries need a group.
+
+**Consequences.** This removes the earlier delegate with optional parameters. With
+it, `load(input, ct)` did not compile, and wrapped functions could not identify
+themselves in limiter events. Code that wants a plain delegate uses the `RunAsync`
+method group.
+
+**Open.** Whether per-call `JobOptions` as a second `RunAsync` overload is accepted
+(TypeScript ruled out a second argument for itself), and an optional
+dependency-injection package.
+
+### D-221 C# grouped rate control mirrors the TypeScript routing shape
+
+**Status:** Proposed · **Source:** C# API design (2026-10-10), aligned with TypeScript (2026-10-10); C# counterpart of [D-219](#d-219-typescript-grouped-rate-control-uses-a-common-static-routing-shape)
+
+**Decision.** C# `GroupedRateController` follows the TypeScript grouped design.
+The only differences are the ones C# idiom forces.
+
+- **Group definitions.** Groups are a required, ordered, non-empty list of
+  definitions, each with a name, a concurrency ceiling, a predicate (`matches`),
+  and optional per-group overrides for queue size, overflow and timeouts. An
+  optional default group has no predicate. The list is set through the `Groups`
+  initializer property, like every other option, and the limiter also has a
+  `Create(groups: [...])` shorthand.
+- **No shorthand.** There is no `groupBy` key selector. That name belongs to
+  `DynamicGroupController`.
+- **Names.** Group names are an enum (`where TGroup : struct, Enum`), the C#
+  counterpart of TypeScript's inferred string-literal union.
+- **Limiter routing input.** A limiter is generic over a common routing type, and
+  `Wrap` requires each input to extend it (`where TIn : class, TRouting`).
+- **Admission queries.** Named `CanStartNowFor(group)` and
+  `EstimatedStartAtFor(group)`.
+- **Routing errors.** Typed by group:
+  - `UnmatchedGroupError<TGroup>`, carrying the groups that were checked;
+  - `GroupMatcherFailedError<TGroup>`, for a predicate that threw. Later predicates
+    are not tried.
+- **Snapshots.** Groups are an ordered list, plus an optional global snapshot.
+- **Events.** Every job event carries its group. Routing failures raise
+  `GroupUnmatched` and `GroupMatcherFailed`.
+- **Deduplication.** A one-function controller's options take `DeduplicateBy`. A
+  limiter uses a typed `WithDeduplication<TIn>(selector)` view that exposes only
+  `Wrap`, as in [D-222](#d-222-typescript-factory-deduplication-uses-typed-configuration-views).
+- **Validation.** `Create` throws for an empty group list, duplicate names
+  (including the default group's), a `[Flags]` enum, invalid bounds, and a
+  synchronization provider without atomic group and global claims.
+
+**Consequences.**
+
+- Every shared business test about predicates can be expressed the same way in
+  both bindings.
+- Things only C# has:
+  - non-emptiness is checked at creation rather than by the type system;
+  - `Fallible` entry points;
+  - `GlobalSnapshot?` instead of an enabled/disabled union;
+  - a per-call `JobOptions` overload (open under D-220);
+  - `ShutdownTimeout`.
+- Predicate overlap, per-group shutdown, reserved shares, adaptive capacity and
+  deduplication scope stay open with the shared spec. This replaces the earlier C#
+  proposals of a single routing function and a `groupBy` shorthand.
+
+### D-224 C# has one function shape per entry point and typed expected failures
+
+**Status:** Accepted · **Source:** C# design review (2026-10-10)
+
+**Decision.** Every controlled function in C# takes the input and a
+`CancellationToken` and returns a `Task`. Each entry point accepts exactly one
+shape:
+
+| The function returns | Entry point | Each call returns |
+| --- | --- | --- |
+| `Task<TOut>` | `Create<TIn, TOut>` / `Wrap<TIn, TOut>` | `Result<TOut, LimitfulError>` |
+| `Task` | `Create<TIn>` / `Wrap<TIn>` | `Result<Unit, LimitfulError>` |
+| `Task<Result<TOut, TFailure>>` | `CreateFallible<TIn, TOut, TFailure>` / `WrapFallible` | `Result<TOut, ControlledError<TFailure>>` |
+| `Task<UnitResult<TFailure>>` | `CreateFallible<TIn, TFailure>` / `WrapFallible` | `Result<Unit, ControlledError<TFailure>>` |
+
+Other shapes (no token, `ValueTask`, synchronous) adapt in a one-line lambda.
+
+`ControlledError<TFailure>` is a closed record with two cases:
+
+- `Expected(TFailure)`: a failure the function returned.
+- `Library(LimitfulError)`: Limitful's own outcomes, and thrown exceptions.
+
+Its `Match` takes one function per case. Limitful ships its own `Unit`. The earlier
+`ExpectedFailureError<TFailure> : LimitfulError` is removed.
+
+**Consequences.**
+
+- No call is ambiguous: `Task` and `ValueTask` overloads, and plain and
+  Result-returning overloads, no longer compete, and no tie-breaking rule is relied
+  on.
+- A caller's expected failure keeps its static type instead of being erased to
+  `LimitfulError`.
+- Method groups still need explicit type arguments, because C# can't infer `TIn`
+  from them. Lambdas with typed parameters infer them.
+- Limiter events carry returned failures as `object`, because one limiter wraps
+  functions with different failure types.
+
+### D-225 C# options take required values as constructor parameters
+
+**Status:** Accepted · **Source:** C# design review (2026-10-10)
+
+**Decision.** C# options records take the values a utility cannot default as
+constructor parameters, as in `new RateControllerOptions(concurrency: 10)`.
+Everything else is an `init` property with a default. The exception is an options
+type whose required values include a list or a delegate: GroupedRateController's
+`Groups`
+([D-221](#d-221-c-grouped-rate-control-mirrors-the-typescript-routing-shape)) and
+DynamicGroupController's `GroupBy`, `ConfigureGroup`, `IdleTimeToLive` and
+`MaxActiveGroups`, and its per-group `RateGroupOptions` / `ThroughputGroupOptions`
+([D-231](#d-231-c-dynamicgroupcontroller-mirrors-the-typescript-surface)). Those set
+every required value in the initializer, which reads better than a mix of
+constructor arguments and initializer. `Create` checks them, and analyzer LIM004
+reports a missing one at compile time. Their simple entry points still take the
+required values as named arguments.
+The public API never uses `required` members. Consumers need C# 9 or later; the compiler-support types `init`
+needs on `netstandard2.0` are internal to the package. Callbacks return `Task`, so
+existing async methods can be passed as method groups.
+
+**Consequences.** Consuming `required` members needs C# 11. That would have locked
+out most `netstandard2.0` consumers (.NET Framework projects, and Unity, which is
+on C# 9), even though [D-210](#d-210-c-uses-timeprovider-for-time) keeps that target for them. A missing
+required value is still a compile error on every supported version.
+
+### D-226 C# caller cancellation never reaches running work
+
+**Status:** Accepted, with open items · **Source:** C# design review (2026-10-10); applies [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) to C#
+
+**Decision.** A C# controlled call involves two tokens.
+
+- **The caller's token, passed to `RunAsync` as `waitCancellationToken`.**
+  Cancelling it removes a queued call
+  (`CancelledError(Queued)`). Once the call is running, cancelling it returns
+  `CancelledError(Running)` to the caller immediately. The work runs on and holds
+  its slot, and its result is discarded.
+- **The token the function receives**, owned by the controller. It is cancelled only
+  when the call's execution timeout fires
+  ([timeout stages](./subsystems/queue-and-admission.md#timeout-stages)) or when a
+  shutdown stops waiting for running work ([D-227](#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+
+The caller's token is never passed into the function.
+
+When the function throws `OperationCanceledException`:
+
+- if the controller's token caused it, the outcome is `TimedOutError(Execution)` or
+  `CancelledError(Shutdown)`;
+- otherwise it is `TaskFailedError`.
+
+**Consequences.** Cancelling a request cannot interrupt work that has started, as
+D-182 requires. A user's own timeout exception is not misreported as a Limitful
+cancellation.
+
+**Open.** D-182 says cancellation wins the caller's eventual outcome, but not when
+that outcome is delivered. C# delivers it immediately, matching AsyncAccumulator
+([D-187](#d-187-accumulator-item-and-instance-signals-have-distinct-effects)). The other languages should confirm the same timing.
+
+### D-227 C# shutdown waits for running work only up to a timeout
+
+**Status:** Proposed · **Source:** C# design review (2026-10-10); extends [D-070](#d-070-shutdown-is-either-drain-or-cancel-pending)
+
+**Decision.** In C#, neither drain nor cancel-pending shutdown cuts off running
+work, but both stop waiting for it.
+
+When the token passed to `StopAsync(mode, ct)` is cancelled, shutdown escalates:
+
+1. Queued work is cancelled.
+2. The token each running function received is cancelled.
+3. `StopAsync` returns.
+4. Callers still awaiting running work receive `CancelledError(Shutdown)`. Results
+   that arrive later are discarded and appear only in events.
+
+`DisposeAsync`, which has no token, does the same once the `ShutdownTimeout` option
+expires. The default is 30 seconds, matching the .NET generic host;
+`Timeout.InfiniteTimeSpan` waits without limit, as before. ParallelWorkers abandons
+workers the same way (`WorkerStopReason.Abandoned`). `DisposeAsync` can be called
+more than once, which answers D-070's open item for C#.
+
+**Consequences.** A stuck call can no longer hang `await using` or host shutdown.
+Work may still be running after disposal returns, so it must not rely on resources
+the utility owned. With a finite timeout this changes PW-013 ("dispose returns only
+after every worker has stopped"). The shared shutdown rule needs a cross-language
+decision before the other bindings follow.
+
+### D-228 C# ships Roslyn analyzers with the core package
+
+**Status:** Accepted · **Source:** C# design review (2026-10-10)
+
+**Decision.** The C# core package includes Roslyn analyzers in its NuGet
+`analyzers` folder:
+
+- LIM001 warns when a `Result` from a Limitful call is ignored.
+- LIM002 warns when a controlled input or failure type is `string`, an array or a
+  delegate.
+- LIM003 warns when a function that returns a value is passed to a no-value entry
+  point (`Create<TIn>` / `Wrap<TIn>`).
+- LIM004 is an error when a required option that is set in an initializer is
+  missing, such as `Groups` on grouped options or `GroupBy` on dynamic group options
+  ([D-231](#d-231-c-dynamicgroupcontroller-mirrors-the-typescript-surface)).
+
+**Consequences.** With results as the default, failures can no longer disappear
+silently, and the "objects only" rule from D-211 is enforced where generic
+constraints can't reach. The simple user's opt-in throw is `OrThrow()`.
+
+### D-231 C# DynamicGroupController mirrors the TypeScript surface
+
+**Status:** Proposed · **Source:** C# API design (2026-10-10); C# counterpart of the TypeScript `DynamicGroupController` surface, applying [D-229](#d-229-dynamic-keyed-grouping-is-named-dynamicgroupcontroller) and [D-230](#d-230-per-selects-each-dynamic-groups-controller-policy)
+
+**Decision.** C# `DynamicGroupController` follows the TypeScript design in
+[typescript/v1/dynamic-group-controller.md](./typescript/v1/dynamic-group-controller.md).
+The only differences are the ones C# idiom forces.
+
+- **Two roles.** `DynamicGroupController<TIn, TOut, TKey>` binds one function, and
+  `DynamicGroupLimiter<TRouting, TKey>` wraps many. Each group's child is
+  a private rate or throughput limiter created on first use.
+- **Group keys** are constrained to `notnull, IEquatable<TKey>`, so a key that
+  compares by reference, which would create a new group on every call, does not
+  compile. TypeScript gets the same protection by restricting keys to strings.
+- **Group configuration** is `ConfigureRateGroup` returning
+  `new RateGroupOptions { Limit = ... }`, or `ConfigureThroughputGroup` returning
+  `new ThroughputGroupOptions { Limit = ..., Per = ..., Strategy = ... }`. Exactly one
+  is set, so the whole controller has one policy
+  ([D-236](#d-236-a-dynamic-group-controller-has-one-explicit-policy)).
+  - Every value, required or not, is an init property; neither type takes
+    constructor arguments.
+  - `Per` and the throughput-only options exist only on the throughput type, and
+    `Strategy` is required.
+  - Missing required values are reported by analyzer LIM004, and otherwise as
+    `InvalidGroupConfigurationError` on the group's first call.
+- **Required values.**
+  - The simple `Create` takes `groupBy`, `configureGroup`, `idleTimeToLive` and
+    `maxActiveGroups` as named arguments.
+  - The options objects set them in the initializer, checked by `Create` and by
+    analyzer LIM004.
+  - An infinite `IdleTimeToLive` is rejected.
+- **Typed errors:** `GroupSelectorFailedError`,
+  `GroupConfigurationFailedError<TKey>`, `InvalidGroupConfigurationError<TKey>` and
+  `DynamicGroupAtCapacityError<TKey>`.
+- **Snapshots and events.**
+  - Snapshots report concurrency exposure as a closed `Bounded`,
+    `ActiveRateGroupSum` or `Unbounded` record.
+  - `SnapshotFor(group)` is a single lookup; groups cannot be enumerated.
+  - Events are `GroupCreated`, `GroupEvicted`, `GroupRefused`, plus the shared job
+    events carrying `Group` and `Policy`.
+- **Deduplication** uses `DeduplicateBy` on a controller and a typed
+  `WithDeduplication<TIn>` view on a limiter.
+
+**Consequences.** Both bindings express every DGC business case the same way.
+Things only C# has: `Fallible` entry points, the per-call `JobOptions` overload
+(open under D-220), `ShutdownTimeout`, and `TimeProvider` in place of a separate
+clock and scheduler.
+
+**Open.** The shared spec still has to decide:
+
+- whether `GlobalConcurrency` is mandatory;
+- when idle time starts counting;
+- which group is evicted first, and whether eviction can happen early;
+- synchronization scope per group;
+- deduplication scope.
+
+The C# page uses the same working drafts as TypeScript.
+
+### D-232 C# synchronization mirrors the TypeScript provider model
+
+**Status:** Proposed · **Source:** C# API design (2026-10-11); C# counterpart of [typescript/v1/synchronization-provider.md](./typescript/v1/synchronization-provider.md), applying [D-163](#d-163-synchronizationprovider-is-the-backend-neutral-public-contract), [D-150](#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration) and [D-199](#d-199-losing-the-synchronization-backend-never-stops-the-application)
+
+**Decision.** C# adopts the TypeScript synchronization model.
+
+- **Two identities.** A provider is bound to one `SynchronizationScope` when it is
+  created. A healthcheck is bound to one `MembershipDomain`, so a process heartbeats
+  once while each provider keeps an independent budget. Controller options take
+  only `Synchronization`; `SynchronizationScope` is removed from every C# options
+  type.
+- **Borrowed lifetimes.** Controllers borrow providers, and providers borrow the
+  healthcheck. Disposal order is controllers, then providers, then the healthcheck.
+- **Provider types.** `SynchronizationProvider` is an abstract class with a
+  protected constructor taking an `ISynchronizationDriver`. It has no overridable
+  public members, so the core owns health transitions, the call timeout, the
+  local-share fallback, reconciliation, idempotent retries, events and snapshots.
+  Backends derive named types such as `RedisSynchronization`. Loose providers
+  derive from `InMemorySynchronization` and need only a healthcheck.
+- **Capabilities** are a `[Flags]` enum that includes `AtomicMultiLimitClaim`. A
+  mismatch throws `SynchronizationCapabilityException` from the controller's
+  `Create`.
+- **Denials carry a relative wait.** A denial returns `TimeSpan? RetryAfter`,
+  measured on the backend's clock, instead of an absolute coordination instant.
+- **Disposed providers.** A provider used after disposal returns
+  `SynchronizationDisposedError`.
+- **Controller snapshots** report `SynchronizationEnforcement?`.
+
+**Consequences.** Controllers never see a backend type, and application code cannot
+reach admission. The canonical pages still use "scope" for both identities; if this
+is accepted, the shared spec needs the same split.
+
+**Open.** The shared spec still has to decide:
+
+- multi-scope atomic coordination;
+- the exact diagnostics;
+- the degraded defaults per utility;
+- what a scope means for each `DynamicGroupController` group.
+
+### D-233 C# Redis synchronization uses a script-only adapter
+
+**Status:** Proposed · **Source:** C# API design (2026-10-11); applies [D-085](#d-085-redis-access-goes-through-a-user-supplied-adapter), [D-087](#d-087-cluster-compliance-requires-deliberate-selective-slotting-and-a-user-prefix) and [D-206](#d-206-redis-ships-redissynchronization-and-looseredissynchronization)
+
+**Decision.** `RedisHealthcheck`, `RedisSynchronization` and
+`LooseRedisSynchronization` each have one `Create` taking one options record struct,
+with every option an init property. Domain and scope convert implicitly from
+strings (`Scope = "stripe:outbound-calls"`).
+
+Every Redis operation Limitful performs is one of its own Lua
+scripts, so `IRedisAdapter` has one method, `EvaluateAsync(script, keys, args,
+ct)`. Scripts read Redis server time with `TIME`, which requires Redis 5 or later.
+
+Packages:
+
+- `Limitful.Redis`: `RedisHealthcheck`, `RedisSynchronization`,
+  `LooseRedisSynchronization` and the adapter interface. No Redis client.
+- `Limitful.Redis.StackExchange`: an optional adapter for `IConnectionMultiplexer`.
+- `Limitful.Redis.Testing`: `FakeRedis`, which runs the scripts in memory under a
+  `FakeTimeProvider` and can be taken down, brought back or slowed.
+
+Proposed defaults:
+
+- key prefix `limitful` (braces rejected);
+- 5-second heartbeat;
+- 20-second staleness threshold, which must exceed twice the heartbeat;
+- `Frozen` outage membership;
+- `Environment.MachineName` plus a per-start incarnation GUID as the instance
+  identity.
+
+**Consequences.** This answers the open adapter-interface question, and keeps every
+operation atomic and cluster-safe by construction. A non-StackExchange client needs
+only a few lines.
+
+**Open.** Implementation still has to design:
+
+- which instances count for a scope, given that membership is per domain;
+- how a dead peer's claims are cleaned when claim keys and the membership key sit
+  in different cluster slots (claims as heartbeat-renewed leases is proposed);
+- whether Redis Streams are used.
+
+### D-234 C# hosting integration registers singletons and stops them with the host
+
+**Status:** Proposed · **Source:** C# API design (2026-10-11)
+
+**Decision.** The optional `Limitful.Extensions.Hosting` package registers every
+Limitful resource with `Microsoft.Extensions.DependencyInjection` and ties it to the
+.NET Generic Host. It builds on `Limitful.Extensions.DependencyInjection`, which
+provides the same registrations without the host.
+
+- **Lifetime.** Every resource is a singleton: one registration is one budget.
+- **Single-function controllers** register as
+  `Add*Controller<TService, TIn, TOut>(work, ...)` and are injected by their concrete
+  generic type. `TService` is resolved from a new async scope for every call or
+  worker run, so scoped services are safe.
+- **Limiters** are unkeyed or keyed by name. Generic limiter types such as
+  `GroupedRateLimiter<TRouting, TGroup>` need no key.
+- **Options** can come from a `Func<IServiceProvider, TOptions>`. `ParallelWorkers`
+  takes a `configure` function that returns `options with { ... }`.
+- **Start and stop.** `ParallelWorkers` start with the host. One Limitful hosted
+  service stops every registered resource when the host stops, using the host's
+  stopping token and therefore `HostOptions.ShutdownTimeout`. It stops in dependency
+  order: controllers and workers, then providers, then healthchecks, then adapters.
+- **Health checks.** `AddLimitfulSynchronization()` reports `Degraded`, never
+  `Unhealthy`, while a provider runs on a local share.
+
+**Consequences.** Shutdown order no longer depends on registration order, and
+draining fits inside the host's own timeout
+([D-227](#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+Registering a Limitful resource as scoped or transient is not offered, because it
+would create a new budget per scope.
+
+### D-235 C# controller timeouts are flat options
+
+**Status:** Accepted · **Source:** User decision (2026-10-11); expresses [D-035](#d-035-timeout-scopes-are-distinct-per-lifecycle-stage) in C#
+
+**Decision.** C# controllers have no nested timeouts object. The three timeout
+stages are set where they apply:
+
+- `QueueWaitTimeout` and `ExecutionTimeout` are ordinary `TimeSpan?` options on the
+  controller, and on each group's definition, where they override the controller's.
+- The pre-admission timeout is a parameter of `Overflow.Wait(..., timeout:)` and
+  `Overflow.WaitUnbounded(timeout:)`, because a call waits to enter the queue only
+  in wait mode.
+
+**Consequences.** `ControllerTimeouts` is removed. `TimedOutError` still reports the
+stage: `PreAdmission`, `QueueWait` or `Execution`.
+
+### D-236 A dynamic group controller has one explicit policy
+
+**Status:** Proposed for C#; rejected for TypeScript by the promoted TypeScript-native design and ADR-0012 · **Source:** User direction (2026-10-11); proposes narrowing [D-230](#d-230-per-selects-each-dynamic-groups-controller-policy)
+
+**Context.** Under D-230, one configuration function could return rate options for
+some groups and throughput options for others. A reader could not tell the
+controller's behavior without tracing every branch of that function.
+
+**Decision.** Every group of a `DynamicGroupController` uses the same policy, chosen
+explicitly when the controller is created:
+
+- In C#, exactly one of `ConfigureRateGroup` (`Func<TKey, RateGroupOptions>`) or
+  `ConfigureThroughputGroup` (`Func<TKey, ThroughputGroupOptions>`) is set. A
+  function that mixes the two option types does not compile.
+- Setting both or neither throws at `Create`, and analyzer LIM004 reports it at
+  compile time.
+- Per-group configuration still varies the numbers and settings: `Limit`, queue size,
+  timeouts and so on.
+- Within throughput options, `Per` remains the period.
+- Snapshots report the controller's `Policy`, and events no longer carry a
+  per-group policy.
+
+**Consequences.** Workloads that need concurrency limits for some tenants and rates
+for others use two dynamic group controllers. Aggregate exposure is decided per
+controller: a computed sum for rate, and unbounded for throughput unless
+`GlobalConcurrency` is set.
+
+**TypeScript.** The TypeScript binding deliberately keeps the `configureGroup`
+union: each key may resolve to rate or throughput configuration through nullable
+`per`. This proposal remains open only for C# and does not change its current
+specification until separately accepted there.
+
 ### D-165 ThroughputController spends time credits atomically at launch
 
 **Status:** Accepted, clarified by [D-178](#d-178-throughputcontroller-ships-caller-selected-throughput-strategies) · **Source:** `throughput-controller.md`
@@ -1786,14 +2563,14 @@ deduplication.
 
 ### D-185 Expected outcomes use semantic library errors and Result values
 
-**Status:** Accepted · **Source:** Consolidated Q&A A14
+**Status:** Accepted; TypeScript carrier selected by [D-238](#d-238-typescript-core-uses-structural-outcome-values) · **Source:** Consolidated Q&A A14
 
 **Decision.** Every binding exposes the same semantic library-error categories
 with an idiomatic surface. Operations return a `Result` or value-or-error form by
 default; throwing or unwrapping is explicit opt-in behavior. A user-function
 failure is wrapped in a known task-failed library error whose cause remains
-accessible. `neverthrow` is only a candidate for TypeScript, not a chosen
-dependency.
+accessible. TypeScript core uses its structural `Outcome` union; neverthrow is
+available only through an optional adapter and is not a core dependency.
 
 ### D-186 Grouped global ceiling is optional with global FCFS contention
 
@@ -2091,10 +2868,10 @@ answer. **A blocked test case must never be implemented by guessing**
 | Controller contract | Priority band count, and whether aging or weighted-fair is the advanced default | [controller-contract.md](./subsystems/controller-contract.md#open-items) | Round 4 |
 | Controller contract | Whether `estimatedStartAt` accepts a caller-supplied duration estimator | [controller-contract.md](./subsystems/controller-contract.md#open-items) | Round 4 |
 | Controller contract | Whether the shared contract is a language interface or only a documented shape in Go and Rust | [controller-contract.md](./subsystems/controller-contract.md#open-items) | Round 4 |
-| Keyed registry | Whether `globalCeiling` is mandatory rather than recommended | [keyed-controller-registry-draft.md](./utilities/keyed-controller-registry-draft.md#open-items) | Round 4 |
-| Keyed registry | Whether idle TTL runs from last submission or from the moment the controller became empty | [keyed-controller-registry-draft.md](./utilities/keyed-controller-registry-draft.md#open-items) | Round 4 |
-| Keyed registry | Eviction selection among several evictable keys, and whether eviction may be preemptive | [keyed-controller-registry-draft.md](./utilities/keyed-controller-registry-draft.md#open-items) | Round 4 |
-| Keyed registry | Whether per-key cross-instance scopes are affordable at 10,000 keys | [keyed-controller-registry-draft.md](./utilities/keyed-controller-registry-draft.md#open-items) | Round 4 |
+| Dynamic group controller | Whether `globalCeiling` is mandatory rather than recommended | [dynamic-group-controller-draft.md](./utilities/dynamic-group-controller-draft.md#open-items) | Round 4 |
+| Dynamic group controller | Whether idle TTL runs from last submission or from the moment the controller became empty | [dynamic-group-controller-draft.md](./utilities/dynamic-group-controller-draft.md#open-items) | Round 4 |
+| Dynamic group controller | Eviction selection among several evictable groups, and whether eviction may be preemptive | [dynamic-group-controller-draft.md](./utilities/dynamic-group-controller-draft.md#open-items) | Round 4 |
+| Dynamic group controller | Whether per-group cross-instance scopes are affordable at 10,000 groups | [dynamic-group-controller-draft.md](./utilities/dynamic-group-controller-draft.md#open-items) | Round 4 |
 | Adaptive | Whether `RetryDecorator` and the adaptive policy share one outcome-classification type | [adaptive-capacity-policy.md](./utilities/adaptive-capacity-policy.md#open-items) | Round 4 |
 | Adaptive | The congestion preset's algorithm and latency-signal source | [adaptive-capacity-policy.md](./utilities/adaptive-capacity-policy.md#open-items) | Round 4 |
 | Adaptive | Whether the 80/20 safety-pressure guidance is a default or only documentation | [adaptive-capacity-policy.md](./utilities/adaptive-capacity-policy.md#open-items) | Round 4 |

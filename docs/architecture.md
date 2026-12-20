@@ -35,7 +35,7 @@ flowchart TD
   end
 
   subgraph Registries["Controller lifecycle managers"]
-    KCR["KeyedControllerRegistry"]
+    DGC["DynamicGroupController"]
   end
 
   subgraph Utilities["Controllers and utilities"]
@@ -68,8 +68,8 @@ flowchart TD
   UBF --> WAA
 
   RD -->|"wraps any function, including an already-limited one"| RC
-  KCR -->|"one controller per dynamic key"| RC
-  KCR -.->|"or per-key pacing"| TC
+  DGC -->|"per-group concurrency when per is null"| RC
+  DGC -->|"per-group throughput when per is set"| TC
   GRC --> RC
   RC --> PW
   RC --> BQ
@@ -93,7 +93,7 @@ flowchart TD
 
   RC --> EV
   TC --> EV
-  KCR --> EV
+  DGC --> EV
   GRC --> EV
   AA --> EV
   WAA --> EV
@@ -123,6 +123,11 @@ worker loop, the sampling-driven resize, and graceful worker drain.
 The worker count never raises the ceiling. It only **divides a fixed budget**
 ([INV-4](#invariants), [D-002](./decisions.md#d-002-n-is-the-hard-global-in-flight-ceiling)).
 
+This is a logical implementation relationship, not a requirement that every
+binding publicly exports both layers. TypeScript keeps the scheduling machinery
+private and exposes `RateController`, but not `ParallelWorkers`
+([D-216](./decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
+
 ## Component boundaries
 
 | Component | Owns | Explicitly does not own |
@@ -132,7 +137,7 @@ The worker count never raises the ceiling. It only **divides a fixed budget**
 | [RateController](./utilities/rate-controller.md) | The hard in-flight ceiling `N`, queueing of submitted jobs, failure isolation, rate metrics | Retries ([D-004](./decisions.md#d-004-ratecontroller-never-retries)), time-window limiting ([D-001](./decisions.md#d-001-ratecontroller-limits-by-concurrency-not-by-time-window)), batching |
 | [ThroughputController](./utilities/throughput-controller.md) | Time-based permission to start, pacing, optional quota and credit cost | A concurrency ceiling — compose with `RateController`; retries; batching |
 | [GroupedRateController](./utilities/grouped-rate-controller.md) | Static group definitions, group matching, per-group limits, optional shared ceiling, global-FCFS arbitration | Dynamic group creation ([D-060](./decisions.md#d-060-groups-are-static)), per-group retry policy |
-| [KeyedControllerRegistry](./utilities/keyed-controller-registry-draft.md) | Key resolution, per-key controller creation, idle expiry, max active keys, eviction safety | Admission itself — it owns no queue, no slot, and no timeout stage ([D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key)) |
+| [DynamicGroupController](./utilities/dynamic-group-controller-draft.md) | Dynamic group resolution, per-group rate-or-throughput configuration, idle expiry, max active groups, eviction safety | Per-group admission itself — the selected child owns its queue, slots or credits, and timeout stages ([D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key), [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy)) |
 | [AsyncAccumulator](./utilities/async-accumulator.md) | Batch accumulation, batching-worker loop, outcome correlation, item/batch signal handling, optional controller injection, compensation | Defining rate/throughput policy, retrying a failed batch |
 | [WeightedAsyncAccumulator](./utilities/weighted-async-accumulator.md) | Weight computation at insertion, weight-budget admission, strict/flexible over-max policy | Anything already owned by `AsyncAccumulator` |
 | [RetryDecorator](./utilities/retry-decorator.md) | Attempt budget, backoff, retry predicate, attempt hooks, aggregated error, deferred retry queue | Concurrency, queueing, batching — it holds no slot while waiting ([INV-6](#invariants)) |
@@ -152,18 +157,20 @@ The worker count never raises the ceiling. It only **divides a fixed budget**
 4. Cross-utility behavior is explicit caller configuration. Most composition is
    external wrapping; accumulators additionally accept an optional shared-contract
    controller ([D-180](./decisions.md#d-180-accumulators-accept-an-optional-controller)).
-5. `KeyedControllerRegistry` depends only on the
-   [shared controller contract](./subsystems/controller-contract.md), never on a
-   concrete controller type — that is why one registry serves concurrency limits,
-   pacing, or a composition of both
-   ([D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key)).
+5. `DynamicGroupController` creates either a `RateController` or a
+   `ThroughputController` for each group from its `limit`/`per` configuration.
+   It exposes their common lifecycle and submission behavior through the
+   [shared controller contract](./subsystems/controller-contract.md), but it does
+   not accept arbitrary child controllers
+   ([D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy)).
 6. A policy utility — [AdaptiveCapacityPolicy](./utilities/adaptive-capacity-policy.md),
    [Probe](./utilities/probe.md) — is read-only with respect to the controller. It
    proposes; the controller validates, clamps, and decides.
 
 ## Invariants
 
-These hold in every language. A change to any of them is a specification change
+These hold in every language that exposes the affected utility. A change to any
+of them is a specification change
 ([docs/README.md § How to change a documented behavior](./README.md#how-to-change-a-documented-behavior)).
 
 | ID | Invariant |
@@ -180,7 +187,7 @@ These hold in every language. A change to any of them is a specification change
 | **INV-10** | Once shutdown begins, new enqueues fail immediately with cancellation. |
 | **INV-11** | Distributed counting is set-based and idempotent: entities add and remove their own ID, and the count is set cardinality. Increment/decrement is never used. |
 | **INV-12** | A failing task is isolated to itself. Queue, workers, and sibling tasks continue. |
-| **INV-13** | Observable behavior is identical across languages. Only the API surface differs. |
+| **INV-13** | For every utility a binding exposes, observable behavior is identical across languages; a binding-specific omission must be an explicit recorded decision. Only the API surface differs. |
 | **INV-14** | No job state survives process exit. Durable queues are out of scope; the reliability guarantee is process-lifetime only. |
 
 ## Admission and concurrency flow
@@ -468,10 +475,12 @@ Consequences each binding must accept:
 - Surfaces are idiomatic per language — `async`/`await` in C# and TypeScript,
   idiomatic futures in Rust, channels and contexts in Go, idiomatic Python
   ([D-101](./decisions.md#d-101-api-surfaces-are-idiomatic-per-language)).
-- Degree of parallelism is language-constrained (a single-threaded runtime cannot
-  truly parallelize CPU work). **Semantics stay identical**; only achievable
-  concurrency differs. This is a technical-test concern, not a business-test one
-  ([testing.md § Technical tests](./testing.md#technical-tests)).
+- Utility availability may differ only through an explicit binding decision.
+  TypeScript omits `ParallelWorkers` because its intended scheduled parallel
+  execution is not represented honestly by ordinary function concurrency
+  ([D-216](./decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
+  For every utility a binding does expose, semantics remain identical; achievable
+  concurrency may still be language-constrained.
 - C# and Rust bindings use functional constructs and current language features:
   records, immutable data, discriminated-union-style results, exhaustive matching.
 
@@ -487,4 +496,4 @@ utility-level items, is in [decisions.md § Unresolved](./decisions.md#unresolve
 | Whether `GroupedRateController` is one shared admission layer or one `RateController` per group plus an arbitrator | [grouped-rate-controller.md](./utilities/grouped-rate-controller.md) |
 | Non-frozen membership policy during a Redis outage | [redis-synchronization.md](./subsystems/redis-synchronization.md) |
 | How an evicted peer's claims in other keys are removed and slotted, and whether Redis Streams are used | [redis-synchronization.md](./subsystems/redis-synchronization.md) |
-| Build order for the accepted-but-unbuilt features | [D-160](./decisions.md#d-160-roadmap-order-keyed-registry-then-shared-job-options-then-supervision-then-outcome-classification) |
+| Build order for the accepted-but-unbuilt features | [D-160](./decisions.md#d-160-roadmap-order-dynamic-group-controller-then-shared-job-options-then-supervision-then-outcome-classification) |

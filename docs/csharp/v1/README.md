@@ -8,8 +8,8 @@ Other surfaces are design targets. See the
 
 Behavior is defined by the language-neutral docs. These pages only decide how that
 behavior is expressed in idiomatic C#
-([D-101](../decisions.md#d-101-api-surfaces-are-idiomatic-per-language),
-[architecture.md § Implementation strategy](../architecture.md#implementation-strategy)).
+([D-101](../../decisions.md#d-101-api-surfaces-are-idiomatic-per-language),
+[architecture.md § Implementation strategy](../../architecture.md#implementation-strategy)).
 
 | Utility | Page |
 | --- | --- |
@@ -21,7 +21,7 @@ behavior is expressed in idiomatic C#
 | GroupedRateController | [grouped-rate-controller.md](./grouped-rate-controller.md) |
 | ThroughputController | [throughput-controller.md](./throughput-controller.md) |
 | DynamicGroupController | [dynamic-group-controller.md](./dynamic-group-controller.md) |
-| Synchronization: the backend-neutral contract | [synchronization.md](./synchronization.md) |
+| Synchronization: the backend-neutral contract | [synchronization-provider.md](./synchronization-provider.md) |
 | Redis synchronization | [redis-synchronization.md](./redis-synchronization.md) |
 
 ## Two kinds of user
@@ -45,21 +45,21 @@ writes has to be rewritten when they later need an advanced option.
 - **Consumers need C# 9 or later**, including `netstandard2.0` consumers such as
   .NET Framework or Unity. C# 9 is what lets them set `init` properties. The public
   API never uses `required` members, which need C# 11
-  ([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
+  ([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
   The compiler-support types `init` needs on `netstandard2.0` are internal to the
   package.
 - On `netstandard2.0` the binding depends on small first-party Microsoft packages
   for types that are built into `net8.0`. The rate slice uses
   `Microsoft.Bcl.TimeProvider` and its transitive `Microsoft.Bcl.AsyncInterfaces`
   dependency
-  ([D-210](../decisions.md#d-210-c-uses-timeprovider-for-time)).
+  ([D-210](../../decisions.md#d-210-c-uses-timeprovider-for-time)).
 
 ### Results: CSharpFunctionalExtensions
 
 Expected outcomes return `Result<T, LimitfulError>` from
 [CSharpFunctionalExtensions](https://github.com/vkhorikov/CSharpFunctionalExtensions),
 which has a `neverthrow`-style functional API
-([D-209](../decisions.md#d-209-c-results-use-csharpfunctionalextensions)). A call
+([D-209](../../decisions.md#d-209-c-results-use-csharpfunctionalextensions)). A call
 with no value returns `Result<Unit, LimitfulError>`, where `Unit` is Limitful's own
 type. Throwing is opt-in.
 
@@ -125,8 +125,8 @@ correct program must handle. This matches TypeScript, which throws a synchronous
 
 Limitful defines **no clock interface of its own** in C#. Every utility accepts
 .NET's `System.TimeProvider` and defaults to `TimeProvider.System`
-([D-210](../decisions.md#d-210-c-uses-timeprovider-for-time),
-[D-103](../decisions.md#d-103-the-clock-is-public-api)). `TimeProvider` supplies
+([D-210](../../decisions.md#d-210-c-uses-timeprovider-for-time),
+[D-103](../../decisions.md#d-103-the-clock-is-public-api)). `TimeProvider` supplies
 both the clock and the scheduling: timestamps, elapsed time, and timers. Tests use
 `FakeTimeProvider` from `Microsoft.Extensions.TimeProvider.Testing` and advance time
 by hand.
@@ -141,7 +141,7 @@ time.Advance(TimeSpan.FromSeconds(1)); // runs the next sample deterministically
 
 Item inputs and expected failures are reference types, constrained with
 `where ... : class`, matching TypeScript's rule that inputs are objects
-([D-211](../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)):
+([D-211](../../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)):
 
 ```csharp
 public sealed class RateController<TIn, TOut> where TIn : class
@@ -159,10 +159,10 @@ delegates, so the bundled analyzer warns on them (LIM002).
   property with a default:
   `new RateControllerOptions(concurrency: 10) { MaxQueued = 500 }`. A missing
   required value is a compile error on every supported C# version
-  ([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
+  ([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
 - Durations are `TimeSpan`, never "milliseconds as int".
 - Policies are delegates (`Func<...>`), per
-  [D-104](../decisions.md#d-104-prefer-functions-and-events-over-object-orientation).
+  [D-104](../../decisions.md#d-104-prefer-functions-and-events-over-object-orientation).
   Enums are used only for genuinely closed sets.
 
 ### Async
@@ -171,7 +171,7 @@ delegates, so the bundled analyzer warns on them (LIM002).
   Existing async methods can be passed as method groups. `ValueTask` work adapts
   with `.AsTask()`. Each entry point accepts exactly one callback shape, so a call
   is never ambiguous
-  ([D-224](../decisions.md#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures)).
+  ([D-224](../../decisions.md#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures)).
 - Where a callback has an obvious synchronous form (for example a sampler that just
   returns a number), there's also a synchronous convenience overload.
 - Lifecycle is `IAsyncDisposable`, and `await using` is the normal shape.
@@ -179,13 +179,13 @@ delegates, so the bundled analyzer warns on them (LIM002).
 - **Shutdown is bounded.** Running work is never cut off, but disposal stops
   waiting after `ShutdownTimeout` (30 seconds by default), and `StopAsync` stops
   waiting when its token is cancelled
-  ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+  ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
 
 ### Events and snapshots
 
 - Events are standard C# `event EventHandler<TArgs>` members, where `TArgs` is an
   immutable `sealed record`. A throwing handler never breaks the utility
-  ([observability.md](../subsystems/observability.md#events)).
+  ([observability.md](../../subsystems/observability.md#events)).
 - Utilities are **lazy**: `Create` starts nothing, and work starts on first use, so
   an advanced user can subscribe to events right after `Create` and see everything.
 - `Snapshot()` returns an immutable record of current state.
@@ -199,15 +199,15 @@ constructor when it [moves from a dedicated controller to a shared limiter](./ra
 ### Synchronization
 
 Every coordinated utility exposes `SynchronizationProvider? Synchronization`,
-`null` by default ([D-207](../decisions.md#d-207-no-synchronization-by-default)).
+`null` by default ([D-207](../../decisions.md#d-207-no-synchronization-by-default)).
 A provider is bound to its synchronization scope when it's created, so there is no
-separate scope option. See [synchronization.md](./synchronization.md) for the
+separate scope option. See [synchronization-provider.md](./synchronization-provider.md) for the
 contract and [redis-synchronization.md](./redis-synchronization.md) for Redis.
 
 ### Analyzers
 
 The core package ships Roslyn analyzers
-([D-228](../decisions.md#d-228-c-ships-roslyn-analyzers-with-the-core-package),
+([D-228](../../decisions.md#d-228-c-ships-roslyn-analyzers-with-the-core-package),
 [controller.md § Analyzers](./controller.md#analyzers)):
 
 - LIM001 warns when a `Result` is ignored.

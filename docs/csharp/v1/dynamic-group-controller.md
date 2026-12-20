@@ -1,18 +1,18 @@
 # DynamicGroupController in C#
 
 The C# surface of the draft
-[DynamicGroupController utility](../utilities/dynamic-group-controller-draft.md).
+[DynamicGroupController utility](../../utilities/dynamic-group-controller-draft.md).
 It runs one rate or throughput controller per **dynamic group**: a tenant, API key,
 customer, IP address or shard discovered at runtime. The name is accepted by
-[D-229](../decisions.md#d-229-dynamic-keyed-grouping-is-named-dynamicgroupcontroller).
+[D-229](../../decisions.md#d-229-dynamic-keyed-grouping-is-named-dynamicgroupcontroller).
 Each dynamic group controller is either **rate** or **throughput** for all its
 groups, and you choose which explicitly when you create it
-([D-236](../decisions.md#d-236-a-dynamic-group-controller-has-one-explicit-policy)).
+([D-236](../../decisions.md#d-236-a-dynamic-group-controller-has-one-explicit-policy)).
 
 This page mirrors the TypeScript design section by section
-([typescript/dynamic-group-controller.md](../typescript/dynamic-group-controller.md)).
+([typescript/v1/dynamic-group-controller.md](../../typescript/v1/dynamic-group-controller.md)).
 Every difference is listed in [Differences from TypeScript](#differences-from-typescript)
-([D-231](../decisions.md#d-231-c-dynamicgroupcontroller-mirrors-the-typescript-surface)).
+([D-231](../../decisions.md#d-231-c-dynamicgroupcontroller-mirrors-the-typescript-surface)).
 Shared pieces (function shapes, errors, cancellation, shutdown) are in
 [controller.md](./controller.md).
 
@@ -54,7 +54,7 @@ queueing, timeouts and running your function. The dynamic group controller owns:
 Group keys can be attacker-controlled: a client can send a new API key with every
 request. So `IdleTimeToLive` and `MaxActiveGroups` are required even on the simple
 path. Nothing can be configured to keep unlimited groups or never expire them
-([D-121](../decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)).
+([D-121](../../decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)).
 
 ## The two roles
 
@@ -159,13 +159,13 @@ The options set everything in the initializer, like `GroupedRateController`'s
 `ConfigureThroughputGroup`, `IdleTimeToLive` and `MaxActiveGroups`) are checked at
 `Create`. Analyzer LIM004 reports a missing one
 at compile time
-([D-228](../decisions.md#d-228-c-ships-roslyn-analyzers-with-the-core-package)).
+([D-228](../../decisions.md#d-228-c-ships-roslyn-analyzers-with-the-core-package)).
 
 ## Input and group-key rules
 
 Every controlled function still takes exactly one object input
 (`where TIn : class`,
-[D-211](../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
+[D-211](../../decisions.md#d-211-c-worker-inputs-and-expected-failures-are-reference-types)).
 
 The group key is constrained to compare by value:
 
@@ -393,7 +393,7 @@ extended outside the library, because its constructor is `private protected`.
 ## Queued deduplication
 
 The same two placements as the other controllers
-([D-222](../decisions.md#d-222-typescript-factory-deduplication-uses-typed-configuration-views)):
+([D-222](../../decisions.md#d-222-typescript-factory-deduplication-uses-typed-configuration-views)):
 
 ```csharp
 // One function: in the options
@@ -424,7 +424,7 @@ are deduplicated per group or across groups is still open in the shared design.
 - Concurrent first calls for one group create exactly one child controller.
 - A group is idle only when its child has nothing queued and nothing running. Only
   an idle group can expire, and an active group is never evicted
-  ([D-122](../decisions.md#d-122-eviction-never-discards-live-work)).
+  ([D-122](../../decisions.md#d-122-eviction-never-discards-live-work)).
 - An expired idle group may be evicted. Its child is shut down through its normal
   disposal path; there's nothing to drain.
 - At `MaxActiveGroups`, expired idle groups are evicted to make room before a new
@@ -432,7 +432,7 @@ are deduplicated per group or across groups is still open in the shared design.
 - If no group can safely be evicted, the new group's call fails with
   `DynamicGroupAtCapacityError<TKey>`. That error is distinct from a full queue, so
   "this tenant is overloaded" and "we are tracking too many tenants" look different
-  ([D-123](../decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow)).
+  ([D-123](../../decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow)).
 - Eviction, the capacity check, reviving a group, and creating a child happen as one
   atomic step. Your functions and event handlers always run outside it.
 - Looking up an existing group is lock-free on the hot path. Only creation,
@@ -442,7 +442,7 @@ are deduplicated per group or across groups is still open in the shared design.
 - **Shutdown propagates.** `StopAsync(mode)` and `DisposeAsync` stop accepting calls
   and new groups immediately. They then stop every live child in that mode and
   return once all have stopped, bounded by `ShutdownTimeout`
-  ([D-124](../decisions.md#d-124-dynamic-group-controller-disposal-propagates-and-evictions-are-observable),
+  ([D-124](../../decisions.md#d-124-dynamic-group-controller-disposal-propagates-and-evictions-are-observable),
   [controller.md § Lifecycle](./controller.md#lifecycle-and-shutdown)).
 - Cancellation and timeouts belong entirely to the child. The dynamic group
   controller adds no stage or deadline of its own.
@@ -516,7 +516,7 @@ public abstract record DynamicGroupChildSnapshot
 Aggregate concurrency exposure is always reported, as bounded, a computed sum, or
 explicitly unbounded. Without `GlobalConcurrency`, 5,000 tenants at 10 each is
 50,000 concurrent calls; read the draft's
-[aggregate exposure](../utilities/dynamic-group-controller-draft.md#aggregate-exposure--read-this-before-shipping)
+[aggregate exposure](../../utilities/dynamic-group-controller-draft.md#aggregate-exposure--read-this-before-shipping)
 section before shipping.
 
 `SnapshotFor(group)` is one direct lookup. It returns `null` for a group that isn't
@@ -546,7 +546,7 @@ tenants.JobStarted   += (_, e) => ...;  // e.Group, plus the shared job fields
 Every event from a child carries its group. Raw group keys may appear in
 local events and errors. The OpenTelemetry package exports counts and bounded
 dimensions only, and never uses a group key as a metric label by default
-([observability.md](../subsystems/observability.md)).
+([observability.md](../../subsystems/observability.md)).
 
 ## Configuration validation
 
@@ -556,7 +556,7 @@ dimensions only, and never uses a group key as a metric label by default
 - neither or both of `ConfigureRateGroup` and `ConfigureThroughputGroup` are set;
 - `IdleTimeToLive` is zero, negative, or `Timeout.InfiniteTimeSpan` (there is no
   "never expire",
-  [DGC-008](../testing.md#dynamicgroupcontroller-dgc));
+  [DGC-008](../../testing.md#dynamicgroupcontroller-dgc));
 - `MaxActiveGroups` is zero or negative;
 - `GlobalConcurrency` is set but not a positive integer.
 
@@ -629,8 +629,8 @@ public sealed class TenantSync(
 | Option | Default | Status |
 | --- | --- | --- |
 | `GroupBy` | Required | Decided |
-| `ConfigureRateGroup` / `ConfigureThroughputGroup` | Exactly one required | Proposed ([D-236](../decisions.md#d-236-a-dynamic-group-controller-has-one-explicit-policy)) |
-| `IdleTimeToLive` | Required, finite | Decided ([D-121](../decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)) |
+| `ConfigureRateGroup` / `ConfigureThroughputGroup` | Exactly one required | Proposed ([D-236](../../decisions.md#d-236-a-dynamic-group-controller-has-one-explicit-policy)) |
+| `IdleTimeToLive` | Required, finite | Decided ([D-121](../../decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)) |
 | `MaxActiveGroups` | Required | Decided |
 | `GlobalConcurrency` | None | Whether it should be mandatory is open |
 | Throughput strategy | Required on `ThroughputGroupOptions` | Decided; no hidden default |
@@ -638,7 +638,7 @@ public sealed class TenantSync(
 | Group `MaxQueued` | The shared default, once chosen | Open |
 | `Time` | `TimeProvider.System` | Decided |
 | Synchronization | None | Group state stays in the process unless a group sets a provider |
-| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
+| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
 | When idle time starts | When the child becomes empty | Working draft, as in TypeScript; open in the shared spec |
 | Which group to evict | The oldest expired idle group, when one slot is needed | Working draft; open |
 | Evicting early | No; lazily, on access and at capacity | Working draft; open |
@@ -665,14 +665,14 @@ public sealed class TenantSync(
    `Create` checks and LIM004 standing in for constructor parameters. If you like
    this style, `RateControllerOptions(concurrency: ...)` and the throughput options
    could switch too, so every options type looks the same
-   ([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
+   ([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
 2. **`IEquatable<TKey>` instead of `string` keys.** TypeScript's string-only rule is
    still marked TypeScript-specific and unaccepted. C# gets the same safety from the
    constraint without forcing string IDs.
 3. **`PriorityScheduling`** appears on the group options because the shared group
    configuration includes it. The C# rate and throughput pages don't have it yet.
 4. **One policy per controller**
-   ([D-236](../decisions.md#d-236-a-dynamic-group-controller-has-one-explicit-policy)).
+   ([D-236](../../decisions.md#d-236-a-dynamic-group-controller-has-one-explicit-policy)).
    This narrows D-230, which let each group choose rate or throughput through `per`.
    It applies to every language, so TypeScript would change too.
 5. **Still open in the shared spec**, inherited unchanged:

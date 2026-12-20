@@ -1,10 +1,10 @@
 # ThroughputController in C#
 
-The C# surface of [ThroughputController](../utilities/throughput-controller.md): it
+The C# surface of [ThroughputController](../../utilities/throughput-controller.md): it
 limits **when** calls may start (for example 100 per second), not how many run at
 once (that is [RateController](./rate-controller.md)). The shared pieces are in
 [controller.md](./controller.md). The TypeScript counterpart is
-[typescript/throughput-controller.md](../typescript/throughput-controller.md).
+[typescript/v1/throughput-controller.md](../../typescript/v1/throughput-controller.md).
 
 > Intended public surface. Illustrative until the binding exists.
 
@@ -25,7 +25,7 @@ await sendEvent.RunAsync(new SendEvent("signed-in", userId), ct).OrThrow();
 At most 100 calls start in each one-second window. The rest wait in a bounded queue
 and start when the next window allows. There's no default strategy: the caller
 picks one of the three that ship
-([D-178](../decisions.md#d-178-throughputcontroller-ships-caller-selected-throughput-strategies)).
+([D-178](../../decisions.md#d-178-throughputcontroller-ships-caller-selected-throughput-strategies)).
 
 ### Limit several operations with one budget
 
@@ -151,7 +151,7 @@ public sealed record QuotaSpeed
 A quota is an optional stored balance of credits, separate from `Credits` / `Per`.
 Each call spends its cost from the balance when it starts. A call starts only when
 both the rate and the quota allow it; the stricter one wins
-([quota and reservoir behavior](../utilities/throughput-controller.md#quota-and-reservoir-behavior)).
+([quota and reservoir behavior](../../utilities/throughput-controller.md#quota-and-reservoir-behavior)).
 
 | Mode | The balance |
 | --- | --- |
@@ -164,9 +164,9 @@ LIM004 reports a `QuotaSpeed` missing `Amount` or `Every`.
 
 `ThroughputStrategy` is a closed set. It has no public constructor, so no custom
 strategy can be passed until that question is decided
-([D-178](../decisions.md#d-178-throughputcontroller-ships-caller-selected-throughput-strategies)).
+([D-178](../../decisions.md#d-178-throughputcontroller-ships-caller-selected-throughput-strategies)).
 Required values are constructor parameters
-([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
+([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
 
 ## Throughput-specific rules
 
@@ -182,7 +182,7 @@ Required values are constructor parameters
 - **No burst catch-up.** Idle or late time is never repaid as a burst.
 - **Across instances**, an accurate synchronizer keeps the global rate exact. A
   loose one divides it by the number of live instances
-  ([D-204](../decisions.md#d-204-every-backend-has-an-accurate-and-a-loose-synchronizer)).
+  ([D-204](../../decisions.md#d-204-every-backend-has-an-accurate-and-a-loose-synchronizer)).
 
 ## Combining with RateController
 
@@ -252,6 +252,6 @@ the type to inject. Lifetime and shutdown follow
 | Minimum spacing, quota | Off | Decided |
 | `MaxQueued` | Not decided (`1024` is a draft candidate) | The shared queue contract owns the default |
 | `Overflow` | `Overflow.Reject` | Decided |
-| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
+| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
 | Adaptive capacity, overclock | Off | Decided |
 | Custom strategies | Not offered | Open (D-178) |

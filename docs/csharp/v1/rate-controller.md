@@ -1,12 +1,12 @@
 # RateController in C#
 
-The C# surface of [RateController](../utilities/rate-controller.md): at most `N`
+The C# surface of [RateController](../../utilities/rate-controller.md): at most `N`
 calls in flight at once. It limits **how many run together**, not how many start
 per second (that is [ThroughputController](./throughput-controller.md)). The shared
 pieces (the controller and limiter split, the input rule, function shapes, job options,
 cancellation, errors, events, shutdown) are in [controller.md](./controller.md). The
 TypeScript counterpart is
-[typescript/rate-controller.md](../typescript/rate-controller.md).
+[typescript/v1/rate-controller.md](../../typescript/v1/rate-controller.md).
 
 > Local rate control is implemented in `Limitful.Core`. See the
 > [implementation status](#implementation-status) for current scope.
@@ -26,7 +26,7 @@ User user = await loadUser.RunAsync(new LoadUser("user-42")).OrThrow();
 At most eight `LoadUserAsync` calls run at once. The rest wait in a bounded queue
 and start as slots free up. `concurrency` is the only required setting. A failing
 call releases its slot and affects no other call. Nothing is retried
-([D-004](../decisions.md#d-004-ratecontroller-never-retries)).
+([D-004](../../decisions.md#d-004-ratecontroller-never-retries)).
 
 `OrThrow()` is the simple user's choice. Without it, `RunAsync` returns a `Result`
 to handle ([controller.md § Outcomes and errors](./controller.md#outcomes-and-errors)).
@@ -178,7 +178,7 @@ A call goes through three timed stages, and each has its own setting:
 
 The pre-admission timeout lives on `Overflow.Wait` because it only exists in wait
 mode: with `Overflow.Reject` a call is never waiting to get in
-([timeout stages](../subsystems/queue-and-admission.md#timeout-stages)).
+([timeout stages](../../subsystems/queue-and-admission.md#timeout-stages)).
 
 ```csharp
 
@@ -193,29 +193,29 @@ public sealed record ConcurrencySampler
 Options take their required values as constructor parameters and everything else
 as `init` properties, so consumers on C# 9 or later can use them, including
 `netstandard2.0` consumers
-([D-225](../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
+([D-225](../../decisions.md#d-225-c-options-take-required-values-as-constructor-parameters)).
 
 ## Rate-specific rules
 
 - **`JobOptions.Cost` is rejected.** Any explicit cost, even `1`, returns
   `InvalidJobOptionsError` until weighted concurrency is decided
-  ([D-116](../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)).
+  ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)).
 - **`EstimatedStartAt` usually returns `null`.** A slot frees when your code
   finishes, which the controller can't predict. It never invents a number
-  ([D-114](../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
+  ([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
 - **Deadlines are rejected at submission only when provably impossible**, such as a
   queue too deep to clear. Otherwise the queue-wait deadline handles it.
 - **`ConcurrencySampler` lowers the limit; it never raises it.** It is the spec's
   worker sampler, named for what it changes. A sample above `Concurrency` is
   capped at `Concurrency`. `null`, an invalid
   value, a throw or a timeout keeps the current value
-  ([INV-4](../architecture.md#invariants),
-  [D-183](../decisions.md#d-183-invalid-missing-failed-or-timed-out-samples-hold-worker-count)).
+  ([INV-4](../../architecture.md#invariants),
+  [D-183](../../decisions.md#d-183-invalid-missing-failed-or-timed-out-samples-hold-worker-count)).
   TypeScript doesn't expose this
-  ([D-216](../decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
+  ([D-216](../../decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
 - **Across instances**, an accurate synchronizer keeps `N` exact and a loose one
   divides it
-  ([D-204](../decisions.md#d-204-every-backend-has-an-accurate-and-a-loose-synchronizer)).
+  ([D-204](../../decisions.md#d-204-every-backend-has-an-accurate-and-a-loose-synchronizer)).
 
 ## With the Generic Host
 
@@ -272,15 +272,15 @@ configuration, scope ownership, and graceful shutdown.
 | --- | --- | --- |
 | `Concurrency` | Required (constructor parameter) | Decided |
 | `MaxQueued` | 1,024 in the local C# implementation | The portability default is open |
-| `Overflow` | `Overflow.Reject` | Decided ([D-030](../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
+| `Overflow` | `Overflow.Reject` | Decided ([D-030](../../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
 | `QueueWaitTimeout` | `null` (no limit) | Decided |
 | `ExecutionTimeout` | `null` | Default not decided |
 | Pre-admission timeout | `null`, on `Overflow.Wait(..., timeout:)` | Decided |
-| Deduplication | Off | Decided ([D-184](../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)) |
+| Deduplication | Off | Decided ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)) |
 | `ConcurrencySampler` | Off: always `Concurrency` | Decided |
-| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
-| `Time` | `TimeProvider.System` | Decided ([D-210](../decisions.md#d-210-c-uses-timeprovider-for-time)) |
-| `Synchronization` (planned) | `null` | Decided ([D-207](../decisions.md#d-207-no-synchronization-by-default)) |
+| `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
+| `Time` | `TimeProvider.System` | Decided ([D-210](../../decisions.md#d-210-c-uses-timeprovider-for-time)) |
+| `Synchronization` (planned) | `null` | Decided ([D-207](../../decisions.md#d-207-no-synchronization-by-default)) |
 | Retries | None, not configurable | Decided |
 
 

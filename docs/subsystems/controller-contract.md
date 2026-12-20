@@ -340,4 +340,4 @@ contract bug, not a per-controller detail.
 | Whether `estimatedStartAt` accepts a caller-supplied duration estimator, and its shape | Not decided |
 | Whether a composite controller can answer `canStartNow` across a chain without consuming capacity | Not decided ([throughput-controller.md](../utilities/throughput-controller.md#unresolved-design-questions)) |
 | Whether the shared contract is a language interface or only a documented shape in non-OO bindings | Not decided — it must not force OO structure onto Go or Rust ([D-104](../decisions.md#d-104-prefer-functions-and-events-over-object-orientation)) |
-| Whether `canStartNow` is exposed on `KeyedControllerRegistry`, and at what cost per key | Not decided ([keyed-controller-registry-draft.md](../utilities/keyed-controller-registry-draft.md#open-items)) |
+| Whether `canStartNow` is exposed on `DynamicGroupController`, and at what cost per group | Not decided ([dynamic-group-controller-draft.md](../utilities/dynamic-group-controller-draft.md#open-items)) |

@@ -25,7 +25,7 @@ reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 | --- | --- | --- |
 | RateController | [utilities/rate-controller.md](./utilities/rate-controller.md) | Hold total in-flight work at or under a hard concurrency ceiling `N` |
 | ThroughputController | [utilities/throughput-controller.md](./utilities/throughput-controller.md) | Limit **when** work may start, and how much time-based quota each start consumes |
-| KeyedControllerRegistry | [utilities/keyed-controller-registry-draft.md](./utilities/keyed-controller-registry-draft.md) | **Draft.** One controller per dynamic key — tenant, API key, IP — with mandatory key bounds |
+| DynamicGroupController | [utilities/dynamic-group-controller-draft.md](./utilities/dynamic-group-controller-draft.md) | **Draft.** One rate or throughput controller per runtime group, with mandatory lifecycle bounds |
 | Probe | [utilities/probe.md](./utilities/probe.md) | Periodically read a user measurement function and publish its latest good value |
 | AdaptiveCapacityPolicy | [utilities/adaptive-capacity-policy.md](./utilities/adaptive-capacity-policy.md) | Opt-in adaptation of effective controller capacity from observed conditions |
 | SynchronizationProvider | [utilities/synchronization-provider.md](./utilities/synchronization-provider.md) | Optionally coordinate compatible utilities across service instances through interchangeable backend providers |
@@ -43,6 +43,13 @@ reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 | Shared controller contract | [subsystems/controller-contract.md](./subsystems/controller-contract.md) | **Draft.** The surface shared by every controller: submission, `JobOptions`, advisory admission queries, deadline-aware admission |
 | Redis synchronization | [subsystems/redis-synchronization.md](./subsystems/redis-synchronization.md) | `RedisHealthcheck`, accurate `RedisSynchronization` and loose `LooseRedisSynchronization`: sets/claims, scripts, liveness, outage behavior, keys, and cluster slotting |
 | Observability | [subsystems/observability.md](./subsystems/observability.md) | Raw event surface, metrics snapshots, and the optional OpenTelemetry package |
+
+### Language surfaces
+
+| Language | Document | Contents |
+| --- | --- | --- |
+| C# | [csharp/v1/README.md](./csharp/v1/README.md) | Shared C# conventions, and the intended C# surface per utility |
+| TypeScript | [typescript/v1/README.md](./typescript/v1/README.md) | Shared TypeScript conventions, the controller abstraction, and the intended rate, throughput, static-group, and dynamic-group surfaces |
 
 ## Reading paths
 
@@ -74,8 +81,8 @@ a specification change, not an edit.
    (the table above). Other documents link to it instead of restating it.
 3. **Update the test matrix** in [testing.md](./testing.md): add, change, or
    retire case IDs. A behavioral contract without a case ID is not finished.
-4. **Update every implemented binding** affected by the changed case IDs. Today
-   that set is empty; scaffolding alone does not make a binding implemented.
+4. **Update every implementation** affected by the changed case IDs. Check
+   [implementation status](./testing.md#implementation-status) for current coverage.
 5. **Keep `CLAUDE.md` thin.** It points at these documents and states working
    conventions. New design detail belongs here, not there.
 
@@ -91,8 +98,8 @@ a specification change, not an edit.
 - **Open item** — a deliberately unresolved detail. Open items are listed at the
   end of the document that will own the answer, and aggregated in
   [decisions.md § Unresolved](./decisions.md#unresolved-items).
-- **Illustrative** — any code block in these documents is pseudocode for
-  behavior. No public API signature is committed yet.
+- **Illustrative** — examples sketch the intended behavior unless the language
+  page identifies a working implementation.
 - **`-draft` suffix / "Status: draft"** — a document whose direction is accepted
   but whose names, signatures, and some behaviors are not committed. Draft
   documents still carry `D-nnn` records and test case IDs; those are the parts

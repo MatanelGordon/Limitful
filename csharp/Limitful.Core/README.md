@@ -21,5 +21,5 @@ Each call returns a typed result. The example opts into exceptions through
 `OrThrow()`. If you pass a `waitCancellationToken`, cancelling it stops the
 caller's wait. Work that already started still holds its slot until it finishes.
 
-See the [C# rate controller guide](https://github.com/MatanelGordon/Limitful/blob/main/docs/csharp/rate-controller.md)
+See the [C# rate controller guide](https://github.com/MatanelGordon/Limitful/blob/master/docs/csharp/v1/rate-controller.md)
 for configuration, deadlines, and shutdown behavior.
