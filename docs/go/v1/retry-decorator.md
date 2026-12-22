@@ -4,9 +4,8 @@
 
 `Retry[T]` returns the eventual value or error. Try an idempotent lookup
 at most three times, **including** the first call, one second apart. The
-attempt budget and the delay are required while their portable defaults are
-[Undecided](../../utilities/retry-decorator.md#open-items)
-([GO-004](decisions.md#go-004-how-are-settings-validated)).
+attempt budget and the backoff are required parameters, because neither has
+a portable default ([GO-004](decisions.md#go-004-how-are-settings-validated)).
 
 ```go
 package examples
@@ -19,7 +18,7 @@ import (
 )
 
 func price(ctx context.Context, read func(context.Context) (int, error)) (int, error) {
-	return limitful.Retry(ctx, read, limitful.WithAttempts(3), limitful.WithDelay(time.Second))
+	return limitful.Retry(ctx, read, 3, limitful.FixedBackoff(time.Second))
 }
 ```
 
@@ -52,7 +51,7 @@ import (
 func quote(ctx context.Context, c limitful.Controller, read func(context.Context) (int, error), unavailable error) (int, error) {
 	return limitful.Retry(ctx, func(a context.Context) (int, error) {
 		return limitful.Call(a, c, read)
-	}, limitful.WithAttempts(3), limitful.WithDelay(100*time.Millisecond),
+	}, 3, limitful.FixedBackoff(100*time.Millisecond),
 		limitful.WithShouldRetry(func(err error) bool {
 			e, ok := err.(*limitful.TaskError)
 			return ok && errors.Is(e, unavailable)
@@ -62,9 +61,9 @@ func quote(ctx context.Context, c limitful.Controller, read func(context.Context
 
 ### Share one policy across a service
 
-A policy is an ordinary `[]limitful.RetryOption`. Build it once and spread it
-at every call site; a later option of the same kind wins, so one call can
-append an override without copying the rest.
+A policy is the attempts, the backoff and any options. Keep the three together
+in a small value of your own and pass them at every call site; to override
+one, pass a different value in its place.
 
 ```go
 package examples
@@ -77,24 +76,34 @@ import (
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-func ledgerRetry(unavailable error) []limitful.RetryOption {
-	return []limitful.RetryOption{
-		limitful.WithAttempts(4),
-		limitful.WithBackoff(limitful.ExponentialBackoff(100*time.Millisecond, 2*time.Second)),
-		limitful.WithShouldRetry(func(err error) bool { return errors.Is(err, unavailable) }),
+type retryPolicy struct {
+	attempts int
+	backoff  limitful.Backoff
+	options  []limitful.RetryOption
+}
+
+func ledgerRetry(unavailable error) retryPolicy {
+	return retryPolicy{
+		attempts: 4,
+		backoff:  limitful.ExponentialBackoff(100*time.Millisecond, 2*time.Second),
+		options: []limitful.RetryOption{
+			limitful.WithShouldRetry(func(err error) bool { return errors.Is(err, unavailable) }),
+		},
 	}
 }
 
 func balance(ctx context.Context, c limitful.Controller, read func(context.Context) (int, error), unavailable error) (int, error) {
+	p := ledgerRetry(unavailable)
 	return limitful.Retry(ctx, func(a context.Context) (int, error) {
 		return limitful.Call(a, c, read)
-	}, ledgerRetry(unavailable)...)
+	}, p.attempts, p.backoff, p.options...)
 }
 
 func balanceOnce(ctx context.Context, c limitful.Controller, read func(context.Context) (int, error), unavailable error) (int, error) {
+	p := ledgerRetry(unavailable)
 	return limitful.Retry(ctx, func(a context.Context) (int, error) {
 		return limitful.Call(a, c, read)
-	}, append(ledgerRetry(unavailable), limitful.WithAttempts(1))...)
+	}, 1, p.backoff, p.options...)
 }
 ```
 
@@ -117,9 +126,9 @@ import (
 func syncIndex(ctx context.Context, c limitful.Controller, save func(context.Context) error, log *slog.Logger) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.Do(a, save)
-	}, limitful.WithAttempts(4), limitful.WithBackoff(func(a limitful.Attempt) time.Duration {
+	}, 4, func(a limitful.Attempt) time.Duration {
 		return time.Duration(a.Number) * 100 * time.Millisecond
-	}), limitful.WithOnAttempt(func(a limitful.Attempt) {
+	}, limitful.WithOnAttempt(func(a limitful.Attempt) {
 		log.Info("index attempt", "number", a.Number)
 	}))
 }
@@ -150,7 +159,7 @@ func notifications(log *slog.Logger) (*limitful.DeferredRetryQueue, error) {
 			return
 		}
 		log.Info("notification delivered", "id", e.JobID)
-	}, limitful.WithMaxQueued(100), limitful.WithAttempts(3), limitful.WithDelay(time.Second))
+	}, 3, limitful.FixedBackoff(time.Second), limitful.WithMaxQueued(100))
 }
 ```
 
@@ -178,15 +187,15 @@ func notify(q *limitful.DeferredRetryQueue, r *http.Request, send func(context.C
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `Retry`, `RetryDo`, `NewDeferredRetryQueue` options | `...RetryOption`, `...RetryOption`, `...DeferredRetryOption` | none | Value, error-only and deferred entry points |
-| `WithAttempts` | `int` | **required** while [Undecided](../../utilities/retry-decorator.md#open-items) | Total positive budget, including the first call; omitting it returns `ErrInvalidConfig` before the first call |
+| `attempts` | `int` | required, positional | Total positive budget, including the first call; zero or negative returns `ErrInvalidConfig` before the first call |
 | `WithShouldRetry` | `func(error) bool` | every ordinary failure | Never called for cancellation |
-| `WithDelay` or `WithBackoff` | `time.Duration` or `func(Attempt) time.Duration` | one is **required** while [Undecided](../../utilities/retry-decorator.md#defaults) | Fixed or computed delay, not both |
-| `ExponentialBackoff(base, maximum)` | `time.Duration` arguments | opt-in | Returns a `func(Attempt) time.Duration` doubling from base to the cap, no implicit jitter |
+| `backoff` | `Backoff`, a `func(Attempt) time.Duration` | required, positional | The wait before each retry |
+| `FixedBackoff(d)`, `ExponentialBackoff(base, maximum)` | `time.Duration` arguments | — | Return a `Backoff`: the same delay every time, or doubling from base to the cap; no implicit jitter |
 | `WithOnAttempt` | `func(Attempt)` | none | `Number int`, `Err error` after attempt |
 | `WithRetryPriority` | `RetryPriority` | [Undecided](../../utilities/retry-decorator.md#open-items); unset submits each attempt exactly as your function does | `RetryPriorityFull`, `RetryPriorityNone` or `RetryPriorityProbabilistic(p)`; full may starve new work |
 | `WithRandom`, `WithClock` | `func() float64`, `Clock` | system | Draw in [0,1) for probabilistic priority only; timer source |
 | Terminal callback | `func(Event)` | required for deferred | `RetryFinished` is the final receipt |
-| Deferred `WithMaxQueued` | `int` | **required** while [Undecided](../../utilities/retry-decorator.md#open-items) | Finite delayed backlog; full-queue arbitration is open |
+| Deferred `WithMaxQueued` | `int` | 1024 | Finite delayed backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)); full-queue arbitration is open |
 
 ## Errors and outcomes
 
@@ -263,7 +272,7 @@ import (
 func refresh(ctx context.Context, c *limitful.DynamicGroupController[string, string], read func(context.Context) error, busy error) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.For("north").Do(a, read)
-	}, limitful.WithAttempts(3), limitful.WithDelay(time.Second),
+	}, 3, limitful.FixedBackoff(time.Second),
 		limitful.WithShouldRetry(func(err error) bool { return errors.Is(err, busy) }))
 }
 ```
@@ -303,7 +312,7 @@ func TestExhaustion(t *testing.T) {
 				return 0, first
 			}
 			return 0, last
-		}, limitful.WithAttempts(2), limitful.WithDelay(time.Minute))
+		}, 2, limitful.FixedBackoff(time.Minute))
 		if n != 2 || !errors.Is(err, limitful.ErrRetryExhausted) || !errors.Is(err, first) ||
 			!errors.Is(err, last) || time.Since(start) != time.Minute {
 			t.Fatalf("calls=%d err=%v", n, err)

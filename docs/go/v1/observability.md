@@ -24,7 +24,9 @@ Use a receive-only subscription for a long-lived collector. `Subscribe(buffer in
 returns `*Subscription` with `Events <-chan Event` and idempotent `Stop()`.
 Supply a nonnegative capacity. Each subscriber receives its own stream, not
 one competing consumer queue. Shutdown closes the channel after delivery.
-On early exit `Stop` unblocks sends; unsubscribing ends the delivery obligation.
+A full channel never blocks the job: the new event is dropped and
+`sub.Dropped()` counts it ([GO-010](decisions.md#go-010-how-do-events-reach-go-consumers)). Export that count beside the events, so
+loss is visible.
 
 ```go
 package examples
@@ -42,6 +44,9 @@ func collect(ctx context.Context, c *limitful.RateController, log *slog.Logger) 
 	for {
 		select {
 		case <-ctx.Done():
+			if n := sub.Dropped(); n > 0 {
+				log.Warn("events dropped", "count", n)
+			}
 			return ctx.Err()
 		case e, ok := <-sub.Events:
 			if !ok {
@@ -55,13 +60,11 @@ func collect(ctx context.Context, c *limitful.RateController, log *slog.Logger) 
 }
 ```
 
-Run the receiver concurrently with producers and shutdown. Full channels
-block the **emitting goroutine**, which can be the caller in `Do`, a worker
-or the closing goroutine. A forgotten subscription can stall all progress.
-Never wait for `Close` before starting the drain. The `ctx.Done()` branch
-above runs `defer sub.Stop()` even when no event arrives.
-`WithObserver(func(Event))` instead calls synchronously outside locks,
-including at startup. It may run concurrently, so synchronize mutable state.
+Size the buffer for bursts; a slow receiver loses events, never time in
+`Do`. The `ctx.Done()` branch above runs `defer sub.Stop()` even when no
+event arrives. When every event matters, use
+`WithObserver(func(Event))`: it calls synchronously outside locks, including
+at startup, and never drops. It may run concurrently, so synchronize mutable state.
 Observer panics are isolated and reported to other observers as `Failed`
 without recursive re-emission. Neither mechanism promises a global order.
 Neither replaces the caller result except for [deferred retry](retry-decorator.md).

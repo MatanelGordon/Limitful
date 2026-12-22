@@ -4,9 +4,10 @@
 //  1. gofmt -l on the raw block (no autoformat, no import fixing);
 //  2. go vet on the package (type-checks the block and its _test.go form);
 //  3. for blocks that do not import Limitful and carry "// Output:",
-//     go test -run '^Example' so the printed output is verified;
-//  4. every construction supplies the settings whose portable default is
-//     Undecided (required.go, decisions.md GO-004).
+//     go test -run '^Example' so the printed output is verified.
+//
+// Required settings are positional parameters (decisions.md GO-004), so the
+// type check in step 2 is what enforces them.
 //
 // Blocks whose fence is directly preceded by "<!-- dx: fragment -->" are
 // skipped and counted separately. An informational pass re-type-checks every
@@ -63,7 +64,6 @@ func main() {
 		fatal(err)
 	}
 	checkFormat(*gofmt, blocks)
-	checkRequired(blocks)
 	vetAll(*gen, blocks)
 	runExamples(*gen, blocks)
 
@@ -92,7 +92,6 @@ func main() {
 	newcomerOK := true
 	if *newcomer != "" {
 		newcomerOK = checkNewcomer(*gofmt, *newcomer)
-		newcomerOK = checkNewcomerRequired(*newcomer) && newcomerOK
 	}
 	fmt.Printf("checked=%d passed=%d failed=%d skipped=%d\n", checked, passed, failed, skipped)
 	if failed > 0 || !newcomerOK {

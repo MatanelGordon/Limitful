@@ -178,5 +178,8 @@ type Subscription struct {
 	Events <-chan Event
 }
 
-// Stop is idempotent and unblocks pending sends.
+// Stop is idempotent.
 func (s *Subscription) Stop() { panic("unimplemented") }
+
+// Dropped counts events discarded because Events was full (GO-010, D-242).
+func (s *Subscription) Dropped() uint64 { panic("unimplemented") }

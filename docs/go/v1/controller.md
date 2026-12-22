@@ -186,16 +186,14 @@ before submission. No query claims a slot or performs remote I/O.
 `NewThroughputController(limit int, per time.Duration, strategy ThroughputStrategy,
 options ...ThroughputOption)` return concrete pointers and `error`. Shared
 options implement both interfaces. A constructor returns `ErrInvalidConfig`
-with the option name for a missing or invalid setting. The last value of the
+with the option name for an invalid setting. The last value of the
 same option wins; contradictory options still fail. No mutable config escapes.
 
-**`WithMaxQueued` is required.** Every queue is finite, and the portable
-default bound is still [Undecided](../../subsystems/queue-and-admission.md#defaults).
-Rather than pick a number the other bindings might not, Go makes you state
-it, and `New` fails at startup with `ErrInvalidConfig` naming `WithMaxQueued`
-when it is missing. When the owner chooses a default, the requirement
-disappears and no call site changes
-([GO-004](decisions.md#go-004-how-are-settings-validated)).
+**`WithMaxQueued` is optional.** Every queue is finite: without it the bound
+is 1024, and 32 for a dynamic group's child, whose bound is multiplied by the
+number of live keys ([GO-004](decisions.md#go-004-how-are-settings-validated)). Set it when you know your service's numbers
+([sizing](#sizing-the-bounds)); an invalid value fails `New` at startup with
+`ErrInvalidConfig` naming `WithMaxQueued`.
 
 ```go
 package examples
@@ -218,12 +216,12 @@ func searchGate(concurrency, backlog int) (*limitful.RateController, error) {
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `WithMaxQueued` | `int` | **required** while [Undecided](../../subsystems/queue-and-admission.md#defaults) | Always finite; missing, zero and negative values fail `New` |
+| `WithMaxQueued` | `int` | 1024 ([queue defaults](../../subsystems/queue-and-admission.md#defaults)) | Always finite; zero and negative values fail `New` |
 | `WithOverflow` | `Overflow` | `Reject` | `Wait` requires `WithMaxWaiting`; `UnboundedWait` explicitly forfeits the waiting-room memory guarantee |
 | `WithMaxWaiting` | `int` | absent | Positive outside bound; invalid unless `Wait` |
 | `WithPreAdmissionTimeout` | `time.Duration` | absent | Time outside a full queue |
 | `WithQueueWaitTimeout` | `time.Duration` | absent | Time queued before launch |
-| `WithExecutionTimeout` | `time.Duration` | [Undecided](../../subsystems/queue-and-admission.md#defaults); none unless set | Signals running work, not a forced kill |
+| `WithExecutionTimeout` | `time.Duration` | none | Signals running work, not a forced kill |
 | `WithClock` | `Clock` | system | [Time and wake-ups](testing.md) |
 | `WithSynchronization` | `SynchronizationScope` | none | [Coordination](synchronization-provider.md) |
 | `WithObserver` | `func(Event)` | none | [Raw events](observability.md) |
@@ -241,7 +239,7 @@ on shutdown **Undecided**; there is still exactly one outcome.
 
 ### Sizing the bounds
 
-The required numbers are not guesses about the library; they describe your
+The bounds are not guesses about the library; they describe your
 service. Start from these and adjust from `Snapshot()` under real load.
 
 | Setting | Start from | Example |
@@ -251,9 +249,9 @@ service. Start from these and adjust from `Snapshot()` under real load.
 | `WithMaxWaiting` | Memory you accept for callers blocked outside a full queue ÷ memory each retains | 64 MiB ÷ 256 KiB per request body: 256 |
 | `WithQueueWaitTimeout` | The caller's own patience, below its upstream timeout | Client times out at 5 s: 2 s |
 | `WithExecutionTimeout` | A little above the dependency's p99.9 latency | p99.9 of 800 ms: 2 s |
-| `WithMaxBatchSize` | The bulk statement's parameter or payload limit | PostgreSQL's 65535 parameters ÷ 4 columns: 16383, or less for latency |
-| `WithAccumulationInterval` | Latency you accept adding to the first row of a batch | 10 ms |
-| Retry `WithAttempts`, `WithDelay` | The dependency's recovery time and your caller's deadline | 3 attempts, 200 ms apart, inside a 2 s budget |
+| Accumulator `maxBatchSize` | The bulk statement's parameter or payload limit | PostgreSQL's 65535 parameters ÷ 4 columns: 16383, or less for latency |
+| Accumulator `interval` | Latency you accept adding to the first row of a batch | 10 ms |
+| Retry `attempts`, `backoff` | The dependency's recovery time and your caller's deadline | 3 attempts, `FixedBackoff(200 * time.Millisecond)`, inside a 2 s budget |
 
 A queue larger than `concurrency × tolerable wait ÷ latency` only holds
 callers who will time out anyway; a smaller one rejects work you could have
@@ -347,57 +345,53 @@ func fetchPaced(ctx context.Context, pace, pool limitful.Controller, get func(co
 | --- | --- | --- | --- |
 | Outside queue | `PreAdmission` (`pre-admission`) | `PreAdmission` | Never admitted |
 | Queued | `QueueWait` (`queue-wait`) | `Queued` (`queued`) | Removed permanently |
-| Running | `Execution` (`execution`) | `Executing` (`executing`) | Timer signals work; caller cancellation only discards the eventual result |
+| Running | `Execution` (`execution`) | `Executing` (`executing`) | Timer signals work; the caller's deadline also signals it; caller cancellation only discards the eventual result |
 
 ## Who stops what?
 
-`Do` derives the work context from `context.WithoutCancel(ctx)` at launch.
-Pass **that** context to downstream calls. A task ignoring its execution
-signal keeps its slot until it returns. When the execution timer fires, any
-error the callback then returns is reported as `ErrTimedOut` at `Execution`
-(with the callback's error as `Cause`); a callback that still returns `nil`
-succeeds and its value is kept, as the neutral flow says.
+At launch `Do` derives the work context from `context.WithoutCancel(ctx)`,
+re-armed with the caller's deadline when it has one, plus the execution
+timer. It expires at whichever comes first. Pass **that** context to
+downstream calls. A task ignoring its execution signal keeps its slot until
+it returns. When the execution timer fires, any error the callback then
+returns is reported as `ErrTimedOut` at `Execution` (with the callback's
+error as `Cause`); a callback that still returns `nil` succeeds and its value
+is kept, as the neutral flow says.
 
-The work context deliberately drops the caller's deadline
-([GO-007](decisions.md#go-007-whose-context-runs-the-work), *needs owner
-decision*). One request may still bound its own I/O: re-deriving the
-caller's **deadline** (not its cancellation) onto the work context is
-allowed and is the supported way to do it.
+The work context keeps the caller's deadline but not its cancellation
+([GO-007](decisions.md#go-007-whose-context-runs-the-work)): a closed browser
+tab does not abort a payment halfway, and a request that must answer within
+200 ms does not leave its query running after that. When the caller's
+deadline passes or the caller cancels while the job runs, `Do` still waits
+for the callback, then returns `ErrCancelled` at `Executing` and discards the
+value. Work that must outlive the request's deadline is given a context
+without one.
 
 ```go
 package examples
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-func quoteWithin(ctx context.Context, c limitful.Controller, client *http.Client, req *http.Request) (int, error) {
-	return limitful.Call(ctx, c, func(work context.Context) (int, error) {
-		if deadline, ok := ctx.Deadline(); ok {
-			var cancel context.CancelFunc
-			work, cancel = context.WithDeadline(work, deadline)
-			defer cancel()
-		}
-		resp, err := client.Do(req.WithContext(work))
-		if err != nil {
-			return 0, err
-		}
-		defer resp.Body.Close()
-		return resp.StatusCode, nil
-	})
+// settle must finish even if the request that started it times out.
+func settle(ctx context.Context, c limitful.Controller, pay func(context.Context) error) error {
+	return c.Do(context.WithoutCancel(ctx), pay)
 }
 ```
 
+`context.WithoutCancel` here also gives up removing the job while it is
+queued, so pair it with `WithQueueWaitTimeout` on the gate.
+
 The owner's `Close(mode ShutdownMode)` blocks until running work has
 returned. `Drain` completes the backlog; `CancelPending` cancels queued calls
-but does not interrupt running callbacks. Close is idempotent and the first
-mode wins: a later `Close`, with either mode, waits for the shutdown already
-in progress and returns when it completes. Whether the owner may escalate a
-`Drain` to `CancelPending` is an [owner decision](decisions.md#go-008-how-does-shutdown-join)
-shared by every binding. New calls fail with `ErrClosed`. `Done() <-chan struct{}`
+but does not interrupt running callbacks. Close is idempotent, and every call
+waits for the shutdown in progress. A `Close(CancelPending)` during a drain
+escalates it: the jobs still queued are cancelled and running ones finish. A
+`Close(Drain)` after cancel-pending changes nothing
+([GO-008](decisions.md#go-008-how-does-shutdown-join)). New calls fail with `ErrClosed`. `Done() <-chan struct{}`
 closes after cleanup. Waiting on `Done()` after `Close` returns is redundant.
 Never close from the callback being joined.
 

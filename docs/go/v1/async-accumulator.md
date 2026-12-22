@@ -3,9 +3,9 @@
 ## Quick start
 
 Adapt a bulk insert that returns one generated ID per row. The input and
-output types are inferred from the function. Batch size, the partial-batch
-interval and the queue bound are required while their portable defaults are
-[Undecided](../../utilities/async-accumulator.md#defaults)
+output types are inferred from the function. The batch size and the
+partial-batch interval are required parameters, because neither has a
+portable default; the queue bound defaults to 1024
 ([GO-004](decisions.md#go-004-how-are-settings-validated)).
 
 ```go
@@ -19,8 +19,7 @@ import (
 )
 
 func invoices(insert func(context.Context, []string) ([]limitful.Outcome[int], error)) (*limitful.AsyncAccumulator[string, int], error) {
-	return limitful.NewAsyncAccumulator(insert, limitful.WithMaxBatchSize(100),
-		limitful.WithAccumulationInterval(10*time.Millisecond), limitful.WithMaxQueued(1000))
+	return limitful.NewAsyncAccumulator(insert, 100, 10*time.Millisecond, limitful.WithMaxQueued(1000))
 }
 ```
 
@@ -28,7 +27,7 @@ func invoices(insert func(context.Context, []string) ([]limitful.Outcome[int], e
 
 `Submit(ctx, input) (O, error)` waits for **one** receipt, so a batch never
 holds more rows than there are goroutines blocked in `Submit`: eight
-submitters fill at most eight-row batches whatever `WithMaxBatchSize` says.
+submitters fill at most eight-row batches whatever `maxBatchSize` says.
 When one goroutine owns the stream (a Kafka partition, a file reader), use
 `Enqueue(ctx, input) (*Receipt[O], error)` instead. It returns as soon as the
 row is admitted (a full queue still fails at once); the receipt's `Done()`
@@ -68,9 +67,7 @@ func tags(db *sql.DB, gate limitful.Controller) (*limitful.AsyncAccumulator[stri
 		}
 		return make([]limitful.Outcome[struct{}], len(names)), nil
 	}
-	return limitful.NewAsyncAccumulator(insert,
-		limitful.WithMaxBatchSize(100), limitful.WithMaxQueued(500),
-		limitful.WithAccumulationInterval(20*time.Millisecond), limitful.WithController(gate))
+	return limitful.NewAsyncAccumulator(insert, 100, 20*time.Millisecond, limitful.WithMaxQueued(500), limitful.WithController(gate))
 }
 ```
 
@@ -114,7 +111,7 @@ func importRows(ctx context.Context, a *limitful.AsyncAccumulator[string, int], 
 
 A single reader calling `Submit` in a loop would send one-row batches.
 `Enqueue` lets the one reader keep many rows outstanding, so batches fill to
-`WithMaxBatchSize`. The `window` channel bounds how many rows await a reply
+`maxBatchSize`. The `window` channel bounds how many rows await a reply
 (size it at or above the batch size) and applies backpressure when full.
 One reporter goroutine reports every row, rejections included, in input
 order. The upstream producer stops on its own shutdown signal and closes
@@ -194,9 +191,9 @@ func directory(fetch func(context.Context, []string) (map[string]int, error)) (*
 		}
 		return out, nil
 	}
-	return limitful.NewAsyncAccumulatorWith(batch, limitful.BatchOptions[string, int]{
+	return limitful.NewAsyncAccumulatorWith(batch, 50, 5*time.Millisecond, limitful.BatchOptions[string, int]{
 		InputKey: func(email string) string { return email },
-	}, limitful.WithMaxBatchSize(50), limitful.WithAccumulationInterval(5*time.Millisecond),
+	},
 		limitful.WithMaxQueued(500))
 }
 ```
@@ -208,8 +205,9 @@ func directory(fetch func(context.Context, []string) (map[string]int, error)) (*
 | `batch` | `func(context.Context, []I) ([]Outcome[O], error)` | required | One invocation per batch |
 | Constructor options | `...AccumulatorOption` | none | Reusable non-generic settings |
 | `NewAsyncAccumulatorWith` second argument | `BatchOptions[I,O]` | omitted on simple constructor | Typed hooks before reusable settings |
-| `WithMaxBatchSize`, `WithMaxQueued` | `int` | **required** while [Undecided](../../utilities/async-accumulator.md#defaults) | Finite items per batch and backlog; omitting either fails `New` with `ErrInvalidConfig`. [How to size them](controller.md#sizing-the-bounds) |
-| `WithAccumulationInterval` | `time.Duration` | **required** while [Undecided](../../utilities/async-accumulator.md#defaults) | Partial flush after the first item of an idle window |
+| `maxBatchSize` | `int` | required, positional | Finite items per batch. [How to size it](controller.md#sizing-the-bounds) |
+| `interval` | `time.Duration` | required, positional | Partial flush after the first item of an idle window |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
 | `WithMaxConcurrentBatches` | `int` | [Undecided](../../utilities/async-accumulator.md#defaults); unset uses the spec's candidate, 1 | Parallel batch invocations |
 | `WithOverflow`, `WithMaxWaiting` | `Overflow`, `int` | `Reject`, absent | Same [bounded waiting](controller.md#common-options-and-defaults) |
 | `WithPreAdmissionTimeout`, `WithQueueWaitTimeout`, `WithItemExecutionTimeout`, `WithBatchExecutionTimeout` | `time.Duration` | absent | Independent stage signals |
@@ -277,11 +275,11 @@ import (
 )
 
 func reservations(save func(context.Context, []string) ([]limitful.Outcome[int], error), reconcile func(context.Context, []string) error) (*limitful.AsyncAccumulator[string, int], error) {
-	return limitful.NewAsyncAccumulatorWith(save, limitful.BatchOptions[string, int]{
+	return limitful.NewAsyncAccumulatorWith(save, 200, 20*time.Millisecond, limitful.BatchOptions[string, int]{
 		Compensate: func(ctx context.Context, batch limitful.Compensation[string, int]) error {
 			return reconcile(ctx, batch.Items)
 		},
-	}, limitful.WithMaxBatchSize(200), limitful.WithAccumulationInterval(20*time.Millisecond),
+	},
 		limitful.WithMaxQueued(2000))
 }
 ```
@@ -307,14 +305,13 @@ func upserts(c limitful.Controller, insert func(context.Context, []string) error
 	batch := func(ctx context.Context, rows []string) ([]limitful.Outcome[struct{}], error) {
 		err := limitful.RetryDo(ctx, func(a context.Context) error {
 			return c.Do(a, func(work context.Context) error { return insert(work, rows) })
-		}, limitful.WithAttempts(3), limitful.WithDelay(time.Second))
+		}, 3, limitful.FixedBackoff(time.Second))
 		if err != nil {
 			return nil, err
 		}
 		return make([]limitful.Outcome[struct{}], len(rows)), nil
 	}
-	return limitful.NewAsyncAccumulator(batch, limitful.WithMaxBatchSize(100),
-		limitful.WithAccumulationInterval(20*time.Millisecond), limitful.WithMaxQueued(1000))
+	return limitful.NewAsyncAccumulator(batch, 100, 20*time.Millisecond, limitful.WithMaxQueued(1000))
 }
 ```
 
@@ -344,7 +341,7 @@ func TestPartialInsert(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, err := limitful.NewAsyncAccumulator(func(ctx context.Context, rows []string) ([]limitful.Outcome[int], error) {
 			return []limitful.Outcome[int]{{Value: len(rows)}}, nil
-		}, limitful.WithMaxBatchSize(2), limitful.WithAccumulationInterval(time.Minute),
+		}, 2, time.Minute,
 			limitful.WithMaxQueued(10))
 		if err != nil {
 			t.Fatal(err)

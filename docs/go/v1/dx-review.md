@@ -216,6 +216,7 @@ func propagate(c limitful.Controller) grpc.UnaryClientInterceptor {
   so the slot is held during backoff. That is an invariant violation. Fix:
   show code that drops `WithController` when retrying.
 
+<!-- dx: fragment -->
 ```go
 package examples
 

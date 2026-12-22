@@ -222,7 +222,7 @@ func workers(c limitful.Controller, poll func(context.Context) error) (*limitful
 	return limitful.NewParallelWorkers(func(ctx context.Context) error {
 		return limitful.RetryDo(ctx, func(a context.Context) error {
 			return c.Do(a, poll)
-		}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+		}, 2, limitful.FixedBackoff(time.Second))
 	}, 4)
 }
 ```

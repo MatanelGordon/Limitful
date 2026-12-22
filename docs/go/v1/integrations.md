@@ -82,9 +82,11 @@ func catalog(c limitful.Controller) *http.Client {
 ```
 
 The caller still closes `resp.Body`. For streaming downloads put `Do`
-around the entire application read and close instead. A request deadline
-can lose the result after launch; set a **controller execution timeout**
-as well. Rebuild request bodies for every idempotent retry.
+around the entire application read and close instead. The request's
+deadline also bounds the round trip, and when it passes after launch the
+caller gets `ErrCancelled` ([GO-007](decisions.md#go-007-whose-context-runs-the-work)). Set a **controller execution timeout**
+as well, for requests that carry no deadline. Rebuild request bodies for
+every idempotent retry.
 
 ## HTTP server: avoid writing twice
 
@@ -138,9 +140,10 @@ func middleware(c limitful.Controller, log *slog.Logger, next http.Handler) http
 
 ## gRPC unary interceptors
 
-Both interceptors require `WithExecutionTimeout`. It supplies the deadline
-sent as `grpc-timeout` and propagated by server handlers, **not** the
-incoming deadline. A disconnect may still break the transport.
+Both interceptors require `WithExecutionTimeout`, which bounds calls that
+arrive without a deadline. The deadline sent as `grpc-timeout` and
+propagated by server handlers is the earlier of the incoming deadline and
+that timeout ([GO-007](decisions.md#go-007-whose-context-runs-the-work)). A disconnect may still break the transport.
 The optional `go/grpc` module packages the two interceptor shapes below.
 Its `UnaryServerInterceptor`, `UnaryClientInterceptor` and
 `StreamServerInterceptor` accept `limitful.Controller` and return the

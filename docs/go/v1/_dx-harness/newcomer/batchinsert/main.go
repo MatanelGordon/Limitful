@@ -60,12 +60,10 @@ func insertBatch(db *sql.DB) func(context.Context, []event) ([]limitful.Outcome[
 }
 
 func newEventStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[event, int64], error) {
-	// FRICTION: every count default is "Undecided", so all of them are set.
+	// FRICTION (round 1): every count default was "Undecided", so all of them were set.
 	settings := []limitful.AccumulatorOption{
-		limitful.WithMaxBatchSize(500),
 		limitful.WithMaxQueued(5000),
 		limitful.WithMaxConcurrentBatches(2),
-		limitful.WithAccumulationInterval(25 * time.Millisecond),
 		limitful.WithOverflow(limitful.Wait), limitful.WithMaxWaiting(256),
 		limitful.WithPreAdmissionTimeout(time.Second),
 		limitful.WithBatchExecutionTimeout(10 * time.Second),
@@ -75,7 +73,7 @@ func newEventStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[eve
 			}
 		}),
 	}
-	return limitful.NewAsyncAccumulator(insertBatch(db), settings...)
+	return limitful.NewAsyncAccumulator(insertBatch(db), 500, 25*time.Millisecond, settings...)
 }
 
 // produce simulates one HTTP handler or consumer goroutine.

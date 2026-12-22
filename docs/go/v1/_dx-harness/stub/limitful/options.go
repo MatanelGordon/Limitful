@@ -194,25 +194,22 @@ func WithStartupSampling(s StartupSampling) workerOnlyOption { panic("unimplemen
 
 // Accumulators (async-accumulator.md § Options and defaults).
 
-func WithMaxBatchSize(n int) batchOption                    { panic("unimplemented") }
 func WithMaxConcurrentBatches(n int) batchOption            { panic("unimplemented") }
-func WithAccumulationInterval(d time.Duration) batchOption  { panic("unimplemented") }
 func WithItemExecutionTimeout(d time.Duration) batchOption  { panic("unimplemented") }
 func WithBatchExecutionTimeout(d time.Duration) batchOption { panic("unimplemented") }
 func WithLenient(on bool) batchOption                       { panic("unimplemented") }
 func WithController(c Controller) batchOption               { panic("unimplemented") }
 
-func WithOverMax(p OverMaxPolicy) weightedOnlyOption { panic("unimplemented") }
+// WithMaxBatchSize is an optional count bound on weighted batches; the
+// unweighted accumulator takes its batch size positionally (GO-004).
+func WithMaxBatchSize(n int) weightedOnlyOption { panic("unimplemented") }
 
 // Retry and DeferredRetryQueue (retry-decorator.md § Options and defaults).
 
-func WithAttempts(n int) retryOptionSet                         { panic("unimplemented") }
-func WithDelay(d time.Duration) retryOptionSet                  { panic("unimplemented") }
-func WithBackoff(fn func(Attempt) time.Duration) retryOptionSet { panic("unimplemented") }
-func WithShouldRetry(fn func(error) bool) retryOptionSet        { panic("unimplemented") }
-func WithOnAttempt(fn func(Attempt)) retryOptionSet             { panic("unimplemented") }
-func WithRetryPriority(p RetryPriority) retryOptionSet          { panic("unimplemented") }
-func WithRandom(fn func() float64) retryOptionSet               { panic("unimplemented") }
+func WithShouldRetry(fn func(error) bool) retryOptionSet { panic("unimplemented") }
+func WithOnAttempt(fn func(Attempt)) retryOptionSet      { panic("unimplemented") }
+func WithRetryPriority(p RetryPriority) retryOptionSet   { panic("unimplemented") }
+func WithRandom(fn func() float64) retryOptionSet        { panic("unimplemented") }
 
 // Probe and factory (probe.md § Options and defaults).
 

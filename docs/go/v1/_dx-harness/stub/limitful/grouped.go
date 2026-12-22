@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// Group is one static lane (grouped-rate-controller.md). MaxQueued is
-// required while the portable default is Undecided (GO-004).
+// Group is one static lane (grouped-rate-controller.md). A zero MaxQueued
+// means the default bound of 1024 (GO-004).
 type Group[I any] struct {
 	Name        string
 	Concurrency int
@@ -52,7 +52,13 @@ func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, 
 // DynamicGroupController creates children per comparable key.
 type DynamicGroupController[I any, K comparable] struct{}
 
-func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, configureGroup func(K) GroupConfig, idleTimeToLive time.Duration, maxActiveGroups int, options ...DynamicOption) (*DynamicGroupController[I, K], error) {
+// NewDynamicGroupController gives every key the same policy (GO-020).
+func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group GroupConfig, idleTimeToLive time.Duration, maxActiveGroups int, options ...DynamicOption) (*DynamicGroupController[I, K], error) {
+	panic("unimplemented")
+}
+
+// NewDynamicGroupControllerFunc computes each key's policy (GO-020).
+func NewDynamicGroupControllerFunc[I any, K comparable](groupBy func(I) K, configureGroup func(K) GroupConfig, idleTimeToLive time.Duration, maxActiveGroups int, options ...DynamicOption) (*DynamicGroupController[I, K], error) {
 	panic("unimplemented")
 }
 

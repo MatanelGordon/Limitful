@@ -1,6 +1,9 @@
 package limitful
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // StartupSampling selects when the first worker sample runs.
 type StartupSampling int
@@ -53,15 +56,15 @@ type BatchOptions[I, O any] struct {
 	Compensate func(context.Context, Compensation[I, O]) error
 }
 
-func NewAsyncAccumulatorWith[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), hooks BatchOptions[I, O], options ...AccumulatorOption) (*AsyncAccumulator[I, O], error) {
+func NewAsyncAccumulatorWith[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), maxBatchSize int, interval time.Duration, hooks BatchOptions[I, O], options ...AccumulatorOption) (*AsyncAccumulator[I, O], error) {
 	panic("unimplemented")
 }
 
-func NewWeightedAsyncAccumulatorWith[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), maxBatchWeight int, weight func(I) int, hooks BatchOptions[I, O], options ...WeightedOption) (*WeightedAsyncAccumulator[I, O], error) {
+func NewWeightedAsyncAccumulatorWith[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), maxBatchWeight int, weight func(I) int, interval time.Duration, overMax OverMaxPolicy, hooks BatchOptions[I, O], options ...WeightedOption) (*WeightedAsyncAccumulator[I, O], error) {
 	panic("unimplemented")
 }
 
-func NewAsyncAccumulator[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), options ...AccumulatorOption) (*AsyncAccumulator[I, O], error) {
+func NewAsyncAccumulator[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), maxBatchSize int, interval time.Duration, options ...AccumulatorOption) (*AsyncAccumulator[I, O], error) {
 	panic("unimplemented")
 }
 
@@ -91,7 +94,7 @@ const (
 // WeightedAsyncAccumulator batches by weight (weighted-async-accumulator.md).
 type WeightedAsyncAccumulator[I, O any] struct{}
 
-func NewWeightedAsyncAccumulator[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), maxBatchWeight int, weight func(I) int, options ...WeightedOption) (*WeightedAsyncAccumulator[I, O], error) {
+func NewWeightedAsyncAccumulator[I, O any](batch func(context.Context, []I) ([]Outcome[O], error), maxBatchWeight int, weight func(I) int, interval time.Duration, overMax OverMaxPolicy, options ...WeightedOption) (*WeightedAsyncAccumulator[I, O], error) {
 	panic("unimplemented")
 }
 

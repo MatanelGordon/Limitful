@@ -171,7 +171,7 @@ func monitorQuota(c limitful.Controller, read func(context.Context) (int, error)
 	return limitful.NewProbe(func(ctx context.Context) (int, error) {
 		return limitful.Retry(ctx, func(a context.Context) (int, error) {
 			return limitful.Call(a, c, read)
-		}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+		}, 2, limitful.FixedBackoff(time.Second))
 	}, time.Minute)
 }
 ```

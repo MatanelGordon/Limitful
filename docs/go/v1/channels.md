@@ -264,13 +264,11 @@ func affordable(seq iter.Seq2[int, error], budget int) (int, error) {
 
 `Done()` is closed when shutdown has finished, so any number of goroutines
 can `select` on it. A host with a grace period runs the blocking `Close` in a
-goroutine and waits on `Done()` and its own timer. Close is idempotent and
-the first mode wins: a later `Close(CancelPending)` does **not** cancel the
-backlog of a drain already in progress, it waits for it, exactly like the
-Rust and Python bindings. Whether the owner may escalate a drain is an
-[owner decision](decisions.md#go-008-how-does-shutdown-join). Until then, a
-bounded drain relies on stage timeouts: with `WithQueueWaitTimeout` and
-`WithExecutionTimeout` set, nothing waits longer than those bounds.
+goroutine and waits on `Done()` and its own timer. When the timer wins, a
+`Close(CancelPending)` escalates the drain: the jobs still queued are
+cancelled, running ones finish, and the call returns when they have
+([GO-008](decisions.md#go-008-how-does-shutdown-join)). The reverse never
+happens: a later `Close(Drain)` restores nothing.
 
 ```go
 package examples
@@ -284,8 +282,8 @@ import (
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-// serveUntilSignal drains on SIGTERM and gives up waiting when the host's
-// grace context expires; the drain keeps running and still owns the jobs.
+// serveUntilSignal drains on SIGTERM and, when the host's grace context
+// expires first, cancels what is still queued and waits for running jobs.
 func serveUntilSignal(grace func() (context.Context, context.CancelFunc), c *limitful.RateController, log *slog.Logger) {
 	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
@@ -298,7 +296,8 @@ func serveUntilSignal(grace func() (context.Context, context.CancelFunc), c *lim
 		log.Info("drained")
 	case <-ctx.Done():
 		s := c.Snapshot()
-		log.Warn("grace period over while draining", "in_flight", s.InFlight, "queued", s.Queued)
+		log.Warn("grace period over, cancelling the backlog", "in_flight", s.InFlight, "queued", s.Queued)
+		c.Close(limitful.CancelPending)
 	}
 }
 ```

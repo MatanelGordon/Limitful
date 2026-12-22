@@ -21,23 +21,30 @@ var (
 
 func RetryPriorityProbabilistic(p float64) RetryPriority { panic("unimplemented") }
 
-func ExponentialBackoff(base, maximum time.Duration) func(Attempt) time.Duration {
+// Backoff returns the wait before the next attempt. Attempts and a backoff
+// are positional on Retry, RetryDo and NewDeferredRetryQueue (GO-004).
+type Backoff func(Attempt) time.Duration
+
+// FixedBackoff waits d before every retry.
+func FixedBackoff(d time.Duration) Backoff { panic("unimplemented") }
+
+func ExponentialBackoff(base, maximum time.Duration) Backoff {
 	panic("unimplemented")
 }
 
 // Retry repeats fn outside any gate (retry-decorator.md).
-func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), options ...RetryOption) (T, error) {
+func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), attempts int, backoff Backoff, options ...RetryOption) (T, error) {
 	panic("unimplemented")
 }
 
-func RetryDo(ctx context.Context, fn func(context.Context) error, options ...RetryOption) error {
+func RetryDo(ctx context.Context, fn func(context.Context) error, attempts int, backoff Backoff, options ...RetryOption) error {
 	panic("unimplemented")
 }
 
 // DeferredRetryQueue owns delayed in-memory retries.
 type DeferredRetryQueue struct{}
 
-func NewDeferredRetryQueue(terminal func(Event), options ...DeferredRetryOption) (*DeferredRetryQueue, error) {
+func NewDeferredRetryQueue(terminal func(Event), attempts int, backoff Backoff, options ...DeferredRetryOption) (*DeferredRetryQueue, error) {
 	panic("unimplemented")
 }
 

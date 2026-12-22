@@ -50,24 +50,6 @@ func Example_x() {
 }
 ```
 
-## Missing required setting
-
-```go
-package examples
-
-import "github.com/MatanelGordon/Limitful/go"
-
-func lanes() (*limitful.GroupedRateController[string], error) {
-	return limitful.NewGroupedRateController([]limitful.Group[string]{
-		{Name: "card", Concurrency: 6, Match: func(s string) bool { return s == "card" }},
-	})
-}
-
-func hidden() (*limitful.RateController, error) {
-	return limitful.NewRateController(8)
-}
-```
-
 ## Not Go
 
 ```sh

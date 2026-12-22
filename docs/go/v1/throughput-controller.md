@@ -104,8 +104,8 @@ func translations() (*limitful.ThroughputController, error) {
 | `WithQuota` | `Quota` | absent | `ManualQuota(initial)`, `RefillQuota(capacity, amount, every)` or `ResetQuota(capacity, every)`; counts are int, intervals durations |
 | `JobOptions.Cost` | `*int` | nil means 1 | Spent, not held |
 | `WithClock`, `WithSynchronization`, `WithObserver` | [shared types](controller.md#common-options-and-defaults) | system, none, none | Time source, coordination, raw events |
-| `WithMaxQueued` | `int` | **required** while [Undecided](../../utilities/throughput-controller.md#proposed-defaults) | 1024 is a draft candidate only; omitting it fails `New` |
-| `WithOverflow`, stage options | [shared types](controller.md#common-options-and-defaults) | `Reject`, no waiting timers; execution timeout [Undecided](../../subsystems/queue-and-admission.md#defaults), none unless set | Same queue rules |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
+| `WithOverflow`, stage options | [shared types](controller.md#common-options-and-defaults) | `Reject`, no waiting timers, no execution timeout | Same queue rules |
 | `WithAdaptive`, `WithOverclock` | `AdaptiveCapacityPolicy`, `int` | off | Explicit absolute maximum needed above nominal |
 
 Owner calls `AdjustQuota(delta int) error` for manual changes. Reject an
@@ -178,7 +178,7 @@ func read(ctx context.Context, pace *limitful.ThroughputController, pool *limitf
 		return pace.Do(a, func(work context.Context) error {
 			return pool.Do(work, get)
 		})
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second),
+	}, 2, limitful.FixedBackoff(time.Second),
 		limitful.WithShouldRetry(func(err error) bool {
 			return errors.Is(err, limitful.ErrQueueFull) || errors.Is(err, unavailable)
 		}))

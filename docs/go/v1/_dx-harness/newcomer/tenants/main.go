@@ -43,7 +43,7 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 			limitful.WithQueueWaitTimeout(time.Second), limitful.WithExecutionTimeout(5*time.Second))
 	}
 	key := func(tenant string) string { return tenant }
-	return limitful.NewDynamicGroupController(key, configure, 10*time.Minute, 10_000,
+	return limitful.NewDynamicGroupControllerFunc(key, configure, 10*time.Minute, 10_000,
 		limitful.WithGlobalConcurrency(256),
 		limitful.WithObserver(func(e limitful.Event) {
 			events.WithLabelValues(e.Kind.String()).Inc()

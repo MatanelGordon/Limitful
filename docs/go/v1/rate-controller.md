@@ -3,8 +3,7 @@
 ## Quick start
 
 Create one gate per database pool: eight queries at once, and at most 100
-more waiting in a bounded queue. The queue bound is required while its
-portable default is [Undecided](../../utilities/rate-controller.md#open-items)
+more waiting in a bounded queue. Without `WithMaxQueued` the bound is 1024
 ([GO-004](decisions.md#go-004-how-are-settings-validated)). The caller owns
 the returned pointer; defer `c.Close(limitful.Drain)` there, not inside each request.
 
@@ -100,10 +99,10 @@ overflow, adaptive policy, synchronization and observer settings.
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `int` | required | Positive hard ceiling |
-| `WithMaxQueued` | `int` | **required** while [Undecided](../../utilities/rate-controller.md#open-items) | Finite backlog; omitting it fails `New` with `ErrInvalidConfig`. [How to size it](controller.md#sizing-the-bounds) |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog; zero or negative fails `New` with `ErrInvalidConfig`. [How to size it](controller.md#sizing-the-bounds) |
 | `WithOverflow`, `WithMaxWaiting` | `Overflow`, `int` | `Reject`, absent | Optional bounded `Wait` |
 | `WithPreAdmissionTimeout`, `WithQueueWaitTimeout` | `time.Duration` | absent | Separate waits |
-| `WithExecutionTimeout` | `time.Duration` | [Undecided](../../utilities/rate-controller.md#open-items); none unless set | Signals work |
+| `WithExecutionTimeout` | `time.Duration` | none | Signals work |
 | `WithSample` | `func(context.Context, WorkerSnapshot) (int, error)` | fixed allocation from N | Divide, never raise N |
 | `WithSampleInterval`, `WithMaxScalingDelta` | `time.Duration`, `int` | [Undecided](../../utilities/rate-controller.md#defaults), 1 | Sample cadence and change bound |
 | `JobOptions.Cost` | `*int` | nil | Explicit cost is unsupported, even one |
@@ -164,7 +163,7 @@ import (
 func refresh(ctx context.Context, c *limitful.RateController, load func(context.Context) error) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.Do(a, load)
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+	}, 2, limitful.FixedBackoff(time.Second))
 }
 ```
 

@@ -69,9 +69,7 @@ func insertBatch(db *sql.DB) func(context.Context, []pageView) ([]limitful.Outco
 // WithObserver is not in the accumulator's options table; I guessed it works
 // because README § Events says every owner has one.
 func newStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[pageView, int64], error) {
-	return limitful.NewAsyncAccumulator(insertBatch(db),
-		limitful.WithMaxBatchSize(500),
-		limitful.WithAccumulationInterval(50*time.Millisecond),
+	return limitful.NewAsyncAccumulator(insertBatch(db), 500, 50*time.Millisecond,
 		limitful.WithMaxQueued(4000),
 		limitful.WithOverflow(limitful.Wait), limitful.WithMaxWaiting(512),
 		limitful.WithPreAdmissionTimeout(500*time.Millisecond),

@@ -4,8 +4,7 @@
 
 Configure a fixed set of billing lanes once. Each `Group[I]` has a name,
 a positive concurrency, a queue bound and a pure predicate over the routing
-input. `MaxQueued` is required while the portable default is
-[Undecided](../../utilities/grouped-rate-controller.md#defaults)
+input. A zero `MaxQueued` means the default bound of 1024
 ([GO-004](decisions.md#go-004-how-are-settings-validated)).
 
 ```go
@@ -110,7 +109,7 @@ func previews() (*limitful.GroupedRateController[bool], error) {
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `groups` | `[]Group[I]` | required | Static, distinct `Name string`, `Concurrency int`, `Match func(I) bool` |
-| `Group.MaxQueued` | `int` | **required** while [Undecided](../../utilities/grouped-rate-controller.md#defaults) | Positive, finite backlog for that group; zero fails `New` with `ErrInvalidConfig` |
+| `Group.MaxQueued` | `int` | 1024 when zero | Finite backlog for that group; negative fails `New` with `ErrInvalidConfig` |
 | `Options` | `[]GroupOption` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers and sampling; clock, observation and coordination belong to owner |
 | Constructor options | `...GroupedOption` | none | Owner settings below |
 | `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares |
@@ -174,7 +173,7 @@ import (
 func reconcile(ctx context.Context, c *limitful.GroupedRateController[string], read func(context.Context) error) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.For("bank").Do(a, read)
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+	}, 2, limitful.FixedBackoff(time.Second))
 }
 ```
 

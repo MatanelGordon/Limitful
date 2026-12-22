@@ -60,7 +60,7 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 		}
 	}
 	key := func(tenant string) string { return tenant }
-	slots, err := limitful.NewDynamicGroupController(key, func(tenant string) limitful.GroupConfig {
+	slots, err := limitful.NewDynamicGroupControllerFunc(key, func(tenant string) limitful.GroupConfig {
 		return limitful.ConcurrencyGroup(plans(tenant).Concurrency,
 			limitful.WithMaxQueued(32),
 			limitful.WithQueueWaitTimeout(time.Second),
@@ -71,7 +71,7 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 	if err != nil {
 		return nil, err
 	}
-	pace, err := limitful.NewDynamicGroupController(key, func(tenant string) limitful.GroupConfig {
+	pace, err := limitful.NewDynamicGroupControllerFunc(key, func(tenant string) limitful.GroupConfig {
 		perMinute := plans(tenant).PerMinute
 		if perMinute == 0 {
 			// FRICTION: there is no "unlimited" ThroughputGroup and a child

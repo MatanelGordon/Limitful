@@ -204,7 +204,7 @@ func readLedger(ctx context.Context, p limitful.SynchronizationProvider, get fun
 	defer c.Close(limitful.Drain)
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.Do(a, get)
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+	}, 2, limitful.FixedBackoff(time.Second))
 }
 ```
 

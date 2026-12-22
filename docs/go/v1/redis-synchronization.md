@@ -205,7 +205,7 @@ func query(ctx context.Context, p *lfredis.RedisSynchronization, search func(con
 	defer c.Close(limitful.Drain)
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.Do(a, search)
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+	}, 2, limitful.FixedBackoff(time.Second))
 }
 ```
 

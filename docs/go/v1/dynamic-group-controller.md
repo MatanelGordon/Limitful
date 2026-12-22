@@ -2,11 +2,12 @@
 
 ## Quick start
 
-For runtime tenants, specify a selector, configuration function, idle TTL and
-finite active-key cap. This example allows two simultaneous jobs and 20
-queued jobs per tenant. Every child needs `WithMaxQueued` while the portable
-default is [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items)
-([GO-004](decisions.md#go-004-how-are-settings-validated)).
+For runtime tenants, give a selector, the policy every tenant gets, an idle
+TTL and a finite active-key cap. This example allows two simultaneous jobs and
+20 queued jobs per tenant; without `WithMaxQueued` a child queues 32
+([GO-004](decisions.md#go-004-how-are-settings-validated)). When tenants need
+different policies, [compute each one](#choose-the-policy-by-contract) with
+`NewDynamicGroupControllerFunc` ([GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given)).
 
 ```go
 package examples
@@ -19,10 +20,8 @@ import (
 
 func tenants() (*limitful.DynamicGroupController[string, string], error) {
 	key := func(id string) string { return id }
-	configure := func(string) limitful.GroupConfig {
-		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
-	}
-	return limitful.NewDynamicGroupController(key, configure, time.Minute, 100)
+	return limitful.NewDynamicGroupController(key,
+		limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20)), time.Minute, 100)
 }
 ```
 
@@ -30,7 +29,13 @@ func tenants() (*limitful.DynamicGroupController[string, string], error) {
 
 `For(input)` borrows a `*GroupGate`, a `JobController` that `Call`, `CallWith`
 and `Wrap` accept; submission derives a comparable key and
-creates a child only if needed. `ConcurrencyGroup` omits the period;
+creates a child only if needed. `NewDynamicGroupController` gives every key
+the same `GroupConfig`, validated when `New` runs;
+`NewDynamicGroupControllerFunc` takes a `func(K) GroupConfig` and validates
+each key's result when that key's child is created. Both return the same
+controller, take the same options and behave the same
+([GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given)).
+`ConcurrencyGroup` omits the period;
 `ThroughputGroup` supplies a positive period and a mandatory strategy (D-230).
 [Idle eviction](../../utilities/dynamic-group-controller-draft.md)
 is lazy on access and existing samples; it never discards pending or active work.
@@ -54,16 +59,19 @@ import (
 )
 
 func databaseTenants() (*limitful.DynamicGroupController[string, string], error) {
-	return limitful.NewDynamicGroupController(strings.ToLower, func(string) limitful.GroupConfig {
-		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(8))
-	}, 10*time.Minute, 100, limitful.WithGlobalConcurrency(24))
+	return limitful.NewDynamicGroupController(strings.ToLower,
+		limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(8)), 10*time.Minute, 100,
+		limitful.WithGlobalConcurrency(24))
 }
 ```
 
 ### Choose the policy by contract
 
 The bulk contract permits 50 launches per minute. Other accounts get
-concurrency limits. Keep configuration local and cheap, not a database call.
+concurrency limits. When the policy depends on the key, switch to
+`NewDynamicGroupControllerFunc` and pass a function instead of one value;
+the selector, options and submission stay the same. Keep the function local
+and cheap, not a database call: it runs when a key's child is created.
 
 ```go
 package examples
@@ -80,6 +88,11 @@ func plan(tenant string) limitful.GroupConfig {
 			limitful.WithMaxQueued(100), limitful.WithSmooth(true))
 	}
 	return limitful.ConcurrencyGroup(3, limitful.WithMaxQueued(30))
+}
+
+func contracts() (*limitful.DynamicGroupController[string, string], error) {
+	key := func(id string) string { return id }
+	return limitful.NewDynamicGroupControllerFunc(key, plan, 10*time.Minute, 1000)
 }
 ```
 
@@ -100,10 +113,8 @@ import (
 
 func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], error) {
 	key := func(id int) int { return id }
-	configure := func(int) limitful.GroupConfig {
-		return limitful.ConcurrencyGroup(1, limitful.WithMaxQueued(5))
-	}
-	return limitful.NewDynamicGroupController(key, configure, time.Hour, 500,
+	return limitful.NewDynamicGroupController(key,
+		limitful.ConcurrencyGroup(1, limitful.WithMaxQueued(5)), time.Hour, 500,
 		limitful.WithGlobalConcurrency(32), limitful.WithObserver(func(e limitful.Event) {
 			if e.Kind == limitful.GroupCapacityReached {
 				log.Warn("upload tenant capacity exhausted")
@@ -117,13 +128,14 @@ func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], erro
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `groupBy` | `func(I) K` | required | Pure selector, `K comparable` |
-| `configureGroup` | `func(K) GroupConfig` | required | Validated on creation |
+| `group` (`NewDynamicGroupController`) | `GroupConfig` | required | The policy for every key; validated by `New` |
+| `configureGroup` (`NewDynamicGroupControllerFunc`) | `func(K) GroupConfig` | required | The policy per key; each result validated when that key's child is created |
 | `idleTimeToLive`, `maxActiveGroups` | `time.Duration`, `int` | required | Positive and finite |
 | Constructor options | `...DynamicOption` | none | Owner settings |
 | `WithGlobalConcurrency` | `int` | absent | Across both kinds of child |
 | `ConcurrencyGroup` | `limit int, ...RateOption` | no period | Rate child including worker sampling |
 | `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child |
-| Child `WithMaxQueued` | `int` | **required** while [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items) | Per-key backlog. A child without it fails its first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
+| Child `WithMaxQueued` | `int` | 32 | Per-key backlog; smaller than a standalone queue's 1024 because it is multiplied by the key cap. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
 | `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Child may override clock; per-key distributed scope layout [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items) |
 | `WithObserver` | `func(Event)` | none | One observer for every child; events carry `Group` |
 
@@ -198,7 +210,7 @@ func lookup(ctx context.Context, pace, slots *limitful.DynamicGroupController[st
 		return pace.For(tenant).Do(a, func(work context.Context) error {
 			return slots.For(tenant).Do(work, get)
 		})
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second),
+	}, 2, limitful.FixedBackoff(time.Second),
 		limitful.WithShouldRetry(func(err error) bool { return errors.Is(err, limitful.ErrQueueFull) }))
 }
 ```
@@ -229,10 +241,8 @@ import (
 func TestTenantExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := func(id int) int { return id }
-		configure := func(int) limitful.GroupConfig {
-			return limitful.ConcurrencyGroup(1, limitful.WithMaxQueued(1))
-		}
-		c, err := limitful.NewDynamicGroupController(key, configure, time.Minute, 1)
+		c, err := limitful.NewDynamicGroupController(key,
+			limitful.ConcurrencyGroup(1, limitful.WithMaxQueued(1)), time.Minute, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,5 +266,5 @@ func TestTenantExpiry(t *testing.T) {
 
 | TypeScript | C# | Go |
 | --- | --- | --- |
-| Per-key union | Single-policy proposal | [Typed selector plus validated config](decisions.md#go-004-how-are-settings-validated) |
+| Per-key union | Single-policy proposal | [Typed selector plus validated config](decisions.md#go-004-how-are-settings-validated): one `GroupConfig` for every key, or a per-key function through `NewDynamicGroupControllerFunc` ([GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given)) |
 | `wrap` | Controller / limiter | [Borrowed view of one owner](decisions.md#go-002-who-owns-the-budget) |

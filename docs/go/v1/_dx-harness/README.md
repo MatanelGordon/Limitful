@@ -20,15 +20,8 @@ any block or newcomer program fails.
    `block_test.go`, so vet's `tests` analyzer also checks them.
 3. **Example output** — a block that does not import Limitful and contains
    `// Output:` is run with `go test -run '^Example'`.
-4. **Required settings** — `tools/dxcheck/required.go` parses every block
-   (except the historical code in `dx-review.md`) and every newcomer program,
-   and fails any construction that omits a setting whose portable default is
-   `Undecided` (GO-004): `WithMaxQueued` on every queue owner and dynamic
-   child, `Group.MaxQueued` on static groups, batch size, accumulation
-   interval and over-max policy on the accumulators, and attempts plus a
-   delay or backoff on `Retry`, `RetryDo` and `DeferredRetryQueue`. The stub
-   cannot express a required variadic option in the type system, so this is
-   where the "no hidden default" rule is enforced.
+Required settings need no check of their own: every setting without a
+default is a positional parameter (GO-004), so a missing one fails go vet.
 
 A block whose fence is directly preceded by `<!-- dx: fragment -->` is skipped
 and counted in `skipped`.
@@ -40,8 +33,8 @@ language and the 1.26 standard library are enforced. Only blocks that need
 
 The script also gofmt-checks and vets the stubs, the extractor and
 `newcomer/`, and runs a self-test (`tools/dxcheck/testdata/fixture.md`) that
-proves the pipeline rejects a gofmt failure, a type error, a wrong example
-output and a missing required setting, and skips a marked fragment.
+proves the pipeline rejects a gofmt failure, a type error and a wrong
+example output, and skips a marked fragment.
 
 ## Layout
 
@@ -53,7 +46,7 @@ output and a missing required setting, and skips a marked fragment.
 | `stub/redis`, `stub/opentelemetry`, `stub/grpc`, `stub/prometheus` | The separate adapter modules from GO-016 |
 | `tools/dxcheck` | Extractor and checker, with its self-test |
 | `tools/deps` | Blank imports that pin the real third-party modules in `go.mod` |
-| `newcomer/` | Round-1 programs (`flakyhttp`, `batchinsert`, `tenants`), updated by the author to the current API, plus `round2/` with the three programs the round-2 tester wrote from the docs alone (see `dx-review.md`). Both trees are gofmt-checked, vetted and run through the required-settings check |
+| `newcomer/` | Round-1 programs (`flakyhttp`, `batchinsert`, `tenants`), updated by the author to the current API, plus `round2/` with the three programs the round-2 tester wrote from the docs alone (see `dx-review.md`). Both trees are gofmt-checked and vetted |
 | `gen/` | Generated, git-ignored |
 
 ## Stub rules

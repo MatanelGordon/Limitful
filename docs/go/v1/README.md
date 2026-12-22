@@ -14,11 +14,7 @@ even when the queue is full.
 > [specification](../../README.md); Go choices are recorded in
 > [decisions.md](decisions.md) (`GO-nnn`), verified in
 > [research.md](research.md) and reviewed in [dx-review.md](dx-review.md).
-> Two records need an [owner decision](decisions.md#owner-decisions-needed):
-> the portable defaults that Go currently requires you to state
-> ([GO-004](decisions.md#go-004-how-are-settings-validated)), and when a
-> caller who cancels a running job gets its answer
-> ([GO-007](decisions.md#go-007-whose-context-runs-the-work)).
+> Every [owner decision](decisions.md#owner-decisions) is answered.
 
 ## Install
 
@@ -101,11 +97,9 @@ func run() error {
 - `NewRateController(8, …)` is a concurrency limit: eight **at once**, not
   eight per second. For a start rate use
   [`ThroughputController`](throughput-controller.md).
-- `WithMaxQueued(100)` is required. Every queue is finite and the portable
-  default is still `Undecided`, so Go asks you to state it; `New` returns
-  `ErrInvalidConfig` naming the option if you forget
-  ([GO-004](decisions.md#go-004-how-are-settings-validated)). Size it as
-  concurrency × tolerable wait ÷ latency ([sizing](controller.md#sizing-the-bounds)):
+- `WithMaxQueued(100)` is optional. Every queue is finite: without it the
+  bound is 1024 ([GO-004](decisions.md#go-004-how-are-settings-validated)).
+  Size it as concurrency × tolerable wait ÷ latency ([sizing](controller.md#sizing-the-bounds)):
   8 slots, 1 s of patience and 80 ms writes give 100.
 - `Do` waits for a slot, then calls your function **on the handler's
   goroutine** with a context of its own. The ninth request waits; when the
@@ -255,8 +249,7 @@ func (p *Payments) Charge(ctx context.Context, c Charge) (string, error) {
 		return limitful.CallWith(attempt, p.gate, job, func(work context.Context) (string, error) {
 			return p.gw.Charge(work, c)
 		})
-	}, limitful.WithAttempts(3),
-		limitful.WithBackoff(limitful.ExponentialBackoff(200*time.Millisecond, 2*time.Second)),
+	}, 3, limitful.ExponentialBackoff(200*time.Millisecond, 2*time.Second),
 		limitful.WithShouldRetry(func(err error) bool {
 			task, ok := err.(*limitful.TaskError)
 			return ok && p.gw.Transient(task.Err)
@@ -309,14 +302,16 @@ queueing.
   [`limitful.Map`](channels.md#fan-out-over-many-inputs) for many inputs.
   Limitful bounds its queue and
   waiting room; bound your own goroutines before they reach it.
-- **Cancellation has two phases** ([GO-007](decisions.md#go-007-whose-context-runs-the-work), *needs owner decision*):
+- **Cancellation has two phases** ([GO-007](decisions.md#go-007-whose-context-runs-the-work)):
   - *Queued:* cancelling the caller's `ctx` removes the job for good; it
     never runs and `Do` returns `ErrCancelled` at stage `Queued`.
   - *Running:* the job keeps running. Its context comes from
     `context.WithoutCancel(ctx)`, so it keeps request values but not the
-    request's cancellation or deadline; only `WithExecutionTimeout` cancels
-    it, and that is a cooperative signal, not a kill. When it returns, the
-    caller gets `ErrCancelled` at stage `Executing` and the value is discarded.
+    request's cancellation. It keeps the request's **deadline**: the context
+    expires at the earlier of that deadline and `WithExecutionTimeout`, a
+    cooperative signal, not a kill. When the job returns after the caller
+    cancelled or its deadline passed, the caller gets `ErrCancelled` at stage
+    `Executing` and the value is discarded.
 - **Nothing runs before first use** except where the name says so: a
   `Probe` starts measuring in `NewProbe`, and `ParallelWorkers` starts in
   `Run`. Controllers start no goroutines until the first timer is needed.
@@ -327,13 +322,14 @@ queueing.
 
 ### Construction
 
-`New*` takes the defining values positionally, then typed `With*` options,
+`New*` takes the required values positionally, then typed `With*` options,
 validates everything and returns `(*T, error)` before starting anything.
-Settings whose portable default is `Undecided` are **required options**:
-`WithMaxQueued` on every queue, plus batch size and interval on
-accumulators, the over-max policy on the weighted accumulator, and attempts
-plus a delay on retries. A misplaced option does not compile; a missing or
-invalid one returns an error matching `ErrInvalidConfig` that names it
+Every required value is a parameter, so forgetting one does not compile:
+attempts and a backoff on retries, batch size and interval on the
+accumulator, interval and over-max policy on the weighted accumulator. Every
+option has a default; `WithMaxQueued` is 1024, or 32 for a dynamic group's
+child. A misplaced option does not compile; an invalid value returns an error
+matching `ErrInvalidConfig` that names it
 ([GO-004](decisions.md#go-004-how-are-settings-validated)).
 
 ```go
@@ -438,7 +434,9 @@ func price(ctx context.Context, c limitful.JobController, db *sql.DB, sku string
 
 The creator closes; borrowers never do. `Close(limitful.Drain)` runs the
 backlog; `Close(limitful.CancelPending)` cancels queued jobs. Both block
-until running work has returned, are idempotent, and the first mode wins.
+until running work has returned and are idempotent. A later
+`Close(CancelPending)` escalates a drain in progress; a later `Close(Drain)`
+never restores cancelled jobs.
 `Done()` is closed at the same moment for observers. New calls after close
 fail with `ErrClosed`. Stop producers first, close controllers next, release
 their dependencies last ([GO-008](decisions.md#go-008-how-does-shutdown-join)).
@@ -469,8 +467,10 @@ func shutdown(ctx context.Context, srv *http.Server, gate *limitful.RateControll
 
 `Subscribe(buffer)` returns a `*Subscription` whose `Events` channel you
 drain and whose `Stop` you defer; `WithObserver(func(Event))` is a
-synchronous callback that also sees construction-time events. Neither ever
-drops an event. `Snapshot()` returns a detached, owner-specific struct.
+synchronous callback that also sees construction-time events. A full
+subscription drops the new event rather than block the job, and
+`sub.Dropped()` counts them; an observer never drops. `Snapshot()` returns a
+detached, owner-specific struct.
 Core never logs ([GO-010](decisions.md#go-010-how-do-events-reach-go-consumers)).
 
 ```go
@@ -531,7 +531,7 @@ func TestLedgerRetryWaits(t *testing.T) {
 		err := limitful.RetryDo(t.Context(), func(context.Context) error {
 			calls++
 			return errors.New("ledger offline")
-		}, limitful.WithAttempts(3), limitful.WithDelay(time.Minute))
+		}, 3, limitful.FixedBackoff(time.Minute))
 		if calls != 3 || !errors.Is(err, limitful.ErrRetryExhausted) || time.Since(start) != 2*time.Minute {
 			t.Fatalf("calls=%d elapsed=%v err=%v", calls, time.Since(start), err)
 		}
@@ -598,18 +598,18 @@ shape for the concept. Every Go deviation links its decision.
 | Task failure | `task-threw` with `cause` | `TaskFailedError(Cause)` | `*limitful.TaskError{Err}`; a recovered panic is `*limitful.PanicError` inside it | [GO-005](decisions.md#go-005-what-crosses-the-error-boundary) |
 | Retry exhausted | `RetryExhaustedError` | — | `*limitful.RetryExhaustedError` matching `ErrRetryExhausted`; `Unwrap() []error` over every attempt | [GO-005](decisions.md#go-005-what-crosses-the-error-boundary) |
 | Overflow | `overflow: { type: "wait", maxWaiting }` | `Overflow.Wait` | `limitful.WithOverflow(limitful.Wait)` plus `limitful.WithMaxWaiting(n)`; `Reject` by default; `UnboundedWait` explicitly gives up the waiting-room bound | [GO-004](decisions.md#go-004-how-are-settings-validated) |
-| Shutdown modes | `close({ mode: "drain" \| "cancel-pending" })` | `StopAsync(ShutdownMode.CancelPending)` | `Close(limitful.Drain)`, `Close(limitful.CancelPending)`; `Done()` | [GO-008](decisions.md#go-008-how-does-shutdown-join) |
+| Shutdown modes | `close({ mode: "drain" \| "cancel-pending" })` | `StopAsync(ShutdownMode.CancelPending)` | `Close(limitful.Drain)`, `Close(limitful.CancelPending)`, which also escalates a drain; `Done()` | [GO-008](decisions.md#go-008-how-does-shutdown-join) |
 | Advisory queries | `canStartNow`, `estimateStart` | `CanStartNow`, `EstimatedStartAt` | `CanStartNow(job) bool`, `EstimatedStartAt(job) (StartEstimate, bool)` | Contract names |
 | Snapshot | `snapshot()` | `Snapshot()` | `Snapshot()` returning an owner-specific struct (`RateSnapshot`, …) | Contract name |
 | Events | `subscribe(listener)` → unsubscribe | .NET events | `Subscribe(buffer)` → `*Subscription{Events, Stop}`; `WithObserver(func(Event))`; `Event.TaskName` carries the `Named` operation | [GO-010](decisions.md#go-010-how-do-events-reach-go-consumers) |
 | Clock and test clock | `clock` | `TimeProvider`, `FakeTimeProvider` | `limitful.Clock` via `WithClock`; `limitfultest.ManualClock`; `testing/synctest` | [GO-017](decisions.md#go-017-can-synctest-replace-clock) |
 | Durations | branded milliseconds | `TimeSpan` | `time.Duration`, `time.Time` | Language type |
 | Static group routing | `groupBy` selector | `GroupBy` | `[]limitful.Group[I]{Name, Concurrency, MaxQueued, Match}`; `c.For(input).Do(ctx, fn)` | [GO-003](decisions.md#go-003-what-is-application-input) |
-| Dynamic group policy | `configureGroup` → `{ limit, per }` | typed group options | `configureGroup func(K) GroupConfig` returning `ConcurrencyGroup(limit, …)` or `ThroughputGroup(limit, per, strategy, …)` | [GO-004](decisions.md#go-004-how-are-settings-validated) |
-| Awaited retry | `withRetry(fn, { attempts })` | — | `limitful.Retry(ctx, fn, limitful.WithAttempts(n), limitful.WithDelay(d))`; `RetryDo` | [GO-006](decisions.md#go-006-where-does-retry-sit) |
-| Deferred retry | `createDeferredRetryQueue` | — | `limitful.NewDeferredRetryQueue(terminal, …)`; `Submit(ctx, fn)` | [GO-006](decisions.md#go-006-where-does-retry-sit) |
+| Dynamic group policy | `configureGroup` → `{ limit, per }` | typed group options | One `GroupConfig` for every key, `ConcurrencyGroup(limit, …)` or `ThroughputGroup(limit, per, strategy, …)`; `NewDynamicGroupControllerFunc` takes `configureGroup func(K) GroupConfig` for a policy per key | [GO-004](decisions.md#go-004-how-are-settings-validated), [GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given) (deviation: a value for the common case, a second constructor for per-key policy) |
+| Awaited retry | `withRetry(fn, { attempts })` | — | `limitful.Retry(ctx, fn, n, limitful.FixedBackoff(d))`; `RetryDo` | [GO-006](decisions.md#go-006-where-does-retry-sit), [GO-004](decisions.md#go-004-how-are-settings-validated) |
+| Deferred retry | `createDeferredRetryQueue` | — | `limitful.NewDeferredRetryQueue(terminal, attempts, backoff, …)`; `Submit(ctx, fn)` | [GO-006](decisions.md#go-006-where-does-retry-sit) |
 | Accumulator submit | `submit(item)` | — | `a.Submit(ctx, item) (O, error)`; non-blocking `a.Enqueue(ctx, item) (*Receipt[O], error)` | [GO-012](decisions.md#go-012-how-should-batching-reply) |
-| Weighted over-max policy | `overMax` (`reject`, `run-alone`) | — | `limitful.WithOverMax(limitful.OverMaxReject)` or `limitful.OverMaxRunAlone` (type-prefixed: a bare `Reject` is the overflow policy) | [GO-013](decisions.md#go-013-is-weighted-batching-just-an-option) |
+| Weighted over-max policy | `overMax` (`reject`, `run-alone`) | — | A positional `limitful.OverMaxReject` or `limitful.OverMaxRunAlone` (type-prefixed: a bare `Reject` is the overflow policy) | [GO-013](decisions.md#go-013-is-weighted-batching-just-an-option), [GO-004](decisions.md#go-004-how-are-settings-validated) |
 | ParallelWorkers | omitted (D-216) | `ParallelWorkers.Start(...)` | `limitful.NewParallelWorkers(work, maxWorkers, …)`; blocking `Run(ctx)` | [GO-011](decisions.md#go-011-does-go-need-parallelworkers) |
 | Probe | `createProbe(read, { every })`, `ProbeScheduler` | `Probe`, `ProbeFactory` | `limitful.NewProbe(read, every, …)`; `Current()`, `Snapshot()`, `Changed()`; `NewProbeFactory`; TypeScript's `timeout` is `WithRefreshTimeout`, as in Rust and Python | [GO-014](decisions.md#go-014-should-probe-stream-readings) (deviation: `timeout` → `WithRefreshTimeout`, never a bare timeout) |
 | Fan-out over many inputs | — | `SelectControlled` | `for r := range limitful.Map(ctx, c, workers, inputs, fn)` yielding `MapResult[I, O]` ([channels.md](channels.md#fan-out-over-many-inputs)); `iter.Seq2` for lazy reads | [GO-015](decisions.md#go-015-what-should-carry-many-results) |
@@ -631,7 +631,7 @@ of this revision. Behavior is identical; only the spelling is native.
 | Wrap a function | `limit.wrap(f).name("charge")`, then `.call(input)` | `limitful.Wrap(limitful.Named(c, "charge"), fn)` | `controller.wrap(fn, name="charge")` or `@controller.wrap(...)` |
 | Job options | `limit.run_with(JobOptions::new().priority(5).deadline(StartDeadline::within(d)), fut)` | `c.DoWith(ctx, limitful.JobOptions{Priority: 5, Deadline: t}, fn)`; `CallWith` for a value | `await controller.run(fn, x, priority=5, deadline=0.5)` |
 | Match an error | `match` on `Err(Error::QueueFull)`, `Err(Error::Task(e))`, … | `errors.Is(err, limitful.ErrQueueFull)`; `errors.AsType[*limitful.TaskError](err)` | `except QueueFullError:`, or `match await capture(...)` |
-| Retry | `Retry::attempts(3).delay(d).run(\|\| limit.run(..))` | `limitful.Retry(ctx, fn, limitful.WithAttempts(3), limitful.WithDelay(d))` | `@limitful.retry(attempts=3, delay=0.2)` above `wrap` |
+| Retry | `Retry::attempts(3).delay(d).run(\|\| limit.run(..))` | `limitful.Retry(ctx, fn, 3, limitful.FixedBackoff(d))` | `@limitful.retry(attempts=3, delay=0.2)` above `wrap` |
 | Close | `limit.close(Shutdown::Drain)`, then `limit.closed().await` | `c.Close(limitful.Drain)` (blocks); `<-c.Done()` | `await controller.aclose(mode="drain")`, or `async with` |
 | Subscribe to events | `limit.subscribe(\|event\| ..)` → `Subscription` | `sub := c.Subscribe(64)`; `defer sub.Stop()`, or `limitful.WithObserver(fn)` | `with controller.subscribe(listener):` |
 | Snapshot | `limit.snapshot()` | `c.Snapshot()` | `controller.snapshot()` |
@@ -639,15 +639,15 @@ of this revision. Behavior is identical; only the spelling is native.
 | Accumulator submit | `acc.submit(item).await` | `a.Submit(ctx, item)`; `a.Enqueue(ctx, item)` for a receipt | `await acc.submit(item)` |
 | Fan-out over many inputs | `stream::iter(items).map(\|x\| limit.run(work(x))).buffer_unordered(n)` | `for r := range limitful.Map(ctx, c, 16, inputs, fn)` | `async with controller.map(fn, items) as results:` |
 
-All three bindings require a retry delay (or backoff) while the portable
-default is `Undecided`, and all three cap fan-out with a fixed number of
+All three bindings require a retry delay (or backoff), which has no portable
+default; Go makes it a parameter. All three cap fan-out with a fixed number of
 outstanding submissions: Rust with the standard `buffer_unordered`, Go and
 Python with a library helper.
 
 ## More
 
-- [decisions.md](decisions.md): the 18 Go decision records and the
-  [owner decisions needed](decisions.md#owner-decisions-needed).
+- [decisions.md](decisions.md): the 20 Go decision records and the
+  [owner decisions](decisions.md#owner-decisions).
 - [research.md](research.md): verified precedents behind them.
 - [dx-review.md](dx-review.md): independent developer-experience review rounds.
 - The [neutral contract](../../architecture.md) owns behavior; `Undecided`

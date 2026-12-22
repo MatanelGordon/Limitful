@@ -67,8 +67,8 @@ func transient(err error) bool {
 	return false
 }
 
-// backoff is hand-written: the docs offer WithDelay or WithBackoff but no
-// exponential/jitter helper (TypeScript has exponentialBackoff).
+// backoff is hand-written: the docs offer FixedBackoff and
+// ExponentialBackoff but no jitter helper, and this one honors Retry-After.
 func backoff(a limitful.Attempt) time.Duration {
 	if e, ok := errors.AsType[*statusError](a.Err); ok && e.RetryAfter > 0 {
 		return e.RetryAfter
@@ -104,7 +104,7 @@ func (a *quoteAPI) Quote(ctx context.Context, symbol string) ([]byte, error) {
 			}
 			return body, nil
 		})
-	}, limitful.WithAttempts(4), limitful.WithBackoff(backoff), limitful.WithShouldRetry(transient))
+	}, 4, backoff, limitful.WithShouldRetry(transient))
 }
 
 func describe(err error) string {

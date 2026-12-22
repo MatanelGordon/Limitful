@@ -7,21 +7,17 @@ separate file that the [DX harness](_dx-harness/README.md) compiles; local
 types in a rejected option model that alternative and are not exports. The
 [guide](README.md) uses only the selected forms.
 
-## Owner decisions needed
+## Owner decisions
 
-Four records need the owner before implementation. Each row is restated in
-the first lines of its record, and each record now carries the round-2
-devil's-advocate case against its pick, so both sides are in front of you.
+Every owner decision was answered on 2026-12-22. Each record keeps its
+question, its options and the round-2 devil's-advocate case as history.
 
-| ID | Question in plain words | Options | Recommendation | Would supersede |
-| --- | --- | --- | --- | --- |
-| [GO-004](#go-004-how-are-settings-validated) | What is the portable default **`max_queued`** for every queue owner (rate, throughput, each static group, each dynamic child, both accumulators, the deferred retry queue)? | (1) no default: callers must state it, as today; (2) one portable number, such as the 1024 draft candidate in the throughput spec; (3) a different default per utility | (1) for v1. A default can be added later without breaking any Go call site, because the setting is already an option. *Round-2 reviewer:* (2), the 1024 candidate, because a newcomer cannot size a required number and a documented finite default is as safe | new (closes the `max_queued` open items in [queue-and-admission](../../subsystems/queue-and-admission.md#open-items) and [rate-controller](../../utilities/rate-controller.md#open-items)) |
-| [GO-004](#go-004-how-are-settings-validated) | Do the other `Undecided` values get defaults: retry `attempts` and delay, accumulator batch size and accumulation interval, the weighted over-max policy? | (1) required, as today; (2) portable values chosen per spec | (1) for v1; Rust and Python make the same values required | new (closes open items in [retry](../../utilities/retry-decorator.md#open-items), [accumulator](../../utilities/async-accumulator.md#open-items) and [weighted accumulator](../../utilities/weighted-async-accumulator.md#open-items)) |
-| [GO-004](#go-004-how-are-settings-validated) | What does an unset **execution timeout** mean? | (1) no execution timeout until set; (2) a portable duration | (1). A short default would cut off legitimate slow work; Rust and Python also read unset as none | new (closes the execution-timeout default in [queue-and-admission](../../subsystems/queue-and-admission.md#open-items)) |
-| [GO-007](#go-007-whose-context-runs-the-work) | When a caller cancels a job that is **already running**, does it get `ErrCancelled` at once or when the job returns? | (1) when the callback returns, because Go runs it on the caller's goroutine; (2) at once, which needs a controller-owned goroutine per job | (1); the reviewer agrees | none; answers the timing question left open under [D-226](../../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work) for Go |
-| [GO-007](#go-007-whose-context-runs-the-work) | What context does the running job get by default? | (1) detached from the caller's cancellation **and** deadline, as today; (2) detached from cancellation but keeping the caller's **deadline**; (3) the caller's context unchanged | (1), with re-deriving the deadline documented as the per-request opt-in. *Round-2 reviewer:* re-ask with (2), since D-182's wording forbids stopping on cancellation, not on a deadline | none if (1); (2) or (3) would narrow D-182 for Go |
-| [GO-008](#go-008-how-does-shutdown-join) | May the owner **escalate** a drain already in progress to cancel-pending (never the reverse)? | (1) no, first mode wins, as Rust and Python do today; (2) yes, `Drain` → `CancelPending` only, in every binding | (2), decided for all bindings together; Go keeps (1) until then for parity | new; also settles the shared rule [D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout) asks for |
-| [GO-010](#go-010-how-do-events-reach-go-consumers) | May a channel subscription **drop** non-terminal telemetry instead of blocking the job that emitted it? | (1) never drop: a full channel blocks the emitter, as today; (2) drop non-terminal events and count them (`Dropped()`), never terminal ones | (1) until the neutral contract allows lossy telemetry; the reviewer prefers (2) | new; needs a neutral amendment to the [observability contract](../../subsystems/observability.md) |
+| ID | Question | Owner's answer | Shared record |
+| --- | --- | --- | --- |
+| [GO-004](#go-004-how-are-settings-validated) | Portable default `max_queued`; defaults for retry attempts and delay, batch size and interval, the over-max policy; meaning of an unset execution timeout | `max_queued` defaults to 1024, and to 32 for a dynamic child. The settings with no default become positional parameters, because a required parameter must be checked by the compiler. An unset execution timeout means none | [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) |
+| [GO-007](#go-007-whose-context-runs-the-work) | When does a caller who cancels a running job get its answer, and what context does the job get? | When the callback returns. The job's context drops the caller's cancellation but keeps the caller's deadline (Option C) | [D-243](../../decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation) |
+| [GO-008](#go-008-how-does-shutdown-join) | May a drain escalate to cancel-pending? | Yes, in every binding, never the reverse (Option C) | [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) |
+| [GO-010](#go-010-how-do-events-reach-go-consumers) | May a channel subscription drop telemetry instead of blocking the job? | Yes: it drops when full and counts in `Dropped()`; `WithObserver` stays lossless (Option C) | [D-242](../../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops) |
 
 ## Index
 
@@ -30,13 +26,13 @@ devil's-advocate case against its pick, so both sides are in front of you.
 | [GO-001](#go-001-how-do-i-run-a-job) | Primary entry point | `Do` with a callback; `Call[T]` for values; `Wrap` for reuse |
 | [GO-002](#go-002-who-owns-the-budget) | One controller or operation plus limiter | One controller per budget, borrowed by every operation |
 | [GO-003](#go-003-what-is-application-input) | Input shape | Closures capture arguments; `Wrap` and routing use a generic `I` |
-| [GO-004](#go-004-how-are-settings-validated) | Construction | Required values positional, typed `With*` options, `Undecided` settings required; **needs owner decision** |
+| [GO-004](#go-004-how-are-settings-validated) | Construction | Required values positional, including retry attempts and backoff and accumulator bounds; typed `With*` options all have defaults; `max_queued` defaults to 1024 (owner decision) |
 | [GO-005](#go-005-what-crosses-the-error-boundary) | Errors | `*Error` with sentinel `Kind` and `Stage`, `*TaskError`, `*RetryExhaustedError` |
 | [GO-006](#go-006-where-does-retry-sit) | Retry | Generic `Retry` outside the gate; separate `DeferredRetryQueue` |
-| [GO-007](#go-007-whose-context-runs-the-work) | Cancellation | Work context detached from caller cancellation; **needs owner decision** |
-| [GO-008](#go-008-how-does-shutdown-join) | Shutdown | Blocking, idempotent `Close(mode)` plus `Done()`; **needs owner decision** on escalation |
+| [GO-007](#go-007-whose-context-runs-the-work) | Cancellation | Work context drops caller cancellation and keeps the caller's deadline (owner decision) |
+| [GO-008](#go-008-how-does-shutdown-join) | Shutdown | Blocking, idempotent `Close(mode)` plus `Done()`; a later `CancelPending` escalates a drain (owner decision) |
 | [GO-009](#go-009-which-runtime-and-language-floor) | Runtime and floor | Go 1.26; callback runs on the caller's goroutine |
-| [GO-010](#go-010-how-do-events-reach-go-consumers) | Events | `Subscribe` channel and `WithObserver` callback, never lossy; **needs owner decision** on lossy telemetry |
+| [GO-010](#go-010-how-do-events-reach-go-consumers) | Events | `Subscribe` channel drops when full and counts in `Dropped()`; `WithObserver` callback never drops (owner decision) |
 | [GO-011](#go-011-does-go-need-parallelworkers) | ParallelWorkers | Keep, as a blocking `Run(ctx)` |
 | [GO-012](#go-012-how-should-batching-reply) | Accumulator reply | Blocking `Submit`, plus non-blocking `Enqueue` receipts (changed in round 2) |
 | [GO-013](#go-013-is-weighted-batching-just-an-option) | Weighted batching | Distinct constructor; `OverMaxReject`, `OverMaxRunAlone` |
@@ -46,6 +42,7 @@ devil's-advocate case against its pick, so both sides are in front of you.
 | [GO-017](#go-017-can-synctest-replace-clock) | Time and tests | Public `Clock`, `limitfultest.ManualClock`, and `synctest` |
 | [GO-018](#go-018-how-much-of-effect-translates) | Effect-TS | Translate the discipline, not the effect type |
 | [GO-019](#go-019-how-is-an-operation-named) | Operation name | A `Named(c, name)` view; `Event.TaskName` |
+| [GO-020](#go-020-how-is-a-dynamic-groups-policy-given) | Dynamic group policy | A `GroupConfig` value for every key; `NewDynamicGroupControllerFunc` for a policy per key |
 
 ## GO-001 How do I run a job?
 
@@ -497,9 +494,9 @@ the docs say to copy them first.
 
 ## GO-004 How are settings validated?
 
-**Status:** Proposed — **needs owner decision** (portable defaults) · **Affects:** every constructor, `JobOptions`
+**Status:** Accepted — owner decision 2026-12-22 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)); revised from Option A to defaults plus positional parameters · **Affects:** every constructor, `JobOptions`
 
-> **Owner decision.** *Question:* what are the portable defaults for
+> **Owner decision (answered 2026-12-22; kept as history).** *Question:* what are the portable defaults for
 > `max_queued`, accumulator batch size and accumulation interval, the
 > weighted over-max policy, retry attempts and delay, and the execution
 > timeout? *Options:* keep them required with no default; choose portable
@@ -707,44 +704,44 @@ func reports(newRate newRateFromLimits) (*limitful.RateController, error) {
 
 ### Decision
 
-`New*` takes the defining values positionally (`concurrency`; `limit, per,
-strategy`; the batch function; the work function and `maxWorkers`), then
-typed variadic options, and returns `(*T, error)` before starting anything.
-Settings whose portable default is `Undecided` are **required options**:
-`WithMaxQueued` on every queue owner and dynamic child, the `MaxQueued`
-field on each static `Group`, `WithMaxBatchSize` and
-`WithAccumulationInterval` on `AsyncAccumulator`, `WithAccumulationInterval`
-and `WithOverMax` on `WeightedAsyncAccumulator`, and `WithAttempts` plus
-`WithDelay` or `WithBackoff` on `Retry`, `RetryDo` and `DeferredRetryQueue`.
-A missing or invalid one returns an error that matches `ErrInvalidConfig`
-and names the option. An unset execution timeout means none. `JobOptions` is
-a plain struct copied once at submission, with `Cost *int` so nil means one
-credit.
+The owner's rule: **a required setting must be checked by the compiler.** In
+Go only a positional parameter is, so every setting is either positional or
+has a default ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+
+- `New*` takes the defining values positionally (`concurrency`; `limit, per,
+  strategy`; the work function and `maxWorkers`), then typed variadic options
+  that all have defaults, and returns `(*T, error)` before starting anything.
+- Settings with no portable default are positional too (Option D for these
+  only), each next to a value of a different type so they cannot be swapped:
+  - `Retry(ctx, fn, attempts int, backoff Backoff, ...)`, the same for
+    `RetryDo` and `NewDeferredRetryQueue(terminal, attempts, backoff, ...)`.
+    `FixedBackoff(d)` and `ExponentialBackoff(base, max)` return a `Backoff`,
+    and any `func(Attempt) time.Duration` is one.
+  - `NewAsyncAccumulator(batch, maxBatchSize int, interval time.Duration, ...)`.
+  - `NewWeightedAsyncAccumulator(batch, maxBatchWeight, weight, interval time.Duration, overMax OverMaxPolicy, ...)`.
+  - The `...With` variants take the same values before their hooks.
+- `WithMaxQueued` is optional: 1024 by default, 32 for a dynamic group's
+  child. A static `Group` whose `MaxQueued` is zero gets 1024.
+- An unset execution timeout means none.
+
+An invalid value (a negative bound, a nil function) still returns an error
+matching `ErrInvalidConfig` and naming the setting. `JobOptions` is a plain
+struct copied once at submission, with `Cost *int` so nil means one credit.
 
 ### Why
 
-The common path should show the defining limit and nothing else positional,
-and the advanced path should add settings without changing the simple
-call. Functional options do that, and they are the established Go shape for
-optional configuration.
+Option A's "required option" fails when the program starts, not when it
+compiles; only a docs checker enforced it, and users never get that checker.
+The owner ruled that out.
 
-A required option sounds like a contradiction, but it is the right answer
-for a value that has no default **yet**. Spelled as `WithMaxQueued(500)`,
-the bound is labeled at the call site, so it cannot be swapped with the
-concurrency the way two adjacent integers can. Every constructor already
-returns an error the caller must handle, so a missing bound fails once at
-startup with a message naming the option, never under load. And when the
-owner chooses a default, the requirement simply disappears: every existing
-call keeps compiling and keeps the bound it states. A positional parameter
-would instead stay in the signature forever or break every caller.
-
-This matches the siblings: Rust requires `max_queued` at `build()` and
-Python requires the keyword. Option E is the strongest alternative and has
-the same evolution story; it loses on the simple path, where one labeled
-option is shorter than a struct per utility, and it fails at the same moment
-when the bound is missing. If the owner picks a portable default, Option A
-simply stops requiring the option, which is also the reviewer's preferred
-outcome.
+Option D's objection was two adjacent integers that swap silently. That is
+why `max_queued` gets a default instead of a parameter: `NewRateController(8,
+100)` would have been exactly that trap. Every remaining positional setting
+sits beside a value of another type (`int` and `Backoff`, `int` and
+`time.Duration`, `time.Duration` and `OverMaxPolicy`), so a swap does not
+compile. Option D's other objection, that a later default leaves the
+parameter in place, is accepted: these settings have no default because the
+right value depends on the caller's workload.
 
 `JobOptions` is different from constructor configuration because it is
 small, per call and inspected on every submission. `Cost` stays `*int`
@@ -759,27 +756,30 @@ the same as in Rust and Python; Go 1.26's `new(expr)` keeps it one token.
 
 ### Consequences
 
-- Forgetting a required option is a startup error, not a compile error. The
-  DX harness enforces the rule on every example.
-- A dynamic child built without `WithMaxQueued` fails its first submission
-  with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, because
-  children are validated when they are created.
+- Forgetting a required setting does not compile. The DX harness's
+  required-settings check is gone, because the type check now does its job.
+- A dynamic child without `WithMaxQueued` queues 32 jobs.
 - Repeated values of the same option use the last setting, so a service can
-  append overrides to a shared defaults slice. Contradictory settings
-  (`WithDelay` and `WithBackoff`, `WithMaxWaiting` without `WithOverflow(Wait)`)
-  and nil required functions fail validation.
+  append overrides to a shared slice. A shared retry policy is the attempts,
+  the backoff and an options slice, kept together by the caller
+  ([retry-decorator.md](retry-decorator.md#share-one-policy-across-a-service)).
 - Each owner names its own option interface (`RateOption`,
   `AccumulatorOption`, …), so a misplaced option does not compile.
+  `WithMaxBatchSize` remains as an optional count bound on the weighted
+  accumulator only.
 - Both grouping owners use `WithGlobalConcurrency`, following TypeScript; the
   neutral dynamic draft calls the same bound `globalCeiling`.
   `ConcurrencyGroup` and `ThroughputGroup` create opaque configs with absent
   and present `per` respectively (ADR-0012), so only throughput accepts
   strategy arguments.
+- Static groups (`[]Group[I]` literals) still validate `Name`, `Concurrency`
+  and `Match` when the program runs, not at compile time. That conflicts
+  with the owner's rule and is open.
 
 ### What would change this decision
 
-- The owner choosing defaults: the "required" rows become ordinary defaults
-  with no API change.
+- A portable default for a positional setting. The parameter would stay, so
+  such a default would be documented as the value to pass.
 - Most callers needing to deserialize complete resource configurations, which
   would favor publishing config structs beside the options.
 
@@ -984,7 +984,7 @@ import (
 func price(ctx context.Context, c limitful.Controller, read func(context.Context) (int, error)) (int, error) {
 	return limitful.Retry(ctx, func(attempt context.Context) (int, error) {
 		return limitful.Call(attempt, c, read)
-	}, limitful.WithAttempts(3), limitful.WithDelay(200*time.Millisecond))
+	}, 3, limitful.FixedBackoff(200*time.Millisecond))
 }
 ```
 
@@ -1104,9 +1104,9 @@ required so no outcome goes unreported.
 
 ## GO-007 Whose context runs the work?
 
-**Status:** Proposed — **needs owner decision** (timing of the running-job cancellation outcome) · **Affects:** controller, integrations, accumulators
+**Status:** Accepted — owner decision 2026-12-22: Option C ([D-243](../../decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation)) · **Affects:** controller, integrations, accumulators
 
-> **Owner decision.** *Question:* when a caller cancels a job that is
+> **Owner decision (answered 2026-12-22; kept as history).** *Question:* when a caller cancels a job that is
 > already running, does `Do` return `ErrCancelled` at once, or when the
 > callback returns? *Options:* (1) when the callback returns, because Go runs
 > the callback on the caller's goroutine (this proposal; Rust's signal path
@@ -1249,12 +1249,15 @@ func balance(ctx context.Context, c limitful.Controller, db *sql.DB, account str
 
 ### Decision
 
-Use B. Before launch, caller cancellation removes the job (`ErrCancelled`,
-stage `Queued`). After launch, the work context comes from
-`context.WithoutCancel(caller)` plus the execution timer; caller
+Use C ([D-243](../../decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation)). Before launch, caller cancellation removes the job
+(`ErrCancelled`, stage `Queued`). After launch, the work context comes from
+`context.WithoutCancel(caller)`, re-armed with the caller's deadline if it has
+one, plus the execution timer: it expires at whichever comes first. Caller
 cancellation decides the eventual outcome (`ErrCancelled`, stage
-`Executing`, value discarded) when the callback returns. No pass-through
-flag.
+`Executing`, value discarded) when the callback returns. A caller deadline
+that passes while the job runs gives the same outcome, with
+`context.DeadlineExceeded` as its cause; an execution timeout that fires
+first is `ErrTimedOut`, stage `Execution`. No pass-through flag.
 
 ### Why
 
@@ -1272,24 +1275,23 @@ cannot catch. So caller cancellation decides the running job's **outcome**,
 as D-182 requires, but not the **moment**: `Do` returns when the work does.
 
 The work context keeps request values because tracing and logging depend on
-them, and drops the request's cancellation and deadline because D-182 says
-running work is not stopped by its caller. Only the execution timeout
-cancels it. Forwarding the request context (Option A) would let a closed
-browser tab abort a payment halfway.
-
-The devil's advocate's case for Option C is real: in Go the caller is held
-until the callback returns anyway, so a deadline that stops the work costs
-the caller nothing. B stays the proposal because it is the one reading of
-D-182 every binding shares (C#'s running work ignores the caller entirely),
-and because C is available today per call, as the Option C code shows,
-without making a short request deadline silently cancel shared work such as
-a batch or a payment. The owner table asks the question explicitly.
+them. It drops the request's cancellation because D-182 says a caller's
+cancellation never stops running work: a closed browser tab must not abort a
+payment halfway. It keeps the request's deadline, as the devil's advocate
+argued: the caller is held until the callback returns anyway, so a deadline
+that stops the work costs the caller nothing, and without it running work was
+unbounded unless every adapter remembered `WithExecutionTimeout`. D-243
+records that D-182 governs cancellation, not deadlines, and that only Go,
+whose context keeps the two apart, is affected.
 
 ### Consequences
 
-- Set execution bounds independently of request deadlines.
-- HTTP and RPC adapters require a gate with an explicit execution timeout,
-  so the downstream protocol sees the execution deadline, not the caller's.
+- A short request deadline now also bounds shared work such as a payment.
+  Work that must outlive the request's deadline needs a caller context
+  without one, for example `context.WithoutCancel(ctx)` passed to `Do`, which
+  also gives up removing the job while it is queued.
+- HTTP and RPC adapters forward the earlier of the caller's deadline and the
+  gate's execution timeout to the downstream call.
 - A caller that must stop waiting at once can run `Do` in its own goroutine
   and `select` on its context; the job still completes and is still joined
   by `Close`.
@@ -1298,15 +1300,17 @@ a batch or a payment. The owner table asks the question explicitly.
 
 ### What would change this decision
 
+- Forwarding the caller's cancellation as well (Option A), the usual Go
+  convention. That needs D-182 itself to change.
 - The owner choosing immediate delivery for every binding; Go would then
   need a controller-owned goroutine per job and a rule forbidding callbacks
   from touching caller-owned values.
 
 ## GO-008 How does shutdown join?
 
-**Status:** Proposed — **needs owner decision** (escalating a drain) · **Affects:** every resource owner
+**Status:** Accepted — owner decision 2026-12-22: Option C, in every binding ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)) · **Affects:** every resource owner
 
-> **Owner decision.** *Question:* may the owner escalate a drain that is
+> **Owner decision (answered 2026-12-22; kept as history).** *Question:* may the owner escalate a drain that is
 > already in progress to cancel-pending (never the reverse)? *Options:*
 > (1) no, the first mode wins, as Rust (RS-008) and Python (PY-013) specify
 > today; (2) yes, `Drain` → `CancelPending` only, in every binding.
@@ -1425,12 +1429,14 @@ func stopWithin(c *limitful.RateController, grace time.Duration) {
 ### Decision
 
 Idempotent, blocking `Close(Drain)` or `Close(CancelPending)`, with `Done()`
-for observers. The first mode wins for now: a later `Close`, with either
-mode, waits for the shutdown in progress and returns when it completes.
-Escalation (Option C) waits on the owner decision above. Resources without a queue use `Close()`.
-Core close is a join, not a second job outcome; asynchronous failures
-surface through events. An external adapter with a fallible final operation
-(such as an OpenTelemetry flush) uses `Close() error`.
+for observers. A `Close(CancelPending)` made while a drain is in progress
+escalates it: every job still queued is cancelled as a shutdown cancellation,
+and running jobs finish ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)). A `Close(Drain)` after cancel-pending
+changes nothing. Every `Close` call blocks until the shutdown completes.
+Resources without a queue use `Close()`. Core close is a join, not a second
+job outcome; asynchronous failures surface through events. An external
+adapter with a fallible final operation (such as an OpenTelemetry flush)
+uses `Close() error`.
 
 ### Why
 
@@ -1444,29 +1450,27 @@ developers already know from `sync.WaitGroup.Wait` and `ctx.Done()`.
 A `Shutdown(ctx) error` bounds the host's wait, but when it returns
 `context.DeadlineExceeded` it cannot say which jobs are still running, so it
 invites releasing resources too early. A host that needs a grace period can
-still have one: run `Close` in a goroutine and `select` on `Done()` and its
-timer, keeping the responsibility to join explicit
+still have one: run `Close(Drain)` in a goroutine, `select` on `Done()` and a
+timer, and call `Close(CancelPending)` when the timer fires
 ([channels.md](channels.md#completion-is-a-broadcast)).
 
-On escalation the devil's advocate is right on the merits, and the owner
-table recommends it: an owner that promised nobody else a drain should be
-able to cut its own backlog. Go does not adopt it alone because shutdown is
-portable behavior. Rust and Python both specify "first mode wins", and
-D-227 says the shared rule needs one cross-language decision; a Go-only
-escalation would make identical code shut down differently per language.
-Until then, stage timeouts bound a drain: with `WithQueueWaitTimeout` and
-`WithExecutionTimeout` set, nothing waits longer than those bounds.
+Escalation is the sequence Go operators already write for
+`http.Server.Shutdown` then `Close`, and for gRPC's `GracefulStop` then
+`Stop`. It needed one cross-language rule so identical code shuts down the
+same way everywhere; D-241 is that rule, and the C# implementation already
+behaved this way.
 
 ### Consequences
 
 - Never close synchronously from inside a callback the close is joining.
-- If a grace period expires, the owner still owns the closing goroutine and
-  must not tear down dependencies until `Done()` closes.
+- Escalation cancels queued work only. A job that ignores its context still
+  holds `Close` until it returns; the owner must not tear down dependencies
+  until `Done()` closes.
 
 ### What would change this decision
 
 - A neutral abandonment protocol that says what happens to running work
-  after a deadline, not just a host's grace period.
+  after a deadline (D-227 for C#), not just to the queue.
 
 ## GO-009 Which runtime and language floor?
 
@@ -1615,9 +1619,9 @@ may proceed.
 
 ## GO-010 How do events reach Go consumers?
 
-**Status:** Proposed — **needs owner decision** (lossy telemetry) · **Affects:** [observability](observability.md), deferred retry
+**Status:** Accepted — owner decision 2026-12-22: Option C ([D-242](../../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)) · **Affects:** [observability](observability.md), deferred retry
 
-> **Owner decision.** *Question:* may a channel subscription drop
+> **Owner decision (answered 2026-12-22; kept as history).** *Question:* may a channel subscription drop
 > non-terminal telemetry instead of blocking the goroutine that emitted it?
 > *Options:* (1) never drop: a full channel blocks the emitter, today's
 > contract; (2) drop non-terminal events and count them
@@ -1759,9 +1763,12 @@ func exportQueueEvents(ctx context.Context, sub lossySubscription, record func(l
 
 ### Decision
 
-Keep both: `Subscribe` for channel consumers, `WithObserver` for immediate
-instrumentation. Deliver outside locks and never drop silently. Logging is
-an application observer, not a core feature.
+Use C ([D-242](../../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)). Keep both forms: `Subscribe(buffer)` for channel consumers and
+`WithObserver` for immediate instrumentation. A subscription whose channel
+is full drops the new event instead of blocking the emitter, and
+`Subscription.Dropped()` counts every event it dropped. `WithObserver` is
+synchronous and never drops. Deliver outside locks. Logging is an
+application observer, not a core feature.
 
 ### Why
 
@@ -1772,23 +1779,20 @@ Instrumentation that must see the very first event wants a callback
 installed before the owner starts, because a subscription only exists after
 `New` returns. Keeping both costs one option and one method.
 
-Neither form drops events, because some events are the only record of an
-outcome. A full channel therefore applies backpressure to the emitting
-goroutine, which can be a caller inside `Do`. That is a real cost, so the
-buffer size is explicit, `Stop` unblocks pending sends, and the docs
-recommend an observer for consumers that cannot keep a channel drained. Core
-never logs: `slog` is a three-line observer written with the application's
-own logger.
-
-The devil's advocate makes the better Go argument for channels, and Option C
-is what Go would ship if the contract allowed it. It does not today: the
-observability contract treats a silently dropped event as a lost outcome,
-and Rust and Python deliver synchronously without loss. So the owner table
-asks the question, and B stays until it is answered.
+Blocking a goroutine inside `Do` because a metrics reader is slow inverts
+priorities, and a forgotten subscription that stalls every job is a
+liveness bug Go users do not expect from telemetry. Go's own telemetry paths
+are best-effort: `runtime/metrics`, the OpenTelemetry batch processor and
+Prometheus scraping. Dropping loses no outcome: every caller still gets its
+result from `Do`, and the one event that is the only record of an outcome,
+the deferred queue's `RetryFinished`, also reaches its required callback.
+A consumer that needs every event uses `WithObserver`. Core never logs:
+`slog` is a three-line observer written with the application's own logger.
 
 ### Consequences
 
-- `Stop` must unblock a pending send. Start draining before `Close`, not after.
+- Size the buffer for bursts and export `Dropped()` beside the events, so
+  loss is visible.
 - Owner-specific snapshot types report only the fields each owner can know;
   the shared `Event` envelope lets one collector serve every owner, with
   `Kind` selecting relevant fields.
@@ -1807,8 +1811,7 @@ asks the question, and B stays until it is answered.
 
 ### What would change this decision
 
-- A neutral contract allowing explicitly lossy telemetry, separate from
-  terminal events.
+- A neutral rule on event ordering that a dropping channel could not keep.
 
 ## GO-011 Does Go need ParallelWorkers?
 
@@ -2040,7 +2043,7 @@ func importPartition(ctx context.Context, a *limitful.AsyncAccumulator[string, i
 ```
 
 - **Pro:** one goroutine (a Kafka partition, a file reader) fills batches to
-  `WithMaxBatchSize`; this is where channels genuinely help.
+  `maxBatchSize`; this is where channels genuinely help.
 - **Pro:** admission and cancellation are unchanged: the `ctx` given to
   `Enqueue` still removes a queued row (INV-7), and dropping a receipt is the
   D-182 discard of a result, never of the work.
@@ -2185,7 +2188,7 @@ func packets(build configure) (*limitful.AsyncAccumulator[string, int], error) {
 
 #### Option C — distinct constructor
 
-`NewWeightedAsyncAccumulator(batch, maxBatchWeight, weight, ...)`.
+`NewWeightedAsyncAccumulator(batch, maxBatchWeight, weight, interval, overMax, ...)`.
 
 ```go
 package examples
@@ -2198,8 +2201,7 @@ import (
 )
 
 func packets(send func(context.Context, []string) ([]limitful.Outcome[int], error)) (*limitful.WeightedAsyncAccumulator[string, int], error) {
-	return limitful.NewWeightedAsyncAccumulator(send, 4096, func(s string) int { return len(s) },
-		limitful.WithOverMax(limitful.OverMaxReject), limitful.WithAccumulationInterval(10*time.Millisecond),
+	return limitful.NewWeightedAsyncAccumulator(send, 4096, func(s string) int { return len(s) }, 10*time.Millisecond, limitful.OverMaxReject,
 		limitful.WithMaxQueued(500))
 }
 ```
@@ -2223,8 +2225,8 @@ func packets(send func(context.Context, []string) ([]limitful.Outcome[int], erro
 ### Decision
 
 Keep `WeightedAsyncAccumulator` as a typed facade over the same batching
-engine, with `maxBatchWeight` and `weight` positional and `WithOverMax`
-required while its default is `Undecided` (GO-004). The policy values are
+engine, with `maxBatchWeight`, `weight`, the accumulation interval and the
+over-max policy positional, because none has a default (GO-004). The policy values are
 `OverMaxReject` and `OverMaxRunAlone` (renamed from `Strict` and `Flexible`
 in round 2).
 
@@ -2962,7 +2964,7 @@ func settle(ctx context.Context, post func(context.Context) (string, error)) (st
 	defer c.Close(limitful.Drain)
 	return limitful.Retry(ctx, func(a context.Context) (string, error) {
 		return limitful.Call(a, c, post)
-	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+	}, 2, limitful.FixedBackoff(time.Second))
 }
 ```
 
@@ -2987,7 +2989,7 @@ func settle(ctx context.Context, post func(context.Context) (string, error)) (st
 Translate the ideas, not the type. Errors stay values (`*Error`,
 `*TaskError`, `*RetryExhaustedError`); dependencies are constructor
 arguments; scopes are `defer c.Close(...)`; interruption is `context`;
-schedules are functions (`WithBackoff`); test time is an injected `Clock`.
+schedules are functions (`Backoff`); test time is an injected `Clock`.
 Reject a result monad, a service registry and a schedule algebra.
 
 ### Why
@@ -3180,3 +3182,236 @@ borrowed-view idea Go users already meet in `For(input)`. The event field is
 
 - Go gaining inference of type arguments from the assignment context, which
   would make `WithName("refund")` free of the explicit type argument.
+
+## GO-020 How is a dynamic group's policy given?
+
+**Status:** Proposed (owner request, 2026-12-20) · **Affects:** [dynamic group controller](dynamic-group-controller.md), README
+
+### Context
+
+Most services give every tenant the same limit: two reports at once per
+tenant. Before this record, the Go constructor took the policy only as a
+function of the key, `configureGroup func(K) GroupConfig`. The common case
+therefore wrote a function that ignores its argument, beside a selector that
+often returns its own. The function exists for the rarer case that
+[D-230](../../decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy)
+protects, where a bulk contract gets a start rate and everyone else a
+concurrency limit, and the common case paid for it.
+
+The owner asked for a shorter first use. This record changes only how the
+policy is passed. Whether the idle TTL, the key cap and a child's
+`WithMaxQueued` get defaults is a shared question
+([D-121](../../decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)
+and the owner decision in [GO-004](#go-004-how-are-settings-validated)) and
+is out of scope. Behavior does not change: one policy for every key is a
+per-key function that returns a constant, so the difference is surface,
+which each binding chooses for itself.
+
+### Options
+
+#### Option A — a function only (before this record)
+
+```go
+package examples
+
+import (
+	"time"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+// newDynamic models the single constructor Option A keeps: a policy is
+// always a function of the key.
+type newDynamic func(groupBy func(string) string, configureGroup func(string) limitful.GroupConfig,
+	idleTimeToLive time.Duration, maxActiveGroups int, options ...limitful.DynamicOption) (*limitful.DynamicGroupController[string, string], error)
+
+func tenants(newController newDynamic) (*limitful.DynamicGroupController[string, string], error) {
+	key := func(id string) string { return id }
+	every := func(string) limitful.GroupConfig { // ignores the key it is given
+		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
+	}
+	return newController(key, every, time.Minute, 100)
+}
+```
+
+- **Pro:** one constructor, and per-key policy needs no change.
+- **Con:** the common case writes a function that ignores its key.
+- **Con:** the policy is validated only when a key's child is created, so a
+  missing `WithMaxQueued` that fails for every key surfaces at the first
+  submission instead of in `New`.
+
+#### Option B — one policy value plus a WithGroupOverride option
+
+```go
+package examples
+
+import (
+	"time"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+// withGroupOverride models the option. DynamicOption is shared with
+// WithGlobalConcurrency, WithObserver and WithClock and does not carry K,
+// so nothing ties the override's key type to the controller's.
+type withGroupOverride[K comparable] func(override func(K) (limitful.GroupConfig, bool)) limitful.DynamicOption
+
+func tenants(override withGroupOverride[int]) (*limitful.DynamicGroupController[string, string], error) {
+	key := func(id string) string { return id }
+	// Compiles, although the keys are strings: only New could reject it.
+	return limitful.NewDynamicGroupController(key,
+		limitful.ConcurrencyGroup(3, limitful.WithMaxQueued(30)), time.Minute, 100,
+		override(func(tenant int) (limitful.GroupConfig, bool) {
+			if tenant != 42 {
+				return limitful.GroupConfig{}, false // keep the policy above
+			}
+			return limitful.ConcurrencyGroup(10, limitful.WithMaxQueued(100)), true
+		}))
+}
+```
+
+- **Pro:** the simple path passes a value, and exceptions are added without
+  changing the constructor.
+- **Con:** the override's key type is checked only when `New` runs, which
+  breaks GO-004's promise that a misplaced option does not compile. A generic
+  option interface does not help: an interface that ties an option to `K` can
+  only be implemented by generic option types, and Go cannot infer `K` for
+  `WithGlobalConcurrency(24)`, so every option would need `[string]`.
+  [GO-019](#go-019-how-is-an-operation-named) rejected a generic wrap option
+  for the same reason.
+- **Con:** one tenant's policy is split across two places, the default and
+  the override.
+
+#### Option C — two constructors
+
+```go
+package examples
+
+import (
+	"time"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+// Every tenant: two at once, 20 queued.
+func tenants() (*limitful.DynamicGroupController[string, string], error) {
+	key := func(id string) string { return id }
+	return limitful.NewDynamicGroupController(key,
+		limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20)), time.Minute, 100)
+}
+
+// The policy depends on the tenant: same selector, bounds and options.
+func plans(vip func(string) bool) (*limitful.DynamicGroupController[string, string], error) {
+	key := func(id string) string { return id }
+	return limitful.NewDynamicGroupControllerFunc(key, func(tenant string) limitful.GroupConfig {
+		if vip(tenant) {
+			return limitful.ConcurrencyGroup(10, limitful.WithMaxQueued(100))
+		}
+		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
+	}, time.Minute, 100)
+}
+```
+
+- **Pro:** the common case passes one value, and `New` validates it, so a
+  missing `WithMaxQueued` fails at startup.
+- **Pro:** both forms are checked at compile time, and the option set gains
+  nothing.
+- **Pro:** this is the standard library's convention for the same operation
+  with a function you supply: `strings.IndexFunc`, `slices.SortFunc`,
+  `http.HandleFunc`. Moving to per-key policy renames the call and turns the
+  value into a function; the selector, bounds, options and submission stay.
+- **Con:** two exported constructors for one type.
+
+#### Option D — one generic constructor over a value or a function
+
+```go
+package examples
+
+import (
+	"time"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+// groupPolicy models the constraint: a value, or a function of the key.
+type groupPolicy[K comparable] interface {
+	limitful.GroupConfig | func(K) limitful.GroupConfig
+}
+
+// newDynamic models the single generic constructor; only its signature matters.
+func newDynamic[I any, K comparable, P groupPolicy[K]](groupBy func(I) K, policy P, idleTimeToLive time.Duration, maxActiveGroups int) {
+}
+
+func build(vip func(string) bool) {
+	key := func(id string) string { return id }
+	newDynamic(key, limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20)), time.Minute, 100)
+	newDynamic(key, func(tenant string) limitful.GroupConfig {
+		if vip(tenant) {
+			return limitful.ConcurrencyGroup(10, limitful.WithMaxQueued(100))
+		}
+		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
+	}, time.Minute, 100)
+}
+```
+
+- **Pro:** one constructor name, and both forms are checked at compile time.
+- **Con:** a third type parameter in godoc for a choice most callers never
+  make, behind a constraint a newcomer has to decode.
+- **Con:** a function with the wrong key type is reported as `P` failing
+  `groupPolicy[K]` rather than as the mismatch itself, and the implementation
+  needs a type switch on `any(policy)`.
+
+### Comparison
+
+| Criterion | A function only | B value plus override | C two constructors | D generic policy |
+| --- | --- | --- | --- | --- |
+| Simple-path ergonomics | A function that ignores its key | One value | One value | One value |
+| Advanced power | Per-key policy | A default plus exceptions | Per-key policy | Per-key policy |
+| Type-system friction | None | Override key type unchecked until `New` | None | Third type parameter, indirect errors |
+| Ecosystem fit | Plain | Functional options | The standard library's `XFunc` pairs | Unusual |
+| Testability | Every branch needs a submission | The default is checked by `New` | The value is checked by `New`; each function branch needs a submission | Same as C |
+| Invariant safety | Same behavior | Same behavior | Same behavior | Same behavior |
+
+### Decision
+
+`NewDynamicGroupController(groupBy func(I) K, group GroupConfig, idleTimeToLive time.Duration, maxActiveGroups int, options ...DynamicOption)`
+gives every key `group`. `New` validates it and returns `ErrInvalidConfig`
+naming the missing or invalid setting.
+
+`NewDynamicGroupControllerFunc` has the same signature with
+`configureGroup func(K) GroupConfig` in place of `group`. It validates each
+result when that key's child is created, as before: an invalid result fails
+that submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`.
+
+Both return `*DynamicGroupController[I, K]`, take the same options and behave
+identically. `NewDynamicGroupController(key, g, …)` equals
+`NewDynamicGroupControllerFunc(key, func(K) GroupConfig { return g }, …)`,
+except that `g` is validated earlier.
+
+### Why
+
+The common case should not pay for the rare one, and only Option C gives it a
+plain value while keeping both forms checked at compile time. The pair reads
+as Go because the standard library uses the same pattern, and it follows two
+earlier Go records: [GO-013](#go-013-is-weighted-batching-just-an-option)
+chose a distinct constructor over an option, and GO-019 avoided an option
+whose type argument Go cannot infer. Validating a known policy in `New` also
+follows the contract's rule to validate configuration at construction.
+
+### Consequences
+
+- The simple path is four positional values: selector, policy, idle TTL
+  and key cap. A child without `WithMaxQueued` queues 32 ([GO-004](#go-004-how-are-settings-validated)). The TTL
+  and key cap stay positional, because D-121 gives them no default and a
+  required setting must be checked by the compiler.
+- An invalid shared policy fails in `New`, not at the first submission;
+  per-key functions keep the old timing.
+- No neutral document changes, and other bindings keep their own shapes.
+
+### What would change this decision
+
+- Go gaining inference of type arguments from the assignment context, which
+  would let a key-typed `WithGroupOverride` sit in the shared option list with
+  a compile-time check (the same trigger GO-019 names).
+- Evidence that most callers vary policy per key, which would make the value
+  form the extra concept rather than the function.

@@ -108,7 +108,7 @@ func (q *Quotes) Quote(ctx context.Context, symbol string) ([]byte, error) {
 		return limitful.CallWith(attempt, q.gate, job, func(work context.Context) ([]byte, error) {
 			return q.get(work, symbol)
 		})
-	}, limitful.WithAttempts(4), limitful.WithBackoff(backoff), limitful.WithShouldRetry(shouldRetry))
+	}, 4, backoff, limitful.WithShouldRetry(shouldRetry))
 }
 
 func (q *Quotes) get(ctx context.Context, symbol string) ([]byte, error) {

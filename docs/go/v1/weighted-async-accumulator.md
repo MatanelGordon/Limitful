@@ -3,9 +3,9 @@
 ## Quick start
 
 Batch by payload bytes, not message count. Reject an oversized item for a hard broker
-limit; include any framing overhead in the weight. The over-max policy, the
-partial-batch interval and the queue bound are required while their portable
-defaults are [Undecided](../../utilities/weighted-async-accumulator.md#open-items)
+limit; include any framing overhead in the weight. The partial-batch
+interval and the over-max policy are required parameters, because neither has
+a portable default; the queue bound defaults to 1024
 ([GO-004](decisions.md#go-004-how-are-settings-validated)).
 
 ```go
@@ -20,8 +20,7 @@ import (
 
 func uploads(send func(context.Context, [][]byte) ([]limitful.Outcome[int], error)) (*limitful.WeightedAsyncAccumulator[[]byte, int], error) {
 	size := func(p []byte) int { return len(p) }
-	return limitful.NewWeightedAsyncAccumulator(send, 4096, size, limitful.WithOverMax(limitful.OverMaxReject),
-		limitful.WithAccumulationInterval(5*time.Millisecond), limitful.WithMaxQueued(500))
+	return limitful.NewWeightedAsyncAccumulator(send, 4096, size, 5*time.Millisecond, limitful.OverMaxReject, limitful.WithMaxQueued(500))
 }
 ```
 
@@ -54,8 +53,7 @@ import (
 )
 
 func embeddings(encode func(context.Context, []string) ([]limitful.Outcome[[]float32], error), tokens func(string) int) (*limitful.WeightedAsyncAccumulator[string, []float32], error) {
-	return limitful.NewWeightedAsyncAccumulator(encode, 8000, tokens, limitful.WithOverMax(limitful.OverMaxReject),
-		limitful.WithAccumulationInterval(50*time.Millisecond), limitful.WithMaxQueued(256))
+	return limitful.NewWeightedAsyncAccumulator(encode, 8000, tokens, 50*time.Millisecond, limitful.OverMaxReject, limitful.WithMaxQueued(256))
 }
 ```
 
@@ -81,8 +79,7 @@ type file struct {
 
 func archive(store func(context.Context, []file) ([]limitful.Outcome[string], error)) (*limitful.WeightedAsyncAccumulator[file, string], error) {
 	return limitful.NewWeightedAsyncAccumulator(store, 1<<20,
-		func(f file) int { return f.Bytes }, limitful.WithOverMax(limitful.OverMaxRunAlone),
-		limitful.WithAccumulationInterval(time.Second), limitful.WithMaxQueued(64))
+		func(f file) int { return f.Bytes }, time.Second, limitful.OverMaxRunAlone, limitful.WithMaxQueued(64))
 }
 ```
 
@@ -111,12 +108,13 @@ func sendFrame(ctx context.Context, a *limitful.WeightedAsyncAccumulator[[]byte,
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `batch` | `func(context.Context, []I) ([]Outcome[O], error)` | required | Same positional contract |
-| Constructor options | `...WeightedOption` | none | For typed hooks use `NewWeightedAsyncAccumulatorWith(batch, maxBatchWeight, weight, BatchOptions[I,O], options...)` |
+| Constructor options | `...WeightedOption` | none | For typed hooks use `NewWeightedAsyncAccumulatorWith(batch, maxBatchWeight, weight, interval, overMax, BatchOptions[I,O], options...)` |
 | `maxBatchWeight` | `int` | required | Positive maximum |
 | `weight` | `func(I) int` | required | Pure insertion cost |
-| `WithOverMax` | `OverMaxPolicy` | **required** while [Undecided](../../utilities/weighted-async-accumulator.md#open-items) | `OverMaxReject` refuses an item heavier than the limit with `ErrInvalidWeight`; `OverMaxRunAlone` runs it alone as its own batch. TypeScript's `reject` and `run-alone` ([GO-013](decisions.md#go-013-is-weighted-batching-just-an-option)) |
+| `overMax` | `OverMaxPolicy` | required, positional | `OverMaxReject` refuses an item heavier than the limit with `ErrInvalidWeight`; `OverMaxRunAlone` runs it alone as its own batch. TypeScript's `reject` and `run-alone` ([GO-013](decisions.md#go-013-is-weighted-batching-just-an-option)) |
 | `WithMaxBatchSize` | `int` | [Undecided](../../utilities/weighted-async-accumulator.md#open-items); unset means weight only | Optional count bound; whichever binds first closes the batch |
-| `WithAccumulationInterval`, `WithMaxQueued` | `time.Duration`, `int` | **required** while [Undecided](../../utilities/async-accumulator.md#defaults) | Partial flush and finite backlog, as unweighted |
+| `interval` | `time.Duration` | required, positional | Partial flush, as unweighted |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
 | Other batch options | [shared types](async-accumulator.md#options-and-defaults) | same as unweighted | Timers, controller, compensation, `WithClock` and `WithObserver` |
 
 ## Errors and outcomes
@@ -178,10 +176,9 @@ func frames(c limitful.Controller, encode func(context.Context, []string) ([]lim
 			return limitful.Call(a, c, func(work context.Context) ([]limitful.Outcome[int], error) {
 				return encode(work, rows)
 			})
-		}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
+		}, 2, limitful.FixedBackoff(time.Second))
 	}
-	return limitful.NewWeightedAsyncAccumulator(batch, 4096, func(s string) int { return len(s) },
-		limitful.WithOverMax(limitful.OverMaxReject), limitful.WithAccumulationInterval(10*time.Millisecond),
+	return limitful.NewWeightedAsyncAccumulator(batch, 4096, func(s string) int { return len(s) }, 10*time.Millisecond, limitful.OverMaxReject,
 		limitful.WithMaxQueued(500))
 }
 ```
@@ -216,8 +213,7 @@ func TestRejectOversized(t *testing.T) {
 			return nil, errors.New("oversized upload")
 		}
 		a, err := limitful.NewWeightedAsyncAccumulator(send, 3,
-			func(s string) int { return len(s) }, limitful.WithOverMax(limitful.OverMaxReject),
-			limitful.WithAccumulationInterval(time.Minute), limitful.WithMaxQueued(4))
+			func(s string) int { return len(s) }, time.Minute, limitful.OverMaxReject, limitful.WithMaxQueued(4))
 		if err != nil {
 			t.Fatal(err)
 		}
