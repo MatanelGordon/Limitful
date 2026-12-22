@@ -1,0 +1,212 @@
+# Observe work without owning it
+
+Core exports raw values and never logs by itself. Each observed owner
+exposes `Snapshot()` with only the fields it can report.
+Treat nested maps and slices as read-only detached copies. Don't infer
+admission from a dashboard read.
+
+| Snapshot type | Fields (counts are `int`) |
+| --- | --- |
+| `QueueSnapshot` | `InFlight`, `Queued`, `Waiting`, `QueuedCost` |
+| `CapacitySnapshot` | `Nominal`, `Effective`, `Minimum`, `Maximum`, `Reason string` |
+| `WorkerSnapshot` | Embedded `CapacitySnapshot`, `Workers`, `DesiredWorkers` |
+| `RateSnapshot` | Embedded `QueueSnapshot` and `WorkerSnapshot` |
+| `ThroughputSnapshot` | Embedded `QueueSnapshot` and `CapacitySnapshot` |
+| `GroupedSnapshot`, `DynamicSnapshot` | Embedded `QueueSnapshot` plus `Groups map[string]GroupSnapshot` (InFlight, Allocation) or `ActiveGroups`, respectively |
+| `BatchSnapshot`, `WeightedSnapshot` | Queue fields, `BatchSize`, `InFlightBatches`; weighted embeds `BatchSnapshot` and adds `QueuedWeight` |
+| `RetrySnapshot` | Deferred queue `Attempts`, `Delayed` |
+| `ProviderSnapshot` | Provider or healthcheck `LiveInstances`, `LocalShare`, `Degraded bool`, `Reconciling bool` |
+| `ProbeSnapshot[T]` | [Reading and freshness](probe.md#observability) |
+
+## Channel or callback?
+
+Use a receive-only subscription for a long-lived collector. `Subscribe(buffer int)`
+returns `*Subscription` with `Events <-chan Event` and idempotent `Stop()`.
+Supply a nonnegative capacity. Each subscriber receives its own stream, not
+one competing consumer queue. Shutdown closes the channel after delivery.
+A full channel never blocks the job: the new event is dropped and
+`sub.Dropped()` counts it ([GO-010](decisions.md#go-010-how-do-events-reach-go-consumers)). Export that count beside the events, so
+loss is visible.
+
+```go
+package examples
+
+import (
+	"context"
+	"log/slog"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+func collect(ctx context.Context, c *limitful.RateController, log *slog.Logger) error {
+	sub := c.Subscribe(32)
+	defer sub.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if n := sub.Dropped(); n > 0 {
+				log.Warn("events dropped", "count", n)
+			}
+			return ctx.Err()
+		case e, ok := <-sub.Events:
+			if !ok {
+				return nil
+			}
+			if e.Err != nil {
+				log.Warn("job failed", "kind", e.Kind, "stage", e.Stage, "error", e.Err)
+			}
+		}
+	}
+}
+```
+
+Size the buffer for bursts; a slow receiver loses events, never time in
+`Do`. The `ctx.Done()` branch above runs `defer sub.Stop()` even when no
+event arrives. When every event matters, use
+`WithObserver(func(Event))`: it calls synchronously outside locks, including
+at startup, and never drops. It may run concurrently, so synchronize mutable state.
+Observer panics are isolated and reported to other observers as `Failed`
+without recursive re-emission. Neither mechanism promises a global order.
+Neither replaces the caller result except for [deferred retry](retry-decorator.md).
+
+## Raw fields and slog
+
+`Event` carries `Kind EventKind`, `OccurredAt time.Time`, `Duration time.Duration`,
+`Stage Stage`, `Err error`, `ControllerID`, `JobID`, `TaskName`, `Group`, `WorkerID`, `BatchID`, `Reason`
+(strings), `Size`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
+applicable. `ItemComplete` includes non-execution, with nil error for success.
+Worker counts, compensation, capacity and health events are listed on the
+owning pages. `ControllerID` is generated per owner; `TaskName` is the
+[`Named`](controller.md#name-an-operation) operation, empty for unnamed jobs,
+and is a safe metric label because you choose its values; dynamic `Group` is
+`fmt.Sprint(key)` for diagnostics, never used as routing identity. `EventKind`,
+`Stage` and `OutcomeClass` implement `String() string` with stable lower-case
+hyphenated names. Filter high-volume events before formatting.
+
+```go
+package examples
+
+import (
+	"log/slog"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+func checkout(log *slog.Logger) (*limitful.RateController, error) {
+	jobs := log.WithGroup("checkout")
+	return limitful.NewRateController(8, limitful.WithMaxQueued(100), limitful.WithObserver(func(e limitful.Event) {
+		if e.Kind == limitful.ItemComplete && e.Err != nil {
+			jobs.Warn("incomplete", "stage", e.Stage, "duration", e.Duration, "error", e.Err)
+		}
+	}))
+}
+```
+
+## Prometheus: pull current depth
+
+The optional `go/prometheus` module exposes
+`NewCollector(name string, queue func() limitful.QueueSnapshot) (prometheus.Collector, error)`
+for in-flight, queued, waiting and queued-cost gauges. Every queue owner's
+snapshot embeds `QueueSnapshot`, so the same constructor serves rate,
+throughput, grouped, dynamic and both accumulators: pass a function that
+reads it. Keep the collector to unregister at shutdown.
+
+```go
+package examples
+
+import (
+	"github.com/MatanelGordon/Limitful/go"
+	lfprom "github.com/MatanelGordon/Limitful/go/prometheus"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+func register(reg prometheus.Registerer, checkout *limitful.RateController, tenants *limitful.DynamicGroupController[string, string]) ([]prometheus.Collector, error) {
+	sources := map[string]func() limitful.QueueSnapshot{
+		"checkout": func() limitful.QueueSnapshot { return checkout.Snapshot().QueueSnapshot },
+		"tenants":  func() limitful.QueueSnapshot { return tenants.Snapshot().QueueSnapshot },
+	}
+	var collectors []prometheus.Collector
+	for name, queue := range sources {
+		collector, err := lfprom.NewCollector(name, queue)
+		if err != nil {
+			return collectors, err
+		}
+		if err := reg.Register(collector); err != nil {
+			return collectors, err
+		}
+		collectors = append(collectors, collector)
+	}
+	return collectors, nil
+}
+```
+
+For a custom queue-only metric, use the registry directly. Do not
+put job IDs, tenant keys, arbitrary reasons or errors in metric labels.
+
+```go
+package examples
+
+import (
+	"errors"
+
+	"github.com/MatanelGordon/Limitful/go"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+func serveMetrics(reg prometheus.Registerer, c *limitful.RateController, serve func() error) error {
+	gauge := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "checkout_queued",
+		Help: "Orders waiting inside the checkout gate.",
+	}, func() float64 { return float64(c.Snapshot().Queued) })
+	if err := reg.Register(gauge); err != nil {
+		return err
+	}
+	err := serve()
+	if !reg.Unregister(gauge) {
+		return errors.Join(err, errors.New("checkout gauge was not registered"))
+	}
+	return err
+}
+```
+
+## OpenTelemetry: inject providers
+
+The proposed `go/opentelemetry` module accepts caller-owned providers.
+`NewObserver` creates metrics and targeted spans, not a global SDK. The
+adapter's `Observe` consumes events. `Do` below is its context-aware
+admission helper: it records the wait, passes the original trace parent into
+work, and never makes application spans children of a wait span.
+
+```go
+package examples
+
+import (
+	"context"
+	"errors"
+
+	"github.com/MatanelGordon/Limitful/go"
+	lfotel "github.com/MatanelGordon/Limitful/go/opentelemetry"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+)
+
+func traceOrder(ctx context.Context, meters metric.MeterProvider, traces trace.TracerProvider, save func(context.Context) error) (err error) {
+	o, err := lfotel.NewObserver(meters, traces, "checkout")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, o.Close()) }()
+	c, err := limitful.NewRateController(8, limitful.WithMaxQueued(100), limitful.WithObserver(o.Observe))
+	if err != nil {
+		return err
+	}
+	defer c.Close(limitful.Drain)
+	return o.Do(ctx, c, save)
+}
+```
+
+In a service construct both resources once and share them. The caller supplies
+exporters, sampling and attribute filtering. Separate queue, batch and backoff
+measurements from task time. Library metric and span names are
+[Undecided](../../subsystems/observability.md#open-items); removing the
+adapter changes telemetry only. See [GO-010](decisions.md#go-010-how-do-events-reach-go-consumers).

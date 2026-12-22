@@ -136,10 +136,10 @@ attempt ([INV-6](../architecture.md#invariants)).
 | --- | --- | --- |
 | `concurrency` (`N`) | **Required** — the one value a caller must supply | It is the entire point of the utility; there is no defensible default |
 | Overflow policy | `Reject` | Insertion fails immediately when full ([D-030](../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
-| Max queued | `Undecided` | The queue must be bounded; the default bound is not chosen — see [open items](#open-items) |
+| Max queued | `1024` | The queue is always bounded ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | Pre-admission timeout | Not configured | Optional stage, absent unless set |
 | Queue-wait timeout | Not configured | Optional stage, absent unless set |
-| Execution timeout | `Undecided` | See [queue-and-admission.md § Timeout stages](../subsystems/queue-and-admission.md#timeout-stages) |
+| Execution timeout | None | Absent unless set ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)); see [queue-and-admission.md § Timeout stages](../subsystems/queue-and-admission.md#timeout-stages) |
 | Worker count | Derived from `N` | A fixed division until a sampling function is supplied |
 | Sampling interval | `Undecided` | See [parallel-workers.md § Defaults](./parallel-workers.md#defaults) |
 | Scaling delta | 1 change per sample | ([D-021](../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) |
@@ -159,6 +159,7 @@ attempt ([INV-6](../architecture.md#invariants)).
 | Max scaling delta | number | Allows more than one worker change per sample ([D-021](../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) |
 | Overflow = wait | enum | Callers wait outside a full queue under a configured waiting-caller capacity; explicit unbounded waiting gives up the memory guarantee ([D-179](../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)) |
 | Queued-job deduplication | hash/key function | Reject a duplicate queued submission as `AlreadyQueued` ([D-184](../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)) |
+| Call coalescing | key function | Attach an identical call to the queued or running job instead of submitting another ([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) |
 | Timeout stages | durations | Pre-admission, queue-wait, execution |
 | Clock / scheduler | injected | Deterministic tests, custom time sources |
 | Synchronization provider | injected | Cross-process shared ceiling ([SynchronizationProvider](./synchronization-provider.md#ratecontroller)) |
@@ -242,8 +243,8 @@ behavior by `PW-xxx`.
 
 | Item | Status |
 | --- | --- |
-| Default `maxQueued` value | Not decided. The queue must be bounded, but no default bound has been chosen. Surfaced during consolidation |
-| Default execution timeout, if any | Not decided |
+| ~~Default `maxQueued` value~~ | **Resolved:** 1024 ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
+| ~~Default execution timeout, if any~~ | **Resolved:** none ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | ~~Whether a separate **per-second rate limiter** utility is built~~ | **Resolved:** it is [`ThroughputController`](./throughput-controller.md), a peer utility with its own document ([S-010](../decisions.md#s-010-a-per-second-limiter-is-merely-under-consideration)) |
 | The bounded-starvation rule that would unblock weighted concurrency `cost` | Not decided ([D-116](../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
 | Whether `estimatedStartAt` accepts a caller-supplied duration estimator | Not decided ([controller-contract.md](../subsystems/controller-contract.md#open-items)) |

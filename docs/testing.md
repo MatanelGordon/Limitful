@@ -19,25 +19,27 @@ changed case IDs must be updated in the same change.
 
 ## Implementation status
 
-Development scaffolds exist for C#, TypeScript, Rust, Go, and Python. Their
-package managers, builds, linters, formatters, and test runners are wired, but no
-Limitful behavior has been implemented. Consequently, none of these scaffolds is
-an implemented binding and the business-test matrix still has no language
-coverage columns.
+C# has a local `RateController` and `RateLimiter` implementation. TypeScript,
+Rust, Go, and Python have development scaffolds. The matrix below remains the
+portability contract. A successful scaffold build does not establish business
+coverage.
 
-Consequences, and they are deliberate:
+The local C# suite exercises these matrix cases through the public API. Case IDs
+are recorded next to the tests in
+[`RateControllerTests.cs`](../csharp/Limitful.Core.Tests/RateControllerTests.cs).
 
-- **Do not add fake behavior or placeholder business tests** to make a scaffold
-  look implemented. Tooling checks and packaging smoke tests prove only that the
-  development environment works.
-- The [test matrix](#test-matrix) below is the **portability contract**. It is
-  written now so that the first binding has a definition of done, and so later
-  bindings have a parity checklist rather than a reading exercise.
-- The targets are C#, TypeScript, Rust, Go, and Python
-  ([D-101](./decisions.md#d-101-api-surfaces-are-idiomatic-per-language)). Nothing
-  here commits to an implementation order.
-- When a binding implements behavior, its matrix rows move from `—` to pass/fail.
-  Merely running the scaffold test command does not change matrix status.
+| Contract | Cases exercised |
+| --- | --- |
+| Rate control | RC-001 through RC-015 |
+| Queue and admission | QA-001 through QA-005, QA-007 through QA-017, QA-020 through QA-023 |
+| Lifecycle | LC-001 through LC-004, LC-006, LC-010, LC-011, C# bounded and repeatable disposal |
+| Job options | JO-004, JO-008 through JO-011, JO-013, JO-014, JO-019 through JO-021, JO-029, JO-030 |
+| Errors | ER-001, ER-002, ER-004, ER-005 |
+
+The C# choice to cancel pre-admission waiters on shutdown also has a test.
+QA-019 remains open as a portability decision. See
+[local implementation scope](./csharp/v1/rate-controller.md#implementation-status)
+for outstanding C# features.
 
 **Full TDD is expected for every binding**: write the failing test for the case ID
 first, implement, then refactor.
@@ -46,10 +48,11 @@ first, implement, then refactor.
 
 ### Business tests
 
-Verify core logic and API behavior that **must be identical across all
-languages** ([INV-13](./architecture.md#invariants)). Driven from one shared spec
-— the [test matrix](#test-matrix) in this document — which is the single source of
-truth ([D-105](./decisions.md#d-105-business-tests-come-from-one-shared-markdown-spec)).
+Verify core logic and API behavior that **must be identical across every binding
+that exposes the affected utility** ([INV-13](./architecture.md#invariants)).
+Driven from one shared spec — the [test matrix](#test-matrix) in this document —
+which is the single source of truth
+([D-105](./decisions.md#d-105-business-tests-come-from-one-shared-markdown-spec)).
 
 Generation and maintenance:
 
@@ -71,6 +74,9 @@ Known technical-test areas:
 | Null / nil argument handling | C#, Go | `null` does not exist in all targets |
 | Disposal patterns | C# `IDisposable` / `IAsyncDisposable`, Rust `Drop`, Python context managers, Go `defer` | Each language's resource idiom differs |
 | Cancellation plumbing | C# `CancellationToken`, Go `context`, Rust cancellation, JS `AbortSignal` | The mechanism is idiomatic per language |
+| Controller call shape | TypeScript | `wrap` preserves ordinary payloads, including objects with `ok`. `wrapResult` interprets a structural result exactly once. Both require one object input, accept optional call metadata and share a budget ([D-237](./decisions.md#d-237-typescript-controllers-are-reusable-function-wrappers), [D-239](./decisions.md#d-239-typescript-results-and-promises-expose-orthrow)). |
+| Result handling | TypeScript | Exercise ER-001, ER-002, ER-004 and ER-005 with [both forms of orThrow](./typescript/v1/controller.md#results-and-promises). Check synchronous throw vs promise rejection, error identity, one execution across repeated reads, narrowing, and unchanged native promises. Repeat for controllers, retry, batch submissions, probe refresh and lifecycle calls as implemented. |
+| Grouped routing shape | TypeScript | Calls on one grouped controller must include the routing fields used by `groupBy`. Group names retain their literal types and snapshots stay readonly ([D-237](./decisions.md#d-237-typescript-controllers-are-reusable-function-wrappers)). |
 | The weighted admission lock | All, but especially C# | Peek → check → commit → remove must be synchronized per language's concurrency model ([weighted-async-accumulator.md § Thread safety](./utilities/weighted-async-accumulator.md#thread-safety)) |
 | Achievable parallelism | Python, JavaScript | A single-threaded runtime cannot parallelize CPU work. **Semantics stay identical; only achievable concurrency differs** |
 | Batch-outcome surface | C# especially | The ergonomic shape differs; the contract does not ([D-042](./decisions.md#d-042-outcome-correlation-is-positional-by-default-keyed-is-advanced)) |
@@ -86,7 +92,7 @@ Every business test case has a **stable ID**: a component prefix plus a number
 | `RC` | [RateController](./utilities/rate-controller.md) |
 | `TC` | [ThroughputController](./utilities/throughput-controller.md) |
 | `JO` | [Shared controller contract](./subsystems/controller-contract.md) |
-| `KCR` | [KeyedControllerRegistry](./utilities/keyed-controller-registry-draft.md) |
+| `DGC` | [DynamicGroupController](./utilities/dynamic-group-controller-draft.md) |
 | `AC` | [AdaptiveCapacityPolicy](./utilities/adaptive-capacity-policy.md) |
 | `SP` | [SynchronizationProvider](./utilities/synchronization-provider.md) |
 | `PB` | [Probe](./utilities/probe.md) |
@@ -214,7 +220,8 @@ test.
   (the utilities composed together), and end-to-end coverage of the critical
   flows: admission under load, batching under load, retry under a limiter, and
   coordinated shutdown.
-- **Must be covered in every binding** — the non-negotiable list:
+- **Must be covered in every binding that exposes the affected utility** — the
+  non-negotiable list:
   1. Defaults, with nothing configured beyond the required value.
   2. Every advanced override path listed in
      [design-principles.md § Public override points](./design-principles.md#public-override-points).
@@ -291,6 +298,9 @@ All time cases use a virtual monotonic clock and manual scheduler.
 
 ### GroupedRateController (GRC)
 
+These cases do not apply to Rust, which does not expose
+`GroupedRateController` ([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
+
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
 | GRC-001 | Each group's in-flight count stays at or under its own limit | [D-186](./decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention) | Ready |
@@ -313,18 +323,22 @@ All time cases use a virtual monotonic clock and manual scheduler.
 
 ### ParallelWorkers (PW)
 
+These cases do not apply to TypeScript, which does not expose `ParallelWorkers`
+([D-216](./decisions.md#d-216-typescript-does-not-expose-parallelworkers)),
+or to Rust ([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
+
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
 | PW-001 | After a sampling interval, the worker count moves toward the sampled value | [D-020](./decisions.md#d-020-worker-count-comes-from-a-user-sampling-function) | Ready |
 | PW-002 | By default the count changes by at most one per sample | [D-021](./decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default) | Ready |
 | PW-003 | With a max delta of `k`, at most `k` changes occur per sample | [D-021](./decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default) | Ready |
-| PW-004 | A worker selected for removal finishes its current task before stopping | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
-| PW-005 | A worker selected for removal takes no further item from the queue | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
+| PW-004 | A worker selected for removal finishes its current invocation before stopping | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
+| PW-005 | A worker selected for removal starts no further invocation of the recurring function | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
 | PW-006 | A dead worker is never revived; restored capacity comes from a fresh worker with a new identity | [INV-8](./architecture.md#invariants) | Ready |
 | PW-007 | The sampling function receives live metrics in its context | [D-020](./decisions.md#d-020-worker-count-comes-from-a-user-sampling-function) | Ready |
 | PW-008 | A sampled value outside min/max is clamped | [D-020](./decisions.md#d-020-worker-count-comes-from-a-user-sampling-function) | Ready |
 | PW-009 | A sampled value above the owner's ceiling is clamped to the ceiling | [D-002](./decisions.md#d-002-n-is-the-hard-global-in-flight-ceiling) | Ready |
-| PW-010 | A throwing task raises the worker-error event and the worker keeps looping | [INV-12](./architecture.md#invariants) | Ready |
+| PW-010 | A throwing invocation raises the worker-error event and the worker keeps looping | [INV-12](./architecture.md#invariants) | Ready |
 | PW-011 | Worker start, stop, and task-complete events each fire exactly once per occurrence | [D-090](./decisions.md#d-090-observability-is-event-driven-and-exposes-raw-data) | Ready |
 | PW-012 | The worker-count-change event reports the previous and new counts | [D-090](./decisions.md#d-090-observability-is-event-driven-and-exposes-raw-data) | Ready |
 | PW-013 | Disposal returns only after every worker has reached the dead state | [architecture.md](./architecture.md#lifecycle-and-disposal) | Ready |
@@ -399,6 +413,9 @@ All time cases use a virtual monotonic clock and manual scheduler.
 
 ### WeightedAsyncAccumulator (WAA)
 
+Rust runs these cases against `AsyncAccumulator` with weighting enabled
+([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
+
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
 | WAA-001 | The weight function is called exactly once per item, at submission | [D-052](./decisions.md#d-052-item-weight-is-computed-once-at-insertion) | Ready |
@@ -419,6 +436,9 @@ All time cases use a virtual monotonic clock and manual scheduler.
 | WAA-016 | Every decided accumulator per-item, batch-timeout, instance-cancellation, controller-injection, and compensation case is inherited unchanged | [D-187](./decisions.md#d-187-accumulator-item-and-instance-signals-have-distinct-effects), [D-188](./decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch) | Ready |
 
 ### RetryDecorator (RD)
+
+RD-015 and RD-016 do not apply to Rust, which has no deferred retry path
+([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
 
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
@@ -473,6 +493,9 @@ Every queue-owning utility must pass this suite against its own surface.
 | QA-019 | Disposition of callers awaiting insertion when shutdown begins | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | **Blocked** — not decided |
 | QA-020 | Explicit unbounded waiting admits beyond the configured waiting-caller capacity and reports that the memory guarantee is disabled | [D-179](./decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room) | Ready |
 | QA-021 | Caller cancellation while executing wins the caller's eventual outcome, physical work completes, and the eventual work result is discarded | [D-182](./decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) | Ready |
+| QA-022 | A queue owner with no configured bound accepts 1024 queued items and rejects the next under the default overflow policy | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
+| QA-023 | With no execution timeout configured, running work is never timed out | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
+| QA-024 | Where the caller's signal carries a deadline separately from cancellation (Go), running work's signal expires at that deadline, and the caller's outcome is cancelled at the executing stage, caused by the deadline | [D-243](./decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation) | Ready — Go only |
 
 ### Lifecycle and disposal (LC)
 
@@ -487,6 +510,8 @@ Every queue-owning utility must pass this suite against its own surface.
 | LC-007 | With coordination enabled, disposal releases provider claims and removes membership before completing | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
 | LC-008 | Whether disposal is idempotent, and what a second disposal does | — | **Blocked** — not decided |
 | LC-009 | Durable persistence across process exit | [D-072](./decisions.md#d-072-job-persistence-across-restarts-is-out-of-scope) | Not applicable — out of scope by decision |
+| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation; running jobs finish normally | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
+| LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
 
 ### SynchronizationProvider (SP)
 
@@ -576,8 +601,9 @@ All cases run against the in-memory fake adapter with an injected clock.
 | OB-007 | The sample event fires at its configured interval under a virtual clock | [D-090](./decisions.md#d-090-observability-is-event-driven-and-exposes-raw-data) | Ready |
 | OB-008 | Every announced non-execution — timeout, cancellation, shutdown cancellation — is observable through events | [INV-2](./architecture.md#invariants) | Ready |
 | OB-009 | The core package declares no observability dependency | [D-091](./decisions.md#d-091-otel-is-a-separate-opt-in-package-per-language) | Ready |
-| OB-010 | Exact event payload shapes, delivery synchronicity, and ordering guarantees | — | **Blocked** — not decided |
+| OB-010 | Exact event payload shapes and ordering guarantees (delivery may be queued and lossy per [D-242](./decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)) | — | **Blocked** — not decided |
 | OB-011 | A compensation failure emits its dedicated event with the affected items and error | [D-188](./decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch) | Ready |
+| OB-012 | A queued subscription whose buffer is full drops the new event without blocking the emitter and counts it; a synchronous observer still receives every event | [D-242](./decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops) | Ready — bindings that offer queued subscriptions |
 
 ### Shared controller contract (JO)
 
@@ -617,6 +643,14 @@ Divergence in a shared case is a contract bug, not a per-controller detail
 | JO-028 | Saturation snapshots are advisory and racy and never reserve admission | [D-113](./decisions.md#d-113-admission-estimation-is-advisory-and-never-reserves-capacity) | Ready |
 | JO-029 | With deduplication enabled, a duplicate queued job is rejected as `AlreadyQueued` and never shares the original result | [D-184](./decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates) | Ready |
 | JO-030 | Deduplication uses the caller's hash/key function and remains separate from the correlation ID | [D-184](./decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates) | Ready |
+| JO-031 | With coalescing enabled, a call whose key matches a queued or running job attaches to it: one queue entry, one slot, one execution | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-032 | Every attached caller receives the same terminal outcome — value, task failure, or library outcome such as a queue-wait timeout | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-033 | Coalescing never caches: a call made after the shared outcome was delivered starts a new job | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-034 | One caller's cancellation detaches only that caller; the shared job is cancelled only when every attached caller has cancelled, and then follows D-182 | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-035 | A wrapper cannot enable both deduplication and coalescing: configuration error, or unrepresentable | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-036 | Each attachment emits exactly one `CallCoalesced` event carrying the shared job's id | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-037 | A coalesced call that sets `priority`, `deadline`, `cost`, or `id` is rejected at submission as `InvalidJobOptions`; a cancellation signal is accepted | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-038 | How an attached caller's `priority`, `deadline`, and `cost` apply to a shared job | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | **Blocked** — not decided |
 
 ### Shared error contract (ER)
 
@@ -632,43 +666,49 @@ and default result behavior.
 | ER-005 | The task-failed error exposes the original user failure as its cause | [D-185](./decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values) | Ready |
 | ER-006 | Equivalent failures map to the same semantic category in all five languages | [INV-13](./architecture.md#invariants) | Ready |
 
-### KeyedControllerRegistry (KCR)
+### DynamicGroupController (DGC)
 
-Every `QA` case must also pass through a registry-wrapped controller unchanged —
-that is the proof the registry adds no admission semantics
-([D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key)).
+Every `QA` case must also pass through a dynamic group controller unchanged —
+that proves the grouping layer adds no admission semantics
+([D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key)).
 
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
-| KCR-001 | A first submission for a new key creates exactly one controller and runs the work | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-002 | Subsequent submissions for the same key reuse that controller | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-003 | Concurrent first submissions for the same key create exactly one controller, and all of them use it | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-004 | Different keys are isolated: saturating one key does not delay another | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-005 | The key selector runs once per submission and its result routes the work | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-006 | A throwing key selector fails that submission at submission time, before any queue | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-007 | Construction fails when `idleTimeToLive` or `maxActiveKeys` is absent | [D-121](./decisions.md#d-121-idle-ttl-and-maximum-active-keys-are-mandatory) | Ready |
-| KCR-008 | There is no "never expire" or infinite-key configuration | [D-121](./decisions.md#d-121-idle-ttl-and-maximum-active-keys-are-mandatory) | Ready |
-| KCR-009 | An idle key is evicted after `idleTimeToLive` under a virtual clock | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
-| KCR-010 | A key with queued work is **never** evicted, however long it has been idle by wall time | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
-| KCR-011 | A key with work in flight is never evicted | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
-| KCR-012 | A submission arriving for an evictable key revives it rather than racing its eviction | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
-| KCR-013 | Eviction disposes the controller; it is not abandoned to the garbage collector | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
-| KCR-014 | At `maxActiveKeys`, a new key's submission is **rejected**, and no live key is evicted to make room | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
-| KCR-015 | The at-capacity rejection reason is distinguishable from queue overflow | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
-| KCR-016 | Idle keys are swept before a capacity rejection, so an evictable key yields room | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
-| KCR-017 | Active-key count never exceeds `maxActiveKeys` under concurrent new-key pressure | [D-121](./decisions.md#d-121-idle-ttl-and-maximum-active-keys-are-mandatory) | Ready |
-| KCR-018 | With a `globalCeiling`, aggregate in-flight across all keys never exceeds it | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
-| KCR-019 | Without a `globalCeiling`, the snapshot reports worst-case aggregate concurrency | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
-| KCR-020 | Snapshots report active keys, high-water mark, eviction count, and refusal count | [D-124](./decisions.md#d-124-registry-disposal-propagates-and-evictions-are-observable) | Ready |
-| KCR-021 | Key created, evicted, and refused events each fire once per occurrence | [D-124](./decisions.md#d-124-registry-disposal-propagates-and-evictions-are-observable) | Ready |
-| KCR-022 | Disposal stops accepting new keys and new submissions immediately | [INV-10](./architecture.md#invariants) | Ready |
-| KCR-023 | Disposal disposes every live controller under the chosen mode and returns only when all are disposed | [D-124](./decisions.md#d-124-registry-disposal-propagates-and-evictions-are-observable) | Ready |
-| KCR-024 | No background work occurs before the first submission | [design-principles.md](./design-principles.md#functional-conventions) | Ready |
-| KCR-025 | A registry over `ThroughputController` behaves identically for all key-lifecycle cases | [D-110](./decisions.md#d-110-a-shared-controller-contract-owns-submission-job-options-and-admission-queries) | Ready |
-| KCR-026 | The full `QA` suite passes unchanged through a registry-wrapped controller | [D-120](./decisions.md#d-120-keyedcontrollerregistry-creates-one-controller-per-dynamic-key) | Ready |
-| KCR-027 | Whether `globalCeiling` is mandatory | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | **Blocked** — not decided |
-| KCR-028 | Idle-TTL measurement origin: last submission versus became-empty | — | **Blocked** — not decided |
-| KCR-029 | Eviction selection among several evictable keys | — | **Blocked** — not decided |
+| DGC-001 | A first submission for a new group creates exactly one child controller and runs the work | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-002 | Subsequent submissions for the same group reuse that child controller | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-003 | Concurrent first submissions for the same group create exactly one child controller, and all of them use it | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-004 | Different groups are isolated: saturating one group does not delay another unless a global ceiling is reached | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-005 | The group selector runs once per submission and its result routes the work | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-006 | A throwing group selector fails that submission at submission time, before any queue | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-007 | Construction fails when `idleTimeToLive` or `maxActiveGroups` is absent | [D-121](./decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory) | Ready |
+| DGC-008 | There is no "never expire" or infinite-group configuration | [D-121](./decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory) | Ready |
+| DGC-009 | An idle group is evicted after `idleTimeToLive` under a virtual clock | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
+| DGC-010 | A group with queued work is **never** evicted, however long it has been idle by wall time | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
+| DGC-011 | A group with work in flight is never evicted | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
+| DGC-012 | A submission arriving for an evictable group revives it rather than racing its eviction | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
+| DGC-013 | Eviction disposes the controller; it is not abandoned to the garbage collector | [D-122](./decisions.md#d-122-eviction-never-discards-live-work) | Ready |
+| DGC-014 | At `maxActiveGroups`, a new group's submission is **rejected**, and no live group is evicted to make room | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
+| DGC-015 | The at-capacity rejection reason is distinguishable from queue overflow | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
+| DGC-016 | Idle groups are swept before a capacity rejection, so an evictable group yields room | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
+| DGC-017 | Active-group count never exceeds `maxActiveGroups` under concurrent new-group pressure | [D-121](./decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory) | Ready |
+| DGC-018 | With a `globalCeiling`, aggregate in-flight work across all groups never exceeds it | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
+| DGC-019 | Without a `globalCeiling`, the snapshot reports computed concurrency exposure for rate-only groups and unbounded exposure when any throughput group is active | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | Ready |
+| DGC-020 | Snapshots report active groups, rate/throughput group counts, high-water mark, eviction count, and refusal count | [D-124](./decisions.md#d-124-dynamic-group-controller-disposal-propagates-and-evictions-are-observable) | Ready |
+| DGC-021 | Group-created, group-evicted, and group-refused events each fire once per occurrence | [D-124](./decisions.md#d-124-dynamic-group-controller-disposal-propagates-and-evictions-are-observable) | Ready |
+| DGC-022 | Disposal stops accepting new groups and new submissions immediately | [INV-10](./architecture.md#invariants) | Ready |
+| DGC-023 | Disposal disposes every live controller under the chosen mode and returns only when all are disposed | [D-124](./decisions.md#d-124-dynamic-group-controller-disposal-propagates-and-evictions-are-observable) | Ready |
+| DGC-024 | No background work occurs before the first submission | [design-principles.md](./design-principles.md#functional-conventions) | Ready |
+| DGC-025 | A group whose `per` is a duration creates a throughput child and preserves all group-lifecycle behavior | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-026 | The full `QA` suite passes unchanged through a dynamic group controller | [D-120](./decisions.md#d-120-dynamicgroupcontroller-creates-one-controller-per-dynamic-key) | Ready |
+| DGC-027 | Whether `globalCeiling` is mandatory | [D-123](./decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow) | **Blocked** — not decided |
+| DGC-028 | Idle-TTL measurement origin: last submission versus became-empty | — | **Blocked** — not decided |
+| DGC-029 | Eviction selection among several evictable groups | — | **Blocked** — not decided |
+| DGC-030 | An omitted or `null` `per` creates a rate child whose `limit` is its concurrency ceiling | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-031 | A duration `per` creates a throughput child whose `limit` is its credit count and whose strategy is required | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-032 | Queue, overflow, timeouts, clock, scheduler, synchronization, priority scheduling, and adaptive capacity may be configured for either policy | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-033 | Throughput-only options are rejected for a rate group | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-034 | `configureGroup` runs once per child creation; different groups may select different policies, and an evicted group is configured again if it returns | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-035 | A child policy without a queue bound cannot be configured; nothing falls back to a default | [D-246](./decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound) | Ready |
 
 ### AdaptiveCapacityPolicy (AC)
 
@@ -734,8 +774,8 @@ All timing and timeout cases use a virtual monotonic clock and manual scheduler.
    record the decision in [decisions.md](./decisions.md).
 2. **Find every implementation of the changed case IDs** by grepping for the ID
    across bindings. That is the entire point of the ID convention.
-3. **Update every affected binding in the same change.** A binding left behind is
-   a parity break, not a follow-up task.
+3. **Update every affected binding that exposes the utility in the same change.**
+   A supported binding left behind is a parity break, not a follow-up task.
 4. **If a binding cannot satisfy the change**, that is a specification problem.
    Either the contract is wrong, or the case belongs in
    [technical tests](#technical-tests) with an explicit per-language variation
@@ -748,12 +788,12 @@ All timing and timeout cases use a virtual monotonic clock and manual scheduler.
 
 ## Per-binding commands
 
-These commands validate the development scaffolds. They do not claim behavioral
-coverage, integration coverage, or the 80% target described above.
+These commands run each binding's current suite. See
+[implementation status](#implementation-status) for verified C# behavior.
 
 | Binding | Runner | Command | Status |
 | --- | --- | --- | --- |
-| C# | xUnit v3 (`xunit.v3` 4.0.2) | `make test-csharp` | Scaffold only; no behavior tests |
+| C# | xUnit v3 (`xunit.v3` 4.0.2) | `make test-csharp` | Local rate-control behavior tests |
 | TypeScript | Vitest 5.0.3 | `make test-typescript` | Scaffold only; no behavior tests |
 | Rust | Built-in Rust test harness | `make test-rust` | Scaffold only; no behavior tests |
 | Go | Built-in `go test` harness | `make test-go` | Scaffold only; no behavior tests |

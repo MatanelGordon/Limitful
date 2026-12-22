@@ -181,7 +181,7 @@ Loose synchronizers need nothing else. Accurate synchronizers also need:
 | `ThroughputController` | Atomic reservation · **authoritative coordination time** · idempotent identity sets · epoch |
 | `GroupedRateController` | One atomic claim checking the group limit and the global ceiling together · idempotent identity sets · leases/TTL |
 | `ParallelWorkers` | Idempotent identity sets · leases/TTL (worker allocation is not per item) |
-| `KeyedControllerRegistry` | Whatever its per-key controller requires, per scope |
+| `DynamicGroupController` | The capabilities required by each group's selected rate or throughput policy, per scope |
 
 ### Rules
 

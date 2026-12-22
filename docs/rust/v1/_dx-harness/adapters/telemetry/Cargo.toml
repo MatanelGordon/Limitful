@@ -1,0 +1,13 @@
+[package]
+name = "limitful-telemetry"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+tracing = []
+metrics = []
+
+[dependencies]
+limitful.workspace = true

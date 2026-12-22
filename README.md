@@ -3,10 +3,9 @@
 Load leveling for every stack: a fast, Bottleneck-style job queue and rate
 limiter for C#, TypeScript, Rust, Go, and Python.
 
-> **Project status: development scaffolds.** The five target-language workspaces
-> are ready for development, but no Limitful behavior has been implemented yet.
-> The documentation remains the portability contract that each implementation
-> must satisfy.
+> **Project status: early implementation.** C# has local rate control in
+> `Limitful.Core`. The other four language workspaces are development scaffolds.
+> See [implementation status](./docs/testing.md#implementation-status) for coverage.
 
 ## Components
 
@@ -38,9 +37,8 @@ remain separate from the primary package using each ecosystem's native layout.
 | Go | `go/` | Module-root package with normal subpackages | `go test` |
 | Python | `python/main` | uv workspace | pytest |
 
-The scaffolds contain no library implementation. Their publication metadata is
-prepared, but the release workflow rejects the placeholder `0.0.0` versions.
-The small Python import test validates packaging only.
+Publication metadata is prepared. The release workflow rejects the placeholder
+`0.0.0` versions. The Python import test validates packaging only.
 
 ## Development
 

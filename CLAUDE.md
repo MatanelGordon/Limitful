@@ -8,10 +8,9 @@ TypeScript, Rust, Go, and Python.
 work; those documents are what to build. When they disagree, the documents win —
 and the disagreement is a bug in this file.
 
-> **Status: development scaffolds.** C#, TypeScript, Rust, Go, and Python
-> workspaces exist and their toolchains run, but no Limitful behavior has been
-> implemented. A scaffold is not an implemented binding and does not satisfy any
-> business-test matrix row.
+> **Status: early implementation.** C# has a local rate-control implementation.
+> TypeScript, Rust, Go, and Python have development scaffolds. See
+> [implementation status](./docs/testing.md#implementation-status) for tested cases.
 
 ## Where things are
 
@@ -25,7 +24,7 @@ and the disagreement is a bug in this file.
 | **What every controller shares** — submission, `JobOptions`, admission queries | [docs/subsystems/controller-contract.md](./docs/subsystems/controller-contract.md) |
 | RateController | [docs/utilities/rate-controller.md](./docs/utilities/rate-controller.md) |
 | ThroughputController | [docs/utilities/throughput-controller.md](./docs/utilities/throughput-controller.md) |
-| KeyedControllerRegistry *(draft — build this next)* | [docs/utilities/keyed-controller-registry-draft.md](./docs/utilities/keyed-controller-registry-draft.md) |
+| DynamicGroupController *(draft — build this next)* | [docs/utilities/dynamic-group-controller-draft.md](./docs/utilities/dynamic-group-controller-draft.md) |
 | GroupedRateController | [docs/utilities/grouped-rate-controller.md](./docs/utilities/grouped-rate-controller.md) |
 | ParallelWorkers | [docs/utilities/parallel-workers.md](./docs/utilities/parallel-workers.md) |
 | AsyncAccumulator | [docs/utilities/async-accumulator.md](./docs/utilities/async-accumulator.md) |
@@ -38,14 +37,15 @@ and the disagreement is a bug in this file.
 | Redis synchronization (`RedisHealthcheck`, `RedisSynchronization`, `LooseRedisSynchronization`) | [docs/subsystems/redis-synchronization.md](./docs/subsystems/redis-synchronization.md) |
 | Events, metrics, the optional OTel package | [docs/subsystems/observability.md](./docs/subsystems/observability.md) |
 | Documentation site contract | [docs/site/SPEC.md](./docs/site/SPEC.md) |
+| C# developer experience: shared conventions and per-utility surfaces | [docs/csharp/v1/README.md](./docs/csharp/v1/README.md) |
 
 `Q&A-Round-3.md` is the raw grooming transcript, kept for provenance. Its
 decisions are consolidated in [docs/decisions.md](./docs/decisions.md); cite the
 `D-nnn` record, not the transcript.
 
 **Build order** is recorded in
-[D-160](./docs/decisions.md#d-160-roadmap-order-keyed-registry-then-shared-job-options-then-supervision-then-outcome-classification):
-`KeyedControllerRegistry` → shared `JobOptions` and deadline estimation → worker
+[D-160](./docs/decisions.md#d-160-roadmap-order-dynamic-group-controller-then-shared-job-options-then-supervision-then-outcome-classification):
+`DynamicGroupController` → shared `JobOptions` and deadline estimation → worker
 supervision → outcome classification.
 
 **Canonical name and coordination boundary.** The project and library are
@@ -177,8 +177,8 @@ one is never a local decision.
 - **Dead workers are never revived**; retiring workers finish their current task.
 - A batch **never exceeds its max weight**, except one over-max item running alone
   in flexible mode.
-- **A keyed registry never evicts a key with queued or in-flight work**, and
-  reaching the key limit rejects the newcomer instead
+- **A dynamic group controller never evicts a key with queued or in-flight
+  work**, and reaching the key limit rejects the newcomer instead
   ([D-122](./docs/decisions.md#d-122-eviction-never-discards-live-work)).
 - **A work-item failure never terminates a worker loop.** The loop catches,
   reports, and continues; worker-loop failure is not a public behavior
