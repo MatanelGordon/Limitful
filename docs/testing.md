@@ -298,6 +298,9 @@ All time cases use a virtual monotonic clock and manual scheduler.
 
 ### GroupedRateController (GRC)
 
+These cases do not apply to Rust, which does not expose
+`GroupedRateController` ([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
+
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
 | GRC-001 | Each group's in-flight count stays at or under its own limit | [D-186](./decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention) | Ready |
@@ -321,7 +324,8 @@ All time cases use a virtual monotonic clock and manual scheduler.
 ### ParallelWorkers (PW)
 
 These cases do not apply to TypeScript, which does not expose `ParallelWorkers`
-([D-216](./decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
+([D-216](./decisions.md#d-216-typescript-does-not-expose-parallelworkers)),
+or to Rust ([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
 
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
@@ -409,6 +413,9 @@ These cases do not apply to TypeScript, which does not expose `ParallelWorkers`
 
 ### WeightedAsyncAccumulator (WAA)
 
+Rust runs these cases against `AsyncAccumulator` with weighting enabled
+([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
+
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
 | WAA-001 | The weight function is called exactly once per item, at submission | [D-052](./decisions.md#d-052-item-weight-is-computed-once-at-insertion) | Ready |
@@ -429,6 +436,9 @@ These cases do not apply to TypeScript, which does not expose `ParallelWorkers`
 | WAA-016 | Every decided accumulator per-item, batch-timeout, instance-cancellation, controller-injection, and compensation case is inherited unchanged | [D-187](./decisions.md#d-187-accumulator-item-and-instance-signals-have-distinct-effects), [D-188](./decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch) | Ready |
 
 ### RetryDecorator (RD)
+
+RD-015 and RD-016 do not apply to Rust, which has no deferred retry path
+([D-245](./decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
 
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
@@ -633,6 +643,14 @@ Divergence in a shared case is a contract bug, not a per-controller detail
 | JO-028 | Saturation snapshots are advisory and racy and never reserve admission | [D-113](./decisions.md#d-113-admission-estimation-is-advisory-and-never-reserves-capacity) | Ready |
 | JO-029 | With deduplication enabled, a duplicate queued job is rejected as `AlreadyQueued` and never shares the original result | [D-184](./decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates) | Ready |
 | JO-030 | Deduplication uses the caller's hash/key function and remains separate from the correlation ID | [D-184](./decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates) | Ready |
+| JO-031 | With coalescing enabled, a call whose key matches a queued or running job attaches to it: one queue entry, one slot, one execution | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-032 | Every attached caller receives the same terminal outcome — value, task failure, or library outcome such as a queue-wait timeout | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-033 | Coalescing never caches: a call made after the shared outcome was delivered starts a new job | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-034 | One caller's cancellation detaches only that caller; the shared job is cancelled only when every attached caller has cancelled, and then follows D-182 | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-035 | A wrapper cannot enable both deduplication and coalescing: configuration error, or unrepresentable | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-036 | Each attachment emits exactly one `CallCoalesced` event carrying the shared job's id | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-037 | A coalesced call that sets `priority`, `deadline`, `cost`, or `id` is rejected at submission as `InvalidJobOptions`; a cancellation signal is accepted | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
+| JO-038 | How an attached caller's `priority`, `deadline`, and `cost` apply to a shared job | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | **Blocked** — not decided |
 
 ### Shared error contract (ER)
 

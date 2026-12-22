@@ -3,7 +3,8 @@
 Condensed and re-verified from the run's Rust research brief. Every crate
 version and API claim below was checked on 2026-12-18 against crates.io and
 the published crate sources (`static.crates.io` tarballs) or the Rust project
-pages. Claims I could not verify are marked **unverified** and nothing in the
+pages. The Asyncband rows were checked on 2026-12-22 against the published
+0.8.1 source. Claims I could not verify are marked **unverified** and nothing in the
 design depends on them.
 
 ## Toolchain facts the design relies on
@@ -11,7 +12,8 @@ design depends on them.
 | Fact | Verified against | Consequence for Limitful |
 | --- | --- | --- |
 | Rust 1.100 is current stable (1.101 ships 2026-12-24) | releases.rs | MSRV can be modern without stranding users |
-| Edition 2024 and async closures (`AsyncFn*`) stable since 1.85 | releases.rs 1.85.0 | Edition 2024, MSRV 1.85 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)) |
+| Edition 2024 and async closures (`AsyncFn*`) stable since 1.85 | releases.rs 1.85.0 | Edition 2024 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)) |
+| Asyncband 0.8.1 declares `rust-version = "1.86.0"` | its `Cargo.toml` | MSRV 1.86 ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)) |
 | `async fn` / RPITIT in traits stable since 1.75 | releases.rs 1.75.0 | Usable for generic traits, not `dyn` |
 | Return-type notation (RTN) and TAIT still nightly; the 2026 goal targets "late this year" | goals.rust-lang.org/2026/rtn | No `Send` bounds on trait-returned futures; we return **named** futures (`Run<F>`) so `Send` leaks through auto traits |
 | `async fn` in `dyn Trait` is not stable | goals.rust-lang.org (afidt-box) | `SynchronizationProvider` and `Clock` return `BoxFuture` |
@@ -31,6 +33,7 @@ design depends on them.
 | Crate | Version | What we took | What we rejected |
 | --- | --- | --- | --- |
 | `tokio` | 1.54.2 | Runtime, `time::pause`/`advance` virtual time, `Semaphore`'s documented `# Cancel safety` section, `watch` for "latest value" (a held `watch::Ref` blocks the writer, so readers clone before awaiting; `changed()` skips the value already seen) | `Semaphore` as the core: its waiter queue is unbounded (INV-3) |
+| `asyncband` (formerly `mea`) | 0.8.1 | The private building block ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)): `semaphore` (`reduce_permits` records a deficit that returning permits repay; cancel-safe `acquire`), `shutdown` (request plus guards), `completion` (one value to many waiters, late ones included), `oneshot`; `latch` in tests. Apache-2.0, incubating, no default features | `OnceMap` (no remove-if), `singleflight` (a cancelled leader makes the next caller run again; errors are not shared), `mpsc` (FIFO only, unbounded `send` waiters), `broadcast` (drops values), any Asyncband type in the public API |
 | `tokio-util` | 0.7.20 | `CancellationToken` (`cancelled`, `child_token`, `cancelled_owned`, `run_until_cancelled`) as the cancellation primitive; `TaskTracker` (`close`, `wait`) as the lifecycle model | — |
 | `tower` | 0.5.3 | `Layer`/`Service` for the `limitful-tower` adapter; `GlobalConcurrencyLimitLayer::with_semaphore` shows that sharing a budget needs one shared handle | `BoxError` + downcast as the core error model; `ConcurrencyLimitLayer::new` builds a new semaphore per `layer()` call |
 | `backon` | 1.7.1 | Retry as a combinator over `FnMut() -> Fut`; backoff is `Iterator<Item = Duration>` (`pub trait Backoff: Iterator<Item = Duration> + Send + Sync + Unpin`) so backon builders plug into `Retry::backoff_schedule` with no dependency | Re-exporting backon: it returns only the **last** error (D-017 needs all) and knows nothing of terminal cancellation (INV-5) |
@@ -45,7 +48,7 @@ design depends on them.
 | `tonic` | 0.14.11 | Limit inside the RPC method with `run`. Declares Rust 1.88, as do `redis` 1.8.5 and `deadpool-redis` 0.23.1: integration MSRVs sit above core's 1.85 | — |
 | `thiserror` | 2.0.21 | Conventional `Display`/`source()` derivation for `Error<E>` | — |
 | `governor` | 0.10.4 | `Clock` trait and `FakeRelativeClock` precedent | Wrapping it: its default clock ignores tokio's paused time (**unverified** inference from source), it has no bounded queue, and keyed state needs manual `retain_recent()` |
-| `tower-resilience` | 0.13.0 | Per-listener `catch_unwind` isolation; `ResilienceError<E>::Application(E)` precedent | Its "pipeline of layers" as the primary surface |
+| `tower-resilience` | 0.13.0 | Per-listener `catch_unwind` isolation; `ResilienceError<E>::Application(E)` precedent | Its "pipeline of layers" as the primary surface. Its README also lists bulkhead, adaptive, and coalescing layers (checked 2026-12-22); they serve tower services only, while Limitful's work on any future and share its bounded queue |
 | `futures` / `tokio-stream` | 0.3.34 / 0.1.19 | `buffer_unordered(n)` is the native way to bound stream submissions | `chunks_timeout` as an accumulator: no per-caller outcome |
 
 ## Idioms adopted
@@ -97,7 +100,11 @@ design depends on them.
   backon 1.7.1 (`backoff/api.rs`, `retry.rs`, `backoff/exponential.rs`:
   `ExponentialBuilder` is `Copy`), reqwest-middleware 0.5.2 (`middleware.rs`),
   redis 1.8.5 (`aio/mod.rs`, `aio/connection_manager.rs`, `script.rs`),
-  metrics 0.25.1 (`macros.rs`).
+  metrics 0.25.1 (`macros.rs`), asyncband 0.8.1 (`Cargo.toml`;
+  `semaphore/mod.rs`: `reduce_permits`, `drain_permits`, `release`;
+  `completion/mod.rs`; `shutdown/mod.rs`; `once/once_map/mod.rs`: `compute`,
+  `discard`, `remove`, with no conditional removal), and tokio's
+  `Semaphore::forget_permits`, which removes only idle permits.
 - Rust: <https://releases.rs/docs/1.85.0/>, <https://releases.rs/docs/1.75.0/>,
   <https://goals.rust-lang.org/2026/rtn.html>,
   <https://doc.rust-lang.org/nightly/core/future/trait.AsyncDrop.html>,

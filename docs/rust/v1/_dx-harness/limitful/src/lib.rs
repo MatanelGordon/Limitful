@@ -64,7 +64,6 @@ pub mod probe;
 pub mod retry;
 pub mod sync;
 pub mod throughput;
-mod workers;
 // Every public type is reachable from the crate root as well as its module.
 pub use accumulator::*;
 pub use adaptive::*;
@@ -74,7 +73,6 @@ pub use probe::*;
 pub use retry::*;
 pub use sync::*;
 pub use throughput::*;
-pub use workers::*;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Clock: Send + Sync + 'static {

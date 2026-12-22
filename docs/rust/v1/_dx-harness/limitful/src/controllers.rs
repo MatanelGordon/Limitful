@@ -1,6 +1,12 @@
 use super::*;
 use std::hash::Hash;
 
+/// What a `concurrency_sampler` sees at each sample.
+pub struct SampleContext {
+    pub concurrency: usize,
+    pub completed_since_last_sample: u64,
+}
+
 #[must_use]
 pub struct Run<F>(PhantomData<F>);
 impl<F: Future<Output = Result<T, E>>, T, E> Future for Run<F> {
@@ -22,19 +28,48 @@ impl<T, E> JobHandle<T, E> {
     }
 }
 
-pub struct Controlled<I, F>(PhantomData<fn(I)>, Arc<F>);
-impl<I, F> Clone for Controlled<I, F> {
+/// Duplicate-policy marker: no `deduplicate_by` yet, so `coalesce_by` is available.
+pub struct Plain;
+/// Duplicate-policy marker: `deduplicate_by` was set, so `coalesce_by` is not (D-244).
+pub struct Deduplicating;
+
+pub struct Controlled<I, F, D = Plain>(PhantomData<(fn(I), D)>, Arc<F>);
+impl<I, F, D> Clone for Controlled<I, F, D> {
     fn clone(&self) -> Self {
         todo!()
     }
 }
-impl<I, F, Fut, T, E> Controlled<I, F>
+impl<I, F, Fut, T, E> Controlled<I, F, Plain>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    /// Rejects a duplicate while the first is queued (D-184).
+    pub fn deduplicate_by(
+        self,
+        key: impl Fn(&I) -> String + Send + Sync + 'static,
+    ) -> Controlled<I, F, Deduplicating> {
+        todo!()
+    }
+    /// Attaches a duplicate to the queued or running job (D-244). The shared job
+    /// runs as a task, so the function, its future, and the value must be shareable.
+    pub fn coalesce_by(self, key: impl Fn(&I) -> String + Send + Sync + 'static) -> Coalesced<I, F>
+    where
+        F: Send + Sync + 'static,
+        I: Send + 'static,
+        Fut: Send + 'static,
+        T: Clone + Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
+        todo!()
+    }
+}
+impl<I, F, D, Fut, T, E> Controlled<I, F, D>
 where
     F: Fn(I) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
     options!(name: impl Into<Arc<str>>,
-        deduplicate_by: impl Fn(&I) -> String + Send + Sync + 'static,
         classify: impl Fn(&Result<T, E>) -> OutcomeClass + Send + Sync + 'static);
     pub fn call(&self, input: I) -> Run<Fut> {
         todo!()
@@ -56,6 +91,42 @@ where
         T: Send + 'static,
         E: Send + 'static,
     {
+        todo!()
+    }
+}
+
+/// A wrapper whose identical concurrent calls share one job (D-244, RS-021).
+pub struct Coalesced<I, F>(PhantomData<fn(I)>, Arc<F>);
+impl<I, F> Clone for Coalesced<I, F> {
+    fn clone(&self) -> Self {
+        todo!()
+    }
+}
+impl<I, F, Fut, T, E> Coalesced<I, F>
+where
+    F: Fn(I) -> Fut + Send + Sync + 'static,
+    I: Send + 'static,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: Clone + Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    options!(name: impl Into<Arc<str>>,
+        classify: impl Fn(&Result<T, E>) -> OutcomeClass + Send + Sync + 'static);
+    pub fn call(&self, input: I) -> CoalescedCall<T, E> {
+        todo!()
+    }
+    /// Accepts only `cancellation` until D-244's open item is decided; any other
+    /// field resolves to `Err(Error::InvalidJobOptions { .. })`.
+    pub fn call_with(&self, input: I, options: JobOptions) -> CoalescedCall<T, E> {
+        todo!()
+    }
+}
+/// One caller's view of a shared job. Dropping it detaches this caller only.
+#[must_use]
+pub struct CoalescedCall<T, E>(PhantomData<Result<T, E>>);
+impl<T, E> Future for CoalescedCall<T, E> {
+    type Output = Result<T, Error<Arc<E>>>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         todo!()
     }
 }
@@ -166,17 +237,8 @@ macro_rules! groups {
         }
     };
 }
-pub trait StaticKey: Copy + Eq + Hash + fmt::Debug + fmt::Display + Send + Sync + 'static {}
-impl<G: Copy + Eq + Hash + fmt::Debug + fmt::Display + Send + Sync + 'static> StaticKey for G {}
 pub trait DynamicKey: Clone + Eq + Hash + fmt::Display + Send + Sync + 'static {}
 impl<K: Clone + Eq + Hash + fmt::Display + Send + Sync + 'static> DynamicKey for K {}
-groups!(
-    GroupedRateController,
-    Group,
-    G,
-    StaticKey,
-    GroupedSnapshot<G>
-);
 groups!(
     DynamicGroupController,
     DynamicGroup,
@@ -185,29 +247,6 @@ groups!(
     DynamicSnapshot
 );
 
-pub struct GroupLimits(());
-impl GroupLimits {
-    pub fn new(concurrency: usize) -> Self {
-        todo!()
-    }
-    queue!();
-}
-impl<G: StaticKey> GroupedRateController<G> {
-    pub fn builder() -> GroupedBuilder<G> {
-        todo!()
-    }
-}
-pub struct GroupedBuilder<G>(PhantomData<G>);
-impl<G: StaticKey> GroupedBuilder<G> {
-    identity!();
-    options!(default_group: G, global_concurrency: usize, clock: impl Clock, synchronization: SynchronizationScope);
-    pub fn group(self, key: G, limits: GroupLimits) -> Self {
-        todo!()
-    }
-    pub fn build(self) -> Result<GroupedRateController<G>, ConfigError> {
-        todo!()
-    }
-}
 impl<K: DynamicKey> DynamicGroupController<K> {
     pub fn builder<P: Into<GroupPolicy>>(
         configure_group: impl Fn(&K) -> P + Send + Sync + 'static,

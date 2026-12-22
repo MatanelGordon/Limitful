@@ -2,8 +2,8 @@
 
 Every Limitful utility exposes **events** (push, typed, raw) and **snapshots**
 (pull, immutable values). Core has no logging, metrics, or tracing dependency
-and never logs on your behalf; the `limitful-tracing`, `limitful-metrics`, and
-`limitful-opentelemetry` crates turn events and snapshots into telemetry
+and never logs on your behalf; the `limitful-telemetry` crate (`tracing` and
+`metrics` features) and `limitful-opentelemetry` turn events and snapshots into telemetry
 ([RS-010](./decisions.md#rs-010-how-are-events-delivered),
 [RS-014](./decisions.md#rs-014-how-are-adapters-packaged)). Semantics:
 [observability spec](../../subsystems/observability.md).
@@ -56,12 +56,12 @@ pub fn later(limit: &RateController) {
   mid-delivery, the call that committed a change has delivered its events
   before it returns; on a `current_thread` runtime (every `#[tokio::test]`)
   that is always the case.
-- **Payloads.** Controller, accumulator, worker, probe, and synchronization
+- **Payloads.** Controller, accumulator, probe, and synchronization
   events are owned `'static` values (`Clone`): nothing in them is a live view
   of internal state, and you can send them to another task as they are.
-  `RetryEvent<'_, E>` and `DeferredRetryEvent<'_, E>` are the exception: they
-  borrow your error (`&Error<E>`) so `E` need not be `Clone`. Convert them to
-  an owned summary inside the listener before sending them anywhere
+  `RetryEvent<'_, E>` is the exception: it
+  borrows your error (`&Error<E>`) so `E` need not be `Clone`. Convert them to
+  an owned summary inside the listener before sending it anywhere
   ([retry-decorator.md](./retry-decorator.md#observability)).
 - **Panics.** Each listener call runs under `catch_unwind`: with the default
   `panic = "unwind"`, a panicking listener never affects the job, the utility,
@@ -72,15 +72,14 @@ pub fn later(limit: &RateController) {
   event of that utility. Hand slow work to a channel
   ([below](#forward-events-to-an-async-consumer)).
 - With no listeners, no event payload is built.
-- Events never replace a caller's result — except on `DeferredRetryQueue`,
-  where the `Finished` event *is* the outcome.
+- Events never replace a caller's result.
 
 ## Controller events
 
-All four controllers emit `ControllerEvent` (`#[non_exhaustive]`). Every
+All three controllers, and a dynamic group's children, emit `ControllerEvent` (`#[non_exhaustive]`). Every
 `ControllerEvent` variant carries `controller_id` (the builder `name`) and
 `occurred_at` (the controller clock's `tokio::time::Instant`); `ProbeEvent`
-carries `probe_id` and `occurred_at` too, while accumulator, worker, and
+carries `probe_id` and `occurred_at` too, while accumulator and
 synchronization events carry only their own fields. `occurred_at` is
 monotonic and follows paused test time; an exporter that needs wall-clock time
 stamps `SystemTime::now()` in its listener, which runs right after the commit. Field names are the TypeScript names in `snake_case`; durations are
@@ -94,12 +93,13 @@ stamps `SystemTime::now()` in its listener, which runs right after the commit. F
 | `JobStarted` | A job was admitted and started | `queued_for` |
 | `JobFinished` | A job reached its terminal outcome | `outcome: JobOutcome`, `duration` |
 | `JobRejected` | Admission failed; nothing ran | `reason: RejectReason` |
+| `CallCoalesced` | A [coalesced call](./controller.md#coalesce-concurrent-identical-calls) attached to a queued or running job instead of starting one ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | `task_name`, `group`, `job_id` of the shared job |
 | `CreditsSpent` | Throughput: cost spent at launch | `cost`, `remaining` |
 | `EligibilityDelayed` | Throughput: the next start must wait | `until` |
 | `QuotaAdjusted`, `ConfigurationUpdated` | Throughput: quota or live update | `balance`; generations |
 | `EffectiveConcurrencyChanged` | A sampler or adaptive policy moved capacity | `from`, `to`, `reason` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | Dynamic groups | `group`, `policy`, `idle_for`, `active_groups` |
-| `ControllerStateChanged` | Lifecycle: `Created → Running → Draining/Cancelling → Closed` | `from`, `to` |
+| `ControllerStateChanged` | Lifecycle: `Created → Running → Draining/Cancelling → Closed`; `Draining → Cancelling` when `CancelPending` escalates a drain ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)) | `from`, `to` |
 | `Sample` | Periodic sample (when sampling is configured) | `queued`, `in_flight` |
 
 `JobOutcome` is `Succeeded`, `Failed`, `Cancelled { stage, cause }`,
@@ -108,12 +108,10 @@ from a `CancelPending` shutdown.
 
 | Utility | Event enum | Delivered via |
 | --- | --- | --- |
-| `AsyncAccumulator`, `WeightedAsyncAccumulator` | `AccumulatorEvent` (`BatchStarted`, `BatchFinished`, `BatchExceeded`, `MaxBatch`, `ItemFinished`, `ItemRejected`, `CompensationFailed`, `Sample`) | `on_event`, `subscribe` |
-| `ParallelWorkers` | `WorkerEvent` (`WorkerStarted`, `WorkerStopped`, `InvocationCompleted`, `InvocationFailed`, `InvocationPanicked`, `WorkerCountChanged`, `Sample`) | `on_event`, `subscribe` |
+| `AsyncAccumulator` | `AccumulatorEvent` (`BatchStarted`, `BatchFinished`, `BatchExceeded`, `MaxBatch`, `ItemFinished`, `ItemRejected`, `CompensationFailed`, `Sample`) | `on_event`, `subscribe` |
 | `Retry` | `RetryEvent<'_, E>` (`AttemptFailed`, `Succeeded`, `Exhausted`, `Stopped`) — borrows the error | `on_event` |
-| `DeferredRetryQueue` | `DeferredRetryEvent<'_, E>` (`Accepted`, `AttemptFailed`, `Finished`) | `on_event` |
-| `Probe` | `ProbeEvent` (`Refreshed`, `RefreshFailed`, `BecameStale`) | `on_event` (builder), `subscribe` (live handle) |
-| Synchronization providers | `SynchronizationEvent` (`Degraded`, `Recovered`, `MembershipChanged`, `PeerEvicted`) | `subscribe` on the provider |
+| `Probe` (after v1) | `ProbeEvent` (`Refreshed`, `RefreshFailed`, `BecameStale`) | `on_event` (builder), `subscribe` (live handle) |
+| Synchronization providers (v1.1) | `SynchronizationEvent` (`Degraded`, `Recovered`, `MembershipChanged`, `PeerEvicted`) | `subscribe` on the provider |
 
 The exact portable event payloads are still an
 [open item](../../subsystems/observability.md#open-items); these are the Rust
@@ -134,12 +132,9 @@ pub fn readiness(limit: &RateController) -> bool {
 | --- | --- |
 | `RateSnapshot` | `state`, `concurrency`, `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`, `totals`, `synchronization`, `listener_panics` |
 | `ThroughputSnapshot` | `limit`, `per`, `strategy`, `effective_limit`, `credits_available`, `quota_balance`, `next_eligible_in`, `queued`, `generation` |
-| `GroupedSnapshot<G>` | totals plus `groups: Vec<(G, GroupSnapshot)>` (static groups are safe to enumerate) |
 | `DynamicSnapshot` | `active_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure` — never a list of keys |
 | `AccumulatorSnapshot` | `queued`, `current_batch_size`, `current_batch_weight: Option<u32>`, `in_flight_batches` |
-| `WorkersSnapshot` | `current_workers`, `desired_workers`, `working`, `completed`, `failed` |
-| `ProbeSnapshot<T>` | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
-| `DeferredRetrySnapshot` | `accepted`, `delayed`, `running`, `succeeded`, `failed`, `cancelled` |
+| `ProbeSnapshot<T>` (after v1) | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
 
 ## tracing
 
@@ -184,17 +179,17 @@ The time inside `load_invoice` before `db.query` begins is the admission wait.
 Creating `db.query` outside the job (`limit.run(fut.instrument(span))`) would
 start its clock before admission and include queueing.
 
-`limitful-tracing` turns **controller** events into `tracing` events under the
-`limitful` target (`queued_for`, `duration`, `outcome`, `reason` as fields);
-you install the subscriber. Accumulator, worker, probe, and synchronization
-events have no adapter entry point yet: write the listener yourself, as below.
+`limitful-telemetry` with its `tracing` feature turns **controller** events into
+`tracing` events under the `limitful` target (`queued_for`, `duration`,
+`outcome`, `reason` as fields); you install the subscriber. Accumulator, probe,
+and synchronization events have no adapter entry point yet: write the listener yourself, as below.
 
 ```rust
 use limitful::{ControllerEvent, RateController};
 
 pub fn trace_events(limit: &RateController) {
     limit
-        .subscribe(limitful_tracing::controller_listener())
+        .subscribe(limitful_telemetry::tracing::controller_listener())
         .detach();
 
     // The same idea by hand, for the fields you care about:
@@ -221,7 +216,7 @@ use std::time::Duration;
 pub fn export(limit: RateController) -> tokio::task::JoinHandle<()> {
     // Counters and histograms from events:
     limit
-        .subscribe(limitful_metrics::controller_listener("payments"))
+        .subscribe(limitful_telemetry::metrics::controller_listener("payments"))
         .detach();
 
     // Gauges from snapshots, on your own schedule, until the controller closes:
@@ -232,7 +227,7 @@ pub fn export(limit: RateController) -> tokio::task::JoinHandle<()> {
         loop {
             tokio::select! {
                 () = &mut closed => break, // the loop never keeps a closed controller alive
-                _ = every.tick() => limitful_metrics::record_rate_snapshot("payments", &limit.snapshot()),
+                _ = every.tick() => limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot()),
             }
         }
     })
@@ -251,7 +246,7 @@ pub fn by_hand(limit: &RateController) -> limitful::Subscription {
 }
 ```
 
-`limitful-metrics` names: `limitful_jobs_started_total`, `limitful_jobs_finished_total{outcome}`,
+`limitful-telemetry`'s `metrics` feature names: `limitful_jobs_started_total`, `limitful_jobs_finished_total{outcome}`,
 `limitful_jobs_rejected_total{reason}`, `limitful_queue_wait_seconds`,
 `limitful_job_seconds`, gauges `limitful_in_flight`, `limitful_queued`,
 `limitful_effective_concurrency`, each with a `component` label. They cover
@@ -264,9 +259,9 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 
 | Function | Signature | What it does |
 | --- | --- | --- |
-| `limitful_tracing::controller_listener()` | `-> impl Fn(&ControllerEvent) + Send + Sync + 'static` | One `tracing` event per controller event, target `limitful` |
-| `limitful_metrics::controller_listener(component)` | `(component: &str) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Counters and histograms labelled `component`; the closure owns the label |
-| `limitful_metrics::record_rate_snapshot(component, snapshot)` | `(component: &str, snapshot: &RateSnapshot)` | Sets the gauges once; call it on your own schedule |
+| `limitful_telemetry::tracing::controller_listener()` | `-> impl Fn(&ControllerEvent) + Send + Sync + 'static` | One `tracing` event per controller event, target `limitful` |
+| `limitful_telemetry::metrics::controller_listener(component)` | `(component: &str) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Counters and histograms labelled `component`; the closure owns the label |
+| `limitful_telemetry::metrics::record_rate_snapshot(component, snapshot)` | `(component: &str, snapshot: &RateSnapshot)` | Sets the gauges once; call it on your own schedule |
 | `ControllerMetrics::new(meter)` | `(meter: &opentelemetry::metrics::Meter) -> ControllerMetrics`, then `.attributes(..)`, `.allow_task_names(..)` | Creates the instruments once |
 | `ControllerMetrics::listener()` | `(&self) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Records counters and histograms; captures the meter, attributes, and allow-list |
 | `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Registers observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` unregisters them |

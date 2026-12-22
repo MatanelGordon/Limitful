@@ -16,6 +16,7 @@ idiomatic equivalent elsewhere. Neither is secondary
 - [Cost means different things](#cost-means-different-things)
 - [Priority](#priority)
 - [Deduplication](#deduplication)
+- [Coalescing](#coalescing)
 - [Advisory admission queries](#advisory-admission-queries)
 - [Saturation snapshots](#saturation-snapshots)
 - [Deadline-aware enqueueing](#deadline-aware-enqueueing)
@@ -182,7 +183,31 @@ already present in queued work, the new submission fails with the semantic
 
 The duplicate never attaches to the original submission's awaitable.
 Deduplication identity is separate from `JobOptions.id`, which remains an opaque
-correlation ID. No in-flight deduplication behavior is specified.
+correlation ID. No in-flight deduplication behavior is specified; coalescing,
+below, is the attaching alternative.
+
+## Coalescing
+
+Call coalescing is optional
+([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)).
+The caller supplies a key function evaluated at submission. While a coalesced
+job with that key is **queued or running**, a new call with the same key does
+not submit a job: it attaches to the existing one and receives the same
+terminal outcome.
+
+| Rule | Behavior |
+| --- | --- |
+| Cost of a coalesced burst | One queue entry, one slot, one execution, one set of job events |
+| Announcement | Each attachment emits `CallCoalesced` once, with the shared job's id |
+| Shared outcome | Value, task failure, or library outcome, identical for every attached caller |
+| Caching | None: once the outcome is delivered, the next call with the key starts a new job |
+| One caller cancels | That caller detaches with the cancelled outcome for the job's current stage |
+| Every caller cancels | The shared job is cancelled under [D-182](../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) |
+| With deduplication | Exclusive: a wrapper has at most one duplicate policy |
+| Per-call `JobOptions` | Only a cancellation signal, until the open item is decided; `priority`, `deadline`, `cost`, or `id` fail at submission as `InvalidJobOptions` |
+
+Coalescing suits idempotent reads. It never caches, so it is not a response
+cache, and it never retries.
 
 ## Advisory admission queries
 
@@ -300,6 +325,7 @@ a selected dependency.
 | `cost` | `1` | Rejected at submission on `RateController` until weighted concurrency is decided ([D-116](../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
 | `deadline` | None | Opt-in |
 | Queued-job deduplication | Off | Caller enables it and supplies the hash/key function |
+| Call coalescing | Off | Caller enables it and supplies the key function; exclusive with deduplication ([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) |
 | `canStartNow` | Always available | Advisory |
 | `estimatedStartAt` | Available; may return absence | Never fabricated ([D-114](../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)) |
 | Completed-job retention | Off | Bounded if ever enabled; unbounded history is out of scope ([D-161](../decisions.md#d-161-explicitly-out-of-scope)) |
@@ -335,6 +361,7 @@ contract bug, not a per-controller detail.
 | Item | Status |
 | --- | --- |
 | Whether `RetryDecorator`'s three priority modes collapse into `JobOptions.priority`, and where probabilistic prioritization then lives | **Not decided.** Two mechanisms for one concept is a simplification opportunity ([D-016](../decisions.md#d-016-retry-scheduling-priority-is-configurable)) |
+| How a coalesced call's `priority`, `deadline`, and `cost` apply to a job the caller did not create | Not decided ([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)); until then those fields are rejected on a coalesced call |
 | The bounded-starvation rule that would unblock weighted concurrency cost | Not decided ([D-116](../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
 | How many priority bands, and whether aging or weighted-fair is the advanced default | Not decided |
 | Whether `estimatedStartAt` accepts a caller-supplied duration estimator, and its shape | Not decided |

@@ -2,7 +2,9 @@
 
 Many callers each submit one item and await **their own** result; the
 accumulator turns those items into one bulk call per batch. It is the
-DataLoader pattern with a bounded queue, timeouts, and correct shutdown.
+DataLoader pattern with a bounded queue, timeouts, and correct shutdown. To
+close batches on a weight budget (tokens, bytes, rows), add
+[`weigh_by`](./weighted-async-accumulator.md) to the same builder.
 Semantics: [AsyncAccumulator spec](../../utilities/async-accumulator.md).
 
 ## Quick start
@@ -461,9 +463,10 @@ impl Inventory {
 | Option | Type | Default | When omitted | Meaning |
 | --- | --- | --- | --- | --- |
 | batch function | `Fn(Batch<I>) -> Fut + Send + Sync + 'static` (`builder` argument) | **required** | — | `Fut: Future<Output = Result<Vec<Result<T, E>>, E>> + Send + 'static`; `I`, `T: Send + 'static`; `E: Send + Sync + 'static` (no `Clone`) |
-| `max_batch_size` | `usize` | `Undecided` | `build()` returns `ConfigError::Missing` | Items per batch |
+| `max_batch_size` | `usize` | `Undecided` | `build()` returns `ConfigError::Missing`, unless `weigh_by` is set: then unset means weight only | Items per batch |
+| `weigh_by` | `(Fn(&I) -> u32, u32, OverMaxPolicy)` | none: batches close on size and time only | Unweighted | Weight function, budget per batch, and over-max policy, given together ([weighted batching](./weighted-async-accumulator.md)) |
 | `accumulation_interval` | `Duration` | `Undecided` | `build()` returns `ConfigError::Missing` | Window after the first item |
-| `max_queued` | `usize` | `Undecided` | `build()` returns `ConfigError::Missing` | Queue bound |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound |
 | `max_concurrent_batches` | `usize` | `Undecided` (spec candidate: 1) | One batch at a time — the spec's candidate and the most conservative choice | Batching slots: batches running at once |
 | `overflow` | `Overflow` | `Reject` | `QueueFull` at once | Queue-full behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | No time limit before a batch | Stage timeouts before a batch |

@@ -1,36 +1,37 @@
-# WeightedAsyncAccumulator
+# Weighted batching: `AsyncAccumulator::weigh_by`
 
 An [`AsyncAccumulator`](./async-accumulator.md) whose batches close on a
 **weight** budget — tokens for an embeddings API, bytes for an upload, rows
-for a bulk write — instead of (or as well as) an item count. Everything else
-is inherited. Semantics:
+for a bulk write — instead of (or as well as) an item count. In Rust this is
+one builder option, `weigh_by`, not a second type ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)); everything else is
+the accumulator you already know. Semantics:
 [WeightedAsyncAccumulator spec](../../utilities/weighted-async-accumulator.md).
 
 ## Quick start
 
 ```rust
-use limitful::{Batch, Error, OverMaxPolicy, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, Batch, Error, OverMaxPolicy};
 use std::time::Duration;
 
 pub fn embedder(
     api: Embeddings,
-) -> Result<WeightedAsyncAccumulator<String, Vec<f32>, EmbedError>, limitful::ConfigError> {
-    WeightedAsyncAccumulator::builder(
-        move |texts: Batch<String>| {
-            let api = api.clone();
-            async move { api.embed(&texts).await }
-        },
+) -> Result<AsyncAccumulator<String, Vec<f32>, EmbedError>, limitful::ConfigError> {
+    AsyncAccumulator::builder(move |texts: Batch<String>| {
+        let api = api.clone();
+        async move { api.embed(&texts).await }
+    })
+    .weigh_by(
         |text: &String| count_tokens(text), // computed once, at submit
+        8_000,                              // tokens per request
+        OverMaxPolicy::Reject,              // a single text over 8,000 tokens is refused
     )
-    .max_batch_weight(8_000) // tokens per request
-    .over_max(OverMaxPolicy::Reject) // a single text over 8,000 tokens is refused
     .accumulation_interval(Duration::from_millis(20))
     .max_queued(10_000)
     .build()
 }
 
 pub async fn embed(
-    embedder: &WeightedAsyncAccumulator<String, Vec<f32>, EmbedError>,
+    embedder: &AsyncAccumulator<String, Vec<f32>, EmbedError>,
     text: String,
 ) -> Result<Vec<f32>, Error<EmbedError>> {
     embedder.submit(text).await
@@ -68,11 +69,10 @@ impl Embeddings {
 - An item heavier than the maximum on its own: `OverMaxPolicy::Reject` refuses it at
   submission; `OverMaxPolicy::RunAlone` runs it as a one-item batch — the only
   allowed overshoot ([D-051](../../decisions.md#d-051-a-single-over-max-item-runs-alone-in-flexible-mode-is-blocked-in-strict-mode)).
-- The batch function and the weight function are the two builder arguments:
-  they are what makes the accumulator weighted, and they cannot be swapped by
-  accident. The budget (`max_batch_weight`) and the over-max policy are named
-  and required; `build()` returns `ConfigError::Missing` without them
-  ([RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated)).
+- `weigh_by(weight, max_batch_weight, over_max)` takes the weight function,
+  the budget, and the over-max policy together, so a weighted accumulator
+  without a budget or a policy does not compile. The three have different
+  types, so they cannot be swapped by accident ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
 - Weights are `u32`, the same width as `JobOptions::cost` and throughput
   credits, so a batch's `total_weight()` can be spent as a cost without a
   conversion. Measure larger quantities (bytes of multi-gigabyte objects) in
@@ -90,7 +90,7 @@ impl Embeddings {
 ### Upload batches bounded by bytes and by count
 
 ```rust
-use limitful::{Batch, OverMaxPolicy, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, Batch, OverMaxPolicy};
 use std::time::Duration;
 
 pub struct Blob {
@@ -100,17 +100,17 @@ pub struct Blob {
 
 pub fn uploader(
     store: Store,
-) -> Result<WeightedAsyncAccumulator<Blob, String, StoreError>, limitful::ConfigError> {
-    WeightedAsyncAccumulator::builder(
-        move |blobs: Batch<Blob>| {
-            let store = store.clone();
-            async move { store.put_many(blobs.into_vec()).await }
-        },
+) -> Result<AsyncAccumulator<Blob, String, StoreError>, limitful::ConfigError> {
+    AsyncAccumulator::builder(move |blobs: Batch<Blob>| {
+        let store = store.clone();
+        async move { store.put_many(blobs.into_vec()).await }
+    })
+    .weigh_by(
         // Saturates: a blob of 4 GiB or more weighs u32::MAX and goes alone.
         |blob: &Blob| u32::try_from(blob.bytes.len()).unwrap_or(u32::MAX),
+        5_000_000,               // 5 MB per request...
+        OverMaxPolicy::RunAlone, // ...except a single larger blob, which goes alone
     )
-    .max_batch_weight(5_000_000) // 5 MB per request...
-    .over_max(OverMaxPolicy::RunAlone) // ...except a single larger blob, which goes alone
     .max_batch_size(100) // ...and never more than 100 blobs
     .accumulation_interval(Duration::from_millis(50))
     .max_queued(20_000)
@@ -142,7 +142,7 @@ proposal closes on whichever binds first, as the TypeScript draft does.
 ### Bulk writes sized by row count of each item
 
 ```rust
-use limitful::{Batch, Error, OverMaxPolicy, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, Batch, Error, OverMaxPolicy};
 use std::time::Duration;
 
 pub struct OrderLines {
@@ -155,28 +155,28 @@ const MAX_ROWS: u32 = 1_000;
 
 pub fn line_writer(
     db: Db,
-) -> Result<WeightedAsyncAccumulator<OrderLines, (), DbError>, limitful::ConfigError> {
-    WeightedAsyncAccumulator::builder(
-        move |orders: Batch<OrderLines>| {
-            let db = db.clone();
-            async move {
-                let count = orders.len();
-                db.insert_lines(orders.into_vec()).await?; // one multi-row INSERT, never more than MAX_ROWS rows
-                Ok((0..count).map(|_| Ok(())).collect()) // one Ok per row; E need not be Clone
-            }
-        },
+) -> Result<AsyncAccumulator<OrderLines, (), DbError>, limitful::ConfigError> {
+    AsyncAccumulator::builder(move |orders: Batch<OrderLines>| {
+        let db = db.clone();
+        async move {
+            let count = orders.len();
+            db.insert_lines(orders.into_vec()).await?; // one multi-row INSERT, never more than MAX_ROWS rows
+            Ok((0..count).map(|_| Ok(())).collect()) // one Ok per row; E need not be Clone
+        }
+    })
+    .weigh_by(
         // Saturates: an order with more than u32::MAX lines is simply over MAX_ROWS.
         |order: &OrderLines| u32::try_from(order.lines.len()).unwrap_or(u32::MAX),
+        MAX_ROWS,
+        OverMaxPolicy::Reject, // a hard bound: RunAlone would let one large order exceed it
     )
-    .max_batch_weight(MAX_ROWS)
-    .over_max(OverMaxPolicy::Reject) // a hard bound: RunAlone would let one large order exceed it
     .accumulation_interval(Duration::from_millis(25))
     .max_queued(5_000)
     .build()
 }
 
 pub async fn save(
-    writer: &WeightedAsyncAccumulator<OrderLines, (), DbError>,
+    writer: &AsyncAccumulator<OrderLines, (), DbError>,
     order: OrderLines,
 ) -> Result<(), Error<DbError>> {
     // An order with more than MAX_ROWS lines, or with none, is refused with InvalidJobOptions:
@@ -201,9 +201,7 @@ impl Db {
 ### Token-budgeted LLM batching under a tokens-per-minute budget
 
 ```rust
-use limitful::{
-    Batch, Error, JobOptions, OverMaxPolicy, ThroughputController, WeightedAsyncAccumulator,
-};
+use limitful::{AsyncAccumulator, Batch, Error, JobOptions, OverMaxPolicy, ThroughputController};
 use std::{sync::Arc, time::Duration};
 
 /// Tokens the model may spend on one label: counted with the prompt, so no item weighs zero.
@@ -213,27 +211,27 @@ pub fn classifier(
     llm: Llm,
     tokenizer: Arc<Tokenizer>,
     tokens_per_minute: ThroughputController, // built with a limit in tokens, not requests
-) -> Result<WeightedAsyncAccumulator<String, Label, LlmError>, limitful::ConfigError> {
-    WeightedAsyncAccumulator::builder(
-        move |prompts: Batch<String>| {
-            let (llm, budget) = (llm.clone(), tokens_per_minute.clone());
-            async move {
-                // The weights stored at submit, summed: this batch's real token cost. Always
-                // `Some` on a weighted accumulator; never fall back to 0, an invalid cost.
-                let tokens = prompts.total_weight().ok_or(LlmError::Unweighted)?;
-                let spend = JobOptions::new().cost(tokens); // spends `tokens` credits, not 1 per batch
-                match budget.run_with(spend, llm.classify_many(&prompts)).await {
-                    Ok(labels) => Ok(labels),
-                    Err(Error::Task(error)) => Err(error),
-                    Err(other) => Err(LlmError::NotAdmitted(other.to_string())),
-                }
+) -> Result<AsyncAccumulator<String, Label, LlmError>, limitful::ConfigError> {
+    AsyncAccumulator::builder(move |prompts: Batch<String>| {
+        let (llm, budget) = (llm.clone(), tokens_per_minute.clone());
+        async move {
+            // The weights stored at submit, summed: this batch's real token cost. Always
+            // `Some` with `weigh_by`; never fall back to 0, an invalid cost.
+            let tokens = prompts.total_weight().ok_or(LlmError::Unweighted)?;
+            let spend = JobOptions::new().cost(tokens); // spends `tokens` credits, not 1 per batch
+            match budget.run_with(spend, llm.classify_many(&prompts)).await {
+                Ok(labels) => Ok(labels),
+                Err(Error::Task(error)) => Err(error),
+                Err(other) => Err(LlmError::NotAdmitted(other.to_string())),
             }
-        },
+        }
+    })
+    .weigh_by(
         // Saturating: a prompt too large to count is over the maximum and refused, never wrapped.
         move |prompt: &String| tokenizer.count(prompt).saturating_add(LABEL_TOKENS),
+        4_000, // tokens per request
+        OverMaxPolicy::Reject,
     )
-    .max_batch_weight(4_000) // tokens per request
-    .over_max(OverMaxPolicy::Reject)
     .accumulation_interval(Duration::from_millis(30))
     .max_queued(2_000)
     .build() // no `.controller(..)`: it would spend one credit per batch, whatever its size
@@ -270,7 +268,7 @@ impl Llm {
 ```
 
 `Batch::total_weight()` returns the sum of the weights computed at `submit`
-as a `u32` (`None` only on an unweighted accumulator). With
+as a `u32` (`None` only without `weigh_by`). With
 `OverMaxPolicy::Reject` it never exceeds `max_batch_weight`, so it is spent as
 the cost directly, with no conversion. `.controller(..)` would meter
 *batches*, one credit each; spending the weight inside the batch function
@@ -283,22 +281,22 @@ burst-capable bucket or a rolling minute
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | batch function | `Fn(Batch<I>) -> Fut` | **required** | As in [AsyncAccumulator](./async-accumulator.md#options-and-defaults) |
-| `weight` | `Fn(&I) -> u32 + Send + Sync + 'static` (`builder` argument) | **required** | Called once per item at submit; `Batch::total_weight()` sums the stored values |
-| `max_batch_weight` | `u32` | **required** — `build()` returns `ConfigError::Missing` | Budget per batch |
-| `over_max` | `OverMaxPolicy` (`Debug + Clone + Copy + PartialEq + Eq`) | `Undecided` — **required**: `build()` returns `ConfigError::Missing` ([open item](../../utilities/weighted-async-accumulator.md#open-items)) | `Reject` (strict: a hard bound) or `RunAlone` (flexible: one over-max item may exceed it alone) |
+| `weigh_by` `weight` | `Fn(&I) -> u32 + Send + Sync + 'static` | **required** with `weigh_by` | Called once per item at submit; `Batch::total_weight()` sums the stored values |
+| `weigh_by` `max_batch_weight` | `u32` | **required** with `weigh_by` | Budget per batch |
+| `weigh_by` `over_max` | `OverMaxPolicy` (`Debug + Clone + Copy + PartialEq + Eq`) | `Undecided` ([open item](../../utilities/weighted-async-accumulator.md#open-items)), so **required** with `weigh_by` | `Reject` (strict: a hard bound) or `RunAlone` (flexible: one over-max item may exceed it alone) |
 | `max_batch_size` | `usize` | `Undecided`; unset means weight only | Optional count bound |
 | Zero weight | — | `Undecided`; this proposal rejects with `InvalidJobOptions` at submit, as the TypeScript draft does | — |
 | Carried-over item priority | — | `Undecided`; this proposal keeps it first | — |
 | `on_event` | `Fn(&AccumulatorEvent) + Send + Sync + 'static` | none | Runs synchronously on the submitting or batching task: keep it cheap and hand slow work to a channel |
-| Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `accumulation_interval` and `max_queued` are required at `build()` |
+| Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `accumulation_interval` is required at `build()`; `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 
 ## Errors and outcomes
 
 ```rust
-use limitful::{Error, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, Error};
 
 pub async fn embed_document(
-    embedder: &WeightedAsyncAccumulator<String, Vec<f32>, EmbedError>,
+    embedder: &AsyncAccumulator<String, Vec<f32>, EmbedError>,
     text: String,
 ) -> Result<Vec<f32>, String> {
     embedder.submit(text).await.map_err(|error| match error {
@@ -331,11 +329,11 @@ its token, its queue-wait timeout, and dropping its `Submit` future all still
 remove it.
 
 ```rust
-use limitful::{CancellationToken, Error, JobOptions, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, CancellationToken, Error, JobOptions};
 use std::time::Duration;
 
 pub async fn upload(
-    up: &WeightedAsyncAccumulator<Vec<u8>, String, UpError>,
+    up: &AsyncAccumulator<Vec<u8>, String, UpError>,
     bytes: Vec<u8>,
     gone: CancellationToken,
 ) -> anyhow::Result<String> {
@@ -358,11 +356,11 @@ or abandons a running one; the batch is never cancelled for one caller.
 ## Composition
 
 ```rust
-use limitful::{Error, Retry, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, Error, Retry};
 use std::time::Duration;
 
 pub async fn index(
-    idx: &WeightedAsyncAccumulator<String, (), IndexError>,
+    idx: &AsyncAccumulator<String, (), IndexError>,
     doc: String,
 ) -> Result<(), Error<IndexError>> {
     // Retry one document: it is re-weighed and may join a different batch.
@@ -381,13 +379,11 @@ pub struct IndexError;
 ## Observability
 
 ```rust
-use limitful::{AccumulatorEvent, BatchReason, WeightedAsyncAccumulator};
+use limitful::{AccumulatorEvent, AsyncAccumulator, BatchReason};
 
-pub fn watch(
-    acc: &WeightedAsyncAccumulator<String, Vec<f32>, EmbedError>,
-) -> limitful::Subscription {
+pub fn watch(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> limitful::Subscription {
     acc.subscribe(|event| match event {
-        // The one batch reason only a weighted accumulator produces: the budget filled up.
+        // The one batch reason only `weigh_by` produces: the budget filled up.
         AccumulatorEvent::BatchStarted {
             size,
             reason: BatchReason::Weight,
@@ -409,7 +405,7 @@ pub fn watch(
     })
 }
 
-pub fn current_weight(acc: &WeightedAsyncAccumulator<String, Vec<f32>, EmbedError>) -> Option<u32> {
+pub fn current_weight(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> Option<u32> {
     acc.snapshot().current_batch_weight
 }
 
@@ -422,7 +418,7 @@ pub struct EmbedError;
 ## Testing
 
 ```rust
-use limitful::{Batch, OverMaxPolicy, WeightedAsyncAccumulator};
+use limitful::{AsyncAccumulator, Batch, OverMaxPolicy};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -432,18 +428,14 @@ use std::{
 async fn batches_fill_up_to_the_weight_budget_and_never_past_it() -> anyhow::Result<()> {
     let batches: Arc<Mutex<Vec<u32>>> = Arc::default();
     let record = batches.clone();
-    let acc = WeightedAsyncAccumulator::builder(
-        move |items: Batch<u32>| {
-            let record = record.clone();
-            async move {
-                record.lock().unwrap().push(items.iter().sum());
-                Ok::<_, Never>(items.iter().map(|_| Ok(())).collect())
-            }
-        },
-        |weight: &u32| *weight,
-    )
-    .max_batch_weight(10)
-    .over_max(OverMaxPolicy::Reject)
+    let acc = AsyncAccumulator::builder(move |items: Batch<u32>| {
+        let record = record.clone();
+        async move {
+            record.lock().unwrap().push(items.iter().sum());
+            Ok::<_, Never>(items.iter().map(|_| Ok(())).collect())
+        }
+    })
+    .weigh_by(|weight: &u32| *weight, 10, OverMaxPolicy::Reject)
     .accumulation_interval(Duration::from_millis(5))
     .max_queued(100)
     .build()?;
@@ -466,8 +458,8 @@ enum Never {}
 
 | Topic | TypeScript | C# | Rust | Decision |
 | --- | --- | --- | --- | --- |
-| Create | `createWeightedAsyncAccumulator(batch, { weight, maxBatchWeight, overMax })` | — | `WeightedAsyncAccumulator::builder(batch, weight).max_batch_weight(n).over_max(policy)` | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
+| Create | `createWeightedAsyncAccumulator(batch, { weight, maxBatchWeight, overMax })` | — | `AsyncAccumulator::builder(batch).weigh_by(weight, max_batch_weight, over_max)` | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Over-max policy | `{ type: "reject" \| "run-alone" }` | — | `OverMaxPolicy::Reject \| OverMaxPolicy::RunAlone` | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Weight type | `number` (finite positive integer) | — | `u32`, the width of `cost` and credits (negative is unrepresentable) | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Whole-batch error | Rejected promise | — | `Error::BatchFailed { batch_id, error: Arc<E> }` for every caller; no `E: Clone` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Resource type | Same interface as `AsyncAccumulator` | — | Its own handle type with the same methods | [RS-012](./decisions.md#rs-012-do-the-accumulators-survive-stream-combinators) |
+| Resource type | Same interface as `AsyncAccumulator` | — | The same `AsyncAccumulator` type; weighting is a builder option | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |

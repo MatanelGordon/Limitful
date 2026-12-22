@@ -2,7 +2,6 @@
 
 Every controller — [`RateController`](./rate-controller.md),
 [`ThroughputController`](./throughput-controller.md), a
-[`GroupedRateController`](./grouped-rate-controller.md) group, a
 [`DynamicGroupController`](./dynamic-group-controller.md) group — accepts work
 the same way. This page is the Rust form of the
 [shared controller contract](../../subsystems/controller-contract.md); what a
@@ -175,6 +174,7 @@ impl Db {
   future as `run`. `spawn(input)` and `spawn_with` detach.
 - `deduplicate_by` covers **queued** work only. A duplicate is rejected, never
   attached to the first call's result ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)).
+  To attach it instead, [coalesce](#coalesce-concurrent-identical-calls).
   Keys are namespaced by wrapper name, so two wrappers with equal keys do not
   collide. Send the same idempotency key downstream: queue deduplication cannot
   prove a request did not already reach the service.
@@ -261,6 +261,100 @@ impl Db {
     }
 }
 ```
+
+## Coalesce concurrent identical calls
+
+`coalesce_by(key)` turns a wrapper into a `Coalesced` value. While a job for a
+key is queued or running, another call with that key does not start a job: it
+attaches to the one already there and gets the same outcome. A burst of
+identical reads costs one queue entry, one slot, and one call downstream
+([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls), [RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)).
+
+```rust
+use limitful::{Coalesced, Error, RateController};
+use std::{future::Future, pin::Pin, sync::Arc};
+
+pub type SettingsFuture = Pin<Box<dyn Future<Output = Result<Settings, SettingsError>> + Send>>;
+pub type LoadSettings = Box<dyn Fn(TenantId) -> SettingsFuture + Send + Sync>;
+
+/// Build it once at startup and share it: identical calls meet only through
+/// this value and its clones, never through a wrapper built per request.
+#[derive(Clone)]
+pub struct SettingsClient {
+    load: Coalesced<TenantId, LoadSettings>,
+}
+
+impl SettingsClient {
+    pub fn new(limit: &RateController, service: Arc<SettingsService>) -> Self {
+        let load: LoadSettings = Box::new(move |tenant| {
+            let service = Arc::clone(&service);
+            Box::pin(async move { service.fetch(tenant).await })
+        });
+        let load = limit
+            .wrap(load)
+            .name("tenant-settings")
+            .coalesce_by(|tenant: &TenantId| tenant.to_string());
+        Self { load }
+    }
+
+    /// A burst of requests for one tenant costs one call to the settings service.
+    /// Every caller gets the same outcome; a service error arrives as `Error::Task(Arc<E>)`.
+    pub async fn get(&self, tenant: TenantId) -> Result<Settings, Error<Arc<SettingsError>>> {
+        self.load.call(tenant).await
+    }
+}
+
+// --- application types assumed by this example ---
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TenantId(pub u64);
+impl std::fmt::Display for TenantId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tenant-{}", self.0)
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub theme: String,
+}
+#[derive(Debug, thiserror::Error)]
+#[error("settings service failed")]
+pub struct SettingsError;
+pub struct SettingsService;
+impl SettingsService {
+    async fn fetch(&self, tenant: TenantId) -> Result<Settings, SettingsError> {
+        todo!()
+    }
+}
+```
+
+- **Store it.** Keys belong to the `Coalesced` value and its clones, not to the
+  wrapper's name, so two separately wrapped functions never attach to each
+  other. A wrapper built per request coalesces nothing.
+- **The outcome is shared.** `call` and `call_with` return a `CoalescedCall<T, E>`
+  future with output `Result<T, Error<Arc<E>>>`. `T` is cloned to each caller,
+  and your error is shared through `Arc`, as in `Error::BatchFailed`. A failure
+  reaches every attached caller; nobody retries it on their own.
+- **The job runs as a task**, because it must outlive whichever caller leaves
+  first. So the function, its future, the input, and the value must be
+  `Send + 'static`, `T: Clone + Sync`, and `E: Sync`.
+- **Leaving detaches one caller.** Cancelling or dropping a `CoalescedCall` gives
+  that caller its cancelled outcome. When the last caller leaves, the job is
+  cancelled as `JobHandle::cancel` would: removed if queued, left to finish if
+  running, with its result discarded.
+- **Nothing is cached.** Once the outcome is delivered, the next call with the
+  key starts a new job. A panic in the job is raised again in every attached
+  caller.
+- **Only `cancellation` per call, for now.** `call_with` rejects a `priority`,
+  `deadline`, `cost`, or `id` with `Error::InvalidJobOptions`: how they would
+  apply to a job another caller created is not decided yet.
+- **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper
+  that has no `coalesce_by`, so the mix does not compile. Deduplication refuses
+  a duplicate; coalescing answers it.
+- **Each attachment emits `ControllerEvent::CallCoalesced`** with the shared
+  `job_id`; the job itself emits its events once.
+
+Use it for idempotent reads: settings, a product page, a token refresh. A write
+that must happen once per caller wants `deduplicate_by` or no duplicate policy.
 
 ## Detached jobs: `spawn`
 
@@ -575,16 +669,40 @@ built the controller (usually `main` or the service's startup) owns shutdown,
 and code that receives a handle only submits work. Keep `close` out of request
 handlers and libraries.
 
-`close` is synchronous and idempotent; the first call's mode wins. From that
-moment every new submission fails with `Error::Closed` — the terminal
-shutdown refusal of INV-10, not a task failure and not worth retrying on this
-controller. Callers waiting for queue room when `close` is called get
-`Error::Closed` too.
+`close` is synchronous. From the first call every new submission fails with
+`Error::Closed` — the terminal shutdown refusal of INV-10, not a task failure
+and not worth retrying on this controller. Callers waiting for queue room when
+`close` is called get `Error::Closed` too.
+
+A drain may escalate, never relax
+([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+Calling `close(Shutdown::CancelPending)` while a drain is in progress cancels
+every job still queued at once — each resolves
+`Err(Cancelled { stage: Queued })` and is announced as cancelled by shutdown —
+exactly as if `CancelPending` had been chosen first; running jobs still
+finish. `close(Shutdown::Drain)` after `CancelPending` changes nothing, and
+repeating a mode is harmless. Use it when the drain is taking too long:
+
+```rust
+use limitful::{RateController, Shutdown};
+use std::time::Duration;
+
+pub async fn on_sigterm_with_deadline(limit: RateController) {
+    limit.close(Shutdown::Drain); // queued jobs still start
+    if tokio::time::timeout(Duration::from_secs(20), limit.closed())
+        .await
+        .is_err()
+    {
+        limit.close(Shutdown::CancelPending); // give up on the backlog; running jobs finish
+        limit.closed().await;
+    }
+}
+```
 
 Shutdown belongs to the whole controller. A group handle
-(`groups.group(key)`, `tenants.group(key)`) has no `close`: whether one group
+(`tenants.group(key)`) has no `close`: whether one group
 can drain on its own is an open portable question
-([grouped-rate-controller.md](../../utilities/grouped-rate-controller.md#open-items)).
+([grouped-rate-controller spec](../../utilities/grouped-rate-controller.md#open-items)).
 A group handle's `snapshot()` reports that group only; `close` and events live
 on the owning controller. There is no
 async `Drop`: when the last handle drops, nothing is left to drain because
@@ -684,6 +802,7 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | `Run<F>` | waiting for room or queued | Removed; never runs (INV-7); `JobFinished { outcome: Cancelled { .. } }` event |
 | `Run<F>` | executing | Your future is dropped at its current `.await` and never polled again; slot released. Effects it already started elsewhere are not undone |
 | `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
+| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed if queued, left to finish if running |
 | `closed()` | — | Nothing; shutdown continues |
 
 ## Differences from TypeScript and C#

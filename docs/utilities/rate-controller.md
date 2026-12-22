@@ -159,6 +159,7 @@ attempt ([INV-6](../architecture.md#invariants)).
 | Max scaling delta | number | Allows more than one worker change per sample ([D-021](../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) |
 | Overflow = wait | enum | Callers wait outside a full queue under a configured waiting-caller capacity; explicit unbounded waiting gives up the memory guarantee ([D-179](../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)) |
 | Queued-job deduplication | hash/key function | Reject a duplicate queued submission as `AlreadyQueued` ([D-184](../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)) |
+| Call coalescing | key function | Attach an identical call to the queued or running job instead of submitting another ([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) |
 | Timeout stages | durations | Pre-admission, queue-wait, execution |
 | Clock / scheduler | injected | Deterministic tests, custom time sources |
 | Synchronization provider | injected | Cross-process shared ceiling ([SynchronizationProvider](./synchronization-provider.md#ratecontroller)) |

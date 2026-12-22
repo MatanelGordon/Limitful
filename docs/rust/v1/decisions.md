@@ -8,7 +8,9 @@ Language-specific decision records for the Rust v1 surface. They are
 [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)
 for one Rust code path. [RS-019](#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached)
 also needs the owner: Rust follows the shared spec there, but the alternative
-the DX review proposed would change portable semantics.
+the DX review proposed would change portable semantics. [RS-020](#rs-020-is-asyncband-limitfuls-building-block), [RS-021](#rs-021-how-does-rust-expose-call-coalescing), and
+[RS-022](#rs-022-what-ships-in-rust-v1) record owner decisions from the 2026-12-22 review: Asyncband as the
+private building block, call coalescing, and the v1 scope.
 
 Every record shows each option as code. The chosen option compiles against the
 documented API. A rejected option shows an API that does not exist, so it is
@@ -24,10 +26,15 @@ choice.
 | --- | --- | --- | --- | --- |
 | [RS-007](#rs-007-how-does-rust-cancellation-map-onto-d-182) | When a caller stops waiting for **running** work by dropping its future — a `select!`, a `timeout`, an axum client disconnect — may Limitful just stop polling that work, or must every started job run to completion as D-182 says? | **A** inline `run` only: dropping stops polling, and there is no way to keep work alive after the caller leaves. **B** spawn every job: D-182 exact, but every job must be `Send + 'static` and can no longer borrow request data. **C** inline `run` plus an explicit `spawn`: a cancellation token follows D-182 on both; only *dropping* an inline `run` stops polling. **D** the token also stops running work: D-182 abandoned | **C** — the native default stays borrowing and inline, every signalled cancellation keeps D-182, and run-to-completion is one explicit verb away | Narrows accepted [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) for one path (dropping an inline `run`), recorded as a binding exception under [INV-13](../../architecture.md#invariants) |
 | [RS-019](#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached) | With an adaptive policy attached, is the number given to a controller's builder always its hard ceiling? Today `RateController::builder(40)` is a ceiling, but `ThroughputController::builder(100, ..)` is a *nominal* rate a policy may exceed up to an explicit absolute `maximum`. | **A** keep the shared spec's per-controller meaning and state it on every page. **B** the builder number is always the ceiling; a throughput policy moves only below it | **A** — it matches every binding, and B's behavior is already expressible under A (`builder(150)` with `.nominal(100)`) | Nothing under A. B amends the accepted adaptive spec's controller-specific bounds ([D-167](../../decisions.md#d-167-adaptivecapacitypolicy-proposes-controllers-validate-and-clamp)) and the TypeScript and C# meaning of throughput `limit` |
-| `max_queued` default | How many jobs may wait in a controller's queue when the caller does not say? The same question covers group queues, accumulator queues, and `DeferredRetryQueue`. | **A** no default: `max_queued` is required at `build()`, as today in Rust, Go, and Python. **B** adopt the spec draft's candidate, 1,024 (C#'s implementation default), in every binding. **C** a different number per utility | Pick one portable number (B is a sound choice). Until then keep **A**: dropping a requirement later is not a breaking change, while changing a default is | New — resolves the open item in [rate-controller.md](../../utilities/rate-controller.md#open-items); no accepted `D-nnn` is replaced |
 
-Other values the spec marks `Undecided` follow the same rule: required until
-decided, or off when omission is safe
+Resolved by the owner, kept for history:
+
+| ID | The question in plain words | Options | Recommendation | Resolution |
+| --- | --- | --- | --- | --- |
+| ~~`max_queued` default~~ | How many jobs may wait in a controller's queue when the caller does not say? The same question covers group queues, accumulator queues, and `DeferredRetryQueue`. | **A** no default: `max_queued` is required at `build()`, as today in Rust, Go, and Python. **B** adopt the spec draft's candidate, 1,024 (C#'s implementation default), in every binding. **C** a different number per utility | Pick one portable number (B is a sound choice). Until then keep **A**: dropping a requirement later is not a breaking change, while changing a default is | **Resolved by [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) (2026-12-22): B, with one exception.** Every queue owner that does not set `max_queued` gets 1,024; a dynamic group's child gets 32. `max_queued` is no longer required anywhere in Rust; explicit values keep working. D-240 also settles that an unset `execution_timeout` means no execution timeout |
+
+Values the spec still marks `Undecided` are required until decided, or off
+when omission is safe
 ([RS-004](#rs-004-how-are-utilities-constructed-and-validated) lists each).
 They are open items in the shared specification, not Rust decisions.
 
@@ -40,18 +47,21 @@ They are open items in the shared specification, not Rust decisions.
 | [RS-005](#rs-005-how-are-outcomes-and-errors-represented) | Errors | `Result<T, limitful::Error<E>>`, flat `#[non_exhaustive]` enum with `Task(E)` |
 | [RS-006](#rs-006-how-does-retry-compose-with-a-controller) | Retry | A reusable `Retry<E>` policy that runs a closure *outside* the controller |
 | [RS-007](#rs-007-how-does-rust-cancellation-map-onto-d-182) | Cancellation vs D-182 | Inline `run` + detached `spawn`; **needs owner decision** |
-| [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) | Lifecycle | `close(mode)` (sync, idempotent) + `closed().await` |
-| [RS-009](#rs-009-which-runtime-edition-and-minimum-rust-version) | Runtime / edition / MSRV | tokio 1.x, edition 2024, MSRV 1.85 |
+| [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) | Lifecycle | `close(mode)` (sync; a later `CancelPending` escalates a drain) + `closed().await` |
+| [RS-009](#rs-009-which-runtime-edition-and-minimum-rust-version) | Runtime / edition / MSRV | tokio 1.x, edition 2024, MSRV 1.86 (raised from 1.85 by RS-020) |
 | [RS-010](#rs-010-how-are-events-delivered) | Events | Typed enums to synchronous callbacks, panic-isolated |
-| [RS-011](#rs-011-does-rust-keep-parallelworkers) | ParallelWorkers | Keep, on tokio tasks, started by `.spawn()` |
-| [RS-012](#rs-012-do-the-accumulators-survive-stream-combinators) | Accumulators vs `Stream` | Keep both accumulators; no `Stream` extension trait |
-| [RS-013](#rs-013-how-does-probe-publish-its-value) | Probe | Reshaped onto `tokio::sync::watch` |
-| [RS-014](#rs-014-how-are-adapters-packaged) | Packaging | Separate `limitful-*` crates; no optional deps in core |
+| [RS-011](#rs-011-does-rust-keep-parallelworkers) | ParallelWorkers | **Superseded in part** by RS-022: cut; the `concurrency_sampler` rule stays |
+| [RS-012](#rs-012-do-the-accumulators-survive-stream-combinators) | Accumulators vs `Stream` | Keep the accumulator, weighting as `weigh_by` (RS-022); no `Stream` extension trait |
+| [RS-013](#rs-013-how-does-probe-publish-its-value) | Probe | Reshaped onto `tokio::sync::watch`; deferred after v1 (RS-022) |
+| [RS-014](#rs-014-how-are-adapters-packaged) | Packaging | Separate `limitful-*` crates; no optional deps in core; amended by RS-020 and RS-022 |
 | [RS-015](#rs-015-how-is-time-injected-and-tested) | Time | tokio time by default, public `Clock` + `ManualClock` |
 | [RS-016](#rs-016-which-effect-ts-ideas-translate-to-rust) | Effect-TS | Typed errors, schedules, layers translate; fibers/DI do not |
-| [RS-017](#rs-017-how-does-work-choose-a-group) | Group routing | The caller names the group: `run(group, fut)` / `group(key)` |
+| [RS-017](#rs-017-how-does-work-choose-a-group) | Group routing | The caller names the group: `run(group, fut)` / `group(key)`; `GroupedRateController` cut by RS-022 |
 | [RS-018](#rs-018-is-the-shared-controller-contract-a-rust-trait) | Shared contract | A sealed `Controller` trait plus inherent methods |
 | [RS-019](#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached) | Adaptive ceiling vs nominal | Follow the spec: ceiling for rate, nominal for throughput; **needs owner decision** |
+| [RS-020](#rs-020-is-asyncband-limitfuls-building-block) | Building block | Asyncband, private: semaphore, shutdown, completion, oneshot |
+| [RS-021](#rs-021-how-does-rust-expose-call-coalescing) | Call coalescing | `coalesce_by` → `Coalesced`; outcome `Result<T, Error<Arc<E>>>` |
+| [RS-022](#rs-022-what-ships-in-rust-v1) | v1 scope | Three controllers, accumulator, retry, telemetry, tower; Redis in v1.1 |
 
 ## RS-001 What is the primary entry point, and which shapes are adapters?
 
@@ -457,27 +467,31 @@ this shape.
 
 ## RS-004 How are utilities constructed and validated?
 
-**Status:** Proposed, revised after DX round 2 (the positional-argument rule and integer widths) · **Affects:** every utility page
+**Status:** Proposed, revised after DX round 2 (the positional-argument rule and integer widths); revised 2026-12-22 for [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) (`max_queued` is no longer required) · **Affects:** every utility page
 
-> **Contains one owner question: the `max_queued` default.** *Question:* how
-> many jobs may wait when the caller does not set `max_queued`? *Options:* A
-> keep it required (this record) · B adopt the spec draft's 1,024 everywhere ·
-> C a number per utility. *Recommendation:* pick one portable number; until
-> then A, because removing a requirement later is not a breaking change.
-> *Would supersede:* nothing — it resolves an open item
+> **Contained one owner question, now resolved: the `max_queued` default.**
+> *Question:* how many jobs may wait when the caller does not set
+> `max_queued`? *Options:* A keep it required (this record's first answer) ·
+> B adopt the spec draft's 1,024 everywhere · C a number per utility.
+> *Recommendation:* pick one portable number; until then A, because removing a
+> requirement later is not a breaking change. *Resolution:*
+> [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)
+> picked B with one exception: 1,024 for every queue owner, 32 for a dynamic
+> group's child. `max_queued` is now an optional named method; the analysis
+> below is kept as written, and the places that changed say so
 > ([owner table](#owner-decisions-needed)). The rest of this record is a Rust
 > surface choice.
 
 ### Context
 
 Some values have no defensible default (`concurrency`, a throughput strategy).
-Some have a default the spec marks `Undecided` (`max_queued`, accumulator
-bounds). Configuration often comes from files, so invalid values must be
-reportable, not only panics. Rust offers builders, `Default` config structs,
-typestate builders, and validated newtypes.
+Some have a default the spec marks `Undecided` (accumulator bounds, and
+`max_queued` until D-240). Configuration often comes from files, so invalid
+values must be reportable, not only panics. Rust offers builders, `Default`
+config structs, typestate builders, and validated newtypes.
 
 Round 2 of the DX review showed that the first version of this record applied
-its "defining value is positional" rule unevenly: `max_queued`, just as
+its "defining value is positional" rule unevenly: `max_queued`, then just as
 mandatory, was a named method, while three builders took two or three
 positional values, two of them a `Duration` pair that compiles when swapped
 (`RedisHealthcheck::builder(adapter, prefix, heartbeat_every, stale_after)`).
@@ -493,7 +507,7 @@ use std::time::Duration;
 
 pub fn payments_limit(settings: &Settings) -> Result<RateController, ConfigError> {
     RateController::builder(settings.concurrency) // the defining value, up front
-        .max_queued(settings.max_queued) // required at build() until a default is decided
+        .max_queued(settings.max_queued) // optional: 1,024 when omitted (D-240)
         .overflow(Overflow::Wait { max_waiting: 200 })
         .queue_wait_timeout(Duration::from_secs(2))
         .build() // Err(ConfigError::Invalid { option: "concurrency", .. }) for 0
@@ -611,20 +625,25 @@ And, for which values go into `builder(..)`:
 Option A everywhere, with one rule for what goes into `builder(..)`:
 **positional values only for what defines the utility, and never two that can
 be swapped silently; every bound or policy is a named method, and a required
-one makes `build()`/`spawn()` return `ConfigError::Missing { option }`** —
-exactly like `max_queued`.
+one makes `build()`/`spawn()` return `ConfigError::Missing { option }`**.
+`max_queued` was required this way until
+[D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)
+gave it a default; it is now an optional named method on every queue owner:
+1,024 when omitted, and 32 for a dynamic group's child (`GroupPolicy::rate`,
+`GroupPolicy::throughput`).
 
 | Builder | Positional (defines it) | Named and required |
 | --- | --- | --- |
-| `RateController::builder(concurrency)` | the ceiling | `max_queued` |
-| `ThroughputController::builder(limit, per, strategy)` | the rate: three different types that only mean something together | `max_queued` |
-| `GroupPolicy::rate(concurrency)`, `GroupPolicy::throughput(limit, per, strategy)` | as above | `max_queued` |
+| `RateController::builder(concurrency)` | the ceiling | — (`max_queued` until D-240) |
+| `ThroughputController::builder(limit, per, strategy)` | the rate: three different types that only mean something together | — (`max_queued` until D-240) |
+| `GroupPolicy::rate(concurrency)`, `GroupPolicy::throughput(limit, per, strategy)` | as above | — (`max_queued` until D-240) |
+| `GroupedRateController::builder()` → `.group(key, GroupLimits::new(concurrency))` | each group's ceiling | — (`GroupLimits::max_queued` until D-240) |
 | `DynamicGroupController::builder(configure_group)` | the per-key policy | `idle_time_to_live`, `max_active_groups` |
-| `AsyncAccumulator::builder(batch)` | the batch function | `max_batch_size`, `accumulation_interval`, `max_queued` |
-| `WeightedAsyncAccumulator::builder(batch, weight)` | the batch and weight functions | `max_batch_weight`, `over_max`, `accumulation_interval`, `max_queued` |
+| `AsyncAccumulator::builder(batch)` | the batch function | `max_batch_size`, `accumulation_interval` (and `max_queued` until D-240) |
+| `WeightedAsyncAccumulator::builder(batch, weight)` | the batch and weight functions | `max_batch_weight`, `over_max`, `accumulation_interval` (and `max_queued` until D-240) |
 | `ParallelWorkers::builder(work)` | the work function | `max_workers` |
 | `Probe::builder(read, every)` | the read and its interval (one `Duration`, nothing to swap) | `fresh_for` |
-| `DeferredRetryQueue::builder(task)` | the task | `attempts`, `backoff`, `max_queued` |
+| `DeferredRetryQueue::builder(task)` | the task | `attempts`, `backoff` (and `max_queued` until D-240) |
 | `RedisHealthcheck::builder(adapter)` | the Redis connection | `key_prefix`, `heartbeat_every`, `stale_after` |
 | `RedisSynchronization::builder(adapter, &health)` | connection and healthcheck (different types) | — |
 
@@ -643,9 +662,16 @@ and every options table says which:
 
 | Treatment | When | Options |
 | --- | --- | --- |
-| **Required**: `build()` returns `ConfigError::Missing { option }` | Omitting it would mean inventing a capacity or a schedule | `max_queued` (every controller, group, accumulator, `DeferredRetryQueue`), accumulator `max_batch_size` and `accumulation_interval`, retry `attempts` and delay, a `DeferredRetryQueue`'s `backoff`, overclock dwell times, a token bucket's `initial_tokens`, a probe's `fresh_for`, Redis `key_prefix` and `stale_after`, `over_max` |
-| **Off when unset** | Omission has a safe, observable meaning | `execution_timeout` (never timed out), `retry_priority` (no boost: attempts submitted exactly as your closure submits them), a weighted accumulator's `max_batch_size` (weight only) |
+| **Required**: `build()` returns `ConfigError::Missing { option }` | Omitting it would mean inventing a capacity or a schedule | accumulator `max_batch_size` and `accumulation_interval`, retry `attempts` and delay, a `DeferredRetryQueue`'s `backoff`, overclock dwell times, a token bucket's `initial_tokens`, a probe's `fresh_for`, Redis `key_prefix` and `stale_after`, `over_max` |
+| **Off when unset** | Omission has a safe, observable meaning | `retry_priority` (no boost: attempts submitted exactly as your closure submits them), a weighted accumulator's `max_batch_size` (weight only) |
 | **Spec candidate when unset** | The spec records a candidate value and omission cannot break a bound | `max_concurrent_batches` (1) |
+
+[D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)
+took two options out of this table on 2026-12-22. `max_queued` was
+**Required** on every controller, group, accumulator, and `DeferredRetryQueue`;
+it now has a portable default of 1,024, and 32 for a dynamic group's child.
+`execution_timeout` was **Off when unset**; that meaning is now the portable
+default (no execution timeout), so it is no longer `Undecided`.
 
 Utilities that own a background task finish with `.spawn()` instead of
 `.build()` ([RS-011](#rs-011-does-rust-keep-parallelworkers)). Builder
@@ -673,7 +699,7 @@ objects such as `{ type: "wait", maxWaiting }` are enum variants
 
 - **Bad configuration is reported, not panicked.** Limits usually come from a
   config file or environment. A fallible `build()` turns "concurrency 0" or a
-  missing `max_queued` into a `ConfigError` the service can log at startup and
+  missing `max_workers` into a `ConfigError` the service can log at startup and
   refuse to boot on, instead of a panic.
 - **Names beat comments.** A bound read at a call site
   (`.idle_time_to_live(Duration::from_secs(600))`) explains itself; a
@@ -681,9 +707,11 @@ objects such as `{ type: "wait", maxWaiting }` are enum variants
   swapped without a compile error. The devil's-advocate pass in round 2
   (DA-RS-004) argued this, and the rule above is the result.
 - **Undecided defaults can be decided later without breaking anyone.**
-  `max_queued` is a chained method, not a `builder(..)` argument. While it has
-  no portable default, `build()` requires it; once the owner picks one, the
-  requirement simply disappears. A positional parameter could never be removed
+  `max_queued` is a chained method, not a `builder(..)` argument. While it had
+  no portable default, `build()` required it; once the owner picked one, the
+  requirement simply disappeared. That is what happened with D-240: every
+  existing `.max_queued(n)` call still compiles and means the same thing, and
+  new code may leave it out. A positional parameter could never be removed
   compatibly.
 - **New options are additive.** Adding a method to a builder breaks no caller;
   adding a field to a public config struct (Option B) does.
@@ -693,10 +721,11 @@ objects such as `{ type: "wait", maxWaiting }` are enum variants
 
 ### Consequences
 
-- Forgetting `max_queued` — or `max_workers`, `idle_time_to_live`, a Redis
+- Forgetting a required option — `max_workers`, `idle_time_to_live`, a Redis
   `stale_after` — is a startup error, not a compile error. The message names
   the option and links the open item. Quick starts no longer need comments to
-  explain argument order.
+  explain argument order. (Forgetting `max_queued` was such an error until
+  D-240; it now means 1,024, or 32 for a dynamic group's child.)
 - Panicking constructors are reserved for literal programmer errors with a
   fallible twin, the std way (`slice::chunks(0)` vs a checked API):
   `Retry::attempts(0)` panics, `Retry::try_attempts(n)` returns
@@ -975,7 +1004,7 @@ common currency.
 
 ## RS-006 How does retry compose with a controller?
 
-**Status:** Proposed · **Affects:** [retry-decorator](./retry-decorator.md), every controller page
+**Status:** Proposed; the `DeferredRetryQueue` part is superseded by [RS-022](#rs-022-what-ships-in-rust-v1) · **Affects:** [retry-decorator](./retry-decorator.md), every controller page
 
 ### Context
 
@@ -1113,9 +1142,12 @@ Construction is ordered by type, so the `Undecided` values cannot be skipped:
   before it is used, names it: `Retry::<reqwest::Error>::attempts(3)`;
   otherwise rustc reports E0282 (DX round 2, S1).
 - `DeferredRetryQueue::builder(task)` takes only the delivery function; its
-  `attempts`, `backoff`, and `max_queued` are named and required, so
-  `build()` returns `ConfigError::Missing` for any of them
-  ([RS-004](#rs-004-how-are-utilities-constructed-and-validated)).
+  `attempts` and `backoff` are named and required, so `build()` returns
+  `ConfigError::Missing` for either
+  ([RS-004](#rs-004-how-are-utilities-constructed-and-validated)). Its
+  `max_queued` was required too until
+  [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child);
+  it now defaults to 1,024.
 
 Per-call cancellation and job metadata use `policy.run_with(JobOptions, |attempt| ...)`.
 The options' token interrupts a backoff at once
@@ -1157,8 +1189,8 @@ attempt. `StartDeadline::at` is therefore one absolute budget across attempts;
 - Retry priority ([D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable))
   and caller cancellation are reached through `run_with(options, |attempt| ...)`;
   plain `run(|| ...)` is `run_with(JobOptions::new(), |_| ...)`.
-- A `DeferredRetryQueue` validates `attempts`, `max_queued`, and `backoff` in
-  its fallible `build()`, like every other resource
+- A `DeferredRetryQueue` validates `attempts`, `backoff`, and any
+  `max_queued` in its fallible `build()`, like every other resource
   ([RS-004](#rs-004-how-are-utilities-constructed-and-validated)).
 - `RetryEvent<'_, E>` borrows the attempt's error; hooks that forward events
   copy them into owned values ([retry-decorator.md](./retry-decorator.md#observability)).
@@ -1378,14 +1410,18 @@ does not keep a dropped computation alive.
 
 ## RS-008 How do lifecycle and shutdown work without async Drop?
 
-**Status:** Proposed · **Affects:** every stateful utility page
+**Status:** Proposed; revised 2026-12-22 for [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) (a later `CancelPending` escalates a drain; the first mode no longer wins) · **Affects:** every stateful utility page
 
 ### Context
 
 [D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)
 defines drain and cancel-pending; INV-10 rejects new work once shutdown
-begins. Rust cannot run async cleanup in `Drop` (`AsyncDrop` is nightly). C#
-added a `ShutdownTimeout` option ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+begins.
+[D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)
+adds what a second request with the other mode does: cancel-pending during a
+drain escalates it, and a drain after cancel-pending changes nothing. Rust
+cannot run async cleanup in `Drop` (`AsyncDrop` is nightly). C# added a
+`ShutdownTimeout` option ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
 
 ### Options
 
@@ -1402,8 +1438,8 @@ pub async fn shutdown(limit: &RateController) {
         .await
         .is_err()
     {
-        // Still draining after 30 s: escalate, or log and exit.
-        limit.close(Shutdown::CancelPending); // no effect: the first close's mode wins
+        // Still draining after 30 s: give up on the backlog (D-241).
+        limit.close(Shutdown::CancelPending); // queued jobs are cancelled now; running ones finish
     }
 }
 ```
@@ -1478,9 +1514,21 @@ not by the code that knows the remaining grace period, and it duplicates what
 ### Decision
 
 Every stateful utility has `close(Shutdown::Drain | Shutdown::CancelPending)`
-— synchronous, idempotent, the first mode wins — and `closed()`, a future that
-resolves when the chosen mode has finished. `ParallelWorkers`, `Probe`, and
-`ProbeScheduler` have no pending queue, so their `close()` takes no mode.
+— synchronous, and safe to call more than once — and `closed()`, a future that
+resolves when shutdown has finished. A second call follows
+[D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse):
+
+| First call | Later call | Effect of the later call |
+| --- | --- | --- |
+| `Drain` | `CancelPending` | Escalates: every job still queued is cancelled at once, announced as cancelled by shutdown, exactly as if `CancelPending` had come first. Running jobs finish |
+| `CancelPending` | `Drain` | None: a cancelled job is never restored |
+| either | the same mode | None |
+
+The first version of this record let the first mode win, so a later
+`CancelPending` did nothing; D-241 replaced that rule. There is no new API:
+escalation is another `close(Shutdown::CancelPending)` call. `ParallelWorkers`,
+`Probe`, and `ProbeScheduler` have no pending queue, so their `close()` takes
+no mode.
 There is no shutdown-timeout option: wrap `closed()` in
 `tokio::time::timeout`. Dropping the last handle does nothing asynchronous;
 every queued or running job holds a handle, so when the last one drops there
@@ -1518,25 +1566,39 @@ itself must hold the shared state. The rule is:
   bounds the wait with the tool every Rust developer already uses, at the
   moment the remaining grace period is known, so no `shutdown_timeout` option
   (Option D) is needed.
-- **Repeating `close` is harmless.** It is idempotent and the first mode wins,
-  so several shutdown paths can call it without coordinating.
+- **Repeating `close` is harmless, and escalating needs no new call.** The
+  same mode twice changes nothing, so several shutdown paths can call it
+  without coordinating. A later `CancelPending` is how an operator gives up
+  on the backlog when a deadline nears — the same step as Go's
+  `http.Server.Shutdown` followed by `Close` — and a later `Drain` can never
+  undo it. (Until D-241 the first mode won, and this escalation was not
+  possible.)
 
 ### Consequences
 
-- Escalation from drain to cancel-pending is not offered: the portable answer
-  is an open item ([throughput-controller.md](../../utilities/throughput-controller.md#unresolved-design-questions), question 24).
+- Escalation from drain to cancel-pending is offered through the same
+  `close` call
+  ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+  This replaces the first version's consequence, "escalation is not offered",
+  which waited on question 24 of the
+  [throughput spec](../../utilities/throughput-controller.md#unresolved-design-questions).
+  A controller's `ControllerStateChanged` events then go
+  `Draining → Cancelling → Closed`.
 - Callers already waiting for queue room when `close` is called fail with
   `Error::Closed` (the "consistent reading" of the open item in
   [queue-and-admission.md](../../subsystems/queue-and-admission.md#shutdown-interaction)).
 
 ### What would change this decision
 
-A portable decision on drain escalation would add `Shutdown` semantics for a
-second `close` call.
+The portable decision on drain escalation has been made
+([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse))
+and is applied above. A portable drain deadline, or a rule that shutdown may
+stop waiting for running work ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)),
+would change this record again; both are still open.
 
 ## RS-009 Which runtime, edition, and minimum Rust version?
 
-**Status:** Proposed · **Affects:** [README](./README.md#install), [testing](./testing.md), every page
+**Status:** Proposed; MSRV revised to 1.86 by [RS-020](#rs-020-is-asyncband-limitfuls-building-block) · **Affects:** [README](./README.md#install), [testing](./testing.md), every page
 
 ### Context
 
@@ -1616,8 +1678,9 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static { /* run, r
 
 ### Decision
 
-v1 targets **tokio 1.x** only, **edition 2024**, **MSRV 1.85** (the first
-release with edition 2024; current stable is 1.100). The
+v1 targets **tokio 1.x** only, **edition 2024**, **MSRV 1.86**: 1.85 is the
+first release with edition 2024, and [RS-020](#rs-020-is-asyncband-limitfuls-building-block) raises it one release to
+Asyncband's minimum (current stable is 1.100). The
 admission core is written without runtime calls so a `smol` feature can be
 added later without changing the API; only timers (`TokioClock`) and `spawn`
 touch tokio. The Rust package scaffold moves from edition 2021 to 2024 when
@@ -1634,12 +1697,12 @@ implementation starts.
   `#[tokio::test(start_paused = true)]`
   ([RS-015](#rs-015-how-is-time-injected-and-tested)).
 - **1.85 is old enough to be safe, and it is the edition-2024 release.** It is
-  almost two years old at release. What the library itself uses from it is
+  almost two years old at release, and 1.86 is one release later. What the library itself uses from it is
   edition 2024's lifetime-capture rules for returned `impl Future`s (every
   `run`, `submit`, and builder method returns one) and, from 1.78,
   `#[diagnostic::on_unimplemented]`, which lets the compiler say "this is not a
   controller" in plain words. No public API takes an async closure: every
-  callback is `Fn(..) -> Fut`, so users on 1.85 or later may pass `async ||`
+  callback is `Fn(..) -> Fut`, so users on 1.86 or later may pass `async ||`
   closures where they fit, but nothing requires them.
 - **The door to other runtimes stays open.** Admission is written without
   runtime calls, so only `TokioClock` and `spawn` touch tokio and an `rt-smol`
@@ -1832,7 +1895,7 @@ require a queued mode; it would be an additional builder option.
 
 ## RS-011 Does Rust keep ParallelWorkers?
 
-**Status:** Proposed · **Affects:** [parallel-workers](./parallel-workers.md), [rate-controller](./rate-controller.md)
+**Status:** Superseded in part by [RS-022](#rs-022-what-ships-in-rust-v1): Rust v1 has no `ParallelWorkers`. The `concurrency_sampler` rule for `RateController` stays · **Affects:** parallel-workers (removed), [rate-controller](./rate-controller.md)
 
 ### Context
 
@@ -1847,6 +1910,10 @@ sampler has no workers to resize when `run` executes inline.
 
 #### Option A — keep it, built on tokio tasks, started with `.spawn()`
 
+[RS-022](#rs-022-what-ships-in-rust-v1) removed this API, so the block below is kept as history and is no
+longer compiled.
+
+<!-- dx: fragment -->
 ```rust
 use limitful::{ParallelWorkers, WorkerContext};
 use std::time::Duration;
@@ -1964,8 +2031,8 @@ that bounds are named. Applying the initial worker count emits no
   `max_workers`, holding the count when the sampler fails or returns nothing
   (D-183), and keeping a failure from killing the loop (D-176). Those rules
   are subtle and identical in every service, so the library should own them.
-- **The fixed-count recipe is still documented.** [parallel-workers.md](./parallel-workers.md)
-  shows Option B for users who never resize, so nobody is forced into the
+- **The fixed-count recipe is still documented.** The parallel-workers page,
+  removed by [RS-022](#rs-022-what-ships-in-rust-v1), showed Option B for users who never resize, so nobody is forced into the
   utility.
 
 ### Consequences
@@ -1979,7 +2046,7 @@ None expected; INV-13 parity favors keeping it.
 
 ## RS-012 Do the accumulators survive Stream combinators?
 
-**Status:** Proposed · **Affects:** [async-accumulator](./async-accumulator.md), [weighted-async-accumulator](./weighted-async-accumulator.md), [integrations](./integrations.md#streams)
+**Status:** Proposed; amended by [RS-022](#rs-022-what-ships-in-rust-v1): weighting is `AsyncAccumulator::weigh_by`, not a second type · **Affects:** [async-accumulator](./async-accumulator.md), [weighted-async-accumulator](./weighted-async-accumulator.md), [integrations](./integrations.md#streams)
 
 ### Context
 
@@ -2136,7 +2203,7 @@ Repeated user demand for a one-call stream adapter; it could ship in a
 
 ## RS-013 How does Probe publish its value?
 
-**Status:** Proposed · **Affects:** [probe](./probe.md), [adaptive-capacity-policy](./adaptive-capacity-policy.md)
+**Status:** Proposed; deferred after v1 by [RS-022](#rs-022-what-ships-in-rust-v1), the design stands for when it ships · **Affects:** [probe](./probe.md), [adaptive-capacity-policy](./adaptive-capacity-policy.md)
 
 ### Context
 
@@ -2307,7 +2374,7 @@ A portable `historyCapacity > 1` feature would add `history_capacity(n)` and a
 
 ## RS-014 How are adapters packaged?
 
-**Status:** Proposed · **Affects:** [README](./README.md#install), [integrations](./integrations.md), [observability](./observability.md), [redis-synchronization](./redis-synchronization.md)
+**Status:** Proposed; amended by [RS-020](#rs-020-is-asyncband-limitfuls-building-block) (core depends privately on Asyncband) and [RS-022](#rs-022-what-ships-in-rust-v1) (`limitful-tracing` and `limitful-metrics` merge into `limitful-telemetry`; `limitful-redis` in v1.1; `limitful-reqwest` after v1) · **Affects:** [README](./README.md#install), [integrations](./integrations.md), [observability](./observability.md), [redis-synchronization](./redis-synchronization.md)
 
 ### Context
 
@@ -2393,6 +2460,14 @@ repository:
 | `limitful-tracing` | Event listeners that emit `tracing` events | tracing 0.1 |
 | `limitful-metrics` | Listeners and snapshot exporters for the `metrics` facade | metrics 0.25 |
 | `limitful-opentelemetry` | `ControllerMetrics` instruments | opentelemetry 0.33 |
+
+**Amended (2026-12-22).** [RS-020](#rs-020-is-asyncband-limitfuls-building-block)
+adds `asyncband` as a fourth dependency of core. It is private: no public
+type comes from it, so it is not a public dependency in the sense of this
+table. [RS-022](#rs-022-what-ships-in-rust-v1) merges `limitful-tracing` and
+`limitful-metrics` into one `limitful-telemetry` crate with a `tracing` and a
+`metrics` feature, ships `limitful-redis` in v1.1, and ships
+`limitful-reqwest` after v1.
 
 Streams, deadpool, and tonic need no adapter crate: their integrations are a
 few lines over `run` ([integrations.md](./integrations.md)).
@@ -2723,7 +2798,7 @@ None expected.
 
 ## RS-017 How does work choose a group?
 
-**Status:** Proposed · **Affects:** [grouped-rate-controller](./grouped-rate-controller.md), [dynamic-group-controller](./dynamic-group-controller.md)
+**Status:** Proposed; the `GroupedRateController` part is superseded by [RS-022](#rs-022-what-ships-in-rust-v1) · **Affects:** grouped-rate-controller (removed), [dynamic-group-controller](./dynamic-group-controller.md)
 
 ### Context
 
@@ -2737,6 +2812,10 @@ are naturally enums (static) or keys (dynamic).
 
 #### Option A — the caller names the group: `run(group, fut)` and `group(key)`
 
+[RS-022](#rs-022-what-ships-in-rust-v1) removed this API, so the block below is kept as history and is no
+longer compiled.
+
+<!-- dx: fragment -->
 ```rust
 use limitful::{Error, GroupLimits, GroupedRateController};
 
@@ -3205,3 +3284,392 @@ B's behavior writes it that way today.
 
 The owner choosing Option B for every binding, which would amend the shared
 controller-specific bounds.
+
+## RS-020 Is Asyncband Limitful's building block?
+
+**Status:** Proposed · **Affects:** [building-blocks](./building-blocks.md), [README](./README.md#install), [research](./research.md)
+
+### Context
+
+The owner asked for [Apache Asyncband](https://github.com/apache/asyncband)
+(formerly `mea`) as the building block of the Rust binding, wherever its
+primitives fit and are easy to use. Asyncband 0.8.1 is runtime-agnostic,
+Apache-2.0, edition 2024, with MSRV 1.86 and no features on by default. It is
+an Apache Incubator project at version 0.x. Limitful still needs tokio for
+timers and `spawn` ([RS-009](#rs-009-which-runtime-edition-and-minimum-rust-version)),
+so Asyncband replaces synchronization, not the runtime.
+
+The question is where Asyncband sits: inside Limitful only, or in its API.
+
+### Options
+
+#### Option A — tokio::sync, tokio-util, and Limitful's own code
+
+```rust
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+#[test]
+fn tokio_cannot_shrink_below_the_permits_in_use() {
+    let slots = Arc::new(Semaphore::new(4));
+    let running: Vec<_> = (0..4)
+        .map(|_| slots.clone().try_acquire_owned().expect("a free slot"))
+        .collect();
+
+    // A sampler lowers the limit from 4 to 2 while four jobs run. `forget_permits`
+    // removes only idle permits, and none are idle, so nothing changes.
+    assert_eq!(slots.forget_permits(2), 0);
+
+    // When the jobs finish, the limit is 4 again. Limitful would have to keep its
+    // own deficit counter and forget permits one by one as they come back.
+    drop(running);
+    assert_eq!(slots.available_permits(), 4);
+}
+```
+
+tokio's semaphore can only forget idle permits. Lowering a sampled limit while
+jobs run needs a deficit counter that Limitful would write and test itself.
+The same goes for one outcome delivered to many waiters, and for waiting on
+every queued and running job at shutdown.
+
+#### Option B — Asyncband, private to Limitful
+
+```rust
+use std::sync::Arc;
+
+#[test]
+fn asyncband_records_the_shrink_as_a_deficit() {
+    let slots = Arc::new(asyncband::semaphore::Semaphore::new(4));
+    let mut running: Vec<_> = (0..4)
+        .map(|_| slots.clone().try_acquire_owned(1).expect("a free slot"))
+        .collect();
+
+    // The same shrink while four jobs run: no job is interrupted.
+    slots.reduce_permits(2);
+
+    // The first two jobs to finish repay the deficit; the limit is now 2.
+    running.truncate(2);
+    assert_eq!(slots.available_permits(), 0);
+    running.truncate(1);
+    assert_eq!(slots.available_permits(), 1);
+}
+```
+
+`reduce_permits` records the shrink as a deficit that returning permits repay.
+`completion` delivers one value to many waiters, including late ones, and
+`shutdown` pairs a request with guards that every job holds. No public
+signature names an Asyncband type.
+
+#### Option C — Asyncband in the public API
+
+<!-- dx: fragment -->
+```rust
+// Rejected: Limitful's API would carry Asyncband's types and its 0.x version.
+impl RateController {
+    pub fn slots(&self) -> Arc<asyncband::semaphore::Semaphore> { /* ... */ }
+}
+pub struct JobHandle<T, E>(asyncband::oneshot::Receiver<Result<T, Error<E>>>);
+```
+
+### Comparison
+
+| Concern | A: tokio + own code | B: Asyncband, private | C: Asyncband, public |
+| --- | --- | --- | --- |
+| Shrinking a sampled limit under load | Own deficit counter | `reduce_permits` | `reduce_permits` |
+| One outcome to many callers | Own code over `watch` or `Shared` | `completion` | `completion` |
+| Waiting for every job at shutdown | `TaskTracker` plus own request flag | `shutdown` request and guards | Same |
+| Limitful's semver | Independent | Independent | Every Asyncband 0.x break is a Limitful break |
+| MSRV | 1.85 | 1.86 | 1.86 |
+| If Asyncband stalls | Nothing to do | Replace one module at a time, no API change | Breaking change |
+
+### Decision
+
+**Option B.** Limitful builds on Asyncband's `semaphore`, `shutdown`,
+`completion`, and `oneshot`, with `latch` in its own tests. Each use, and each
+module considered and not used, is listed in
+[building-blocks.md](./building-blocks.md). The public API keeps its own types
+(`JobHandle`, `Error`) and tokio-util's `CancellationToken`.
+
+### Why
+
+- **It removes code Limitful would otherwise own.** The deficit, the shared
+  outcome, and the shutdown guards are each a small, subtle primitive that
+  Asyncband has already written and tested.
+- **Private keeps Limitful 1.x independent of Asyncband 0.x.** A breaking
+  Asyncband release changes Limitful's internals, never its users' code.
+- **It fits where it fits, and nowhere else.** The queue stays Limitful's own:
+  priority, deadlines, timeouts, and cancellation by stage are not a semaphore's
+  waiting line. Where a primitive needs an operation Asyncband lacks, such as
+  removing a map entry only while it is idle, Limitful keeps its own small
+  locked map.
+
+### Consequences
+
+- The MSRV rises from 1.85 to 1.86, Asyncband's minimum.
+- `limitful` depends on `asyncband = "0.8"` with only the features it uses.
+- No public signature, trait bound, or re-export names an Asyncband type. Review
+  enforces it until a public-API check runs in CI.
+- Asyncband never makes Limitful runtime-agnostic. tokio still supplies timers
+  and `spawn`.
+
+### What would change this decision
+
+Asyncband being retired from the Incubator or going unmaintained: each module
+has a named fallback in [building-blocks.md](./building-blocks.md#if-asyncband-goes-away),
+and swapping one changes no public API. tokio gaining deficit semantics would
+make Option A cheaper, but would not by itself justify a swap.
+
+## RS-021 How does Rust expose call coalescing?
+
+**Status:** Proposed · **Affects:** [controller](./controller.md#coalesce-concurrent-identical-calls), [observability](./observability.md)
+
+### Context
+
+[D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)
+adds opt-in coalescing: a call whose key matches a queued or running job
+attaches to it, and every attached caller gets the same outcome. In Rust the
+shared job cannot borrow from one caller, because it must outlive whichever
+caller leaves first, and its outcome must be handed out more than once.
+
+### Options
+
+#### Option A — `coalesce_by` on a wrapper, outcome `Result<T, Error<Arc<E>>>`
+
+```rust
+use limitful::RateController;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let limit = RateController::builder(8).build()?;
+
+    // Build it once and keep it: calls share a job only through this value and its clones.
+    let settings = limit
+        .wrap(fetch_settings)
+        .name("tenant-settings")
+        .coalesce_by(|tenant: &String| tenant.clone());
+
+    // Three requests for one tenant: one queue entry, one slot, one call to the service.
+    let (a, b, c) = tokio::join!(
+        settings.call("acme".to_owned()),
+        settings.call("acme".to_owned()),
+        settings.call("acme".to_owned()),
+    );
+
+    // Every caller receives the same outcome; a task error arrives as `Error::Task(Arc<E>)`.
+    for outcome in [a, b, c] {
+        println!("{}", outcome?.theme);
+    }
+    Ok(())
+}
+
+// --- application types assumed by this example ---
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub theme: String,
+}
+#[derive(Debug, thiserror::Error)]
+#[error("settings service failed")]
+pub struct SettingsError;
+async fn fetch_settings(tenant: String) -> Result<Settings, SettingsError> {
+    todo!()
+}
+```
+
+#### Option B — a per-call key on `run`
+
+<!-- dx: fragment -->
+```rust
+// Rejected: each caller passes its own future, and only the first is ever polled.
+let settings = limit
+    .run_with(
+        fetch_settings(tenant.clone()),
+        JobOptions::new().coalesce_key(tenant.clone()),
+    )
+    .await?;
+```
+
+#### Option C — require `E: Clone`
+
+<!-- dx: fragment -->
+```rust
+// Rejected: most error types are not Clone (std::io::Error, reqwest::Error, sqlx::Error).
+pub fn coalesce_by(self, key: impl Fn(&I) -> String) -> Coalesced<I, F>
+where
+    T: Clone,
+    E: Clone;
+```
+
+### Decision
+
+**Option A.** `Controlled::coalesce_by(key)` returns `Coalesced<I, F>`.
+`call` and `call_with` return a `CoalescedCall<T, E>` future whose output is
+`Result<T, Error<Arc<E>>>`.
+
+- The shared job runs as a spawned task, so the wrapper requires
+  `F: Send + Sync + 'static`, `I: Send + 'static`, `Fut: Send + 'static`,
+  `T: Clone + Send + Sync`, and `E: Send + Sync`.
+- Keys belong to the `Coalesced` value and its clones, not to the wrapper's
+  name: two separately wrapped functions never attach to each other.
+- Dropping a `CoalescedCall` detaches that caller, like a cancellation. When the
+  last caller is gone the job is cancelled as `JobHandle::cancel` cancels it:
+  removed if queued, left to finish if running, with its result discarded.
+- A panic in the shared job is raised again in every attached caller, with the
+  panic message when it was a string.
+- Coalescing and deduplication cannot both be set, because the type rules it
+  out: `deduplicate_by` returns `Controlled<I, F, Deduplicating>`, which has no
+  `coalesce_by`.
+- `call_with` accepts only `cancellation` until D-244's open item is decided.
+  Any other `JobOptions` field resolves to `Err(Error::InvalidJobOptions { .. })`.
+- Each attachment emits `ControllerEvent::CallCoalesced`, carrying the shared
+  `job_id`.
+
+### Why
+
+- **One function behind one key.** A wrapper fixes the function, so equal keys
+  mean equal work. Option B trusts every call site to pass the same future for
+  the same key, and drops all but the first unpolled.
+- **`Arc<E>` once, inside the library.** `Error::BatchFailed` already shares
+  one error among many callers this way. Option C would push every user to
+  wrap their error type themselves.
+- **Unrepresentable beats rejected.** The marker type makes "both duplicate
+  policies" a compile error rather than a `ConfigError`.
+
+### Consequences
+
+- A coalesced wrapper must be stored, not rebuilt per call. The page shows
+  storing it as a field.
+- Coalescing is for idempotent reads. It never caches and never retries.
+
+### What would change this decision
+
+The open item in D-244: if attached callers' priority or deadline come to
+matter, `call_with` widens to accept them, and the output type does not change.
+
+## RS-022 What ships in Rust v1?
+
+**Status:** Proposed · **Affects:** [README](./README.md#what-ships-in-v1), every utility page, [integrations](./integrations.md)
+
+### Context
+
+The round-2 proposal documented twelve utilities and seven adapter crates.
+Several duplicate what Rust users already reach for, and a few depend on
+decisions still open in the shared spec. The owner reviewed them utility by
+utility, and asked what Limitful brings to Rust that matters at scale.
+
+### Options
+
+#### Option A — ship everything documented
+
+<!-- dx: fragment -->
+```rust
+// The round-2 surface: every utility, including the ones the ecosystem already covers.
+let workers = ParallelWorkers::builder(work).max_workers(8).spawn()?;
+let tiers = GroupedRateController::builder()
+    .group(Tier::Free, GroupLimits::new(4))
+    .build()?;
+let hooks = DeferredRetryQueue::builder(deliver).attempts(8).build()?;
+let batches = WeightedAsyncAccumulator::builder(insert, weight).build()?;
+```
+
+#### Option B — a focused v1; the ecosystem covers the rest
+
+```rust
+use limitful::{Error, RateController, Retry};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::mpsc, task::JoinSet};
+
+/// Instead of `ParallelWorkers`: a fixed set of tokio tasks that share one controller.
+pub fn start_workers(limit: RateController, jobs: Arc<Jobs>, count: usize) -> JoinSet<()> {
+    let mut workers = JoinSet::new();
+    for _ in 0..count {
+        let (limit, jobs) = (limit.clone(), Arc::clone(&jobs));
+        workers.spawn(async move {
+            while let Some(job) = jobs.next().await {
+                // A failed job never ends the loop (D-176).
+                if let Err(error) = limit.run(jobs.process(job)).await {
+                    eprintln!("job failed: {error}");
+                }
+            }
+        });
+    }
+    workers
+}
+
+/// Instead of `DeferredRetryQueue`: spawn the awaited retry, and send the outcome
+/// wherever the caller wants it.
+pub fn deliver_later(
+    limit: RateController,
+    jobs: Arc<Jobs>,
+    job: Job,
+    outcomes: mpsc::UnboundedSender<Result<(), Error<JobError>>>,
+) {
+    tokio::spawn(async move {
+        let outcome = Retry::attempts(8)
+            .backoff(|ctx| Duration::from_secs(1) * 2u32.pow(ctx.attempt.min(8)))
+            .run(|| limit.run(jobs.process(job.clone())))
+            .await;
+        let _ = outcomes.send(outcome);
+    });
+}
+
+// --- application types assumed by this example ---
+pub struct Jobs;
+#[derive(Clone)]
+pub struct Job;
+#[derive(Debug, thiserror::Error)]
+#[error("job failed")]
+pub struct JobError;
+impl Jobs {
+    async fn next(&self) -> Option<Job> {
+        todo!()
+    }
+    async fn process(&self, job: Job) -> Result<(), JobError> {
+        todo!()
+    }
+}
+```
+
+### Decision
+
+**Option B.** [D-245](../../decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)
+records the shared consequence.
+
+| Utility or crate | Rust v1 |
+| --- | --- |
+| `RateController`, `ThroughputController`, `DynamicGroupController` | Ships |
+| `AsyncAccumulator`, with weighting as `weigh_by` | Ships |
+| `Retry`, events and snapshots, `limitful-tower` | Ships |
+| `limitful-telemetry` (`tracing` and `metrics` features), `limitful-opentelemetry` | Ship |
+| `SynchronizationProvider` and `limitful-redis` | v1.1 |
+| `AdaptiveCapacityPolicy`, `Probe`, `limitful-reqwest` | After v1 |
+| `ParallelWorkers` | Cut: a set of tokio tasks over a controller |
+| `GroupedRateController` | Cut: a `DynamicGroupController` keyed by an enum |
+| `DeferredRetryQueue` | Cut: a spawned task running `Retry` |
+
+### Why
+
+- **Limitful's value in Rust is admission.** A bounded queue with timeouts by
+  stage, deadlines, priorities, live dynamic groups, and announced outcomes is
+  what governor, tower, and backon do not give. That is v1.
+- **A worker pool and a delayed task are a few lines of tokio.** Shipping them
+  costs permanent API for nothing new.
+- **Static groups are dynamic groups with a closed key set.** An enum key
+  makes an unknown group a compile error, which is stronger than
+  `GroupedRateController`'s runtime `UnmatchedGroup`.
+- **Weighting is a batching rule, not a second type.** One builder option keeps
+  one accumulator to learn.
+- **Deferred is not dropped.** Coordination, adaptation, and probing stay
+  specified and enter Rust when they ship.
+
+### Consequences
+
+- The pages for `ParallelWorkers` and `GroupedRateController` are removed, and
+  `retry-decorator` loses its `DeferredRetryQueue` section. Their records here
+  stay as history and are marked superseded where this record replaces them.
+- Deferred pages keep their design under a "Not in Rust v1" banner.
+- `limitful-tracing` and `limitful-metrics` merge into `limitful-telemetry`.
+
+### What would change this decision
+
+Users of the v1 crate asking for a cut utility with a need the tokio recipe
+cannot meet. A deferred utility ships when its shared open items are decided.

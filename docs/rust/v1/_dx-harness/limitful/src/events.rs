@@ -54,6 +54,7 @@ controller_events! {
     JobStarted { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, queued_for: Duration },
     JobFinished { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, outcome: JobOutcome, duration: Duration },
     JobRejected { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, reason: RejectReason },
+    CallCoalesced { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId },
     CreditsSpent { cost: u32, remaining: Option<u32> },
     EligibilityDelayed { until: Instant },
     QuotaAdjusted { balance: u32 },
@@ -90,13 +91,6 @@ pub struct ThroughputSnapshot {
     pub next_eligible_in: Option<Duration>,
     pub queued: usize,
     pub generation: u64,
-    pub listener_panics: u64,
-}
-pub struct GroupedSnapshot<G> {
-    pub in_flight: usize,
-    pub global_concurrency: Option<usize>,
-    pub groups: Vec<(G, GroupSnapshot)>,
-    pub totals: Totals,
     pub listener_panics: u64,
 }
 pub struct GroupSnapshot {

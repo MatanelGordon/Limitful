@@ -326,9 +326,9 @@ export type CommonControllerOptions = Readonly<{
 }>;
 ```
 
-`maxQueued` is explicit in examples because the portable default remains open.
-Even if a default is later chosen, the implementation can never become
-unbounded silently. `overflow: { type: "wait" }` must provide `maxWaiting`.
+`maxQueued` defaults to 1024, and to 32 for a dynamic group's child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+Examples state it when the number matters to the scenario. The queue can never
+become unbounded silently. `overflow: { type: "wait" }` must provide `maxWaiting`.
 
 ## Cancellation and execution timeout
 
@@ -378,8 +378,10 @@ Closing is idempotent. New calls immediately return a `controller-closed`
 failure in either mode. Drain keeps normal admission rules, starts valid
 queued work, and waits for actual running
 promises. Cancel-pending settles queued calls as cancelled and waits for already
-running promises. An optional close signal may stop waiting, but it cannot make
-still-running JavaScript disappear.
+running promises. A cancel-pending close during a drain escalates it: calls
+still queued settle as cancelled and running promises finish. A drain close
+after cancel-pending changes nothing ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)). An optional close signal may
+stop waiting, but it cannot make still-running JavaScript disappear.
 
 An implementation may expose `Symbol.asyncDispose` as a convenience when the
 target runtime supports explicit resource management. `close` remains the

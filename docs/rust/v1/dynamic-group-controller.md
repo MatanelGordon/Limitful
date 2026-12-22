@@ -88,19 +88,25 @@ an opaque account id first, and limit on that id.
   It is the first compile error most people meet on this page.
 - `idle_time_to_live` and `max_active_groups` are named and **required**:
   `build()` returns `ConfigError::Missing { option }` without them, the same
-  rule as `max_queued` ([RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated)).
+  rule as `max_workers` ([RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated)).
+- A child's queue holds **32** jobs unless its policy sets `max_queued`
+  ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+  That is smaller than a standalone controller's 1,024 because it is
+  multiplied by `max_active_groups`: 5,000 tenants × 32 is at most 160,000
+  queued jobs.
 - A refused or invalid key is still reported with its text: `JobRejected`
   carries `group: Some(..)` (the key's `Display` form) for `UnmatchedGroup`,
   `GroupCapacityReached`, and `InvalidGroupConfiguration` alike.
 - **A key's policy is validated when its child is created**, on the first
   submission for that key (and again after an eviction), because `build()`
-  cannot know runtime keys. An invalid policy — `concurrency` or `limit` of 0, no `max_queued`,
-  a `synchronization` scope missing a required capability — fails that
-  submission with `Error::InvalidGroupConfiguration { group, reason }`, creates no
-  child, consumes no group slot, and is retried on the key's next submission.
-  To fail at startup instead, build each policy up front with
-  `GroupPolicy::rate(..).max_queued(..).build()?` and let `configure_group`
-  return clones (the plan-table recipe below does this).
+  cannot know runtime keys. An invalid policy — `concurrency` or `limit` of 0,
+  a token bucket without `initial_tokens`, a `synchronization` scope missing a
+  required capability — fails that submission with
+  `Error::InvalidGroupConfiguration { group, reason }`, creates no child,
+  consumes no group slot, and is retried on the key's next submission. To fail
+  at startup instead, build each policy up front with
+  `GroupPolicy::rate(..).build()?` and let `configure_group` return clones (the
+  plan-table recipe below does this).
 - A group is live while anything is queued, running, **or waiting for queue
   room** in its child (`Overflow::Wait`). Only a group with none of those, idle
   for `idle_time_to_live`, is evictable.
@@ -317,6 +323,71 @@ Keys must be `Clone + Eq + Hash + Display + Send + Sync + 'static`. `Display`
 is used in events and synchronization scope names, so it must never contain a
 secret: use an opaque id, as above.
 
+### Static groups
+
+For a fixed set of classes (plan tiers, endpoint families, traffic
+priorities), key the controller by an enum. Rust v1 has no
+`GroupedRateController`: this is its replacement, and an unknown class becomes
+a compile error instead of a runtime `UnmatchedGroup` ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
+
+```rust
+use limitful::{ConfigError, DynamicGroupController, Error, GroupPolicy};
+use std::time::Duration;
+
+/// A closed set of classes: an unknown class does not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tier {
+    Premium,
+    Free,
+}
+
+/// The group's label in events and errors.
+impl std::fmt::Display for Tier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Tier::Premium => "premium",
+            Tier::Free => "free",
+        })
+    }
+}
+
+pub fn tier_limits() -> Result<DynamicGroupController<Tier>, ConfigError> {
+    DynamicGroupController::builder(|tier: &Tier| match tier {
+        Tier::Premium => GroupPolicy::rate(20).max_queued(500),
+        Tier::Free => GroupPolicy::rate(4).max_queued(100),
+    })
+    // An idle tier is recreated with the same policy on its next call, so eviction is harmless.
+    .idle_time_to_live(Duration::from_secs(60 * 60))
+    .max_active_groups(2) // one per variant: the key set is closed
+    .global_concurrency(22) // optional: both tiers together
+    .build()
+}
+
+pub async fn handle(
+    tiers: &DynamicGroupController<Tier>,
+    tier: Tier,
+    api: &Api,
+) -> Result<Reply, Error<ApiError>> {
+    tiers.run(tier, api.handle()).await
+}
+
+// --- application types assumed by this example ---
+pub struct Api;
+pub struct Reply;
+#[derive(Debug, thiserror::Error)]
+#[error("api error")]
+pub struct ApiError;
+impl Api {
+    async fn handle(&self) -> Result<Reply, ApiError> {
+        todo!()
+    }
+}
+```
+
+`max_active_groups` equal to the number of variants can never refuse a class.
+An idle class is evicted and recreated with the same policy on its next call;
+it had no queued or running work, so nothing is lost.
+
 ## Options and defaults
 
 | Option | Type | Default | Meaning |
@@ -325,7 +396,7 @@ secret: use an opaque id, as above.
 | `idle_time_to_live` | `Duration` | **required** (`ConfigError::Missing`) | Idle time before a group may be evicted. Measured from last submission or from becoming empty: `Undecided` ([open item](../../utilities/dynamic-group-controller-draft.md#open-items)) |
 | `max_active_groups` | `usize` | **required** (`ConfigError::Missing`), finite | Live-group cap; reaching it rejects newcomers |
 | `global_concurrency` | `usize` | not set — strongly recommended; whether it becomes mandatory is `Undecided` | Shared ceiling across all children |
-| `GroupPolicy::rate(concurrency)` | `usize` | — | `RateGroup`: `max_queued` (**required**: `Undecided` portable default), `overflow`, stage timeouts, `adaptive`, `clock`, `synchronization`. `.build()` → `Result<GroupPolicy, ConfigError>` validates it now; `.into()` defers validation to child creation |
+| `GroupPolicy::rate(concurrency)` | `usize` | — | `RateGroup`: `max_queued` (default **32** per child, [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)), `overflow`, stage timeouts (`execution_timeout`: none unless set), `clock`; `adaptive` after v1 and `synchronization` in v1.1. `.build()` → `Result<GroupPolicy, ConfigError>` validates it now; `.into()` defers validation to child creation |
 | `GroupPolicy::throughput(limit, per, strategy)` | `u32, Duration, ThroughputStrategy` | — | `ThroughputGroup`: the above plus `pacing`, `minimum_start_spacing`, `quota` |
 | Per-group scheduler (ADR-0012) | — | the group's `clock` | The scheduler seam is `Clock::sleep_until`; a group's `clock` overrides the owner's |
 | Per-group priority scheduling (ADR-0012) | — | per job | `JobOptions::priority` on each call; no per-group priority settings until band count and aging are decided ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)) |
@@ -441,8 +512,8 @@ impl Hooks {
 }
 ```
 
-For a small, fixed set of concurrency-only classes,
-[`GroupedRateController`](./grouped-rate-controller.md) is simpler. A dynamic
+For a small, fixed set of classes, key the controller by an enum
+([Static groups](#static-groups)). A dynamic
 group handle (`tenants.group(key)`) implements `Controller`, so it can gate an
 accumulator or a tower layer per tenant.
 

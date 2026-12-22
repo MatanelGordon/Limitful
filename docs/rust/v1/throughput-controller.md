@@ -279,8 +279,9 @@ zero.
 
 While a manual balance cannot cover the next queued job, `estimated_start_at`
 returns `None` and a `Shutdown::Drain` waits for credit that may never come —
-bound it with `queue_wait_timeout`, as above, or close with
-`Shutdown::CancelPending`.
+bound it with `queue_wait_timeout`, as above, or call
+`close(Shutdown::CancelPending)`, which also ends a drain already in progress
+by cancelling what is still queued ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
 
 ### Follow a provider's limit changes at runtime
 
@@ -393,16 +394,16 @@ pub async fn search(
 | `limit` | `u32` (`builder` argument) | **required** | Credits per period: the **nominal** rate. Without a policy it is exact; an `adaptive` policy may raise the effective rate above it only up to the policy's explicit `maximum` ([ceiling or nominal](./adaptive-capacity-policy.md#ceiling-or-nominal-what-the-builder-number-means)) |
 | `per` | `Duration` (`builder` argument) | **required** | The period |
 | `strategy` | `ThroughputStrategy` (`builder` argument) | **required** — no default strategy | `FixedWindow`, `SlidingWindow`, `TokenBucket { capacity, initial_tokens }` |
-| `max_queued` | `usize` | `Undecided` (spec draft candidate: 1,024) — **required at `build()`** | Queue capacity |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `overflow` | `Overflow` | `Reject` | Queue-full behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts |
-| `execution_timeout` | `Duration` | `Undecided`; none unless set | Drops running work |
+| `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops running work |
 | `pacing` | `Pacing` | `Pacing::Burst` (smoothing disabled) | `Smooth` spaces starts at `per / limit` |
 | `minimum_start_spacing` | `Duration` | disabled | Minimum gap between two starts |
 | `quota` | `Quota` | disabled | `Manual`, `Refill`, or `Reset` stored allowance ([table](#a-daily-sms-quota-with-steady-pacing)) |
-| `adaptive` | `AdaptiveCapacityPolicy` | off | May move effective throughput. `limit` is the nominal; the policy's `maximum` (≥ nominal, possibly above `limit`) is the absolute ceiling |
+| `adaptive` (after v1) | `AdaptiveCapacityPolicy` | off | May move effective throughput. `limit` is the nominal; the policy's `maximum` (≥ nominal, possibly above `limit`) is the absolute ceiling |
 | `clock` | `impl Clock` | `TokioClock` | Monotonic time source |
-| `synchronization` | `SynchronizationScope` | none | Global rate across instances |
+| `synchronization` (v1.1) | `SynchronizationScope` | none | Global rate across instances |
 | `name`, `on_event` | — | generated, none | Identity; listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
 | Token-bucket `initial_tokens` | `u32`, via `token_bucket(capacity).with_initial_tokens(n)` | `Undecided` ([question 11](../../utilities/throughput-controller.md#unresolved-design-questions)) — **required at `build()`** for `TokenBucket` (`ConfigError::Missing { option: "initial_tokens" }`) | Tokens in the bucket at activation |
 

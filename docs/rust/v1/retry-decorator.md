@@ -4,7 +4,8 @@ Retry an operation a bounded number of times, with backoff, **outside** any
 controller — so every attempt re-enters admission and no slot is held while
 waiting. In Rust the RetryDecorator is a reusable policy value, `Retry<E>`,
 that runs a closure ([RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller)).
-Fire-and-forget retry is the separate [`DeferredRetryQueue`](#fire-and-forget-webhooks-with-deferredretryqueue).
+For fire-and-forget retry, [spawn the retry](#fire-and-forget-webhooks-spawn-the-retry):
+Rust v1 has no `DeferredRetryQueue` ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
 Semantics: [RetryDecorator spec](../../utilities/retry-decorator.md).
 
 ## Quick start
@@ -299,15 +300,18 @@ impl Crm {
 chose for that attempt ([D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable)).
 Whether these modes later collapse into `JobOptions::priority` is an open item.
 
-### Fire-and-forget webhooks with `DeferredRetryQueue`
+### Fire-and-forget webhooks: spawn the retry
+
+Rust v1 has no `DeferredRetryQueue` ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). A spawned task running `Retry`
+does the same job, and the outcome goes wherever you send it:
 
 ```rust
-use limitful::{
-    DeferredRetryQueue, Error, JobId, OutcomeClass, RateController, Shutdown,
-    retry::DeferredRetryEvent,
-};
+use limitful::{Error, OutcomeClass, RateController, Retry};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinSet};
+
+/// Deliveries accepted and not yet finished: waiting, running, or between attempts.
+const MAX_PENDING: usize = 10_000;
 
 #[derive(Clone)]
 pub struct Webhook {
@@ -316,104 +320,82 @@ pub struct Webhook {
     pub body: String,
 }
 
-/// What the outbox learns about one accepted delivery. Owned, so it can cross a channel.
+/// What the outbox learns about one delivery. Owned, so it can cross a channel.
 pub struct Delivered {
-    pub job_id: JobId,
+    pub delivery_id: String,
     pub outcome: Result<(), String>,
 }
 
-pub fn webhook_queue(
+/// Returns at once. `Err` gives the hook back: nothing will be sent, and the
+/// outbox keeps the row to offer it again.
+pub fn deliver(
+    deliveries: &mut JoinSet<()>,
     limit: RateController,
     client: reqwest::Client,
-    outcomes: mpsc::UnboundedSender<Delivered>,
-) -> Result<DeferredRetryQueue<Webhook, reqwest::Error>, limitful::ConfigError> {
-    DeferredRetryQueue::builder(move |hook: Webhook| {
-        let (limit, client) = (limit.clone(), client.clone());
-        async move {
-            limit
-                .run(async {
-                    client
-                        .post(&hook.url)
-                        .header("Idempotency-Key", &hook.delivery_id)
-                        .body(hook.body.clone())
-                        .send()
-                        .await?
-                        .error_for_status()
-                        .map(drop)
-                })
-                .await
-        }
-    })
-    .attempts(8) // the first one included
-    .max_queued(10_000) // accepted, unfinished deliveries: waiting, running, or between attempts
-    .backoff(|ctx| Duration::from_secs(1) * 2u32.pow(ctx.attempt.min(8)))
-    .classify(|error| match error {
-        Error::Task(e) if e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
-            OutcomeClass::Throttled
-        }
-        Error::Task(e) if e.status().is_some_and(|s| s.is_client_error()) => {
-            OutcomeClass::CallerError
-        } // the receiver refused this payload
-        _ => OutcomeClass::TransientFailure,
-    })
-    // Registered on the builder, so it sees every accepted delivery from the first.
-    .on_event(move |event| {
-        if let DeferredRetryEvent::Finished {
-            job_id, outcome, ..
-        } = event
-        {
-            // The event borrows the error: copy what you need before it leaves the callback.
-            let delivered = Delivered {
-                job_id: job_id.clone(),
-                outcome: outcome.map_err(|e| e.to_string()),
-            };
-            if outcomes.send(delivered).is_err() {
-                eprintln!("outbox consumer is gone; outcome of {job_id} not recorded");
-            }
-        }
-    })
-    .build()
-}
-
-/// Called by the outbox poller. A refusal goes back to it, so the row stays and is offered again.
-pub fn on_order_paid(
-    queue: &DeferredRetryQueue<Webhook, reqwest::Error>,
     hook: Webhook,
-) -> Result<JobId, Error<reqwest::Error>> {
-    // Ok: ownership accepted; the outcome arrives later as a Finished event.
-    // Err(QueueFull) or Err(Closed): not accepted, nothing will be sent.
-    queue.submit(hook)
+    outcomes: mpsc::UnboundedSender<Delivered>,
+) -> Result<(), Webhook> {
+    while deliveries.try_join_next().is_some() {} // forget finished deliveries
+    if deliveries.len() >= MAX_PENDING {
+        return Err(hook);
+    }
+    deliveries.spawn(async move {
+        // Name `E`: nothing before `run` says what the error type is.
+        let outcome =
+            Retry::<reqwest::Error>::attempts(8) // the first one included
+                .backoff(|ctx| Duration::from_secs(1) * 2u32.pow(ctx.attempt.min(8)))
+                .classify(|error| match error {
+                    // The receiver refused this payload: sending it again cannot help.
+                    Error::Task(e) if e.status().is_some_and(|s| s.is_client_error()) => {
+                        OutcomeClass::CallerError
+                    }
+                    _ => OutcomeClass::TransientFailure,
+                })
+                .run(|| {
+                    limit.run(async {
+                        client
+                            .post(&hook.url)
+                            .header("Idempotency-Key", &hook.delivery_id)
+                            .body(hook.body.clone())
+                            .send()
+                            .await?
+                            .error_for_status()
+                            .map(drop)
+                    })
+                })
+                .await;
+        let delivered = Delivered {
+            delivery_id: hook.delivery_id.clone(),
+            outcome: outcome.map_err(|e| e.to_string()),
+        };
+        if outcomes.send(delivered).is_err() {
+            eprintln!(
+                "outbox consumer is gone; outcome of {} not recorded",
+                hook.delivery_id
+            );
+        }
+    });
+    Ok(())
 }
 
-pub async fn shutdown(queue: &DeferredRetryQueue<Webhook, reqwest::Error>) {
-    queue.close(Shutdown::Drain); // no new deliveries; delayed ones still run when due
-    queue.closed().await; // resolves after the last Finished event was delivered
+/// Drain: every accepted delivery finishes, retries included.
+pub async fn drain(deliveries: &mut JoinSet<()>) {
+    while deliveries.join_next().await.is_some() {}
 }
 ```
 
-How the queue keeps its promises:
+- **The bound is yours.** `MAX_PENDING` counts accepted deliveries that have
+  not finished, retries included. A refusal hands the hook back, so nothing is
+  accepted that will not be sent.
+- **Every accepted delivery ends in exactly one `Delivered`**, success or
+  failure. The channel is unbounded on purpose: dropping one would lose an
+  outcome, and there is at most one per accepted delivery.
+- **No slot is held between attempts**: each attempt re-enters `limit`.
+- **Shutdown.** `drain` waits for every delivery, retries included.
+  `deliveries.shutdown().await` instead aborts them at their next `.await`:
+  use it only for deliveries the receiver deduplicates.
 
-- **What `max_queued` counts:** every accepted delivery that has not finished —
-  waiting for its first attempt, running, or delayed between attempts. When it
-  is full, `submit` returns `Err(QueueFull)`; after `close`, `Err(Closed)`.
-  `submit` is synchronous: `Ok(job_id)` means ownership was accepted.
-- **When the driver starts:** `build()` starts nothing. The first `submit`
-  spawns the queue's driver task on the current tokio runtime (it panics outside
-  one, like `tokio::spawn`). One timer serves the earliest due attempt.
-- **Every accepted id ends in exactly one `Finished` event**, success or
-  failure, through shutdown ([INV-1](../../architecture.md#invariants)).
-  `on_event` on the builder sees all of them; `subscribe` later sees only what
-  follows it. The channel above is unbounded on purpose: dropping a `Finished`
-  would lose an outcome, and there is at most one per accepted delivery.
-- **Without a listener**, outcomes are only counted in `snapshot()`
-  (`succeeded`, `failed`, `cancelled`); which delivery failed is lost. Register
-  one whenever the outcome matters.
-- **Shutdown:** `Drain` refuses new deliveries and runs delayed attempts at
-  their due time. `CancelPending` attempts nothing further: a delivery that is
-  waiting or delayed finishes with `Err(Cancelled { stage: Queued })`, and a
-  running attempt finishes and its result is final (a failure is not retried).
-
-The queue lives in memory: jobs do not survive a restart
+Deliveries live in memory and do not survive a restart
 ([INV-14](../../architecture.md#invariants)). For restart-safe delivery, put
 `Retry` inside a durable job system's worker.
 
@@ -430,12 +412,6 @@ The queue lives in memory: jobs do not survive a restart
 | `on_event` | `Fn(&RetryEvent<'_, E>)` | none | No hook runs | Per-attempt hook: attempt, error, class, elapsed, next delay. Runs synchronously inside the retry loop, before the next attempt: keep it cheap and hand slow work to a channel |
 | Per-call options | `JobOptions` (`run_with` argument) | `JobOptions::new()` (`run`) | No cancellation; attempts carry no id or deadline | Token interrupts backoff; copied into every `attempt.job_options()` |
 | Slot during backoff | — | released, not configurable | — | INV-6 |
-| `DeferredRetryQueue::builder(task)` | `Fn(I) -> Fut` | **required** | — | The delivery; `I: Clone` (re-sent per attempt) |
-| `DeferredRetryQueue::attempts` | `u32` | `Undecided` | `build()` returns `ConfigError::Missing`; `attempts(0)` returns `ConfigError::Invalid` | Total executions per item, the first included |
-| `DeferredRetryQueue::max_queued` | `usize` | `Undecided` | `build()` returns `ConfigError::Missing` | Accepted, unfinished deliveries |
-| `DeferredRetryQueue::backoff` | `Fn(&RetryContext<E>) -> Duration` | `Undecided` | `build()` returns `ConfigError::Missing` | Wait before each retry |
-| `DeferredRetryQueue::classify`, `clock` | as above | as above | as above | As for `Retry` |
-| `DeferredRetryQueue::on_event` | `Fn(&DeferredRetryEvent<'_, E>)` | none | Outcomes are only counted | The outcome channel. Runs synchronously on the queue's driver task: keep it cheap and hand slow work to a channel, as the recipe does |
 
 A `Retry<E>` is immutable once built; `clone()` it to share it, and build a
 new one to change it.
@@ -765,13 +741,11 @@ impl Api {
 }
 ```
 
-`RetryEvent<'_, E>` and `DeferredRetryEvent<'_, E>` borrow the attempt's error
-for the duration of the call, so hooks allocate nothing unless you do. They are
-`Clone`, but a clone still borrows: neither is ever `'static`. Convert what you
+`RetryEvent<'_, E>` borrows the attempt's error
+for the duration of the call, so hooks allocate nothing unless you do. It is
+`Clone`, but a clone still borrows: it is never `'static`. Convert what you
 need into an owned value, as `RetryNote` and the webhook recipe's `Delivered`
-do, before sending it to a channel or a task. `DeferredRetryQueue::snapshot()`
-reports `accepted`, `delayed`, and `running` counts and the `succeeded`,
-`failed`, and `cancelled` totals.
+do, before sending it to a channel or a task.
 
 ## Testing
 
@@ -914,4 +888,4 @@ is tested the same way, against an ordinary queued job
 | Aggregate | `RetryExhaustedError { errors }` | aggregate exception | `Error::RetryExhausted { errors }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Cancellation | Signal | Token | Token in `run_with`'s `JobOptions`: interrupts backoff, flows into each attempt. Dropping the future only for cancellation-safe work | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Hook payload | Owned event object | — | Borrowed `RetryEvent<'_, E>`; copy into an owned value to send it | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
-| Deferred | `createDeferredRetryQueue` | — | `DeferredRetryQueue::builder(task).attempts(n)` | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
+| Deferred | `createDeferredRetryQueue` | — | None: `tokio::spawn` around `Retry::run` | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |

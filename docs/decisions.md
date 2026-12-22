@@ -955,6 +955,37 @@ design proceeds to `RateController`, the lowest-level public utility needed in
 that binding. Adding real worker execution later requires a new explicit
 environment-specific design rather than silently changing this contract.
 
+### D-245 Rust v1 ships a smaller set of utilities
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-22), Rust utility review ([RS-022](./rust/v1/decisions.md#rs-022-what-ships-in-rust-v1))
+
+**Context.** The Rust ecosystem already covers some Limitful utilities well,
+and a Rust user who needs them reaches for those first. Shipping a weaker copy
+adds API surface that has to be kept forever without bringing anything new.
+
+**Decision.** The Rust binding does not expose `ParallelWorkers`,
+`GroupedRateController`, or the deferred retry path
+([D-014](#d-014-two-retry-api-styles-awaited-and-deferred)):
+
+- `ParallelWorkers`: a supervised set of tokio tasks over the controller covers
+  it, as [D-216](#d-216-typescript-does-not-expose-parallelworkers) decided for
+  TypeScript.
+- `GroupedRateController`: a `DynamicGroupController` whose policy maps a fixed
+  set of keys covers fixed classes of work.
+- Deferred retry: a spawned task that runs the awaited `Retry` covers it, with
+  the outcome delivered by the caller's own channel.
+
+Rust exposes weighted batching as an option of `AsyncAccumulator`, not as a
+second type. The behavior and its `WAA-*` cases are unchanged; only the
+surface differs.
+
+Rust v1 also defers, without dropping, `Probe`, `AdaptiveCapacityPolicy`, and
+the synchronization provider with its Redis implementations. Deferred
+utilities stay specified and enter the Rust matrix when they ship.
+
+**Consequences.** The `GRC-*` and `PW-*` cases, and `RD-015` and `RD-016`, do
+not apply to Rust. Other bindings are unaffected.
+
 ### D-217 TypeScript controlled tasks use one object input
 
 **Status:** Superseded in method ownership and arity by [D-218](#d-218-typescript-separates-one-function-controllers-from-shared-controller-factories), then [D-237](#d-237-typescript-controllers-are-reusable-function-wrappers); the one-object input remains accepted · **Source:** User decision (2026-10-10)
@@ -2704,7 +2735,53 @@ to the sampling interval, and sampling never overlaps.
 hash/key function. A duplicate queued submission is rejected as `AlreadyQueued`
 and never attaches to the original submission's result. The correlation ID
 remains a separate concept. This record does not define in-flight
-deduplication.
+deduplication. [D-244](#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)
+adds coalescing, the attaching alternative, as a separate opt-in.
+
+### D-244 Optional call coalescing shares one job among concurrent identical calls
+
+**Status:** Accepted, with one open item · **Source:** Owner decision (2026-12-22) during the Rust review that adopted Asyncband ([RS-021](./rust/v1/decisions.md#rs-021-how-does-rust-expose-call-coalescing))
+
+**Context.** Deduplication ([D-184](#d-184-optional-queued-job-deduplication-rejects-duplicates))
+rejects a duplicate while the original is queued, and nothing is specified for
+duplicates of running work. A common load pattern needs the opposite: a burst
+of identical reads (one tenant's settings, one product page, one token
+refresh) should cost one call, not a queue full of identical jobs. Without it,
+each caller occupies a queue entry and a slot to fetch the same answer.
+
+**Decision.** A wrapper may enable **call coalescing** with a caller-supplied
+key function. While a coalesced job with key `K` is queued or running, a new
+call with `K` does not submit a job: it attaches to the existing one.
+
+- One shared job means one queue entry, one slot, one execution, and one set
+  of job events. Each attachment is announced once (`CallCoalesced`, carrying
+  the shared job's id).
+- Every attached caller receives the same terminal outcome: the value, the
+  task failure, or the library outcome (a queue-wait timeout, a shutdown). A
+  failure is shared rather than retried by each caller, so an outage does not
+  multiply calls.
+- Outcomes are not cached. Once the shared job's outcome is delivered, the
+  next call with `K` starts a new job.
+- A caller's cancellation detaches that caller only, with the cancelled
+  outcome for the stage the job is in. The shared job is cancelled only when
+  every attached caller has cancelled, and then follows
+  [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work):
+  queued work is removed, running work completes and its result is discarded.
+- Deduplication and coalescing are two answers to one question. A wrapper has
+  at most one: enabling both is a configuration error, or unrepresentable
+  where the language can express it.
+- Until the open item below is decided, a coalesced call accepts only a
+  cancellation signal. A `priority`, `deadline`, `cost`, or `id` on a
+  coalesced call is rejected at submission as `InvalidJobOptions`, never
+  silently ignored ([D-116](#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)'s
+  rule).
+
+**Open item.** How an attached caller's `priority`, `deadline`, and `cost`
+apply to a job it did not create.
+
+**Consequences.** Coalescing suits idempotent reads. A coalesced value is
+handed to several callers, so bindings require it to be shareable: Rust
+requires `T: Clone` and shares a task failure through `Arc` (RS-021).
 
 ### D-185 Expected outcomes use semantic library errors and Result values
 

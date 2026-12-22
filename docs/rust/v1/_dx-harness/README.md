@@ -6,7 +6,7 @@ Cargo and a recent stable Rust with edition 2024. Tested with 1.100.0:
 `rustup toolchain install 1.100.0 --profile minimal` if needed. The script
 prefers that installed toolchain unless `RUSTUP_TOOLCHAIN` is set; otherwise
 it uses Cargo on PATH. It does not change the default. The integration
-dependencies have their own MSRVs; this isn't a test of core on 1.85.
+dependencies have their own MSRVs; this isn't a test of core on 1.86.
 
 `check.py` extracts every Rust fence in the parent directory's `*.md`
 (including the review). Only a directly preceding `<!-- dx: fragment -->`
@@ -26,8 +26,11 @@ Run `python3 -m unittest -v test_check` here for a real failing/passing
 fixture, an unformatted-block fixture, and fragment parser checks.
 
 This is **not** an implementation. Do not run the examples or tests as
-behavioral tests. The `limitful` and six adapter libraries are proposal-only
-stubs. All third-party dependencies are real. Cargo uses the combined
+behavioral tests. The `limitful` and five adapter libraries are proposal-only
+stubs (`limitful-telemetry` merges the former `limitful-tracing` and
+`limitful-metrics`, RS-022). All third-party dependencies are real, including
+`asyncband`, which only `building-blocks.md` uses: it is private to core
+(RS-020). Cargo uses the combined
 dependency set, not just the README install snippet. Type checking cannot
 prove scheduling, error disposition, cancellation, or shutdown behavior.
 
@@ -38,8 +41,8 @@ capacities), `adjust_quota`'s signed delta, an async `flush` barrier, and
 boxed compensation failures. `Clock` uses RS-015; `CancellationToken` is
 tokio-util's type. `RedisAdapter` is a marker pending a method contract;
 the documented `fred` feature is modeled using `fred::clients::Client`.
-Round 2 corrected three guesses: the `limitful-metrics` and
-`limitful-opentelemetry` listeners return `impl Fn(&ControllerEvent)` (a bare
+Round 2 corrected three guesses: the metrics and
+OpenTelemetry listeners return `impl Fn(&ControllerEvent)` (a bare
 `fn` pointer cannot carry the documented component label or meter), the reqwest
 `Rejected` carries the `limitful::Error<Infallible>` it wraps, and
 `InMemorySynchronization` has the `close`/`closed` the provider table lists.

@@ -26,12 +26,13 @@ publish.workspace = true
 [dev-dependencies]
 limitful.workspace = true
 limitful-redis = { path = "adapters/redis" }
-limitful-metrics = { path = "adapters/metrics" }
-limitful-tracing = { path = "adapters/tracing" }
+limitful-telemetry = { path = "adapters/telemetry", features = ["tracing", "metrics"] }
 limitful-opentelemetry = { path = "adapters/opentelemetry" }
 limitful-reqwest = { path = "adapters/reqwest" }
 limitful-tower = { path = "adapters/tower" }
 anyhow = "1"
+# Private to Limitful core (RS-020); here only so building-blocks.md compiles against the real crate.
+asyncband = { version = "0.8.1", features = ["semaphore", "shutdown", "completion", "oneshot", "latch"] }
 axum = "0.8"
 backon = "1.7"
 deadpool-redis = "0.23"

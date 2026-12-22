@@ -1,5 +1,8 @@
 # SynchronizationProvider
 
+> **Not in Rust v1.** Cross-instance coordination ships in v1.1 ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
+> This page keeps its design; the builders' `synchronization` option comes with it.
+
 One limit shared by several processes. A controller asks its synchronization
 provider for **permission** before each start; queues, futures, and inputs
 stay in the process that received them. By default there is no provider at
@@ -322,7 +325,7 @@ impl SynchronizationProvider for PgClaims {
     fn capabilities(&self, _scope: &str) -> Capabilities {
         // Declare only what the code above does; partial support is no support. No grouped
         // claims, throughput reservations, or configuration epoch: build() rejects a
-        // GroupedRateController or ThroughputController on this provider.
+        // ThroughputController on this provider.
         Capabilities::from([
             Capability::AtomicConcurrencyClaim,
             Capability::IdempotentIdentities,
@@ -503,8 +506,6 @@ What `build()` requires from the scope
 | --- | --- | --- |
 | `RateController` | `AtomicConcurrencyClaim`, `IdempotentIdentities`, `Leases`, `Membership`, `HealthAndDegradation` | `Membership`, `HealthAndDegradation` |
 | `ThroughputController` | `AtomicThroughputReservation`, `AuthoritativeTime`, `IdempotentIdentities`, `ConfigurationEpoch`, `Membership`, `HealthAndDegradation` | `Membership`, `HealthAndDegradation` |
-| `GroupedRateController` | `AtomicGroupedClaim`, `IdempotentIdentities`, `Leases`, `Membership`, `HealthAndDegradation` | `Membership`, `HealthAndDegradation` |
-| `ParallelWorkers` | `IdempotentIdentities`, `Leases`, `Membership`, `HealthAndDegradation` | `Membership`, `HealthAndDegradation` |
 | `DynamicGroupController` | Each child's requirement above, checked against the child's own scope when the key is first used | `Membership`, `HealthAndDegradation`, per child scope |
 
 `Capabilities` is a small `Copy` set (a bitset): `Capabilities::from([..])`,
@@ -598,9 +599,9 @@ impl Vendor {
 ## Composition
 
 ```rust
-use limitful::{ConfigError, GroupLimits, GroupedRateController};
+use limitful::{ConfigError, DynamicGroupController, GroupPolicy};
 use limitful_redis::RedisSynchronization;
-use std::fmt;
+use std::{fmt, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
@@ -608,7 +609,7 @@ pub enum Class {
     Batch,
 }
 
-/// The group's name in events and snapshots: a stable label.
+/// The group's name in events and scope names: a stable label.
 impl fmt::Display for Class {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -618,20 +619,29 @@ impl fmt::Display for Class {
     }
 }
 
-// Group limits and the global ceiling are checked together in one atomic claim
-// (`ClaimKind::Grouped`): the scope must declare `AtomicGroupedClaim`.
-pub fn classes(sync: &RedisSynchronization) -> Result<GroupedRateController<Class>, ConfigError> {
-    GroupedRateController::builder()
-        .group(Class::Interactive, GroupLimits::new(30).max_queued(300))
-        .group(Class::Batch, GroupLimits::new(10).max_queued(3_000))
-        .global_concurrency(35)
-        .synchronization(sync.scope("db-classes"))
-        .build()
+// Each class claims against its own scope, so its limit holds across instances.
+pub fn classes(sync: RedisSynchronization) -> Result<DynamicGroupController<Class>, ConfigError> {
+    DynamicGroupController::builder(move |class: &Class| {
+        let (concurrency, max_queued) = match class {
+            Class::Interactive => (30, 300),
+            Class::Batch => (10, 3_000),
+        };
+        GroupPolicy::rate(concurrency)
+            .max_queued(max_queued)
+            .synchronization(sync.scope(format!("db-{class}")))
+    })
+    .idle_time_to_live(Duration::from_secs(60 * 60))
+    .max_active_groups(2)
+    .global_concurrency(35)
+    .build()
 }
 ```
 
-Global first-come-first-served order stays local: a synchronizer coordinates
-permission, not queue order across processes.
+Each class is coordinated through its own scope. Rust has no grouped
+controller, so no single atomic claim covers a class and a global ceiling
+together ([D-245](../../decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)); `AtomicGroupedClaim` stays in the capability set for
+providers shared with other languages. Queue order stays local: a synchronizer
+coordinates permission, not queue order across processes.
 
 ## Observability
 

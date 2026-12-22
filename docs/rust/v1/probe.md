@@ -1,5 +1,8 @@
 # Probe
 
+> **Not in Rust v1.** `Probe` ships after v1 ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). This page keeps its
+> design for when it does; nothing here is part of the v1 crate.
+
 A `Probe<T>` refreshes one value on an interval — downstream health, replica
 lag, a vendor's remaining quota — and keeps the latest **successful** value
 with its freshness, so hot paths read a cached value instead of calling a slow
@@ -395,8 +398,7 @@ pub fn api_limit(downstream_saturation: Probe<f64>) -> Result<RateController, Co
 }
 ```
 
-Probes also feed [`ParallelWorkers`](./parallel-workers.md#scale-queue-consumers-with-the-backlog)
-samplers and `RateController::concurrency_sampler`.
+Probes also feed `RateController::concurrency_sampler`.
 
 ## Observability
 

@@ -1,5 +1,8 @@
 # Redis synchronization
 
+> **Not in Rust v1.** `limitful-redis` ships in v1.1 with the
+> synchronization provider ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). This page keeps its design for then.
+
 The `limitful-redis` crate coordinates limits across instances through Redis:
 `RedisHealthcheck` (membership and heartbeats), `RedisSynchronization`
 (accurate: an atomic claim per item), and `LooseRedisSynchronization` (loose:

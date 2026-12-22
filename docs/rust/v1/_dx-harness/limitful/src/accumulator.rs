@@ -8,7 +8,7 @@ impl<I> Batch<I> {
     pub fn cancellation(&self) -> &CancellationToken {
         todo!()
     }
-    /// The weights stored at `submit`, summed; `None` for an unweighted accumulator.
+    /// The weights stored at `submit`, summed; `None` without `weigh_by`.
     pub fn total_weight(&self) -> Option<u32> {
         todo!()
     }
@@ -78,21 +78,6 @@ impl<I: Send + 'static, T: Send + 'static, E: Send + Sync + 'static> AsyncAccumu
         todo!()
     }
 }
-impl<I: Send + 'static, T: Send + 'static, E: Send + Sync + 'static>
-    WeightedAsyncAccumulator<I, T, E>
-{
-    /// `max_batch_weight` and `over_max` are required named options: `build()`
-    /// returns `ConfigError::Missing` without them.
-    pub fn builder<Fut>(
-        batch: impl Fn(Batch<I>) -> Fut + Send + Sync + 'static,
-        weight: impl Fn(&I) -> u32 + Send + Sync + 'static,
-    ) -> WeightedBuilder<I, T, E>
-    where
-        Fut: Future<Output = BatchResult<T, E>> + Send + 'static,
-    {
-        todo!()
-    }
-}
 macro_rules! accumulator {
     ($handle:ident, $builder:ident) => {
         pub struct $handle<I,T,E>(PhantomData<fn(I,T,E)>);
@@ -122,9 +107,17 @@ macro_rules! accumulator {
     };
 }
 accumulator!(AsyncAccumulator, AccumulatorBuilder);
-accumulator!(WeightedAsyncAccumulator, WeightedBuilder);
-impl<I, T, E> WeightedBuilder<I, T, E> {
-    options!(max_batch_weight: u32, over_max: OverMaxPolicy);
+impl<I, T, E> AccumulatorBuilder<I, T, E> {
+    /// Close batches on a weight budget (tokens, bytes, rows). The weight function,
+    /// the budget, and the over-max policy are given together, so none can be missing.
+    pub fn weigh_by(
+        self,
+        weight: impl Fn(&I) -> u32 + Send + Sync + 'static,
+        max_batch_weight: u32,
+        over_max: OverMaxPolicy,
+    ) -> Self {
+        todo!()
+    }
 }
 
 #[derive(Debug, Clone)]

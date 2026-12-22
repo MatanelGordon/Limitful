@@ -1,8 +1,0 @@
-[package]
-name = "limitful-tracing"
-edition.workspace = true
-version.workspace = true
-publish.workspace = true
-
-[dependencies]
-limitful.workspace = true

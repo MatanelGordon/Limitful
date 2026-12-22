@@ -31,23 +31,24 @@ reqwest = "0.13"
 thiserror = "2"
 ```
 
-Core needs Rust 1.85 or newer (edition 2024) and tokio 1.x
+Core needs Rust 1.86 or newer (edition 2024) and tokio 1.x
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
+Core is built on [Apache Asyncband](./building-blocks.md) internally; you never
+name an Asyncband type, and you do not add it yourself ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 Integration crates follow their dependencies' MSRVs: `redis` 1.x,
 `deadpool-redis` 0.23, and `tonic` 0.14 need Rust 1.88, so the integration
-examples are checked on current stable, not on 1.85. Core has no optional
+examples are checked on current stable, not on 1.86. Core has no optional
 dependencies. Integrations are separate crates
 ([RS-014](./decisions.md#rs-014-how-are-adapters-packaged)); the Cargo features
 each recipe needs are listed on [integrations.md](./integrations.md#cargo-features-per-recipe):
 
-| Crate | Add it when you want |
-| --- | --- |
-| `limitful-tower` | A tower `Layer` for axum, tonic, or hyper |
-| `limitful-reqwest` | A `reqwest-middleware` middleware |
-| `limitful-redis` | Coordination across instances through Redis (redis-rs, or `fred` feature) |
-| `limitful-tracing` | Limitful events as `tracing` events |
-| `limitful-metrics` | Counters, gauges, and histograms through the `metrics` facade |
-| `limitful-opentelemetry` | OpenTelemetry instruments |
+| Crate | Add it when you want | Ships |
+| --- | --- | --- |
+| `limitful-tower` | A tower `Layer` for axum, tonic, or hyper | v1 |
+| `limitful-telemetry` | Limitful events as `tracing` events (`tracing` feature); counters, gauges, and histograms through the `metrics` facade (`metrics` feature) | v1 |
+| `limitful-opentelemetry` | OpenTelemetry instruments | v1 |
+| `limitful-redis` | Coordination across instances through Redis (redis-rs, or `fred` feature) | v1.1 |
+| `limitful-reqwest` | A `reqwest-middleware` middleware | After v1 |
 
 ## Quick start
 
@@ -86,9 +87,9 @@ that merely returns a future — reqwest's `send()`, `tokio::spawn` — may alre
 do work when it is called, before admission. The ninth call waits for a slot;
 once 8 run and 100 wait, the next concurrent call gets `Error::QueueFull`
 immediately, because a full queue rejects by default. `max_queued` is
-required: the portable default queue size is still an
-[owner decision](./decisions.md#owner-decisions-needed), and Limitful never
-invents one.
+optional: leave it out and the queue holds 1,024 jobs, the portable default
+([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+Set it to the backlog your service can afford.
 
 ## Which utility do I need?
 
@@ -96,19 +97,39 @@ invents one.
 | --- | --- |
 | At most N operations in flight (DB connections, an API's concurrency limit) | [`RateController`](./rate-controller.md) |
 | At most N starts per period (100 requests per second) | [`ThroughputController`](./throughput-controller.md) |
-| A concurrency limit per known class (plan tier, endpoint family) | [`GroupedRateController`](./grouped-rate-controller.md) |
 | A limit per runtime key (tenant, API key, IP) | [`DynamicGroupController`](./dynamic-group-controller.md) |
-| Many callers' items turned into one bulk call | [`AsyncAccumulator`](./async-accumulator.md) / [`WeightedAsyncAccumulator`](./weighted-async-accumulator.md) |
+| A limit per known class (plan tier, endpoint family) | [`DynamicGroupController` keyed by an enum](./dynamic-group-controller.md#static-groups) |
+| Identical concurrent calls answered by one call | [`wrap(f).coalesce_by(key)`](./controller.md#coalesce-concurrent-identical-calls) |
+| Many callers' items turned into one bulk call | [`AsyncAccumulator`](./async-accumulator.md), with [`weigh_by`](./weighted-async-accumulator.md) to close batches by tokens or bytes |
 | Retry with backoff, without holding a slot while waiting | [`Retry`](./retry-decorator.md) |
-| Recurring background loops with a sampled worker count | [`ParallelWorkers`](./parallel-workers.md) |
-| A periodically refreshed value (health, lag, quota) | [`Probe`](./probe.md) |
+| Recurring background loops | A `JoinSet` of tokio tasks over one controller ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)) |
 | One operation over many inputs, bounded (fan-out) | `stream::iter(items).map(\|x\| limit.run(work(x))).buffer_unordered(n)` — [streams](./integrations.md#streams) |
-| One limit shared by several processes | [`SynchronizationProvider`](./synchronization-provider.md), [Redis](./redis-synchronization.md) |
+| One limit shared by several processes | [`SynchronizationProvider`](./synchronization-provider.md), [Redis](./redis-synchronization.md) — v1.1 |
+| A periodically refreshed value (health, lag, quota) | [`Probe`](./probe.md) — after v1 |
 
 At 100 starts per second, ten-second calls can pile up to ~1,000 in flight:
 throughput is not a concurrency bound. Combine both when you need both
 ([controller.md](./controller.md#compose-two-controllers)). A bare ceiling with
 no queue, timeouts, or events is just a `tokio::sync::Semaphore`.
+
+## What ships in v1
+
+Limitful's value in Rust is admission: a bounded queue with timeouts by stage,
+deadlines, priorities, live per-key groups, and an announced outcome for
+every job. governor, tower, and backon do not give you that. v1 ships that core
+and leaves the rest to crates you already use ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
+
+| Ships in v1 | Comes later | Not in Rust: use instead |
+| --- | --- | --- |
+| `RateController`, `ThroughputController`, `DynamicGroupController` | v1.1: `SynchronizationProvider`, `limitful-redis` | `ParallelWorkers`: a `JoinSet` of tokio tasks over a controller |
+| Call coalescing: `wrap(f).coalesce_by(key)` ([RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)) | After v1: `AdaptiveCapacityPolicy`, `Probe`, `limitful-reqwest` | `GroupedRateController`: `DynamicGroupController` with an enum key |
+| `AsyncAccumulator`, with `weigh_by` for weighted batches | | `DeferredRetryQueue`: `tokio::spawn` around `Retry` |
+| `Retry`, events, snapshots | | |
+| `limitful-tower`, `limitful-telemetry`, `limitful-opentelemetry` | | |
+
+Pages for what comes later keep their design under a "Not in Rust v1" banner.
+The shared record is
+[D-245](../../decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities).
 
 ## Two users, one surface
 
@@ -154,14 +175,13 @@ impl Gateway {
 ```rust
 use limitful::{
     CancelStage, CancellationToken, ControllerEvent, Error, JobOptions, OutcomeClass, Overflow,
-    RateController, Retry, Shutdown, StartDeadline, SynchronizationScope, TimeoutStage,
+    RateController, Retry, Shutdown, StartDeadline, TimeoutStage,
 };
 use std::time::Duration;
 use tokio::time::Instant;
 
 pub async fn run_payments(
     gateway: Gateway,
-    payments_scope: SynchronizationScope,
     shutdown: CancellationToken,
     reconcile: &mut Vec<String>,
 ) -> anyhow::Result<()> {
@@ -171,7 +191,6 @@ pub async fn run_payments(
         .overflow(Overflow::Wait { max_waiting: 500 }) // callers wait outside a full queue, bounded
         .queue_wait_timeout(Duration::from_secs(2))
         .execution_timeout(Duration::from_secs(10))
-        .synchronization(payments_scope) // 32 across every instance sharing the scope
         .on_event(|event| {
             if let ControllerEvent::JobRejected { reason, .. } = event {
                 eprintln!("payment rejected: {reason:?}");
@@ -284,8 +303,8 @@ explicit steps:
   pass a `JoinHandle` (`limit.run(tokio::spawn(..))` starts before admission
   and detaches on drop), and keep blocking work under the job by awaiting its
   `JoinHandle` inside it.
-- **Concurrency is tokio's.** On the multi-threaded runtime, `spawn`ed jobs and
-  `ParallelWorkers` run in parallel across threads; inline `run` jobs run in
+- **Concurrency is tokio's.** On the multi-threaded runtime, `spawn`ed and
+  coalesced jobs run in parallel across threads; inline `run` jobs run in
   whatever tasks call them. CPU-bound work belongs in
   `tokio::task::spawn_blocking` or rayon, awaited inside a controller job if
   it needs a bound.
@@ -307,22 +326,27 @@ explicit steps:
 - **Timers follow tokio time** (`TokioClock`), so `#[tokio::test(start_paused = true)]`
   makes every timeout virtual. A late timer delays a start; it never starts
   early or bursts to catch up.
-- **Nothing runs before first use.** Builders spawn nothing. `ParallelWorkers`
-  and `Probe` say `.spawn()` because they start tasks.
+- **Nothing runs before first use.** Builders spawn nothing. `Probe` and
+  `RedisHealthcheck`, which come after v1, say `.spawn()` because they start tasks.
+- **Synchronization comes from Asyncband, privately.** Slots, shutdown, and
+  shared outcomes use [Apache Asyncband](./building-blocks.md)'s primitives; the
+  queue, deadlines, and timeouts are Limitful's own. No Asyncband type appears
+  in the API, so its releases never break your code ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 
 ## Conventions
 
 | Topic | Rust convention | Decision |
 | --- | --- | --- |
-| Construction | `Type::builder(what defines it)` — the ceiling, the rate, or the work function, never two values you could swap — then named options, then a fallible `build()` → `Result<_, ConfigError>`; `.spawn()` for task-owning utilities. Bounds are always named (`.max_queued(n)`, `.max_workers(n)`, `.idle_time_to_live(d)`). A capacity whose portable default is `Undecided` (`max_queued`, accumulator bounds, retry delay) is **required**: omitting it is `ConfigError::Missing`, until the owner picks a default ([owner decisions](./decisions.md#owner-decisions-needed)). Other `Undecided` options have a safe meaning when omitted (no execution timeout) or use the spec's candidate; each options table says which | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
+| Construction | `Type::builder(what defines it)` — the ceiling, the rate, or the work function, never two values you could swap — then named options, then a fallible `build()` → `Result<_, ConfigError>`; `.spawn()` for task-owning utilities. Bounds are always named (`.max_queued(n)`, `.max_active_groups(n)`, `.idle_time_to_live(d)`). `max_queued` defaults to 1,024, and to 32 for a dynamic group's child; an unset `execution_timeout` means none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)). A capacity whose portable default is still `Undecided` (accumulator bounds, retry delay) is **required**: omitting it is `ConfigError::Missing`, until the owner picks a default. Other `Undecided` options have a safe meaning when omitted or use the spec's candidate; each options table says which | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Errors and outcomes | `Result<T, limitful::Error<E>>`; your error is `Error::Task(E)`; match on `QueueFull`, `TimedOut { stage }`, `Cancelled { stage }`, … `Error<E>` works with `?` and `anyhow` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Cancellation | `CancellationToken` in `JobOptions` (D-182: running work finishes), or drop the future (no further polls) | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Deadlines | `JobOptions::deadline(StartDeadline::within(d) \| ::at(instant))` bounds the *start*; `within` is measured from each submission, `at` is one absolute instant; controller stage timeouts are builder options, never a bare `timeout` | [controller.md](./controller.md#cancellation-and-deadlines) |
-| Lifecycle | `close(Shutdown::Drain \| Shutdown::CancelPending)` is sync and idempotent; `closed().await` waits; bound it with `tokio::time::timeout` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
+| Lifecycle | `close(Shutdown::Drain \| Shutdown::CancelPending)` is sync; repeating a mode is harmless, and a later `CancelPending` escalates a drain ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)); `closed().await` waits; bound it with `tokio::time::timeout` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
 | Time | `Clock` trait; `TokioClock` default; `ManualClock` for exact stepping | [RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested) |
 | Events | Typed `#[non_exhaustive]` enums to `Fn(&Event)` listeners: `on_event` on the builder, `subscribe` → RAII `Subscription`; delivered in commit order, one listener call at a time per utility; listener panics are isolated. Field names are the TypeScript names in `snake_case`: controller events carry `controller_id`, `job_id`, and a monotonic `occurred_at`; durations are `Duration`, so `queuedForMs` is `queued_for` | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
 | Composition | Retry outside, controllers inside, by plain nesting; order is visible in code | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Adapters | Separate `limitful-*` crates over the public API | [RS-014](./decisions.md#rs-014-how-are-adapters-packaged) |
+| Building blocks | Asyncband inside core only; the public API names its own types and tokio-util's `CancellationToken` | [RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block) |
 | Effect-TS | Typed errors, schedules, handles, test clocks — in plain Rust, no effect system | [RS-016](./decisions.md#rs-016-which-effect-ts-ideas-translate-to-rust) |
 
 ## Pages
@@ -332,18 +356,17 @@ explicit steps:
 | [controller.md](./controller.md) | `run(future)` inline, `wrap` for reuse, `spawn` for detached work, one sealed `Controller` trait |
 | [rate-controller.md](./rate-controller.md) | A bounded queue in front of N in-flight futures |
 | [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer, lazy credit math |
-| [grouped-rate-controller.md](./grouped-rate-controller.md) | Groups are an enum; the caller names the group |
-| [dynamic-group-controller.md](./dynamic-group-controller.md) | Runtime keys, bounded children, `GroupPolicy::rate`/`throughput` |
-| [retry-decorator.md](./retry-decorator.md) | A reusable `Retry` policy runs a closure outside the controller; `DeferredRetryQueue` for fire-and-forget |
+| [dynamic-group-controller.md](./dynamic-group-controller.md) | Runtime keys, bounded children, `GroupPolicy::rate`/`throughput`; an enum key for fixed classes |
+| [retry-decorator.md](./retry-decorator.md) | A reusable `Retry` policy runs a closure outside the controller |
 | [async-accumulator.md](./async-accumulator.md) | `submit(item).await` from any task; one batch call per batch |
-| [weighted-async-accumulator.md](./weighted-async-accumulator.md) | Same, closed by weight (tokens, bytes) |
-| [parallel-workers.md](./parallel-workers.md) | Recurring tokio tasks with a sampled count; `.spawn()`. A fixed count needs only a `TaskTracker` loop, shown there |
-| [adaptive-capacity-policy.md](./adaptive-capacity-policy.md) | A pure reducer `Fn(&S, &AdaptiveSample) -> (S, CapacityProposal)` |
-| [probe.md](./probe.md) | A refreshed value published through `tokio::sync::watch` |
-| [synchronization-provider.md](./synchronization-provider.md) | A `dyn`-compatible trait (`mode`, `capabilities(scope)`, `claim`, `release`, `health`); `scope(name)` on Limitful's providers, `SynchronizationScope::new` for your own |
-| [redis-synchronization.md](./redis-synchronization.md) | `limitful-redis` over your `ConnectionManager` |
-| [observability.md](./observability.md) | Events, snapshots, `tracing`/`metrics`/OpenTelemetry crates |
-| [integrations.md](./integrations.md) | axum, tonic, tower, reqwest, streams, redis, deadpool, metrics, tracing, OpenTelemetry |
+| [weighted-async-accumulator.md](./weighted-async-accumulator.md) | The same accumulator with `weigh_by`: batches closed by weight (tokens, bytes) |
+| [adaptive-capacity-policy.md](./adaptive-capacity-policy.md) | *After v1.* A pure reducer `Fn(&S, &AdaptiveSample) -> (S, CapacityProposal)` |
+| [probe.md](./probe.md) | *After v1.* A refreshed value published through `tokio::sync::watch` |
+| [synchronization-provider.md](./synchronization-provider.md) | *v1.1.* A `dyn`-compatible trait (`mode`, `capabilities(scope)`, `claim`, `release`, `health`); `scope(name)` on Limitful's providers, `SynchronizationScope::new` for your own |
+| [redis-synchronization.md](./redis-synchronization.md) | *v1.1.* `limitful-redis` over your `ConnectionManager` |
+| [observability.md](./observability.md) | Events, snapshots, `limitful-telemetry` and OpenTelemetry crates |
+| [building-blocks.md](./building-blocks.md) | For contributors: which Asyncband primitive carries which guarantee, and what stays Limitful's own |
+| [integrations.md](./integrations.md) | axum, tonic, tower, streams, deadpool, metrics, tracing, OpenTelemetry; reqwest and redis after v1 |
 | [testing.md](./testing.md) | Paused tokio time, `ManualClock`, latches instead of sleeps |
 | [decisions.md](./decisions.md) · [research.md](./research.md) · [dx-review.md](./dx-review.md) | Why it looks like this |
 
@@ -360,6 +383,7 @@ name is used as is.
 | Smooth pacing | `smooth: true` | — | `pacing(Pacing::Smooth)` (booleans become enums) | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Submit one job | — (call the wrapper) | `RunAsync(input, ct)` | `controller.run(future)` | [RS-001](./decisions.md#rs-001-what-is-the-primary-entry-point-and-which-shapes-are-adapters) |
 | Bind a function | `controller.wrap(task, { name, deduplicateBy })` | `limiter.Wrap(fn, name)` | `controller.wrap(f).name(..).deduplicate_by(..)` → `Controlled`, then `.call(input)` | [RS-003](./decisions.md#rs-003-how-does-work-receive-its-input) |
+| Coalesce identical calls | — (D-244, not yet in this binding) | — (D-244, not yet in this binding) | `controller.wrap(f).coalesce_by(key)` → `Coalesced`; `.call(input)` → `Result<T, Error<Arc<E>>>` | [RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing) |
 | Detached job (Rust only) | — | — | `controller.spawn(future)` → `JobHandle` | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Application input | One readonly object | One reference-type input | Captured by the future; `wrap` takes one `I` (a tuple or struct for several) | [RS-003](./decisions.md#rs-003-how-does-work-receive-its-input) |
 | Per-call envelope | `CallOptions` (second argument) | `JobOptions` | `JobOptions` (`id`, `priority`, `cost`, `deadline`, `cancellation`) via `run_with(options, future)` | — |
@@ -383,16 +407,16 @@ name is used as is.
 | Events | `subscribe(listener)` → unsubscribe function | .NET events | `on_event(..)` on the builder, `subscribe(..)` → `Subscription`; fields `controller_id`, `job_id`, `occurred_at` | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
 | Clock and test clock | `clock` | `TimeProvider` | `clock(impl Clock)`; `TokioClock` default (paused tokio time in tests), `ManualClock` for exact steps | [RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested) |
 | Durations | branded `Duration` (milliseconds) | `TimeSpan` | `std::time::Duration`; instants are `tokio::time::Instant`; `*Ms` names drop the suffix | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
-| Static group routing | `groupBy(input)` on the controller | `GroupBy` | The caller names the group: `groups.run(group, future)`, `groups.group(key)` | [RS-017](./decisions.md#rs-017-how-does-work-choose-a-group) |
-| Unmatched static group | `unmatched: { type: "use-group" }` | default group | `default_group(G)`; otherwise `Error::UnmatchedGroup` | [RS-017](./decisions.md#rs-017-how-does-work-choose-a-group) |
+| Static group routing | `groupBy(input)` on the controller | `GroupBy` | A `DynamicGroupController` keyed by an enum; the caller names the group: `groups.run(group, future)` | [RS-017](./decisions.md#rs-017-how-does-work-choose-a-group), [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
+| Unmatched static group | `unmatched: { type: "use-group" }` | default group | None: an enum key has no unmatched value, so it is a compile error | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Global ceiling | `globalConcurrency` | `GlobalConcurrency` | `global_concurrency(n)` | — |
 | Dynamic group policy | `configureGroup` → `{ limit, per? }`; `unknownGroup: { type: "reject" }` | `RateGroupOptions` / `ThroughputGroupOptions` | `DynamicGroupController::builder(configure_group).idle_time_to_live(d).max_active_groups(n)`; `configure_group` → `GroupPolicy::rate(concurrency)`, `GroupPolicy::throughput(limit, per, strategy)`, or `GroupPolicy::reject()` | [RS-017](./decisions.md#rs-017-how-does-work-choose-a-group) |
 | Awaited retry | `withRetry(fn, { attempts, delay })` | RetryDecorator | `Retry::attempts(n).delay(d).run(\|\| ..)`; `run_with(JobOptions, \|attempt\| ..)` for a cancellable retry | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
-| Deferred retry | `createDeferredRetryQueue` | — | `DeferredRetryQueue::builder(task).attempts(n)`, then `submit(item)` | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
-| Accumulator | `createAsyncAccumulator`, `createWeightedAsyncAccumulator` | — | `AsyncAccumulator::builder(batch)`, `WeightedAsyncAccumulator::builder(batch, weight).max_batch_weight(n).over_max(policy)` | [RS-012](./decisions.md#rs-012-do-the-accumulators-survive-stream-combinators) |
+| Deferred retry | `createDeferredRetryQueue` | — | None: `tokio::spawn` around `Retry::run` | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
+| Accumulator | `createAsyncAccumulator`, `createWeightedAsyncAccumulator` | — | `AsyncAccumulator::builder(batch)`; weighted: `.weigh_by(weight, max_batch_weight, over_max)` on the same builder | [RS-012](./decisions.md#rs-012-do-the-accumulators-survive-stream-combinators), [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Accumulator submit | `submit(item)` | — | `submit(item)` / `submit_with(item, JobOptions)` → `Submit<T, E>` future | — |
 | Weighted over-max policy | `overMax: { type: "reject" \| "run-alone" }` | Strict, Flexible | `OverMaxPolicy::Reject`, `OverMaxPolicy::RunAlone` | — |
-| ParallelWorkers | omitted (D-216) | `ParallelWorkers` | `ParallelWorkers::builder(work).max_workers(n).spawn()?` | [RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers) |
+| ParallelWorkers | omitted (D-216) | `ParallelWorkers` | None: a `JoinSet` of tokio tasks over a controller | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Rate worker sampler | — | worker-count sampler | `concurrency_sampler` (effective concurrency ≤ `N`) | [RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers) |
 | Probe | `createProbe(read, { every, freshFor, timeout })`, `ProbeScheduler` | `Probe`, `ProbeFactory` | `Probe::builder(read, every).fresh_for(d).refresh_timeout(d).spawn()?`; `watch()` for values; `ProbeScheduler` | [RS-013](./decisions.md#rs-013-how-does-probe-publish-its-value) (`timeout` → `refresh_timeout`, as in Go and Python) |
 | Adaptive capacity | reducer, `createDefaultOverclockPolicy` | delegate, preset | `AdaptiveCapacityPolicy::from_fn(initial, reducer)`, `DefaultOverclockPolicy::builder(maximum)` | — |

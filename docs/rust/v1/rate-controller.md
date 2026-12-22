@@ -172,6 +172,9 @@ a deliberate choice ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurab
 
 ### Back off concurrency when replicas lag
 
+> **`Probe` comes after v1** ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). The sampler ships in v1: until then,
+> read the lag from a value your own task refreshes.
+
 ```rust
 use limitful::{ConfigError, Probe, RateController};
 use std::time::Duration;
@@ -204,6 +207,8 @@ the count.
 
 ### One ceiling across every instance
 
+> **v1.1.** Needs the synchronization provider and `limitful-redis` ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
+
 ```rust
 use limitful::{ConfigError, RateController};
 use limitful_redis::RedisSynchronization;
@@ -224,17 +229,17 @@ provider.
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `usize` (`builder` argument) | **required** | The absolute in-flight **ceiling** `N`; `0` is a `ConfigError`. A sampler or adaptive policy can only lower the effective value, never exceed `N` ([ceiling or nominal](./adaptive-capacity-policy.md#ceiling-or-nominal-what-the-builder-number-means)) |
-| `max_queued` | `usize` | `Undecided` — **required at `build()`** ([open item](../../utilities/rate-controller.md#open-items)) | Queue capacity; `0` means no queue: start now or reject |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or reject |
 | `overflow` | `Overflow` | `Overflow::Reject` | `Reject`, `Wait { max_waiting }`, or `UnboundedWait` |
 | `pre_admission_timeout` | `Duration` | not configured | Limit on waiting for queue room |
 | `queue_wait_timeout` | `Duration` | not configured | Limit on time queued; expired jobs are removed |
-| `execution_timeout` | `Duration` | `Undecided` ([open item](../../utilities/rate-controller.md#open-items)); none unless set | Drops the running work and reports `TimedOut { stage: Execution }` |
-| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`. One capacity seam per controller: setting it **and** `adaptive` makes `build()` return `ConfigError::Invalid`. `ParallelWorkers` calls the same seam `sampler` |
+| `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops the running work and reports `TimedOut { stage: Execution }` |
+| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`. One capacity seam per controller: setting it **and** `adaptive` makes `build()` return `ConfigError::Invalid` |
 | `sample_interval` | `Duration` | 1 s ([D-174](../../decisions.md#d-174-parallelworkers-defaults-sampling-to-one-second)) | How often the sampler runs |
 | `max_scaling_delta` | `usize` | 1 ([D-021](../../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) | Largest change per sample |
-| `adaptive` | `AdaptiveCapacityPolicy` | none (off, [D-142](../../decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later)) | Proposes an effective concurrency ≤ `N`; its `maximum` must be ≤ `concurrency`. Not combinable with `concurrency_sampler` (`ConfigError::Invalid`) |
+| `adaptive` (after v1) | `AdaptiveCapacityPolicy` | none (off, [D-142](../../decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later)) | Proposes an effective concurrency ≤ `N`; its `maximum` must be ≤ `concurrency`. Not combinable with `concurrency_sampler` (`ConfigError::Invalid`) |
 | `clock` | `impl Clock` | `TokioClock` | Time source for timeouts and sampling |
-| `synchronization` | `SynchronizationScope` | none ([D-207](../../decisions.md#d-207-no-synchronization-by-default)) | Cross-instance ceiling |
+| `synchronization` (v1.1) | `SynchronizationScope` | none ([D-207](../../decisions.md#d-207-no-synchronization-by-default)) | Cross-instance ceiling |
 | `name` | `impl Into<Arc<str>>` | generated | Controller identity in events |
 | `on_event` | `Fn(&ControllerEvent)` | none | Listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
 | `JobOptions::cost` | `u32` | unset | Any explicit cost — `0`, `1`, or more — is rejected with `InvalidJobOptions` ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
@@ -381,9 +386,9 @@ impl Fx {
 
 Avoid the inverse — a retry *inside* `run` keeps one slot through every
 attempt and backoff. Avoid one `RateController` per tenant: their ceilings sum;
-use [`GroupedRateController`](./grouped-rate-controller.md) or
-[`DynamicGroupController`](./dynamic-group-controller.md) with a global
-ceiling. Never call `run` on the same controller from inside its own job: the
+use a [`DynamicGroupController`](./dynamic-group-controller.md) with a global
+ceiling, keyed by an [enum](./dynamic-group-controller.md#static-groups) when
+the classes are fixed. Never call `run` on the same controller from inside its own job: the
 inner call can only wait for slots the outer call holds.
 
 ## Observability
@@ -521,4 +526,4 @@ none relies on `yield_now()` to order tasks. More in [testing.md](./testing.md).
 | Worker sampler | none | worker-count sampler | `concurrency_sampler` (effective concurrency) | [RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers) |
 | `cost` | excluded from rate call options | `InvalidJobOptionsError` | `InvalidJobOptions` at submission | — |
 | Execution timeout | Caller settled; slot held until settle | Token cancelled | Work future dropped (no further polls); slot freed | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
-| `max_queued` | Required option | Defaults to 1,024 in the implementation | Required at `build()` until decided | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
+| `max_queued` | Defaults to 1,024 | Defaults to 1,024 | Defaults to 1,024; required at `build()` until [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |

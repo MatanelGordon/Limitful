@@ -10,11 +10,11 @@ extension trait ([RS-014](./decisions.md#rs-014-how-are-adapters-packaged)).
 | axum | `run` in handlers; `ControllerLayer` + `HandleErrorLayer`; `from_fn_with_state` per tenant | core, `limitful-tower` |
 | tonic | `run` inside the RPC method, mapped to `Status` | core |
 | tower | `ControllerLayer` in a `ServiceBuilder` | `limitful-tower` |
-| reqwest | `run(async { client.get(..).send().await })`; or `ControllerMiddleware` for `reqwest-middleware` | core, `limitful-reqwest` |
+| reqwest | `run(async { client.get(..).send().await })`; `ControllerMiddleware` for `reqwest-middleware` comes after v1 | core; `limitful-reqwest` after v1 |
 | futures streams (fan-out) | `stream.map(\|x\| controller.run(work(x))).buffer_unordered(n)` | core |
-| Redis commands | `run` around redis-rs calls; coordination is [redis-synchronization.md](./redis-synchronization.md) | core, `limitful-redis` |
+| Redis commands | `run` around redis-rs calls; coordination across instances is [redis-synchronization.md](./redis-synchronization.md), in v1.1 | core; `limitful-redis` in v1.1 |
 | deadpool | A bounded Limitful queue in front of `pool.get()` | core |
-| tracing, metrics, OpenTelemetry | Listeners and exporters | see [observability.md](./observability.md) |
+| tracing, metrics, OpenTelemetry | Listeners and exporters | `limitful-telemetry`, `limitful-opentelemetry`; see [observability.md](./observability.md) |
 
 ## axum
 
@@ -293,6 +293,9 @@ pub async fn get_json(
 
 ### As `reqwest-middleware`
 
+> **Not in Rust v1.** `limitful-reqwest` ships after v1 ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). Until then,
+> run the request directly, as above. The design below stands for when it ships.
+
 ```rust
 use limitful::{Error, RateController};
 use limitful_reqwest::{ControllerMiddleware, Rejected};
@@ -496,16 +499,16 @@ these pages additionally use:
 | axum handlers and middleware | `axum = "0.8"` |
 | `ControllerLayer`, tower `timeout` | `limitful-tower`, `tower = { version = "0.5", features = ["timeout", "util"] }` |
 | reqwest with `.json()` | `reqwest = { version = "0.13", features = ["json"] }` |
-| `reqwest-middleware` | `limitful-reqwest`, `reqwest-middleware = "0.5"` |
+| `reqwest-middleware` (after v1) | `limitful-reqwest`, `reqwest-middleware = "0.5"` |
 | Streams (`buffer_unordered`) | `futures = "0.3"` |
 | `chunks_timeout` | `tokio-stream = { version = "0.1", features = ["time"] }` |
-| Redis commands, `limitful-redis` | `redis = { version = "1", features = ["tokio-comp", "connection-manager"] }` |
+| Redis commands; `limitful-redis` (v1.1) | `redis = { version = "1", features = ["tokio-comp", "connection-manager"] }` |
 | deadpool | `deadpool-redis = "0.23"` |
 | tonic | `tonic = "0.14"` |
-| Controller events as `tracing` events | `limitful-tracing`, `tracing = "0.1"` ([observability](./observability.md#tracing)) |
-| `metrics` counters, histograms, gauges | `limitful-metrics`, `metrics = "0.25"` plus your exporter ([observability](./observability.md#metrics)) |
+| Controller events as `tracing` events | `limitful-telemetry = { version = "1", features = ["tracing"] }`, `tracing = "0.1"` ([observability](./observability.md#tracing)) |
+| `metrics` counters, histograms, gauges | `limitful-telemetry = { version = "1", features = ["metrics"] }`, `metrics = "0.25"` plus your exporter ([observability](./observability.md#metrics)) |
 | OpenTelemetry instruments | `limitful-opentelemetry`, `opentelemetry = "0.33"` plus your SDK ([observability](./observability.md#opentelemetry)) |
 
 `redis` 1.x, `deadpool-redis` 0.23, and `tonic` 0.14 need Rust 1.88 or newer;
-core's 1.85 MSRV does not extend to them. The documentation examples are
+core's 1.86 MSRV does not extend to them. The documentation examples are
 compile-checked together on current stable Rust.

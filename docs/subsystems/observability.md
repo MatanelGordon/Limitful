@@ -62,6 +62,7 @@ callbacks):
 | On worker increment | A worker is added | New count |
 | On worker amount change | The worker count changes for any reason | Previous and new count, desired count |
 | On item complete | A submitted item reaches a terminal outcome | Item identity, outcome |
+| On call coalesced | A call attaches to a queued or running job instead of submitting one ([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | The shared job's identity |
 | On sample | The sampling interval elapses | Queued-item counts and metrics at that instant |
 | On error | A task, batch, or worker fails | The error, the affected item or batch |
 | On batch exceeded | An item does not fit the current batch | Batch size or weight, the carried-over item |

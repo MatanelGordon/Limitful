@@ -55,6 +55,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "asyncband"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -394,17 +400,17 @@ name = "dx"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "asyncband",
  "axum",
  "backon",
  "deadpool-redis",
  "futures",
  "limitful",
- "limitful-metrics",
  "limitful-opentelemetry",
  "limitful-redis",
  "limitful-reqwest",
+ "limitful-telemetry",
  "limitful-tower",
- "limitful-tracing",
  "metrics",
  "opentelemetry",
  "redis",
@@ -997,13 +1003,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "limitful-metrics"
-version = "0.0.0"
-dependencies = [
- "limitful",
-]
-
-[[package]]
 name = "limitful-opentelemetry"
 version = "0.0.0"
 dependencies = [
@@ -1032,18 +1031,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "limitful-telemetry"
+version = "0.0.0"
+dependencies = [
+ "limitful",
+]
+
+[[package]]
 name = "limitful-tower"
 version = "0.0.0"
 dependencies = [
  "limitful",
  "tower",
-]
-
-[[package]]
-name = "limitful-tracing"
-version = "0.0.0"
-dependencies = [
- "limitful",
 ]
 
 [[package]]

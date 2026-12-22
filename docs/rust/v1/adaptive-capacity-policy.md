@@ -1,5 +1,8 @@
 # AdaptiveCapacityPolicy
 
+> **Not in Rust v1.** Adaptive capacity ships after v1 ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). This page
+> keeps its design for when it does; the builders' `adaptive` option comes with it.
+
 An **opt-in** policy that moves a controller's *effective* capacity in response
 to demand and downstream pressure. It proposes; the controller validates,
 clamps, and decides. It never raises a hard ceiling and is never on by default
