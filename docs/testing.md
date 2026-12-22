@@ -482,6 +482,9 @@ Every queue-owning utility must pass this suite against its own surface.
 | QA-019 | Disposition of callers awaiting insertion when shutdown begins | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | **Blocked** — not decided |
 | QA-020 | Explicit unbounded waiting admits beyond the configured waiting-caller capacity and reports that the memory guarantee is disabled | [D-179](./decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room) | Ready |
 | QA-021 | Caller cancellation while executing wins the caller's eventual outcome, physical work completes, and the eventual work result is discarded | [D-182](./decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) | Ready |
+| QA-022 | A queue owner with no configured bound accepts 1024 queued items and rejects the next under the default overflow policy | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
+| QA-023 | With no execution timeout configured, running work is never timed out | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
+| QA-024 | Where the caller's signal carries a deadline separately from cancellation (Go), running work's signal expires at that deadline, and the caller's outcome is cancelled at the executing stage, caused by the deadline | [D-243](./decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation) | Ready — Go only |
 
 ### Lifecycle and disposal (LC)
 
@@ -493,12 +496,11 @@ Every queue-owning utility must pass this suite against its own surface.
 | LC-004 | Both modes refuse new enqueues immediately with cancellation | [D-071](./decisions.md#d-071-enqueues-stop-immediately-once-shutdown-begins) | Ready |
 | LC-005 | Disposal returns only after every worker has drained to dead | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
 | LC-006 | No worker is cancelled mid-task by either shutdown mode | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
-| QA-022 | A queue owner with no configured bound accepts 1024 queued items and rejects the next under the default overflow policy | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
-| QA-023 | With no execution timeout configured, running work is never timed out | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
-| QA-024 | Where the caller's signal carries a deadline separately from cancellation (Go), running work's signal expires at that deadline, and the caller's outcome is cancelled at the executing stage, caused by the deadline | [D-243](./decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation) | Ready — Go only |
 | LC-007 | With coordination enabled, disposal releases provider claims and removes membership before completing | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
 | LC-008 | Whether disposal is idempotent, and what a second disposal does | — | **Blocked** — not decided |
 | LC-009 | Durable persistence across process exit | [D-072](./decisions.md#d-072-job-persistence-across-restarts-is-out-of-scope) | Not applicable — out of scope by decision |
+| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation; running jobs finish normally | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
+| LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
 
 ### SynchronizationProvider (SP)
 
@@ -510,8 +512,6 @@ Redis command or storage layout.
 | SP-001 | With no provider configured, a utility remains in-process and makes no synchronization call | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
 | SP-002 | Coordination is enabled only for the utility receiving a provider; another utility in the same process remains local | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
 | SP-003 | Missing a required capability fails configuration before work is accepted and names the utility and capability | [D-150](./decisions.md#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration) | Ready |
-| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation; running jobs finish normally | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
-| LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
 | SP-004 | Capabilities are taken from the explicit declaration, never inferred from a provider or backend name | [D-150](./decisions.md#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration) | Ready |
 | SP-005 | A capability declared only for some conditions is rejected as unsupported for a strict requirement | [D-150](./decisions.md#d-150-providers-declare-capabilities-and-insufficient-providers-fail-configuration) | Ready |
 | SP-006 | Repeating a membership or claim add with the same stable identity creates one authoritative entry | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
@@ -592,6 +592,7 @@ All cases run against the in-memory fake adapter with an injected clock.
 | OB-009 | The core package declares no observability dependency | [D-091](./decisions.md#d-091-otel-is-a-separate-opt-in-package-per-language) | Ready |
 | OB-010 | Exact event payload shapes and ordering guarantees (delivery may be queued and lossy per [D-242](./decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)) | — | **Blocked** — not decided |
 | OB-011 | A compensation failure emits its dedicated event with the affected items and error | [D-188](./decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch) | Ready |
+| OB-012 | A queued subscription whose buffer is full drops the new event without blocking the emitter and counts it; a synchronous observer still receives every event | [D-242](./decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops) | Ready — bindings that offer queued subscriptions |
 
 ### Shared controller contract (JO)
 
@@ -603,7 +604,6 @@ Divergence in a shared case is a contract bug, not a per-controller detail
 | --- | --- | --- | --- |
 | JO-001 | Function-only submission works with no `JobOptions` at all | [D-111](./decisions.md#d-111-joboptions-is-one-shared-envelope-with-per-controller-cost-semantics) | Ready |
 | JO-002 | Every `JobOptions` field is independently optional | [D-111](./decisions.md#d-111-joboptions-is-one-shared-envelope-with-per-controller-cost-semantics) | Ready |
-| OB-012 | A queued subscription whose buffer is full drops the new event without blocking the emitter and counts it; a synchronous observer still receives every event | [D-242](./decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops) | Ready — bindings that offer queued subscriptions |
 | JO-003 | A supplied `id` appears in events and snapshots and is not treated as a deduplication key | [D-111](./decisions.md#d-111-joboptions-is-one-shared-envelope-with-per-controller-cost-semantics) | Ready |
 | JO-004 | An absent `id` is generated internally and is still correlatable | [D-111](./decisions.md#d-111-joboptions-is-one-shared-envelope-with-per-controller-cost-semantics) | Ready |
 | JO-005 | `cost`, `priority`, and `deadline` are evaluated exactly once, at submission | [D-111](./decisions.md#d-111-joboptions-is-one-shared-envelope-with-per-controller-cost-semantics) | Ready |
@@ -689,6 +689,7 @@ that proves the grouping layer adds no admission semantics
 | DGC-032 | Queue, overflow, timeouts, clock, scheduler, synchronization, priority scheduling, and adaptive capacity may be configured for either policy | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
 | DGC-033 | Throughput-only options are rejected for a rate group | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
 | DGC-034 | `configureGroup` runs once per child creation; different groups may select different policies, and an evicted group is configured again if it returns | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
+| DGC-035 | A child with no configured bound accepts 32 queued items and rejects the next | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
 
 ### AdaptiveCapacityPolicy (AC)
 
@@ -708,7 +709,6 @@ Signals are supplied directly rather than measured, under an injected clock.
 | AC-010 | A throwing classifier or policy falls back to the nominal limit and never retains an overclock | [D-142](./decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later) | Ready |
 | AC-011 | A proposed capacity above the configured envelope is clamped | [D-142](./decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later) | Ready |
 | AC-012 | Adaptation can never raise `RateController` in-flight work above `N` | [INV-4](./architecture.md#invariants) | Ready |
-| DGC-035 | A child with no configured bound accepts 32 queued items and rejects the next | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
 | AC-013 | Overclock requires explicit enablement; an absolute maximum above nominal alone does not enable it | [D-142](./decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later) | Ready |
 | AC-014 | Enter and exit thresholds are distinct, and a single busy sample does not trigger an overclock | [D-142](./decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later) | Ready |
 | AC-015 | Overclock expires under virtual time even if no new signal arrives | [D-142](./decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later) | Ready |

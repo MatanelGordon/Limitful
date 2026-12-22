@@ -2619,6 +2619,32 @@ completion. If cancellation arrives while it is running, cancellation wins the
 caller's eventual terminal outcome and the eventual work value or failure is
 discarded. This does not change unrelated execution-timeout semantics.
 
+### D-243 A caller's deadline bounds running work where the language keeps it separate from cancellation
+
+**Status:** Accepted for Go · **Source:** Owner decision on [GO-007](./go/v1/decisions.md#go-007-whose-context-runs-the-work) (2026-12-22); clarifies [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)
+
+**Context.** D-182 says caller cancellation never stops running work. In most
+bindings a caller's timeout is itself a cancellation signal: a C# token, an
+`AbortSignal`, Python task cancellation, a dropped Rust future. D-182 covers
+those. Go's `context.Context` carries a deadline separately from cancellation.
+Dropping both left running work unbounded unless every caller set an execution
+timeout, and Go code expects work to respect a request's deadline.
+
+**Decision.** D-182 governs cancellation, not deadlines. In a binding whose caller
+signal carries a deadline separately from cancellation (today only Go), running
+work keeps the caller's deadline: its context expires at the earlier of that
+deadline and the execution timeout. Caller cancellation still never reaches
+running work. When the caller's deadline passes during execution, the caller's
+outcome is cancelled at the executing stage, caused by the deadline, as D-182
+already prescribes, and the work's value is discarded. An execution timeout that
+fires first is still a timeout.
+
+**Consequences.** Go work stops cooperatively at the request deadline; other
+bindings are unchanged. Matrix case QA-024.
+
+**Open.** Whether Go should also forward the caller's cancellation, which is the
+usual Go convention. That needs D-182 itself to change.
+
 ### D-183 Invalid, missing, failed, or timed-out samples hold worker count
 
 **Status:** Accepted · **Source:** Consolidated Q&A A10
@@ -2672,32 +2698,6 @@ its caller immediately and discards the later value, but never cancels the
 batch. A batch timeout completes every still-pending affected caller with
 timeout, does not stop the batch function, and holds the batch slot until the
 function returns.
-### D-243 A caller's deadline bounds running work where the language keeps it separate from cancellation
-
-**Status:** Accepted for Go · **Source:** Owner decision on [GO-007](./go/v1/decisions.md#go-007-whose-context-runs-the-work) (2026-12-22); clarifies [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)
-
-**Context.** D-182 says caller cancellation never stops running work. In most
-bindings a caller's timeout is itself a cancellation signal: a C# token, an
-`AbortSignal`, Python task cancellation, a dropped Rust future. D-182 covers
-those. Go's `context.Context` carries a deadline separately from cancellation.
-Dropping both left running work unbounded unless every caller set an execution
-timeout, and Go code expects work to respect a request's deadline.
-
-**Decision.** D-182 governs cancellation, not deadlines. In a binding whose caller
-signal carries a deadline separately from cancellation (today only Go), running
-work keeps the caller's deadline: its context expires at the earlier of that
-deadline and the execution timeout. Caller cancellation still never reaches
-running work. When the caller's deadline passes during execution, the caller's
-outcome is cancelled at the executing stage, caused by the deadline, as D-182
-already prescribes, and the work's value is discarded. An execution timeout that
-fires first is still a timeout.
-
-**Consequences.** Go work stops cooperatively at the request deadline; other
-bindings are unchanged. Matrix case QA-024.
-
-**Open.** Whether Go should also forward the caller's cancellation, which is the
-usual Go convention. That needs D-182 itself to change.
-
 Instance-wide cancellation cancels queued items and running batches and is the
 same operation as cancel-dispose. Disposal waits for required compensation.
 `WeightedAsyncAccumulator` inherits these rules where applicable.
