@@ -337,7 +337,7 @@ run at all, even if it still physically resides in the queue.
 
 ### D-240 The portable default queue bound is 1024, and 32 for a dynamic group's child
 
-**Status:** Accepted · **Source:** Owner decision on [GO-004](./go/v1/decisions.md#go-004-how-are-settings-validated) (2026-12-22)
+**Status:** Accepted; the dynamic child's default is superseded by [D-246](#d-246-a-dynamic-groups-child-states-its-own-queue-bound) · **Source:** Owner decision on [GO-004](./go/v1/decisions.md#go-004-how-are-settings-validated) (2026-12-22)
 
 **Context.** Every queue is bounded ([D-003](#d-003-queues-are-always-bounded)),
 but no default bound had been chosen. The Go, Rust and Python proposals therefore
@@ -363,6 +363,26 @@ and a full queue still rejects by default
 without a portable default (retry attempts and delay, accumulator batch size and
 interval, the weighted over-max policy) stay without one; each binding requires
 them in its own way. Matrix cases QA-022, QA-023 and DGC-035.
+
+### D-246 A dynamic group's child states its own queue bound
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-22) · **Supersedes:** the dynamic child's default of 32 in [D-240](#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)
+
+**Context.** D-240 gave a dynamic group's child a default `maxQueued` of 32,
+smaller than a standalone queue's 1024 because the bound is multiplied by
+`maxActiveGroups`. Any default there still picks a memory budget the caller never
+chose: 5,000 active keys at 32 each is 160,000 queued jobs.
+
+**Decision.** A dynamic group's child has **no default** `maxQueued`. Every child
+policy states its bound, the same treatment the idle TTL and the key cap already
+get ([D-121](#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)). Each binding
+enforces it as early as its language allows: a positional parameter where the
+compiler checks it, otherwise a required argument that fails configuration. Every
+other queue owner keeps D-240's default of 1024.
+
+**Consequences.** A child policy without a bound cannot be configured, and nothing
+falls back to a default. Binding guides that adopted 32 under D-240 follow this
+record. Matrix case DGC-035.
 
 ## Accumulators
 
@@ -2929,7 +2949,7 @@ answer. **A blocked test case must never be implemented by guessing**
 | --- | --- | --- | --- |
 | ~~Rate limiting~~ | ~~Whether a separate per-second rate limiter utility is built~~ **Resolved: `ThroughputController`** | [S-010](#s-010-a-per-second-limiter-is-merely-under-consideration) | `CLAUDE.md` |
 | Throughput strategies | Whether callers may supply a custom strategy in addition to fixed window, sliding window, and token bucket | [throughput-controller.md](./utilities/throughput-controller.md#throughput-strategies) | Consolidated Q&A A2 |
-| ~~Rate limiting~~ | ~~Default `maxQueued`, and default execution timeout~~ **Resolved: 1024, 32 for a dynamic group's child, and no execution timeout** | [queue-and-admission.md](./subsystems/queue-and-admission.md#defaults) | [D-240](#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) |
+| ~~Rate limiting~~ | ~~Default `maxQueued`, and default execution timeout~~ **Resolved: 1024, no execution timeout, and a dynamic group's child must set its own** | [queue-and-admission.md](./subsystems/queue-and-admission.md#defaults) | [D-240](#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child), [D-246](#d-246-a-dynamic-groups-child-states-its-own-queue-bound) |
 | Retries | API shape and naming of the awaited and deferred paths | [retry-decorator.md](./utilities/retry-decorator.md#open-items) | Q&A Q4 |
 | Retries | Delayed-retry versus terminal dead-letter semantics | [retry-decorator.md](./utilities/retry-decorator.md#open-items) | Q&A Q4 |
 | Retries | Re-admission behavior when a retry hits a full bounded queue | [retry-decorator.md](./utilities/retry-decorator.md#open-items) | Q&A Q5 |

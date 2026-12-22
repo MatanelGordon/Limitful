@@ -14,7 +14,7 @@ question, its options and the round-2 devil's-advocate case as history.
 
 | ID | Question | Owner's answer | Shared record |
 | --- | --- | --- | --- |
-| [GO-004](#go-004-how-are-settings-validated) | Portable default `max_queued`; defaults for retry attempts and delay, batch size and interval, the over-max policy; meaning of an unset execution timeout | `max_queued` defaults to 1024, and to 32 for a dynamic child. The settings with no default become positional parameters, because a required parameter must be checked by the compiler. An unset execution timeout means none | [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) |
+| [GO-004](#go-004-how-are-settings-validated) | Portable default `max_queued`; defaults for retry attempts and delay, batch size and interval, the over-max policy; meaning of an unset execution timeout | `max_queued` defaults to 1024; a dynamic child has no default and takes its bound as a parameter ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)). The settings with no default become positional parameters, because a required parameter must be checked by the compiler. An unset execution timeout means none | [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) |
 | [GO-007](#go-007-whose-context-runs-the-work) | When does a caller who cancels a running job get its answer, and what context does the job get? | When the callback returns. The job's context drops the caller's cancellation but keeps the caller's deadline (Option C) | [D-243](../../decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation) |
 | [GO-008](#go-008-how-does-shutdown-join) | May a drain escalate to cancel-pending? | Yes, in every binding, never the reverse (Option C) | [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) |
 | [GO-010](#go-010-how-do-events-reach-go-consumers) | May a channel subscription drop telemetry instead of blocking the job? | Yes: it drops when full and counts in `Dropped()`; `WithObserver` stays lossless (Option C) | [D-242](../../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops) |
@@ -494,7 +494,7 @@ the docs say to copy them first.
 
 ## GO-004 How are settings validated?
 
-**Status:** Accepted — owner decision 2026-12-22 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)); revised from Option A to defaults plus positional parameters · **Affects:** every constructor, `JobOptions`
+**Status:** Accepted — owner decision 2026-12-22 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child), [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)); revised from Option A to defaults plus positional parameters · **Affects:** every constructor, `JobOptions`
 
 > **Owner decision (answered 2026-12-22; kept as history).** *Question:* what are the portable defaults for
 > `max_queued`, accumulator batch size and accumulation interval, the
@@ -720,8 +720,11 @@ has a default ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound
   - `NewAsyncAccumulator(batch, maxBatchSize int, interval time.Duration, ...)`.
   - `NewWeightedAsyncAccumulator(batch, maxBatchWeight, weight, interval time.Duration, overMax OverMaxPolicy, ...)`.
   - The `...With` variants take the same values before their hooks.
-- `WithMaxQueued` is optional: 1024 by default, 32 for a dynamic group's
-  child. A static `Group` whose `MaxQueued` is zero gets 1024.
+- `WithMaxQueued` is optional: 1024 by default. A static `Group` whose
+  `MaxQueued` is zero gets 1024.
+- A dynamic group's child has no default bound ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)), so
+  `ConcurrencyGroup(limit, maxQueued, ...)` and
+  `ThroughputGroup(limit, per, strategy, maxQueued, ...)` take it positionally.
 - An unset execution timeout means none.
 
 An invalid value (a negative bound, a nil function) still returns an error
@@ -736,10 +739,12 @@ The owner ruled that out.
 
 Option D's objection was two adjacent integers that swap silently. That is
 why `max_queued` gets a default instead of a parameter: `NewRateController(8,
-100)` would have been exactly that trap. Every remaining positional setting
-sits beside a value of another type (`int` and `Backoff`, `int` and
+100)` would have been exactly that trap. The other positional settings sit
+beside a value of another type (`int` and `Backoff`, `int` and
 `time.Duration`, `time.Duration` and `OverMaxPolicy`), so a swap does not
-compile. Option D's other objection, that a later default leaves the
+compile. The one exception is a dynamic child's `ConcurrencyGroup(limit,
+maxQueued)`: the owner ruled that its bound has no default (D-246), and a
+required bound beats a swappable pair being impossible. Option D's other objection, that a later default leaves the
 parameter in place, is accepted: these settings have no default because the
 right value depends on the caller's workload.
 
@@ -758,7 +763,10 @@ the same as in Rust and Python; Go 1.26's `new(expr)` keeps it one token.
 
 - Forgetting a required setting does not compile. The DX harness's
   required-settings check is gone, because the type check now does its job.
-- A dynamic child without `WithMaxQueued` queues 32 jobs.
+- `ConcurrencyGroup(limit, maxQueued)` puts two `int`s side by side, so
+  `ConcurrencyGroup(20, 5)` compiles with the values swapped. The owner chose
+  a required bound over a default, and Go has no labeled arguments; a
+  `WithMaxQueued` among a child's options is rejected as a contradiction.
 - Repeated values of the same option use the last setting, so a service can
   append overrides to a shared slice. A shared retry policy is the attempts,
   the backoff and an options slice, kept together by the caller
@@ -3228,7 +3236,7 @@ type newDynamic func(groupBy func(string) string, configureGroup func(string) li
 func tenants(newController newDynamic) (*limitful.DynamicGroupController[string, string], error) {
 	key := func(id string) string { return id }
 	every := func(string) limitful.GroupConfig { // ignores the key it is given
-		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
+		return limitful.ConcurrencyGroup(2, 20)
 	}
 	return newController(key, every, time.Minute, 100)
 }
@@ -3260,12 +3268,12 @@ func tenants(override withGroupOverride[int]) (*limitful.DynamicGroupController[
 	key := func(id string) string { return id }
 	// Compiles, although the keys are strings: only New could reject it.
 	return limitful.NewDynamicGroupController(key,
-		limitful.ConcurrencyGroup(3, limitful.WithMaxQueued(30)), time.Minute, 100,
+		limitful.ConcurrencyGroup(3, 30), time.Minute, 100,
 		override(func(tenant int) (limitful.GroupConfig, bool) {
 			if tenant != 42 {
 				return limitful.GroupConfig{}, false // keep the policy above
 			}
-			return limitful.ConcurrencyGroup(10, limitful.WithMaxQueued(100)), true
+			return limitful.ConcurrencyGroup(10, 100), true
 		}))
 }
 ```
@@ -3297,7 +3305,7 @@ import (
 func tenants() (*limitful.DynamicGroupController[string, string], error) {
 	key := func(id string) string { return id }
 	return limitful.NewDynamicGroupController(key,
-		limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20)), time.Minute, 100)
+		limitful.ConcurrencyGroup(2, 20), time.Minute, 100)
 }
 
 // The policy depends on the tenant: same selector, bounds and options.
@@ -3305,9 +3313,9 @@ func plans(vip func(string) bool) (*limitful.DynamicGroupController[string, stri
 	key := func(id string) string { return id }
 	return limitful.NewDynamicGroupControllerFunc(key, func(tenant string) limitful.GroupConfig {
 		if vip(tenant) {
-			return limitful.ConcurrencyGroup(10, limitful.WithMaxQueued(100))
+			return limitful.ConcurrencyGroup(10, 100)
 		}
-		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
+		return limitful.ConcurrencyGroup(2, 20)
 	}, time.Minute, 100)
 }
 ```
@@ -3344,12 +3352,12 @@ func newDynamic[I any, K comparable, P groupPolicy[K]](groupBy func(I) K, policy
 
 func build(vip func(string) bool) {
 	key := func(id string) string { return id }
-	newDynamic(key, limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20)), time.Minute, 100)
+	newDynamic(key, limitful.ConcurrencyGroup(2, 20), time.Minute, 100)
 	newDynamic(key, func(tenant string) limitful.GroupConfig {
 		if vip(tenant) {
-			return limitful.ConcurrencyGroup(10, limitful.WithMaxQueued(100))
+			return limitful.ConcurrencyGroup(10, 100)
 		}
-		return limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20))
+		return limitful.ConcurrencyGroup(2, 20)
 	}, time.Minute, 100)
 }
 ```
@@ -3401,7 +3409,8 @@ follows the contract's rule to validate configuration at construction.
 ### Consequences
 
 - The simple path is four positional values: selector, policy, idle TTL
-  and key cap. A child without `WithMaxQueued` queues 32 ([GO-004](#go-004-how-are-settings-validated)). The TTL
+  and key cap, with the child's queue bound inside the policy
+  ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)). The TTL
   and key cap stay positional, because D-121 gives them no default and a
   required setting must be checked by the compiler.
 - An invalid shared policy fails in `New`, not at the first submission;

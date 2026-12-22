@@ -4,8 +4,8 @@
 
 For runtime tenants, give a selector, the policy every tenant gets, an idle
 TTL and a finite active-key cap. This example allows two simultaneous jobs and
-20 queued jobs per tenant; without `WithMaxQueued` a child queues 32
-([GO-004](decisions.md#go-004-how-are-settings-validated)). When tenants need
+20 queued jobs per tenant. The per-tenant queue bound is required, because the
+key cap multiplies it ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)). When tenants need
 different policies, [compute each one](#choose-the-policy-by-contract) with
 `NewDynamicGroupControllerFunc` ([GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given)).
 
@@ -21,7 +21,7 @@ import (
 func tenants() (*limitful.DynamicGroupController[string, string], error) {
 	key := func(id string) string { return id }
 	return limitful.NewDynamicGroupController(key,
-		limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(20)), time.Minute, 100)
+		limitful.ConcurrencyGroup(2, 20), time.Minute, 100)
 }
 ```
 
@@ -60,7 +60,7 @@ import (
 
 func databaseTenants() (*limitful.DynamicGroupController[string, string], error) {
 	return limitful.NewDynamicGroupController(strings.ToLower,
-		limitful.ConcurrencyGroup(2, limitful.WithMaxQueued(8)), 10*time.Minute, 100,
+		limitful.ConcurrencyGroup(2, 8), 10*time.Minute, 100,
 		limitful.WithGlobalConcurrency(24))
 }
 ```
@@ -84,10 +84,10 @@ import (
 
 func plan(tenant string) limitful.GroupConfig {
 	if tenant == "bulk" {
-		return limitful.ThroughputGroup(50, time.Minute, limitful.SlidingWindow(),
-			limitful.WithMaxQueued(100), limitful.WithSmooth(true))
+		return limitful.ThroughputGroup(50, time.Minute, limitful.SlidingWindow(), 100,
+			limitful.WithSmooth(true))
 	}
-	return limitful.ConcurrencyGroup(3, limitful.WithMaxQueued(30))
+	return limitful.ConcurrencyGroup(3, 30)
 }
 
 func contracts() (*limitful.DynamicGroupController[string, string], error) {
@@ -114,7 +114,7 @@ import (
 func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], error) {
 	key := func(id int) int { return id }
 	return limitful.NewDynamicGroupController(key,
-		limitful.ConcurrencyGroup(1, limitful.WithMaxQueued(5)), time.Hour, 500,
+		limitful.ConcurrencyGroup(1, 5), time.Hour, 500,
 		limitful.WithGlobalConcurrency(32), limitful.WithObserver(func(e limitful.Event) {
 			if e.Kind == limitful.GroupCapacityReached {
 				log.Warn("upload tenant capacity exhausted")
@@ -133,9 +133,9 @@ func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], erro
 | `idleTimeToLive`, `maxActiveGroups` | `time.Duration`, `int` | required | Positive and finite |
 | Constructor options | `...DynamicOption` | none | Owner settings |
 | `WithGlobalConcurrency` | `int` | absent | Across both kinds of child |
-| `ConcurrencyGroup` | `limit int, ...RateOption` | no period | Rate child including worker sampling |
-| `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child |
-| Child `WithMaxQueued` | `int` | 32 | Per-key backlog; smaller than a standalone queue's 1024 because it is multiplied by the key cap. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
+| `ConcurrencyGroup` | `limit, maxQueued int, ...RateOption` | no period | Rate child including worker sampling |
+| `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, maxQueued int, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child |
+| Child `maxQueued` | `int` | required, positional | Per-key backlog, multiplied by the key cap, so it has no default ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)). A `WithMaxQueued` among a child's options contradicts it and is invalid. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
 | `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Child may override clock; per-key distributed scope layout [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items) |
 | `WithObserver` | `func(Event)` | none | One observer for every child; events carry `Group` |
 
@@ -242,7 +242,7 @@ func TestTenantExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := func(id int) int { return id }
 		c, err := limitful.NewDynamicGroupController(key,
-			limitful.ConcurrencyGroup(1, limitful.WithMaxQueued(1)), time.Minute, 1)
+			limitful.ConcurrencyGroup(1, 1), time.Minute, 1)
 		if err != nil {
 			t.Fatal(err)
 		}

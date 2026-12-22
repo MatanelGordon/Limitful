@@ -326,9 +326,9 @@ queueing.
 validates everything and returns `(*T, error)` before starting anything.
 Every required value is a parameter, so forgetting one does not compile:
 attempts and a backoff on retries, batch size and interval on the
-accumulator, interval and over-max policy on the weighted accumulator. Every
-option has a default; `WithMaxQueued` is 1024, or 32 for a dynamic group's
-child. A misplaced option does not compile; an invalid value returns an error
+accumulator, interval and over-max policy on the weighted accumulator, and a
+dynamic group's per-key queue bound. Every option has a default;
+`WithMaxQueued` is 1024. A misplaced option does not compile; an invalid value returns an error
 matching `ErrInvalidConfig` that names it
 ([GO-004](decisions.md#go-004-how-are-settings-validated)).
 
@@ -605,7 +605,7 @@ shape for the concept. Every Go deviation links its decision.
 | Clock and test clock | `clock` | `TimeProvider`, `FakeTimeProvider` | `limitful.Clock` via `WithClock`; `limitfultest.ManualClock`; `testing/synctest` | [GO-017](decisions.md#go-017-can-synctest-replace-clock) |
 | Durations | branded milliseconds | `TimeSpan` | `time.Duration`, `time.Time` | Language type |
 | Static group routing | `groupBy` selector | `GroupBy` | `[]limitful.Group[I]{Name, Concurrency, MaxQueued, Match}`; `c.For(input).Do(ctx, fn)` | [GO-003](decisions.md#go-003-what-is-application-input) |
-| Dynamic group policy | `configureGroup` → `{ limit, per }` | typed group options | One `GroupConfig` for every key, `ConcurrencyGroup(limit, …)` or `ThroughputGroup(limit, per, strategy, …)`; `NewDynamicGroupControllerFunc` takes `configureGroup func(K) GroupConfig` for a policy per key | [GO-004](decisions.md#go-004-how-are-settings-validated), [GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given) (deviation: a value for the common case, a second constructor for per-key policy) |
+| Dynamic group policy | `configureGroup` → `{ limit, per }` | typed group options | One `GroupConfig` for every key, `ConcurrencyGroup(limit, maxQueued, …)` or `ThroughputGroup(limit, per, strategy, maxQueued, …)`; `NewDynamicGroupControllerFunc` takes `configureGroup func(K) GroupConfig` for a policy per key | [GO-004](decisions.md#go-004-how-are-settings-validated), [GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given) (deviation: a value for the common case, a second constructor for per-key policy) |
 | Awaited retry | `withRetry(fn, { attempts })` | — | `limitful.Retry(ctx, fn, n, limitful.FixedBackoff(d))`; `RetryDo` | [GO-006](decisions.md#go-006-where-does-retry-sit), [GO-004](decisions.md#go-004-how-are-settings-validated) |
 | Deferred retry | `createDeferredRetryQueue` | — | `limitful.NewDeferredRetryQueue(terminal, attempts, backoff, …)`; `Submit(ctx, fn)` | [GO-006](decisions.md#go-006-where-does-retry-sit) |
 | Accumulator submit | `submit(item)` | — | `a.Submit(ctx, item) (O, error)`; non-blocking `a.Enqueue(ctx, item) (*Receipt[O], error)` | [GO-012](decisions.md#go-012-how-should-batching-reply) |

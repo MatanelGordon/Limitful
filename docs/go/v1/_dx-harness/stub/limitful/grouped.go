@@ -41,11 +41,14 @@ func (c *GroupedRateController[I]) Subscribe(buffer int) *Subscription { panic("
 // GroupConfig configures one dynamic child (dynamic-group-controller.md).
 type GroupConfig struct{}
 
-func ConcurrencyGroup(limit int, options ...RateOption) GroupConfig {
+// ConcurrencyGroup and ThroughputGroup take the child's queue bound
+// positionally: it has no default because the key cap multiplies it (D-246).
+// A WithMaxQueued among the options contradicts it and fails validation.
+func ConcurrencyGroup(limit, maxQueued int, options ...RateOption) GroupConfig {
 	panic("unimplemented")
 }
 
-func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, options ...ThroughputOption) GroupConfig {
+func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, maxQueued int, options ...ThroughputOption) GroupConfig {
 	panic("unimplemented")
 }
 

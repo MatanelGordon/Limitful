@@ -194,7 +194,7 @@ Until they are, a binding must at minimum guarantee that the item resolves
 | Option | Default | Notes |
 | --- | --- | --- |
 | Bounded | Always | Not optional ([INV-3](../architecture.md#invariants)) |
-| Max queued | `1024`; `32` for a dynamic group's child | Every queue owner that does not set it ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
+| Max queued | `1024`; none for a dynamic group's child, which must set it | Every queue owner that does not set it ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)); a child's bound is multiplied by the key cap ([D-246](../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)) |
 | Overflow policy | `Reject` | ([D-030](../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
 | Pre-admission timeout | Not configured | Optional stage |
 | Queue-wait timeout | Not configured | Optional stage |

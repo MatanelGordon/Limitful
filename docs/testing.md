@@ -689,7 +689,7 @@ that proves the grouping layer adds no admission semantics
 | DGC-032 | Queue, overflow, timeouts, clock, scheduler, synchronization, priority scheduling, and adaptive capacity may be configured for either policy | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
 | DGC-033 | Throughput-only options are rejected for a rate group | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
 | DGC-034 | `configureGroup` runs once per child creation; different groups may select different policies, and an evicted group is configured again if it returns | [D-230](./decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) | Ready |
-| DGC-035 | A child with no configured bound accepts 32 queued items and rejects the next | [D-240](./decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | Ready |
+| DGC-035 | A child policy without a queue bound cannot be configured; nothing falls back to a default | [D-246](./decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound) | Ready |
 
 ### AdaptiveCapacityPolicy (AC)
 

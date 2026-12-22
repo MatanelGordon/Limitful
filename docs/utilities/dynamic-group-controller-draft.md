@@ -249,7 +249,7 @@ mandatory is strong and the argument against is ergonomic only.
 | `idleTimeToLive` | **Required** | No "never expire" value exists ([D-121](../decisions.md#d-121-idle-ttl-and-maximum-active-groups-are-mandatory)) |
 | `maxActiveGroups` | **Required**, finite | Same |
 | `globalCeiling` | Not set | Strongly recommended; see [aggregate exposure](#aggregate-exposure--read-this-before-shipping) |
-| A child's `maxQueued` | `32` | Smaller than a standalone queue's 1024 because it is multiplied by `maxActiveGroups` ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
+| A child's `maxQueued` | **Required**, finite | Multiplied by `maxActiveGroups`, so the caller chooses the total ([D-246](../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)) |
 | Eviction sweep timing | Lazy, on access, plus the owning controller's existing sampling | No dedicated polling timer ([D-122](../decisions.md#d-122-eviction-never-discards-live-work)) |
 | Controller shutdown mode | Inherited from the dynamic group controller's disposal call | Propagated to every live child |
 | Clock and scheduler | System implementations | Injectable once on the owner and used for lifecycle plus child defaults ([D-103](../decisions.md#d-103-the-clock-is-public-api)) |

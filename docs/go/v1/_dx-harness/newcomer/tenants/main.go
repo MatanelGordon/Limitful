@@ -36,10 +36,10 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 		// both "4 at once" and "600 per minute" needs two controllers and
 		// nested gates that "do not acquire atomically".
 		if p.PerMinute > 0 {
-			return limitful.ThroughputGroup(p.PerMinute, time.Minute, limitful.SlidingWindow(),
-				limitful.WithMaxQueued(32), limitful.WithExecutionTimeout(5*time.Second))
+			return limitful.ThroughputGroup(p.PerMinute, time.Minute, limitful.SlidingWindow(), 32,
+				limitful.WithExecutionTimeout(5*time.Second))
 		}
-		return limitful.ConcurrencyGroup(p.Concurrency, limitful.WithMaxQueued(32),
+		return limitful.ConcurrencyGroup(p.Concurrency, 32,
 			limitful.WithQueueWaitTimeout(time.Second), limitful.WithExecutionTimeout(5*time.Second))
 	}
 	key := func(tenant string) string { return tenant }

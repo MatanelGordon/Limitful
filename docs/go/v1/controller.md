@@ -190,8 +190,10 @@ with the option name for an invalid setting. The last value of the
 same option wins; contradictory options still fail. No mutable config escapes.
 
 **`WithMaxQueued` is optional.** Every queue is finite: without it the bound
-is 1024, and 32 for a dynamic group's child, whose bound is multiplied by the
-number of live keys ([GO-004](decisions.md#go-004-how-are-settings-validated)). Set it when you know your service's numbers
+is 1024 ([GO-004](decisions.md#go-004-how-are-settings-validated)). A dynamic
+group's child is the exception: the key cap multiplies its bound, so
+`ConcurrencyGroup` and `ThroughputGroup` take it as a required parameter
+([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)). Set it when you know your service's numbers
 ([sizing](#sizing-the-bounds)); an invalid value fails `New` at startup with
 `ErrInvalidConfig` naming `WithMaxQueued`.
 

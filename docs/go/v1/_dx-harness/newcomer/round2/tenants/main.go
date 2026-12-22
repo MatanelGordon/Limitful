@@ -61,8 +61,7 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 	}
 	key := func(tenant string) string { return tenant }
 	slots, err := limitful.NewDynamicGroupControllerFunc(key, func(tenant string) limitful.GroupConfig {
-		return limitful.ConcurrencyGroup(plans(tenant).Concurrency,
-			limitful.WithMaxQueued(32),
+		return limitful.ConcurrencyGroup(plans(tenant).Concurrency, 32,
 			limitful.WithQueueWaitTimeout(time.Second),
 			limitful.WithExecutionTimeout(10*time.Second))
 	}, 10*time.Minute, 10_000,
@@ -79,8 +78,8 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 			// number large enough never to bind.
 			perMinute = 1_000_000
 		}
-		return limitful.ThroughputGroup(perMinute, time.Minute, limitful.SlidingWindow(),
-			limitful.WithMaxQueued(32), limitful.WithQueueWaitTimeout(time.Second))
+		return limitful.ThroughputGroup(perMinute, time.Minute, limitful.SlidingWindow(), 32,
+			limitful.WithQueueWaitTimeout(time.Second))
 	}, 10*time.Minute, 10_000,
 		limitful.WithObserver(observe("pace")))
 	if err != nil {
