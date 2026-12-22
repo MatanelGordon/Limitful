@@ -1071,7 +1071,7 @@ functions.
 
 ### D-237 TypeScript controllers are reusable function wrappers
 
-**Status:** Accepted · **Source:** User decision (2026-10-28); supersedes
+**Status:** Accepted, extended by [D-239](#d-239-typescript-results-and-promises-expose-orthrow) for result-returning tasks · **Source:** User decision (2026-10-28); supersedes
 [D-218](#d-218-typescript-separates-one-function-controllers-from-shared-controller-factories),
 [D-219](#d-219-typescript-grouped-rate-control-uses-a-common-static-routing-shape),
 and [D-222](#d-222-typescript-factory-deduplication-uses-typed-configuration-views)
@@ -1106,7 +1106,7 @@ factory hierarchy and makes retry/controller ordering visible.
 
 ### D-238 TypeScript core uses structural Outcome values
 
-**Status:** Accepted · **Source:** User decision (2026-10-28); TypeScript
+**Status:** Superseded by [D-239](#d-239-typescript-results-and-promises-expose-orthrow) · **Source:** User decision (2026-10-28); TypeScript
 expression of [D-185](#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)
 
 **Decision.** TypeScript core owns a minimal readonly discriminated union,
@@ -1124,6 +1124,28 @@ caught and normalized to a typed task-failure variant whose cause remains
 **Consequences.** Result-library users keep composable adapters, while every
 consumer avoids a mandatory public dependency. Domain failures remain object-
 shaped discriminated unions and flatten into the controlled outcome.
+
+### D-239 TypeScript results and promises expose orThrow
+
+**Status:** Accepted · **Source:** User decision (2026-12-21). Supersedes
+[D-238](#d-238-typescript-core-uses-structural-outcome-values) and extends
+[D-237](#d-237-typescript-controllers-are-reusable-function-wrappers) for TypeScript only.
+
+**Decision.** The TypeScript binding implements [D-185](#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)
+with a [LimitfulResult and LimitfulPromise](./typescript/v1/controller.md#results-and-promises).
+Ordinary awaits deliver a discriminated result, including for thrown or
+rejected work. Creation errors still throw synchronously. Only an explicit
+`orThrow()` converts a failed result to a `LimitfulException`. The caller can
+choose that behavior on the returned promise or on its settled result.
+
+`wrap` preserves fulfilled data. `wrapResult` interprets a task's structural
+`Result<T, E>` and keeps its typed domain errors alongside library errors.
+Both share the controller's budget. Core remains independent of neverthrow.
+
+**Consequences.** Apply the same convention to all TypeScript operations that
+return results, including retries, submissions, refreshes, and shutdown.
+Decorate only Limitful-owned promises. Reading a result multiple ways never
+resubmits the operation. See [ADR-0015](../.adr/0015-typescript-results-and-promises.md).
 
 ## Shared controller contract
 
@@ -2686,13 +2708,13 @@ deduplication.
 
 ### D-185 Expected outcomes use semantic library errors and Result values
 
-**Status:** Accepted; TypeScript carrier selected by [D-238](#d-238-typescript-core-uses-structural-outcome-values) · **Source:** Consolidated Q&A A14
+**Status:** Accepted; TypeScript carrier selected by [D-239](#d-239-typescript-results-and-promises-expose-orthrow) · **Source:** Consolidated Q&A A14
 
 **Decision.** Every binding exposes the same semantic library-error categories
 with an idiomatic surface. Operations return a `Result` or value-or-error form by
 default; throwing or unwrapping is explicit opt-in behavior. A user-function
 failure is wrapped in a known task-failed library error whose cause remains
-accessible. TypeScript core uses its structural `Outcome` union; neverthrow is
+accessible. TypeScript core uses `LimitfulResult`. The neverthrow integration is
 available only through an optional adapter and is not a core dependency.
 
 ### D-186 Grouped global ceiling is optional with global FCFS contention

@@ -1,28 +1,29 @@
 # TypeScript developer experience review
 
-Keep the shared controller. A developer can limit one function, then wrap a
-second function without changing how the first one is called. The two choices
-worth settling before implementation are **which return values Limitful
-interprets** and **how a caller identifies who reported a failure**.
+The shared controller can limit several functions without changing how the
+first one is called. [D-239](../../decisions.md#d-239-typescript-results-and-promises-expose-orthrow)
+settles which values Limitful interprets and how callers opt into exceptions.
+The main remaining question is how to distinguish identical error types from
+two sources.
 
 This review covers the [TypeScript design](./README.md). I checked selected
 declarations with TypeScript 7.0.2 in strict mode, using stand-ins
 for unrelated types. The [TypeScript package](../../../typescript/main/README.md)
-is still a scaffold. New signatures below are proposals.
+is still a scaffold. The [executable example](./_dx-harness/check.sh) checks
+the result contract separately from the proposed extensions below.
 
 ## Priorities before implementation
 
 1. **Keep the controller names.** Use the established meanings of
    `RateController` and `ThroughputController` throughout the guides.
-2. **Agree on the wrapper names and error type together.** I recommend
-   `wrap`, `wrapFallible`, and a tagged `ControlledError` for fallible work.
-   Retry, collection helpers, and adapters all depend on that choice.
+2. **Keep the choice of wrapper separate from the choice to throw.** Both
+   `wrap` and `wrapResult` deliver safe results. Consider the proposed error
+   tags in §2 before publishing the error union.
 3. **Check the types against real calls** before adding conveniences. Page
    layout and heading changes can follow.
 
-The wrapper split and error representation in §2 would change the TypeScript
-specification. This review leaves the accepted decisions in force. For these
-and other proposed API changes, follow
+Changing the error representation in §2 would revise D-239.
+For that proposal and other proposed API changes, follow
 [How to change a documented behavior](../../README.md#how-to-change-a-documented-behavior).
 Record a new [decision](../../decisions.md) and mark replaced decisions
 superseded with forward links. Update the owning document, the case IDs in
@@ -30,8 +31,7 @@ the [test matrix](../../testing.md#test-matrix), and affected implementations.
 
 ## 1. Start with a function the caller already has
 
-The [quick start](./README.md#simple-user) teaches inline parameter types
-before showing the effect of the limit. Start with an existing `fetchUser`
+The [quick start](./README.md#one-call-two-ways-to-handle-failure) uses an existing `fetchUser`
 that accepts `{ userId: string }`. This keeps the one-object input from
 [D-217](../../decisions.md#d-217-typescript-controlled-tasks-use-one-object-input)
 and lets TypeScript infer the result.
@@ -58,12 +58,12 @@ Keep `maxQueued` explicit here. The [C# scheduler](../../../csharp/Limitful.Core
 defaults to 1,024, but [D-003](../../decisions.md#d-003-queues-are-always-bounded)
 leaves the portable capacity open.
 
-## 2. Make fallible work explicit and preserve the error source
+## 2. Make result handling explicit and preserve the error source
 
 ### Which return values should Limitful interpret?
 
-The [first wrap overload](./controller.md#controller-resource) treats any
-matching response as an `Outcome`. Consider a vendor that returns this payload.
+The [wrapper choice](./controller.md#choosing-a-wrapper) now belongs to the caller.
+Consider a vendor that returns this payload.
 
 ```ts
 type ApiResponse =
@@ -71,30 +71,23 @@ type ApiResponse =
   | { ok: false; error: ApiError; requestId: string };
 ```
 
-For a task returning `Promise<ApiResponse>`, the inferred success value is
-`User`. Both branches lose access to `requestId`. Overload order cannot tell
-the runtime whether the caller wanted to preserve the response.
-
-[C# RateLimiter](../../../csharp/Limitful.Core/RateLimiter.cs) already separates
-`Wrap` and `WrapFallible` under [D-224](../../decisions.md#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures).
-Use the same distinction on the single TypeScript controller.
+The old overloads inferred `User` as the success value and lost `requestId`.
+With the accepted TypeScript names, `wrap` leaves the full response intact.
+Only `wrapResult` interprets the task's returned success and failure fields.
 
 ```ts
-const fetchReply = controller.wrap(fetchVendorReply);    // preserves ApiResponse
-const charge = controller.wrapFallible(chargeCard);      // interprets Outcome
+const fetchReply = controller.wrap(fetchVendorReply); // preserves ApiResponse
+const charge = controller.wrapResult(chargeCard);     // reads Result<T, E>
 ```
 
-`wrapOutcome` names the type returned by the task. I prefer
-`wrapFallible` because the same name tells C# and TypeScript
-callers when to opt in. [D-101](../../decisions.md#d-101-api-surfaces-are-idiomatic-per-language)
-allows idiomatic names in each language. The split extends the wrapper surface
-in [D-237](../../decisions.md#d-237-typescript-controllers-are-reusable-function-wrappers)
-and [ADR-0013](../../../.adr/0013-typescript-controllers-are-reusable-function-wrappers.md)
-while preserving one owner for the queue and budget.
+[C# RateLimiter](../../../csharp/Limitful.Core/RateLimiter.cs) makes a similar
+distinction under [D-224](../../decisions.md#d-224-c-has-one-function-shape-per-entry-point-and-typed-expected-failures).
+TypeScript names the method after the task's return type. Both methods share
+the queue and budget from [D-237](../../decisions.md#d-237-typescript-controllers-are-reusable-function-wrappers).
 
 ### Who reported the failure?
 
-The current `Cause | ControllerError` union lets both a vendor and Limitful
+The current `E | LimitfulError` union lets both a vendor and Limitful
 return `{ type: "queue-full", jobId: "42" }`. A caller deciding which queue
 to investigate has no reliable way to tell them apart.
 
@@ -107,22 +100,16 @@ to investigate has no reliable way to tell them apart.
 ```ts
 type ControlledError<E extends object> =
   | Readonly<{ source: "domain"; failure: E }>
-  | Readonly<{ source: "limitful"; failure: ControllerError }>;
+  | Readonly<{ source: "limitful"; failure: LimitfulError }>;
 ```
 
 This mirrors [C# Expected and Library](../../../csharp/Limitful.Core/Outcomes.cs).
-Plain `wrap` keeps `ControllerError`. With `wrapFallible`, each call to
-`charge` resolves to `Outcome<Value, ControlledError<E>>`. A returned failure
-takes the domain branch. Queue pressure, timeouts, and thrown or rejected
-work take the Limitful branch. When [composing controllers](../../csharp/v1/controller.md#composing-controllers),
-identify previously controlled functions explicitly and preserve the original
-tag. Applying `wrapFallible` blindly would relabel an inner timeout as a
-domain failure.
-
-Adopting this would revise the flattening rule in
-[D-238](../../decisions.md#d-238-typescript-core-uses-structural-outcome-values).
-Keep the single structural `Outcome` and object-shaped failures required by
-[ADR-0014](../../../.adr/0014-typescript-core-uses-structural-outcomes.md).
+This is a **proposal**. The accepted `wrapResult` still returns the flat
+error union. If adopted, `charge` would instead deliver
+`LimitfulResult<Value, ControlledError<E>>`. Returned failures would take
+the domain branch. Queue pressure, timeouts, and rejected work would take
+the Limitful branch. Preserve tags when composing layers so an inner
+timeout cannot be mistaken for an application error.
 
 ## 3. Which controller do I need?
 
@@ -147,7 +134,7 @@ in flight. That example explains why the two limits matter.
 | --- | --- |
 | [RateController](./rate-controller.md#proposed-shape) accepts `{ cost: 5 }` despite [D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred). | Exclude `cost` from rate call and admission options. Keep runtime validation for JavaScript. |
 | A [grouped controller](./grouped-rate-controller.md#proposed-shape) routing by `tier` accepts `{ orderId }` alone. | Require each wrapped input to include the routing fields. Allow extra task fields. |
-| [withRetry](./retry-decorator.md#proposed-shape) accepts a signal for plain tasks but omits cancellation from its failure union. | Include cancellation during backoff. Preserve [D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry) by checking for library cancellation before classification. |
+| [withRetry](./retry-decorator.md#proposed-shape) now includes cancellation in the failure union for plain tasks. | Keep cancellation terminal during backoff. Preserve [D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry) by checking for library cancellation before classification. |
 | The [metrics example](./observability.md#simple-metric-collection) passes unhandled events such as `job-queued` to `assertNever`. | Return from the default branch of a partial listener. Reserve `assertNever` for exhaustive switches. |
 
 ## 5. Offer one collection operation with two ownership options
@@ -183,63 +170,60 @@ enumeration, cancels its pending calls, and returns no partial list. Running
 work keeps its slots until settlement. A borrowed controller remains usable.
 
 C# proposes a cancelled task. For TypeScript, represent whole-call cancellation
-as an outer `Outcome` failure under [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values).
+as an outer `LimitfulResult` failure under [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values).
 On success, `uploads.value` holds the ordered item outcomes.
 
 ## 6. Show callers how to handle failures
 
 The [payments example](./rate-controller.md#advanced-user-shared-concurrency)
-discards both outcomes. `Promise.all` can fulfill even when both operations
-fail. With the proposed fallible wrappers, show who should handle each error.
+checks each settled result. `Promise.all` can fulfill even when both payments
+fail. If the caller prefers to stop on the first failure, use `.orThrow()`
+on each pending call before combining them. This does not cancel other work.
 
 ```ts
-const results = await Promise.all([charge(payment), refund(otherPayment)]);
-
-for (const result of results) {
-  if (result.ok) continue;
-  const error = result.error;
-  if (error.source === "domain") handlePaymentFailure(error.failure);
-  else reportControllerFailure(error.failure);
-}
+const receipts = await Promise.all([
+  charge(payment).orThrow(),
+  refund(otherPayment).orThrow(),
+]);
 ```
 
 ### Opting into exceptions
 
-Under D-185, `unwrap(charge)` should return a function that resolves to the
-value or throws a proposed `ControlledException` extending `Error`. Its
-readonly `error` carries the tagged failure from §2. Put plain controller
-failures in the Limitful branch and preserve the original `task-threw` cause.
-After `instanceof ControlledException`, callers can check `error.source`.
-Applications still need a guard for their specific domain payload.
+The [result contract](./controller.md#results-and-promises) gives the same
+choice before and after awaiting. A direct call returns a `LimitfulPromise`.
+Its `.orThrow()` returns a regular promise that rejects on failure. On a
+settled `LimitfulResult`, the method returns the value or throws immediately.
 
-[C# OrThrow](../../../csharp/Limitful.Core/Outcomes.cs) uses two exceptions,
-`LimitfulException` and `ControlledFailureException<TFailure>`. One TypeScript
-exception keeps the same distinction through its payload.
+```ts
+const pending = loadUser({ userId: "42" });
+const result = await pending;
+const user = result.orThrow();
+const sameUser = await pending.orThrow();
+```
+
+Both forms preserve the error in `LimitfulException.error`. Throwing is
+local to that read. The original result remains available to other consumers,
+and the task runs once. No separate throwing wrapper is needed.
 
 ### Adapting neverthrow
 
 Keep conversion in [@limitful/neverthrow](./README.md#proposed-package-boundaries).
-`fromResult` adapts a task returning `Result` or `ResultAsync` to an
-`OutcomeTask`. [asResultAsync](./controller.md#error-model) adapts a
+`fromResult` adapts a task returning `Result` or `ResultAsync` to a
+`ResultTask`. [asResultAsync](./controller.md#error-model) adapts a
 `ControlledFunction` to a function returning `ResultAsync`.
 
 ```ts
 const task = fromResult(findUser);
-const lookup = controller.wrapFallible(task);
+const lookup = controller.wrapResult(task);
 const lookupResult = asResultAsync(lookup);
 const result = await lookupResult({ userId: "42" });
 ```
 
-Keep `Failure extends object` under ADR-0014. Have `fromResult` preserve
-object errors and box primitives such as `err("not found")` as
-`{ type: "primitive-error", value: "not found" }`. Preserve the §2 tag when
-converting back. Defer `wrapResult(controller, task)` because it saves one
-small conversion and obscures which result type comes back.
-
-D-238 covers expected failures and rejected user tasks. A structural
-`ControlledFunction` can still be supplied by application code. Give
-`asResultAsync` an explicit fallback for unexpected rejections, such as a
-distinct adapter error carrying the original `unknown` cause.
+Keep `E extends object` under [ADR-0015](../../../.adr/0015-typescript-results-and-promises.md).
+Have `fromResult` preserve object errors and box primitive errors such as
+`err("not found")` as `{ type: "primitive-error", value: "not found" }`.
+`asResultAsync` should read the safe promise directly. Using `orThrow()`
+inside the adapter would turn a typed failure into an exception unnecessarily.
 
 ## 7. Correct examples and outdated references
 
@@ -248,17 +232,15 @@ distinct adapter error carrying the original `unknown` cause.
   and the [C# implementation](../../../csharp/Limitful.Core/README.md) use
   [RateController](../../../csharp/Limitful.Core/RateController.cs) for one
   operation and `RateLimiter` for a shared budget.
-- **TypeScript status.** The [README](./README.md) is authoritative, yet
-  all 14 utility and contract pages say “Competing draft.” Label the
-  [factory comparison](./README.md#current-proposal-versus-this-draft) as
-  history and align the [technical tests](../../testing.md#technical-tests)
-  with D-237. Keep the [older draft](../draft/README.md) clearly separated.
+- **TypeScript status.** Treat the [factory comparison](./README.md#previous-proposal-versus-typescript-v1)
+  and [older draft](../draft/README.md) as history. Keep the [technical tests](../../testing.md#technical-tests)
+  aligned with D-237 and D-239.
 - **Adaptive capacity.** The [example](./adaptive-capacity-policy.md#simple-user-opt-in-preset)
   suggests raising concurrency from 20 to 30. Show a policy operating within
   the hard ceiling under [D-167](../../decisions.md#d-167-adaptivecapacitypolicy-proposes-controllers-validate-and-clamp).
 - **First probe reading.** [Creation](./probe.md#simple-user-one-probe)
-  schedules the first refresh in a microtask. Show `empty` immediately and a
-  later read after success.
+  schedules the first refresh in a microtask. The updated example distinguishes
+  the initial `empty` state from the asynchronous refresh result.
 - **Keyed batches.** [outputKey](./async-accumulator.md#correlation) receives
   only a successful value. Propose `{ key, outcome }` for keyed results in
   both [ordinary](./async-accumulator.md) and [weighted](./weighted-async-accumulator.md)
@@ -276,7 +258,7 @@ internals and timer ownership for the reference and implementation notes.
 ## What to keep
 
 - One controller created with `createRateController` can own several wrappers.
-- Structural outcomes, discriminated configuration, `AbortSignal`, and
+- Safe results with opt-in `orThrow()`, discriminated configuration, `AbortSignal`, and
   independently composable `withRetry`.
 - Portable, idempotent [close](./controller.md#lifecycle) under D-237. Keep
   `await using` optional where `Symbol.asyncDispose` is supported. Show

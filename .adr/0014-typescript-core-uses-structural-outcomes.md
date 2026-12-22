@@ -1,6 +1,6 @@
 # TypeScript core uses structural outcomes
 
-**Status:** accepted
+**Status:** superseded by [ADR-0015](./0015-typescript-results-and-promises.md)
 
 TypeScript core represents expected operational failures with an owned readonly
 discriminated union, `Outcome<Value, Failure>`, returned through ordinary

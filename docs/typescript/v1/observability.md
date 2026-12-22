@@ -1,6 +1,6 @@
 # Observability
 
-> Competing draft; see [README.md](./README.md). Canonical behavior remains in
+> [TypeScript v1](./README.md) follows
 > [observability.md](../../subsystems/observability.md).
 
 Every stateful utility exposes two dependency-free surfaces:

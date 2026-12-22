@@ -1,6 +1,6 @@
 # RateController
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [RateController](../../utilities/rate-controller.md).
 
 `RateController` bounds the number of unsettled asynchronous operations. The
@@ -22,17 +22,23 @@ const loadUser = controller.wrap(({ userId }: LoadUserInput) =>
   repository.load(userId),
 );
 
-const outcome = await loadUser({ userId: "user-42" });
+const result = await loadUser({ userId: "user-42" });
 
-if (outcome.ok) {
-  render(outcome.value);
+if (result.ok) {
+  render(result.value);
 } else {
-  report(outcome.error);
+  report(result.error);
 }
 ```
 
-The function is not run by `wrap`. Each later call submits one lazy operation.
-At most eight returned task promises are unsettled at once.
+Each call submits one operation. At most eight tasks run at once. Waiting
+callers can still have pending promises. Each is a
+[LimitfulPromise](./controller.md#results-and-promises). Choose the throwing
+form at the call site if you prefer exceptions.
+
+```ts
+const user = await loadUser({ userId: "user-42" }).orThrow();
+```
 
 ## Advanced user: shared concurrency
 
@@ -58,7 +64,7 @@ const refund = controller.wrap(refundCard, {
 
 const unsubscribe = controller.subscribe((event) => telemetry.accept(event));
 
-await Promise.all([
+const payments = await Promise.all([
   charge(
     { paymentId: "pay-1", idempotencyKey: "checkout-20" },
     { signal: request.signal, priority: 2 },
@@ -67,9 +73,15 @@ await Promise.all([
 ]);
 
 unsubscribe();
-await controller.close({ mode: "drain" });
+await controller.close({ mode: "drain" }).orThrow();
+
+for (const payment of payments) {
+  if (!payment.ok) report(payment.error);
+}
 ```
 
+`Promise.all` collects both results even if a task fails. Call
+`payment.orThrow()` to unwrap an individual result after settlement.
 Thirty-two is the combined ceiling across `charge` and `refund`, not a ceiling
 per wrapper.
 
@@ -136,7 +148,7 @@ without exposing the queue.
 
 ## Waiting for queue room
 
-The default is immediate rejection:
+By default, a full queue returns a failed result with type `queue-full` immediately.
 
 ```ts
 const controller = createRateController({
@@ -164,7 +176,7 @@ once.
 ## Cancellation and timeouts
 
 ```ts
-const outcome = await loadUser(
+const result = await loadUser(
   { userId: "user-42" },
   {
     signal: request.signal,

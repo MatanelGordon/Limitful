@@ -1,6 +1,6 @@
 # SynchronizationProvider
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [SynchronizationProvider](../../utilities/synchronization-provider.md).
 
 A synchronization provider coordinates **permission**, never JavaScript
@@ -105,7 +105,7 @@ export interface SynchronizationProvider {
   scope(name: string): SynchronizationScope;
   snapshot(): SynchronizationProviderSnapshot;
   subscribe(listener: (event: SynchronizationEvent) => void): () => void;
-  close(): Promise<Outcome<void, SynchronizationCloseError>>;
+  close(): LimitfulPromise<void, SynchronizationCloseError>;
 }
 
 export interface SynchronizationScope {
@@ -115,12 +115,12 @@ export interface SynchronizationScope {
   claim(
     request: SynchronizationClaim,
     options: Readonly<{ signal: AbortSignal }>,
-  ): Promise<Outcome<ClaimDecision, SynchronizationError>>;
+  ): LimitfulPromise<ClaimDecision, SynchronizationError>;
 
   release(
     claim: GrantedClaim,
     options: Readonly<{ signal: AbortSignal }>,
-  ): Promise<Outcome<void, SynchronizationError>>;
+  ): LimitfulPromise<void, SynchronizationError>;
 }
 
 export type ClaimDecision =
@@ -131,6 +131,10 @@ export type ClaimDecision =
       retryAt?: CoordinationInstant;
     }>;
 ```
+
+These methods follow the [result contract](./controller.md#results-and-promises).
+A denied claim is a successful decision with `type: "denied"`. Only an
+operation failure makes `orThrow()` throw.
 
 Controller creators synchronously compare required capabilities with those
 declared by the scope. A mismatch throws a configuration error naming the
@@ -199,12 +203,15 @@ its live claims but does not close the shared provider. The application closes
 resources in this order:
 
 ```ts
-await Promise.all([
+const closed = await Promise.all([
   chargeController.close({ mode: "drain" }),
   refundController.close({ mode: "drain" }),
 ]);
 
-await synchronization.close();
+const provider = await synchronization.close();
+for (const result of [...closed, provider]) {
+  if (!result.ok) report(result.error);
+}
 ```
 
 This prevents one controller from shutting down coordination still used by

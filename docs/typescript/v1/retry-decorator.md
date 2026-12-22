@@ -1,6 +1,6 @@
 # RetryDecorator
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [RetryDecorator](../../utilities/retry-decorator.md).
 
 The simple TypeScript surface is the higher-order function `withRetry`. It wraps
@@ -15,14 +15,17 @@ const resilientFetch = withRetry(fetchProfile, {
   delay: milliseconds(100),
 });
 
-const outcome = await resilientFetch(
+const result = await resilientFetch(
   { userId: "user-42" },
   { signal: request.signal },
 );
+if (!result.ok) report(result.error);
 ```
 
 `attempts` includes the first execution. Three attempts means at most one
-initial call and two retries.
+initial call and two retries. The returned [LimitfulPromise](./controller.md#results-and-promises)
+settles once with the final result. To throw only after retry policy finishes,
+use `await resilientFetch(input).orThrow()`. Unwrapping never starts an attempt.
 
 ## Advanced user: classification and backoff
 
@@ -32,10 +35,11 @@ type FetchFailure =
   | Readonly<{ type: "network"; cause: unknown }>
   | Readonly<{ type: "cancelled" }>;
 
-const resilientFetch = withRetry(fetchProfile, {
+declare function fetchProfile(input: { userId: string }): Promise<Result<Profile, FetchFailure>>;
+
+const resilientFetch = withRetry(controller.wrapResult(fetchProfile), {
   attempts: 5,
   classify: (error) => {
-    if (error.type === "cancelled") return { type: "cancelled" };
     if (error.type === "http" && error.status === 429) {
       return { type: "throttled" };
     }
@@ -92,39 +96,32 @@ export type RetryOptions<
   onEvent?: (event: RetryEvent<Failure>) => void;
 }>;
 
-export declare function withRetry<
-  Input extends object,
-  Value,
-  Failure extends object,
->(
+type TaskThrewError = Extract<LimitfulError, { type: "task-threw" }>;
+type CancelledError = Extract<LimitfulError, { type: "cancelled" }>;
+
+type Retried<Input extends object, Value, Failure extends object> =
+  ControlledFunction<Input, Value,
+    Failure | RetryExhaustedError<Failure> | CancelledError>;
+
+export declare function withRetry<Input extends object, Value, Failure extends object>(
   task: ControlledFunction<Input, Value, Failure>,
   options: RetryOptions<Input, Failure>,
-): ControlledFunction<Input, Value, Failure | RetryExhaustedError<Failure>>;
-
-export declare function withRetry<
-  Input extends object,
-  Value,
-  Failure extends object,
->(
-  task: OutcomeTask<Input, Value, Failure>,
-  options: RetryOptions<Input, Failure>,
-): ControlledFunction<Input, Value, Failure | RetryExhaustedError<Failure>>;
+): Retried<Input, Value, Failure>;
 
 export declare function withRetry<Input extends object, Value>(
   task: Task<Input, Value>,
   options: RetryOptions<Input, TaskThrewError>,
-): ControlledFunction<
-  Input,
-  Value,
-  TaskThrewError | RetryExhaustedError<TaskThrewError>
->;
+): Retried<Input, Value, TaskThrewError>;
 ```
 
-The returned function preserves the input and call-options shape. It returns the
-success value on any successful attempt. A non-retryable failure passes through;
-exhaustion returns one typed aggregate containing every attempt failure.
-Plain thrown/rejected work is normalized to `TaskThrewError`; an `OutcomeTask`
-retains its domain failure type. Invalid retry configuration throws when
+The returned function preserves the input and call options. A successful
+attempt fulfills the `LimitfulPromise` with its value in a `LimitfulResult`.
+A non-retryable failure passes through. Exhaustion returns one typed
+aggregate containing every attempt failure.
+
+Plain thrown or rejected work becomes `TaskThrewError`. For a controlled
+task reporting domain failures, use `controller.wrapResult` to preserve
+both domain and controller errors. Invalid configuration throws when
 `withRetry` creates the wrapper, before any call can be submitted.
 
 ```ts
@@ -150,13 +147,13 @@ slot before the retry delay, so backoff owns no capacity.
 
 ```ts
 // Usually wrong: one controller slot encloses every attempt and delay.
-const slotHoldingCall = controller.wrap(
-  withRetry(asOutcomeTask(callVendor), retryOptions),
+const slotHoldingCall = controller.wrapResult(
+  withRetry(callVendor, retryOptions),
 );
 ```
 
-The type adapters make this order possible for exceptional cases, but the name
-and documentation make the cost visible.
+`wrapResult` propagates the final retry result. This order also holds one
+slot during backoff.
 
 ## Deferred retries are a resource
 
@@ -174,19 +171,19 @@ const retries = createDeferredRetryQueue(processWebhook, {
 });
 
 const accepted = await retries.submit({ webhook });
+if (!accepted.ok) report(accepted.error);
 
 const unsubscribe = retries.subscribe((event) => {
   if (event.type === "retry-finished") audit(event.outcome);
 });
 
-await retries.close({ mode: "drain" });
+await retries.close({ mode: "drain" }).orThrow();
 unsubscribe();
 ```
 
-`submit` reports whether ownership was accepted, not the eventual function
-result. Terminal success or failure arrives through events. This queue is
-in-memory and non-durable; callers needing restart-safe delivery use a durable
-job system and apply `withRetry` in its worker.
+`submit` returns a `LimitfulPromise` for acceptance only. Terminal success
+or failure arrives through events. The queue lives in memory. For delivery
+across restarts, use a durable job system and apply `withRetry` in its worker.
 
 ## Timer behavior
 

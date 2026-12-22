@@ -1,6 +1,6 @@
 # DynamicGroupController
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [DynamicGroupController](../../utilities/dynamic-group-controller-draft.md).
 
 `DynamicGroupController` creates and owns one child controller per runtime key.
@@ -32,7 +32,8 @@ const controller = createDynamicGroupController<TenantRequest, string>({
 });
 
 const handle = controller.wrap(processTenantRequest);
-const outcome = await handle({ tenantId: "tenant-42", payload });
+const result = await handle({ tenantId: "tenant-42", payload });
+if (!result.ok) report(result.error);
 ```
 
 `idleTimeToLive` and `maxActiveGroups` are required because group keys are often

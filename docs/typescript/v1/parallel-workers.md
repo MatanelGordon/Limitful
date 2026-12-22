@@ -1,6 +1,6 @@
 # ParallelWorkers — intentionally absent from TypeScript
 
-> Competing draft; see [README.md](./README.md). This preserves the accepted
+> [TypeScript v1](./README.md) preserves the accepted
 > TypeScript omission recorded by D-216; it does not change the C# utility.
 
 Limitful does not expose `ParallelWorkers` in TypeScript.

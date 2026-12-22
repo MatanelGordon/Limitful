@@ -1,6 +1,6 @@
 # Redis synchronization
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [Redis synchronization](../../subsystems/redis-synchronization.md).
 
 `@limitful/redis` implements the structural
@@ -37,8 +37,8 @@ const controller = createRateController({
 const callVendor = controller.wrap(vendorCall);
 
 // Ordered shutdown: stop new work, release claims, then leave membership.
-await controller.close({ mode: "drain" });
-await synchronization.close();
+await controller.close({ mode: "drain" }).orThrow();
+await synchronization.close().orThrow();
 ```
 
 This is accurate mode: every start obtains an atomic Redis claim while Redis is
@@ -98,13 +98,16 @@ const analytics = createThroughputController({
   synchronization: loose.scope("analytics"),
 });
 
-await Promise.all([
+const controllers = await Promise.all([
   payments.close({ mode: "drain" }),
   analytics.close({ mode: "cancel-pending" }),
 ]);
 
-await Promise.all([accurate.close(), loose.close()]);
-await healthcheck.close();
+const providers = await Promise.all([accurate.close(), loose.close()]);
+const health = await healthcheck.close();
+for (const result of [...controllers, ...providers, health]) {
+  if (!result.ok) report(result.error);
+}
 ```
 
 Injected healthchecks are borrowed, so synchronizer shutdown does not close
@@ -168,7 +171,7 @@ policy; Limitful does not hash arbitrary request objects.
 export interface RedisHealthcheck {
   snapshot(): RedisHealthSnapshot;
   subscribe(listener: (event: RedisHealthEvent) => void): () => void;
-  close(): Promise<Outcome<void, RedisCloseError>>;
+  close(): LimitfulPromise<void, RedisCloseError>;
 }
 
 export interface RedisSynchronization extends SynchronizationProvider {

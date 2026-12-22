@@ -1,6 +1,6 @@
 # AsyncAccumulator
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [AsyncAccumulator](../../utilities/async-accumulator.md).
 
 `AsyncAccumulator` accepts individual items, forms bounded batches, invokes one
@@ -26,8 +26,14 @@ const accumulator = createAsyncAccumulator(
   },
 );
 
-const outcome = await accumulator.submit({ userId: "user-42" });
+const result = await accumulator.submit({ userId: "user-42" });
+if (result.ok) render(result.value);
+else report(result.error);
 ```
+
+The batch function supplies one plain `Result` per item. Each submitter
+gets a [LimitfulPromise](./controller.md#results-and-promises) for its own
+item. Calling `.orThrow()` on one submission affects only that caller.
 
 The batch function runs once for the whole array. It does not fan out by calling
 one function per item. Positional correlation requires the returned outcome
@@ -61,9 +67,11 @@ const accumulator = createAsyncAccumulator(bulkLoadUsers, {
 
 const unsubscribe = accumulator.subscribe((event) => telemetry.accept(event));
 
-await accumulator.flush();
-await accumulator.close({ mode: "drain" });
+const flushed = await accumulator.flush();
+const closed = await accumulator.close({ mode: "drain" });
 unsubscribe();
+flushed.orThrow();
+closed.orThrow();
 ```
 
 The optional controller is borrowed and gates each true batch invocation. It is
@@ -85,7 +93,7 @@ export type BatchFunction<
 > = (
   inputs: readonly Readonly<Input>[],
   context: BatchContext,
-) => Awaitable<readonly Outcome<Value, Failure>[]>;
+) => Awaitable<readonly Result<Value, Failure>[]>;
 
 export type AsyncAccumulatorOptions<Input extends object, Value> = Readonly<{
   maxBatchSize: number;
@@ -110,12 +118,12 @@ export interface AsyncAccumulator<
   submit(
     input: Readonly<Input>,
     options?: Readonly<{ signal?: AbortSignal; id?: string }>,
-  ): Promise<Outcome<Value, Failure | AccumulatorError>>;
+  ): LimitfulPromise<Value, Failure | AccumulatorError>;
 
-  flush(): Promise<Outcome<void, FlushError>>;
+  flush(): LimitfulPromise<void, FlushError>;
   snapshot(): AccumulatorSnapshot;
   subscribe(listener: (event: AccumulatorEvent) => void): () => void;
-  close(options?: CloseOptions): Promise<Outcome<void, CloseError>>;
+  close(options?: CloseOptions): LimitfulPromise<void, CloseError>;
 }
 
 export declare const createAsyncAccumulator: <

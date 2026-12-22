@@ -1,6 +1,6 @@
 # AdaptiveCapacityPolicy
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [AdaptiveCapacityPolicy](../../utilities/adaptive-capacity-policy.md).
 
 Adaptive capacity is a pure state transition, not a mutable policy class. The

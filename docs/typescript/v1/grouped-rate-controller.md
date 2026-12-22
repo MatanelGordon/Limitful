@@ -1,6 +1,6 @@
 # GroupedRateController
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [GroupedRateController](../../utilities/grouped-rate-controller.md).
 
 `GroupedRateController` applies concurrency ceilings to a finite set of groups
@@ -24,7 +24,8 @@ const controller = createGroupedRateController({
 });
 
 const handle = controller.wrap(processRequest);
-const outcome = await handle({ tenantId: "tenant-7", tier: "premium" });
+const result = await handle({ tenantId: "tenant-7", tier: "premium" });
+if (!result.ok) report(result.error);
 ```
 
 `groupBy` returns `"premium" | "free"`; returning a misspelled name fails at

@@ -1,11 +1,10 @@
 # Shared controller abstraction
 
-> Competing draft; see [README.md](./README.md). Canonical behavior remains in
+> [TypeScript v1](./README.md) follows
 > the [shared controller contract](../../subsystems/controller-contract.md).
 
-The public unit is one creator-produced `*Controller`. It owns a bounded queue,
-scheduling state, subscriptions, and lifecycle. It can decorate one or many
-functions with the same budget.
+One controller owns a bounded queue, scheduling state, subscriptions, and
+lifecycle. Every function registered on it shares the same budget.
 
 ```ts
 const controller = createRateController({
@@ -22,10 +21,70 @@ and no direct `new RateController()` construction. The implementation may use a
 class privately; the supported extension points are functions and structural
 interfaces.
 
-## Core types
+## Results and promises
 
-The following declarations show the intended shape. Names are draft names, not
-implementation code.
+A controlled call returns a native promise with one additional method.
+Await it normally to inspect a result. Call `orThrow()` on the promise to
+handle failure with `try/catch`, or on the settled result to get the value
+immediately. All three paths observe the same submission.
+
+| Expression | Type | On failure |
+| --- | --- | --- |
+| `loadUser(input)` | `LimitfulPromise<User>` | Fulfills with a failed result |
+| `await pending` | `LimitfulResult<User>` | `{ ok: false, error, orThrow }` |
+| `result.orThrow()` | `User` | Throws `LimitfulException` synchronously |
+| `pending.orThrow()` | `Promise<User>` | Returns a separate rejected promise |
+| `await loadUser(input).orThrow()` | `User` | Throws `LimitfulException` at the await |
+
+Here `pending` is the direct return value of `loadUser(input)` and `result`
+is its settled value. Repeated reads neither resubmit the task nor change
+the original promise. A successful void operation unwraps to `undefined`.
+
+```ts
+export type Result<T, E extends object> =
+  | Readonly<{ ok: true; value: T }>
+  | Readonly<{ ok: false; error: E }>;
+
+export type LimitfulResult<T, E extends object = LimitfulError> =
+  Result<T, E> & Readonly<{ orThrow(): T }>;
+
+export type LimitfulPromise<T, E extends object = LimitfulError> =
+  Promise<LimitfulResult<T, E>> & Readonly<{ orThrow(): Promise<T> }>;
+
+export class LimitfulException<E extends object = LimitfulError> extends Error {
+  readonly error: E;
+
+  constructor(error: E) {
+    super("The Limitful operation failed");
+    this.name = "LimitfulException";
+    this.error = error;
+  }
+}
+```
+
+The exception retains the exact error object, including `cause` for a
+`task-threw` error. A catch variable starts as `unknown`. Check
+`instanceof LimitfulException` and narrow the payload before using any
+domain-specific fields. The result path keeps the inferred error union.
+
+```ts
+try {
+  const user = await loadUser({ userId: "42" }).orThrow();
+  render(user);
+} catch (error) {
+  if (!(error instanceof LimitfulException)) throw error;
+  report(error.error);
+}
+```
+
+Only Limitful's own returned promise has the extra method. Leave
+`Promise.prototype`, user promises, and user result objects untouched.
+A new promise produced by `.then()`, `Promise.all()`, or an `async` forwarding
+function has the ordinary promise API. Return the pending call directly
+from a non-async forwarding function to preserve `.orThrow()`. After an
+ordinary await, the settled result still has its own method.
+
+## Core types
 
 ```ts
 declare const durationBrand: unique symbol;
@@ -40,10 +99,6 @@ export declare const minutes: (value: number) => Duration;
 
 export type Awaitable<Value> = Value | PromiseLike<Value>;
 
-export type Outcome<Value, Failure extends object> =
-  | Readonly<{ ok: true; value: Value }>
-  | Readonly<{ ok: false; error: Failure }>;
-
 export type TaskContext = Readonly<{
   jobId: string;
   signal: AbortSignal;
@@ -54,10 +109,10 @@ export type Task<Input extends object, Value> = (
   context: TaskContext,
 ) => Awaitable<Value>;
 
-export type OutcomeTask<Input extends object, Value, Failure extends object> = (
+export type ResultTask<Input extends object, Value, Failure extends object> = (
   input: Readonly<Input>,
   context: TaskContext,
-) => Awaitable<Outcome<Value, Failure>>;
+) => Awaitable<Result<Value, Failure>>;
 ```
 
 A task that only declares `(input) => ...` remains assignable; JavaScript simply
@@ -91,7 +146,7 @@ export type ControlledFunction<
 > = (
   input: Readonly<Input>,
   options?: CallOptions,
-) => Promise<Outcome<Value, Failure>>;
+) => LimitfulPromise<Value, Failure>;
 
 export type WrapOptions<Input extends object> = Readonly<{
   name?: string;
@@ -99,9 +154,8 @@ export type WrapOptions<Input extends object> = Readonly<{
 }>;
 ```
 
-`wrap` itself has at most two arguments: the function and its optional wrapper
-configuration. Calling the returned function also has at most two: application
-input and optional call configuration.
+Both registration methods take a task and optional wrapper configuration.
+The returned function takes application input and optional call metadata.
 
 ## Controller resource
 
@@ -113,30 +167,54 @@ export interface Controller<
   Snapshot,
   Event extends Readonly<{ type: string }>,
 > {
-  wrap<Input extends object, Value, Cause extends object>(
-    task: OutcomeTask<Input, Value, Cause>,
-    options?: WrapOptions<Input>,
-  ): ControlledFunction<Input, Value, Cause | ControllerError>;
-
   wrap<Input extends object, Value>(
     task: Task<Input, Value>,
     options?: WrapOptions<Input>,
-  ): ControlledFunction<Input, Value, ControllerError>;
+  ): ControlledFunction<Input, Value, LimitfulError>;
+
+  wrapResult<Input extends object, Value, E extends object>(
+    task: ResultTask<Input, Value, E>,
+    options?: WrapOptions<Input>,
+  ): ControlledFunction<Input, Value, E | LimitfulError>;
 
   canStartNow(options?: AdmissionOptions): boolean;
   estimateStart(options?: AdmissionOptions): StartEstimate;
   snapshot(): Snapshot;
   subscribe(listener: (event: Event) => void): () => void;
-  close(options?: CloseOptions): Promise<Outcome<void, CloseError>>;
+  close(options?: CloseOptions): LimitfulPromise<void, CloseError>;
 }
 ```
 
-The result-returning overload is declared first so its failure type is flattened
-into the controlled outcome. `wrap` is lazy: it returns a function immediately;
-no task starts until that function is called.
+### Choosing a wrapper
 
-The same controller may wrap heterogeneous inputs and outputs. Shared state does
-not require a common generic parameter on the controller itself.
+Both methods register work lazily on the same controller. Only calling the
+returned function submits a job.
+
+- `wrap` treats every fulfilled value as data. A vendor response with an
+  `ok` field and a request ID stays intact, even when `ok` is false.
+- `wrapResult` accepts a plain `Result<T, E>` or a promise of one. The task
+  supplies only the data fields. The caller receives a single
+  `LimitfulResult<T, E | LimitfulError>`. A returned error keeps its identity.
+  Use this method for an already controlled function as well.
+
+```ts
+type Missing = Readonly<{ type: "not-found"; id: string }>;
+
+async function findUser(
+  { userId }: Readonly<{ userId: string }>,
+): Promise<Result<User, Missing>> {
+  const user = await repository.find(userId);
+  return user
+    ? { ok: true, value: user }
+    : { ok: false, error: { type: "not-found", id: userId } };
+}
+
+const lookup = controller.wrapResult(findUser);
+const result = await lookup({ userId: "42" });
+if (result.ok) render(result.value);
+else if (result.error.type === "not-found") showMissing(result.error.id);
+else report(result.error);
+```
 
 The shared advisory and lifecycle inputs are values as well:
 
@@ -167,7 +245,7 @@ export type CloseOptions = Readonly<{
 Expected operational failures are readonly discriminated values:
 
 ```ts
-export type ControllerError =
+export type LimitfulError =
   | Readonly<{ type: "queue-full"; jobId: string }>
   | Readonly<{ type: "waiting-room-full"; jobId: string }>
   | Readonly<{ type: "deadline-unreachable"; jobId: string }>
@@ -192,13 +270,17 @@ export type ControllerError =
 - Queue pressure, deadlines, cancellation, timeouts, and task failure are
   recoverable runtime outcomes and therefore values.
 - JavaScript may throw anything, so a thrown/rejected task has `cause: unknown`.
-- A task that wants a typed domain failure returns `Outcome<Value, DomainError>`;
-  the controller adds `ControllerError` to that union.
+- A task registered with `wrapResult` can return a domain error. The controlled
+  function exposes `DomainError | LimitfulError`. Both wrappers turn thrown
+  exceptions and promise rejections into `task-threw`, even for non-Error causes.
+- Failure, including cancellation, timeout, overflow, and calls after closure,
+  fulfills the original promise with `ok: false`. Only the derived
+  `.orThrow()` promise rejects.
 - Successful values are unconstrained and may be primitives.
 
-The core result is deliberately structural. An optional adapter can expose the
-same call as `neverthrow` without making `neverthrow` a dependency of every
-controller:
+The optional `@limitful/neverthrow` adapter converts between the core
+result and neverthrow's `Result` or `ResultAsync`. Neither form of
+`orThrow()` requires the adapter.
 
 ```ts
 import { asResultAsync } from "@limitful/neverthrow";
@@ -289,12 +371,12 @@ claims use a separate internal stable claim ID described in
 ## Lifecycle
 
 ```ts
-await controller.close({ mode: "drain" });
-await controller.close({ mode: "cancel-pending" });
+await controller.close({ mode: "drain" }).orThrow();
 ```
 
-Closing is idempotent. Both modes reject new calls immediately. Drain keeps
-normal admission rules, starts valid queued work, and waits for actual running
+Closing is idempotent. New calls immediately return a `controller-closed`
+failure in either mode. Drain keeps normal admission rules, starts valid
+queued work, and waits for actual running
 promises. Cancel-pending settles queued calls as cancelled and waits for already
 running promises. An optional close signal may stop waiting, but it cannot make
 still-running JavaScript disappear.
@@ -316,7 +398,7 @@ queue and holds no slot during backoff. Reversing the order keeps a slot around
 the entire retry operation and is usually wrong:
 
 ```ts
-const slotHoldingRetry = controller.wrap(withRetry(callApi, retryOptions));
+const slotHoldingRetry = controller.wrapResult(withRetry(callApi, retryOptions));
 ```
 
 The library documents composition order rather than trying to hide it behind an

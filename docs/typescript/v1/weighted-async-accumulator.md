@@ -1,6 +1,6 @@
 # WeightedAsyncAccumulator
 
-> Competing draft; see [README.md](./README.md). Read
+> [TypeScript v1](./README.md). Read
 > [AsyncAccumulator](./async-accumulator.md) first. Canonical semantics remain in
 > [WeightedAsyncAccumulator](../../utilities/weighted-async-accumulator.md).
 
@@ -20,8 +20,12 @@ const accumulator = createWeightedAsyncAccumulator(embedBatch, {
   maxQueued: 10_000,
 });
 
-const outcome = await accumulator.submit({ text });
+const embedding = await accumulator.submit({ text }).orThrow();
 ```
+
+An overweight submission under `reject` normally fulfills with a failed
+[LimitfulResult](./controller.md#results-and-promises). This caller opts
+into an exception by using `.orThrow()`.
 
 The synchronous `weight` function runs exactly once at submission. Its validated
 result is stored in the private job envelope and never recomputed during batch
@@ -100,7 +104,7 @@ queue-wait timeout continue to apply while it is carried over.
 ## Invalid weight behavior
 
 The creator validates `maxBatchWeight`. Each computed item weight must be a
-finite positive integer. A throwing selector or invalid result rejects that
+finite positive integer. A throwing selector or invalid result fails that
 submission before it enters the queue. This draft chooses fail-fast item
 rejection because an admitted item with unusable weight could never satisfy the
 batch invariant; the portable spec must accept that choice before adoption.

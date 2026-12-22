@@ -1,6 +1,6 @@
 # Probe
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [Probe](../../utilities/probe.md).
 
 `Probe<Value>` periodically reads one asynchronous value and retains the latest
@@ -16,12 +16,15 @@ const probe = createProbe(({ signal }) => downstream.readHealth({ signal }), {
   timeout: seconds(4),
 });
 
-const current = probe.current();
-
-if (current.type === "value" && current.isFresh) {
-  use(current.value);
-}
+const initial = probe.current(); // { type: "empty" }
+const result = await probe.refresh();
+if (result.ok) use(result.value);
+else report(result.error);
 ```
+
+`current()` reads the cache synchronously. `refresh()` returns a
+[LimitfulPromise](./controller.md#results-and-promises), so
+`await probe.refresh().orThrow()` gives you the sample or throws.
 
 Creation schedules the first refresh in a microtask, so user code receives the
 resource before the callback can run. Each next refresh is scheduled from the
@@ -47,7 +50,7 @@ const vendor = createProbe(readVendorQuota, {
   scheduler,
 });
 
-await scheduler.close({ mode: "cancel-pending" });
+await scheduler.close({ mode: "cancel-pending" }).orThrow();
 ```
 
 This replaces `ProbeFactory` with a resource named for what is actually shared:
@@ -70,9 +73,9 @@ export type ProbeCurrent<Value> =
 export interface Probe<Value> {
   current(): ProbeCurrent<Value>;
   snapshot(): ProbeSnapshot<Value>;
-  refresh(): Promise<Outcome<Value, ProbeError>>;
+  refresh(): LimitfulPromise<Value, ProbeError>;
   subscribe(listener: (event: ProbeEvent<Value>) => void): () => void;
-  close(): Promise<Outcome<void, CloseError>>;
+  close(): LimitfulPromise<void, CloseError>;
 }
 
 export declare const createProbe: <Value>(

@@ -1,6 +1,6 @@
 # ThroughputController
 
-> Competing draft; see [README.md](./README.md). Canonical semantics remain in
+> [TypeScript v1](./README.md) follows
 > [ThroughputController](../../utilities/throughput-controller.md).
 
 `ThroughputController` controls how much work may **start over time**. It does
@@ -23,7 +23,7 @@ const send = controller.wrap(({ message }: Readonly<{ message: Message }>) =>
   provider.send(message),
 );
 
-const outcome = await send({ message });
+const receipt = await send({ message }).orThrow();
 ```
 
 ## Advanced user: cost, pacing, and shared functions
@@ -107,10 +107,10 @@ export interface ThroughputController extends Controller<
   ThroughputEvent
 > {
   readonly kind: "throughput-controller";
-  update(next: ThroughputUpdate): Promise<Outcome<void, UpdateError>>;
+  update(next: ThroughputUpdate): LimitfulPromise<void, UpdateError>;
   adjustQuota(
     adjustment: QuotaAdjustment,
-  ): Promise<Outcome<void, QuotaAdjustmentError>>;
+  ): LimitfulPromise<void, QuotaAdjustmentError>;
 }
 
 export declare const createThroughputController: (
@@ -189,9 +189,11 @@ const throughput = createThroughputController({
   maxQueued: 1_000,
 });
 
-const callVendor = throughput.wrap(concurrency.wrap(rawVendorCall));
+const callVendor = throughput.wrapResult(concurrency.wrap(rawVendorCall));
 ```
 
+The inner call already returns a [LimitfulResult](./controller.md#results-and-promises).
+`wrapResult` propagates its value or error without a second result layer.
 This order avoids holding a concurrency slot while waiting for time permission,
 but the inner concurrency queue can delay the ultimate function start. Reversing
 the order produces the inverse trade-off. Exact atomic enforcement of both gates
@@ -204,12 +206,12 @@ Mutable public option objects are not retained. Advanced reconfiguration submits
 one complete immutable update:
 
 ```ts
-const outcome = await controller.update({
+await controller.update({
   expectedGeneration: 4,
   limit: 200,
   per: seconds(1),
   strategy: { type: "token-bucket", capacity: 200 },
-});
+}).orThrow();
 ```
 
 Validation happens before an atomic state swap. Increasing a rate creates no
@@ -227,11 +229,11 @@ starts, effective limit, and configuration generation. Events add
 ## Composition with retries
 
 ```ts
-const resilient = withRetry(controller.wrap(callVendor), {
+const resilient = withRetry(callVendor, {
   attempts: 3,
   delay: milliseconds(100),
 });
 ```
 
-Every attempt spends its own throughput cost and re-enters normal admission.
+The `callVendor` above already includes both controllers. Every attempt spends its own throughput cost and re-enters normal admission.
 Putting retry inside `wrap` would let later attempts bypass the time gate.
