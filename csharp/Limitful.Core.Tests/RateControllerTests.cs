@@ -268,6 +268,81 @@ public sealed class RateControllerTests
         Assert.Equal(ControllerState.Disposed, controller.Snapshot().State);
     }
 
+    [Fact] // LC-010, LC-011
+    public async Task Cancel_pending_escalates_a_drain_and_a_later_drain_restores_nothing()
+    {
+        var release = Gate<int>();
+        await using var controller = RateController.Create(
+            (Request request, CancellationToken _) => request.Value == 0 ? release.Task : Task.FromResult(request.Value),
+            concurrency: 1);
+        var running = controller.RunAsync(new Request(0), TestToken);
+        var queued = controller.RunAsync(new Request(1), TestToken);
+        var draining = controller.StopAsync(ShutdownMode.Drain, TestToken);
+        Task cancelling;
+        Task relaxing;
+        try
+        {
+            Assert.False(queued.IsCompleted);
+            cancelling = controller.StopAsync(ShutdownMode.CancelPending, TestToken);
+            Assert.Equal(CancellationStage.Shutdown, Assert.IsType<CancelledError>((await Within(queued)).Error).Stage);
+            relaxing = controller.StopAsync(ShutdownMode.Drain, TestToken);
+            Assert.False(running.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult(0);
+        }
+
+        Assert.Equal(0, (await Within(running)).Value);
+        await Task.WhenAll(draining, cancelling, relaxing).WaitAsync(TimeSpan.FromSeconds(5), TestToken);
+        Assert.Equal(CancellationStage.Shutdown, Assert.IsType<CancelledError>((await queued).Error).Stage);
+    }
+
+    [Fact] // QA-022
+    public async Task An_unset_queue_bound_defaults_to_1024()
+    {
+        var release = Gate<int>();
+        await using var controller = RateController.Create(
+            (Request request, CancellationToken _) => request.Value == 0 ? release.Task : Task.FromResult(request.Value),
+            concurrency: 1);
+        var running = controller.RunAsync(new Request(0), TestToken);
+        var queued = Enumerable.Range(1, 1024).Select(i => controller.RunAsync(new Request(i), TestToken)).ToArray();
+        try
+        {
+            Assert.IsType<QueueFullError>((await Within(controller.RunAsync(new Request(1025), TestToken))).Error);
+            Assert.All(queued, job => Assert.False(job.IsCompleted));
+        }
+        finally
+        {
+            release.TrySetResult(0);
+        }
+
+        Assert.Equal(0, (await Within(running)).Value);
+        Assert.Equal(Enumerable.Range(1, 1024), (await Within(Task.WhenAll(queued))).Select(result => result.Value));
+    }
+
+    [Fact] // QA-023
+    public async Task Running_work_is_never_timed_out_without_an_execution_timeout()
+    {
+        var time = new FakeTimeProvider();
+        var executing = Gate<bool>();
+        var release = Gate<int>();
+        await using var controller = RateController.Create(async (Request _, CancellationToken executionToken) =>
+        {
+            executing.TrySetResult(true);
+            var value = await release.Task;
+            return executionToken.IsCancellationRequested ? -1 : value;
+        }, new RateControllerOptions(1) { Time = time });
+        var running = controller.RunAsync(new Request(0), TestToken);
+        await Within(executing.Task);
+
+        time.Advance(TimeSpan.FromDays(365));
+        Assert.False(running.IsCompleted);
+        release.TrySetResult(7);
+
+        Assert.Equal(7, (await Within(running)).Value);
+    }
+
     [Theory] // D-227, LC-008
     [InlineData(true)]
     [InlineData(false)]

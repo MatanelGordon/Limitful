@@ -116,10 +116,10 @@ public sealed record ThroughputControllerOptions
     public ThroughputStrategy Strategy { get; init; }
     public TimeSpan? MinimumStartSpacing { get; init; }       // off by default
     public Quota? Quota { get; init; }                        // off by default
-    public int? MaxQueued { get; init; }                      // default not yet decided
+    public int? MaxQueued { get; init; }                      // null uses the portable default of 1024
     public Overflow Overflow { get; init; } = Overflow.Reject;
     public TimeSpan? QueueWaitTimeout { get; init; }            // null: no limit on waiting in the queue
-    public TimeSpan? ExecutionTimeout { get; init; }            // null: no limit on running; default not yet decided
+    public TimeSpan? ExecutionTimeout { get; init; }            // null: no execution timeout (D-240)
     public TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public SynchronizationProvider? Synchronization { get; init; } // carries its own scope
@@ -250,7 +250,7 @@ the type to inject. Lifetime and shutdown follow
 | `Credits`, `Per`, `Strategy` | Required (constructor parameters) | Decided. `Per` is the spec's name; TypeScript uses `period` and should align |
 | Cost | `1` | Decided |
 | Minimum spacing, quota | Off | Decided |
-| `MaxQueued` | Not decided (`1024` is a draft candidate) | The shared queue contract owns the default |
+| `MaxQueued` | 1,024 | Decided ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | `Overflow` | `Overflow.Reject` | Decided |
 | `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |
 | Adaptive capacity, overclock | Off | Decided |

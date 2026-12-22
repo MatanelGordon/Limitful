@@ -167,7 +167,7 @@ Cancellation is terminal everywhere ([INV-5](../architecture.md#invariants)) and
 | --- | --- |
 | Awaiting insertion | Pending request removed; guaranteed never to enter the queue ([D-034](../decisions.md#d-034-cancellation-while-awaiting-insertion-is-immediate-and-final)) |
 | Queued | Item removed; guaranteed never to execute, even while it still physically resides in the queue ([D-037](../decisions.md#d-037-a-cancelled-item-never-runs)) |
-| Executing | Physical work runs to completion. Cancellation wins the caller's eventual outcome, and the eventual work result is discarded ([D-182](../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)) |
+| Executing | Physical work runs to completion. Cancellation wins the caller's eventual outcome, and the eventual work result is discarded ([D-182](../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)). Where the caller's signal carries a deadline separately from cancellation (Go), the work keeps that deadline ([D-243](../decisions.md#d-243-a-callers-deadline-bounds-running-work-where-the-language-keeps-it-separate-from-cancellation)) |
 | Under retry backoff | Terminal; no further attempts ([INV-5](../architecture.md#invariants)) |
 
 **Open item.** The atomic race rules when cancellation or timeout and the
@@ -183,6 +183,8 @@ Until they are, a binding must at minimum guarantee that the item resolves
 - **Cancel pending** cancels every queued-but-not-started job; already-executing
   jobs are not included and may finish under their normal behavior
   ([D-070](../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)).
+- **A drain may escalate to cancel pending**, never the reverse
+  ([D-241](../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse); [lifecycle](../architecture.md#lifecycle-and-disposal)).
 - **Open item:** what happens to callers already *awaiting insertion* when
   shutdown begins is unspecified. The consistent reading is that they fail with
   cancellation like any post-shutdown enqueue, but that has not been decided.
@@ -192,11 +194,11 @@ Until they are, a binding must at minimum guarantee that the item resolves
 | Option | Default | Notes |
 | --- | --- | --- |
 | Bounded | Always | Not optional ([INV-3](../architecture.md#invariants)) |
-| Max queued | `Undecided` | Each utility inherits this gap; see [rate-controller.md § Open items](../utilities/rate-controller.md#open-items) |
+| Max queued | `1024`; `32` for a dynamic group's child | Every queue owner that does not set it ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | Overflow policy | `Reject` | ([D-030](../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
 | Pre-admission timeout | Not configured | Optional stage |
 | Queue-wait timeout | Not configured | Optional stage |
-| Execution timeout | `Undecided` | Open |
+| Execution timeout | None | Running work is never timed out unless a timeout is set ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | Waiting-caller capacity | Configurable | Separate from queue capacity ([D-179](../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)) |
 | Outer overflow when queue and waiting room are full | Reject preferred | Explicit unbounded waiting is available with a memory warning |
 | Admission order among waiters | Unspecified | ([D-033](../decisions.md#d-033-no-fifo-guarantee-for-admission-waiters)) |
@@ -238,5 +240,4 @@ Every utility that owns a queue must pass the `QA` suite against its own surface
 | Utilities beyond `RateController` and `ThroughputController` that expose the controller-style wait mode | Not decided. Both controllers are explicitly covered by [D-179](../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room) |
 | Disposition of callers awaiting insertion when shutdown begins | Not decided ([D-070](../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)) |
 | Atomic race rules between timeout/cancellation and the execution claim or admission | Not decided ([D-034](../decisions.md#d-034-cancellation-while-awaiting-insertion-is-immediate-and-final)) |
-| Default max queued, and default execution timeout | Not decided. Surfaced during consolidation |
 | Whether a retry re-entering a full queue uses the configured overflow policy or something else | Not decided ([retry-decorator.md](../utilities/retry-decorator.md#open-items)) |

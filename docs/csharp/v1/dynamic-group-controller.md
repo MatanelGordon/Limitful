@@ -635,7 +635,7 @@ public sealed class TenantSync(
 | `GlobalConcurrency` | None | Whether it should be mandatory is open |
 | Throughput strategy | Required on `ThroughputGroupOptions` | Decided; no hidden default |
 | Group `Overflow` | `Overflow.Reject` | Decided |
-| Group `MaxQueued` | The shared default, once chosen | Open |
+| Group `MaxQueued` | 32 | Decided; smaller than a standalone queue's 1,024 because it is multiplied by the active-group cap ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | `Time` | `TimeProvider.System` | Decided |
 | Synchronization | None | Group state stays in the process unless a group sets a provider |
 | `ShutdownTimeout` | 30 seconds | Proposed ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)) |

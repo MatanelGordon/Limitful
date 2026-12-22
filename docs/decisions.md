@@ -335,6 +335,35 @@ concurrently. Minimum guarantee until then: the item resolves exactly once.
 **Decision.** If a queued item's main task has been cancelled, that item must not
 run at all, even if it still physically resides in the queue.
 
+### D-240 The portable default queue bound is 1024, and 32 for a dynamic group's child
+
+**Status:** Accepted · **Source:** Owner decision on [GO-004](./go/v1/decisions.md#go-004-how-are-settings-validated) (2026-12-22)
+
+**Context.** Every queue is bounded ([D-003](#d-003-queues-are-always-bounded)),
+but no default bound had been chosen. The Go, Rust and Python proposals therefore
+made callers state `maxQueued` on every queue owner, while the C# implementation
+used a local default of 1024. A number a newcomer cannot size is not safer than a
+documented finite one, and a setting that is required but only checked when the
+program runs cannot be caught by a compiler.
+
+**Decision.**
+
+- Every queue owner that does not set `maxQueued` gets **1024**: rate and
+  throughput controllers, each static group, both accumulators and the deferred
+  retry queue. This matches the C# implementation and the throughput
+  specification's earlier candidate.
+- A dynamic group's child gets **32**. Its bound is multiplied by the active-group
+  cap: at 10,000 groups, 1024 per child would allow about ten million queued jobs,
+  while 32 allows 320,000.
+- An unset execution timeout means **no execution timeout**, in every binding.
+
+**Consequences.** `maxQueued` is required nowhere. Explicit values keep working,
+and a full queue still rejects by default
+([D-030](#d-030-a-full-queue-rejects-immediately-by-default)). The other settings
+without a portable default (retry attempts and delay, accumulator batch size and
+interval, the weighted over-max policy) stay without one; each binding requires
+them in its own way. Matrix cases QA-022, QA-023 and DGC-035.
+
 ## Accumulators
 
 ### D-040 AsyncAccumulator invokes one true batch function per batch
@@ -562,6 +591,29 @@ with no durable-queue headache. Users who need a persistent queue add that layer
 themselves; the library does not take on that dependency. Within the process
 lifetime, reliability must be complete and precise.
 
+### D-241 A drain may escalate to cancel-pending, never the reverse
+
+**Status:** Accepted · **Source:** Owner decision on [GO-008](./go/v1/decisions.md#go-008-how-does-shutdown-join) (2026-12-22); refines [D-070](#d-070-shutdown-is-either-drain-or-cancel-pending)
+
+**Context.** D-070 offers two shutdown modes but did not say what a second
+shutdown request with the other mode does. Operators drain first and, when a
+deadline approaches, give up on the backlog: the sequence of Go's
+`http.Server.Shutdown` followed by `Close`, or gRPC's `GracefulStop` followed by
+`Stop`. The Rust and Python proposals let the first mode win, so the second
+request did nothing; the C# implementation already cancelled the remaining queue.
+
+**Decision.** A cancel-pending request made while a drain is in progress cancels
+every job still queued, announcing each as cancelled by shutdown, exactly as if
+cancel-pending had been chosen first. Running jobs are unaffected, as under D-070.
+A drain request after cancel-pending changes nothing: cancelled jobs are never
+restored. Repeating the same mode stays harmless.
+
+**Consequences.** Every binding exposes escalation through its existing shutdown
+call; there is no new API. Bindings that let the first mode win change. Whether a
+drain has a built-in deadline, and whether shutdown may stop waiting for running
+work ([D-227](#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)),
+stay open. Matrix cases LC-010 and LC-011.
+
 ## Distributed coordination
 
 ### D-080 In-memory by default; Redis is opt-in
@@ -699,6 +751,31 @@ library's boundaries or overhead polluting them — the user's code dominates th
 span tree. On top of that, a few targeted spans are injected around the library's
 own stages (wait time, batch size, which batch), so the user can diagnose when
 slowness comes from the library rather than from their own code.
+
+### D-242 A queued event subscription may drop telemetry, and counts what it drops
+
+**Status:** Accepted · **Source:** Owner decision on [GO-010](./go/v1/decisions.md#go-010-how-do-events-reach-go-consumers) (2026-12-22); answers part of the [observability open item](./subsystems/observability.md#open-items) on delivery
+
+**Context.** Whether events are delivered synchronously or through a queue was
+not decided. Go delivers subscriptions through a buffered channel. With lossless
+delivery, a full channel blocks the job that emits the event, so a slow or
+forgotten metrics reader stalls admitted work.
+
+**Decision.**
+
+- A binding may offer a **queued subscription** with a finite buffer. When the
+  buffer is full, a new event is dropped rather than waited for, and the
+  subscription counts every event it dropped.
+- **Synchronous observers never drop.** A binding that offers a queued
+  subscription also offers a synchronous, lossless form.
+- An event that is the **only record of an outcome** is never delivered solely
+  through a lossy path. Today that is the deferred retry queue's final result,
+  which has its own required callback. Every other outcome also reaches its
+  caller as a return value or error, so no error is swallowed.
+
+**Consequences.** Telemetry may lag or lose events under load but never slows
+admitted work. Collectors that need every event use the synchronous form. Event
+ordering, and whether other bindings queue at all, stay open. Matrix case OB-012.
 
 ## Project-wide
 
@@ -2595,6 +2672,32 @@ its caller immediately and discards the later value, but never cancels the
 batch. A batch timeout completes every still-pending affected caller with
 timeout, does not stop the batch function, and holds the batch slot until the
 function returns.
+### D-243 A caller's deadline bounds running work where the language keeps it separate from cancellation
+
+**Status:** Accepted for Go · **Source:** Owner decision on [GO-007](./go/v1/decisions.md#go-007-whose-context-runs-the-work) (2026-12-22); clarifies [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)
+
+**Context.** D-182 says caller cancellation never stops running work. In most
+bindings a caller's timeout is itself a cancellation signal: a C# token, an
+`AbortSignal`, Python task cancellation, a dropped Rust future. D-182 covers
+those. Go's `context.Context` carries a deadline separately from cancellation.
+Dropping both left running work unbounded unless every caller set an execution
+timeout, and Go code expects work to respect a request's deadline.
+
+**Decision.** D-182 governs cancellation, not deadlines. In a binding whose caller
+signal carries a deadline separately from cancellation (today only Go), running
+work keeps the caller's deadline: its context expires at the earlier of that
+deadline and the execution timeout. Caller cancellation still never reaches
+running work. When the caller's deadline passes during execution, the caller's
+outcome is cancelled at the executing stage, caused by the deadline, as D-182
+already prescribes, and the work's value is discarded. An execution timeout that
+fires first is still a timeout.
+
+**Consequences.** Go work stops cooperatively at the request deadline; other
+bindings are unchanged. Matrix case QA-024.
+
+**Open.** Whether Go should also forward the caller's cancellation, which is the
+usual Go convention. That needs D-182 itself to change.
+
 Instance-wide cancellation cancels queued items and running batches and is the
 same operation as cancel-dispose. Disposal waits for required compensation.
 `WeightedAsyncAccumulator` inherits these rules where applicable.
@@ -2826,7 +2929,7 @@ answer. **A blocked test case must never be implemented by guessing**
 | --- | --- | --- | --- |
 | ~~Rate limiting~~ | ~~Whether a separate per-second rate limiter utility is built~~ **Resolved: `ThroughputController`** | [S-010](#s-010-a-per-second-limiter-is-merely-under-consideration) | `CLAUDE.md` |
 | Throughput strategies | Whether callers may supply a custom strategy in addition to fixed window, sliding window, and token bucket | [throughput-controller.md](./utilities/throughput-controller.md#throughput-strategies) | Consolidated Q&A A2 |
-| Rate limiting | Default `maxQueued`, and default execution timeout | [queue-and-admission.md](./subsystems/queue-and-admission.md#open-items) | Consolidation |
+| ~~Rate limiting~~ | ~~Default `maxQueued`, and default execution timeout~~ **Resolved: 1024, 32 for a dynamic group's child, and no execution timeout** | [queue-and-admission.md](./subsystems/queue-and-admission.md#defaults) | [D-240](#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) |
 | Retries | API shape and naming of the awaited and deferred paths | [retry-decorator.md](./utilities/retry-decorator.md#open-items) | Q&A Q4 |
 | Retries | Delayed-retry versus terminal dead-letter semantics | [retry-decorator.md](./utilities/retry-decorator.md#open-items) | Q&A Q4 |
 | Retries | Re-admission behavior when a retry hits a full bounded queue | [retry-decorator.md](./utilities/retry-decorator.md#open-items) | Q&A Q5 |

@@ -344,6 +344,7 @@ stateDiagram-v2
 
   Running --> Draining: shutdown with drain
   Running --> Cancelling: shutdown with cancel pending
+  Draining --> Cancelling: cancel pending requested during a drain
 
   state Draining {
     [*] --> RefuseNew
@@ -392,6 +393,10 @@ Rules that hold in both shutdown modes:
    resources.
 6. **Nothing survives the process** ([INV-14](#invariants)). Durable queues are
    out of scope; a caller who needs them layers their own store in front.
+7. **A drain may escalate, never relax.** Cancel-pending requested during a drain
+   cancels every job still queued, exactly as if it had been chosen first. A drain
+   requested after cancel-pending changes nothing, and repeating a mode is harmless
+   ([D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
 
 **Accumulator exception.** Instance-wide accumulator cancellation is the same as
 cancel-dispose: it signals running batch functions, settles queued and running

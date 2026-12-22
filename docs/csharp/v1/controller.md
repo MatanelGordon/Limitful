@@ -389,6 +389,9 @@ public sealed record StatisticalEstimate(TimeSpan StartsIn, int SampleSize) : St
   - returns `CancelledError(Shutdown)` to every queued call;
   - waits for running calls
     ([D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)).
+- **A drain can escalate, never relax.** `StopAsync(ShutdownMode.CancelPending)`
+  during a drain cancels the calls still queued, and running calls finish. A
+  later `StopAsync(ShutdownMode.Drain)` changes nothing ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
 - **Shutdown doesn't wait forever**
   ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
   Running calls are never cut off, but a stuck call must not hang the process:

@@ -142,10 +142,10 @@ public sealed record RateControllerOptions
     public RateControllerOptions(int concurrency);              // required values are parameters
 
     public int Concurrency { get; init; }
-    public int? MaxQueued { get; init; }                        // null uses the local default of 1024
+    public int? MaxQueued { get; init; }                        // null uses the portable default of 1024
     public Overflow Overflow { get; init; } = Overflow.Reject;
     public TimeSpan? QueueWaitTimeout { get; init; }            // null: no limit on waiting in the queue
-    public TimeSpan? ExecutionTimeout { get; init; }            // null: no limit on running; default not yet decided
+    public TimeSpan? ExecutionTimeout { get; init; }            // null: no execution timeout (D-240)
     public Deduplication? Deduplication { get; init; }          // off by default
     public ConcurrencySampler? ConcurrencySampler { get; init; } // null: always Concurrency
     public TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(30);
@@ -271,10 +271,10 @@ configuration, scope ownership, and graceful shutdown.
 | Option | Default | Status |
 | --- | --- | --- |
 | `Concurrency` | Required (constructor parameter) | Decided |
-| `MaxQueued` | 1,024 in the local C# implementation | The portability default is open |
+| `MaxQueued` | 1,024 | Decided ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | `Overflow` | `Overflow.Reject` | Decided ([D-030](../../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
 | `QueueWaitTimeout` | `null` (no limit) | Decided |
-| `ExecutionTimeout` | `null` | Default not decided |
+| `ExecutionTimeout` | `null` (none) | Decided (D-240) |
 | Pre-admission timeout | `null`, on `Overflow.Wait(..., timeout:)` | Decided |
 | Deduplication | Off | Decided ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)) |
 | `ConcurrencySampler` | Off: always `Concurrency` | Decided |
