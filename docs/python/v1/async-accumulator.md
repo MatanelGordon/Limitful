@@ -302,7 +302,7 @@ Wrap `compensate` in `limitful.retry(...)` yourself if it should retry.
 | `batch` (positional) | `Callable[[Sequence[I]], Awaitable[Sequence[T \| Exception]]]`, or `Mapping` results with `key=` | **required** | One call per batch |
 | `max_batch_size` | `int` | **required** while `Undecided` | Items per batch |
 | `accumulation_interval` | `float \| timedelta` | **required** while `Undecided` | Window that starts with a batch's first item. The name is TypeScript's; other Python utilities call a period `every` (`Probe(every=...)`, `heartbeat_every`), so the difference is inherited, not a second meaning |
-| `max_queued` | `int` | **required** while `Undecided` | Queue capacity |
+| `max_queued` | `int` | `1024` ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `key` | `Callable[[I], Hashable] \| None` | `None` (positional correlation) | Keyed correlation |
 | `mismatch` | `"fail-batch" \| "fail-missing"` | `"fail-batch"` | Positional count mismatch policy |
 | `max_concurrent_batches` | `int \| None` | `Undecided` (candidate: 1); pass it explicitly when it matters | Batches running at once |

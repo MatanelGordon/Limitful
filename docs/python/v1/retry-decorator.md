@@ -761,7 +761,7 @@ asyncio.run(main())
 | --- | --- | --- | --- |
 | `fn` (positional) | `Callable[[*Ts], Awaitable[object]]` | **required** | One attempt; `submit(*args)` takes its arguments |
 | `policy` | `RetryPolicy` | **required** | `attempts`, delays, `on`, `classify`, as for awaited retries |
-| `max_queued` | `int` | **required**: whether the delayed queue is bounded is an [open item](../../utilities/retry-decorator.md#open-items), and Python bounds every queue (INV-3) | Jobs accepted and not finished; beyond it `submit` raises `QueueFullError` |
+| `max_queued` | `int` | `1024` ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)); every queue is bounded (INV-3) | Jobs accepted and not finished; beyond it `submit` raises `QueueFullError` |
 | `name` | `str \| None` | generated | Labels events |
 | `clock` | `Clock \| None` | the policy's clock, else the loop clock | Drives the delays |
 | Overflow | — | `Reject` only | Other overflow policies are an [open item](../../utilities/retry-decorator.md#open-items) |

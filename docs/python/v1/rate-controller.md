@@ -40,9 +40,9 @@ start as slots free.
 - `concurrency` is a hard ceiling on running jobs, enforced when a slot is
   acquired (INV-4). An adaptive policy can lower the effective ceiling, never
   raise it.
-- The queue holds at most `max_queued` jobs. When it is full, the default
-  `Reject()` overflow raises `QueueFullError` at once; `Wait(max_waiting=n)` lets
-  up to `n` callers wait outside the queue ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)).
+- The queue holds at most `max_queued` jobs, 1024 unless you set it. When it
+  is full, the default `Reject()` overflow raises `QueueFullError` at once;
+  `Wait(max_waiting=n)` lets up to `n` callers wait outside the queue ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)).
 - A failing job is isolated: its caller gets the exception, everything else
   continues (INV-12). `RateController` never retries (D-004).
 - `cost` is rejected: weighted concurrency is deferred (D-116).
@@ -235,11 +235,11 @@ asyncio.run(main())
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `int`, positional or keyword | **required** | Hard ceiling on running jobs |
-| `max_queued` | `int` | **required** while the portable default is `Undecided` ([open item](../../utilities/rate-controller.md#open-items)) | Queue capacity |
+| `max_queued` | `int` | `1024` ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `overflow` | `Reject \| Wait \| UnboundedWait` | `Reject()` | Full-queue behavior. `Wait(max_waiting=n)` bounds callers waiting outside the queue; `UnboundedWait()` gives up the memory guarantee |
 | `pre_admission_timeout` | `float \| timedelta \| None` | `None` | Limit on waiting to enter a full queue (`Wait` overflow) |
 | `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Limit on time in the queue; the job is removed when it expires |
-| `execution_timeout` | `float \| timedelta \| None` | `Undecided` ([open item](../../utilities/rate-controller.md#open-items)); `None` means no execution timeout | Cancels the running job's task when it expires |
+| `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job's task when it expires |
 | `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | May lower the effective ceiling ([adaptive-capacity-policy.md](./adaptive-capacity-policy.md)) |
 | `classify` | `Callable[[Exception], OutcomeClass] \| None` | `None`: every failure is `"transient-failure"` | Feeds the adaptive policy only |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Share the ceiling across processes ([synchronization-provider.md](./synchronization-provider.md)) |
@@ -494,7 +494,7 @@ More patterns: [testing.md](./testing.md).
 
 | Topic | TypeScript | C# | Python | Decision |
 | --- | --- | --- | --- | --- |
-| Construction | `createRateController({ concurrency, maxQueued })` | `RateController.Create(fn, concurrency)` / `RateLimiter.Create` | `RateController(concurrency, max_queued=...)` | [PY-003](./decisions.md#py-003-one-controller-resource-or-a-controller-plus-a-shared-limiter), [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |
+| Construction | `createRateController({ concurrency, maxQueued })` | `RateController.Create(fn, concurrency)` / `RateLimiter.Create` | `RateController(concurrency)`; `max_queued=` is optional (default 1024) | [PY-003](./decisions.md#py-003-one-controller-resource-or-a-controller-plus-a-shared-limiter), [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |
 | Submission | Wrapped function only | `RunAsync` | `run`, `wrap`, `slot`, `map` | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) |
 | Worker-count sampler | None | Yes | None | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) |
 | Caller cancellation while running | Settles the caller; task sees an aborted signal | Caller gets `CancelledError(Running)`; work continues | Caller gets `CancelledError`; work continues in a controller task | [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) |

@@ -64,11 +64,15 @@ async def controls(http: httpx.AsyncClient) -> None:
     skus = ["a", "b"]
 
     # Construction (controller pages § Options and defaults): every queue is bounded,
-    # the throughput strategy is explicit, dynamic TTL and cap are mandatory,
-    # GroupConfig is built only by `.rate(...)` or `.throughput(...)`, each with only its
-    # own keywords (throughput needs `per` and `strategy`), `over_max` has no default,
-    # choices with parameters are keyword-only frozen values, `attempts` is required.
-    RateController(8)  # expect-error
+    # by default to 1024 and to 32 for a dynamic group's child (D-240), so leaving
+    # `max_queued` out is accepted. The throughput strategy is explicit, dynamic TTL and
+    # cap are mandatory, GroupConfig is built only by `.rate(...)` or `.throughput(...)`,
+    # each with only its own keywords (throughput needs `per` and `strategy`), `over_max`
+    # has no default, accumulator batch bounds have none either, choices with parameters
+    # are keyword-only frozen values, `attempts` and a delay are required.
+    RateController(8)
+    GroupConfig.rate(5)
+    Group(concurrency=1)
     ThroughputController(10, 1.0, max_queued=100)  # expect-error
     DynamicGroupController(configure_group=configure, max_active_groups=10)  # expect-error
     GroupConfig(5, max_queued=5)  # expect-error
@@ -76,9 +80,10 @@ async def controls(http: httpx.AsyncClient) -> None:
     GroupConfig.rate(5, strategy=SlidingWindow(), max_queued=5)  # expect-error
     GroupConfig.throughput(5, 1.0, max_queued=5)  # expect-error
     GroupConfig.throughput(5, max_queued=5, strategy=SlidingWindow())  # expect-error
-    GroupConfig.rate(5)  # expect-error
     Wait(500)  # expect-error
     WeightedAsyncAccumulator(batch, weight=len, max_batch_weight=10, accumulation_interval=0.1, max_queued=10)  # expect-error
+    AsyncAccumulator(batch, accumulation_interval=0.1)  # expect-error
+    AsyncAccumulator(batch, max_batch_size=10)  # expect-error
     limitful.retry(delay=0.1)  # expect-error
     limitful.retry(attempts=3)  # expect-error
     limitful.retry(attempts=3, delay=0.1, backoff=lambda context: 0.1)  # expect-error

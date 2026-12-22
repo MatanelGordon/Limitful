@@ -315,10 +315,10 @@ start is never revoked. A stale `expected_generation` raises `ValueError`.
 | `limit` | `int`, positional or keyword | **required** | Credits per period |
 | `per` | `float \| timedelta`, positional or keyword | **required** | The period |
 | `strategy` | `FixedWindow \| SlidingWindow \| TokenBucket` | **required**, no default ([D-178](../../decisions.md#d-178-throughputcontroller-ships-caller-selected-throughput-strategies)) | How credits are measured. `TokenBucket(capacity, initial_tokens=None)` sets burst size |
-| `max_queued` | `int` | **required** while `Undecided` (spec candidate: 1024) | Queue capacity |
+| `max_queued` | `int` | `1024` ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `overflow` | `Reject \| Wait \| UnboundedWait` | `Reject()` | Full-queue behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Stage timeouts |
-| `execution_timeout` | `float \| timedelta \| None` | `Undecided`; `None` means none | Cancels the running job |
+| `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
 | `minimum_start_spacing` | `float \| timedelta \| None` | `None` | Minimum time between two starts |
 | `smooth` | `bool` | `False` | Spread starts evenly through the period |
 | `quota` | `ManualQuota(capacity, initial_credits)` \| `RefillQuota(capacity, initial_credits, credits, every)` \| `ResetQuota(capacity, credits, every)` \| `None` | `None` | Stored allowance independent of the pace. `every` is counted from the controller's activation on its `clock`; wall-clock alignment is `Undecided` |

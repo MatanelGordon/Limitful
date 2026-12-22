@@ -8,14 +8,17 @@ decision; accepted language-neutral decisions live in
 
 ## Owner decisions needed
 
-Six questions need the project owner before implementation. Each record named
-here states the same options and recommendation in its first lines.
+Five questions need the project owner before implementation. Each record named
+here states the same options and recommendation in its first lines. A sixth,
+the `max_queued` default, was decided on 2026-12-22 by
+[D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child);
+its row stays below, marked decided, so the history is not lost.
 
 | ID | The question, in plain words | Options | Recommendation | Would supersede |
 | --- | --- | --- | --- | --- |
 | [PY-001](#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) | A caller stops waiting (a timeout, a failing `TaskGroup` sibling, a server cancelling its handler) after its job has **started**. Does the job keep running? | **A** the job runs in a task the controller owns and finishes; the caller is released at once. **B** the job runs inline in the caller's task and is interrupted. **C** a per-controller switch. **D** inline by default, plus `run_detached` with A's semantics | **A** (the round-2 reviewer leans **D**) | A supersedes nothing (keeps [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) and QA-021). B and D would supersede D-182 for Python's default. C conflicts with INV-13 |
 | [PY-007](#py-007-how-are-expected-outcomes-represented) | Does `await controller.run(...)` return the value and raise on failure, or return an `Ok`/`Err` value? | **A** raise by default; `capture(...)` returns `Ok \| Err` on request. **B** `Ok \| Err` by default, as D-185 says. **C** two method families, `run` raises and `try_run` returns. **D** exceptions only | **A** (the round-2 reviewer agrees; consider trio's `Value`/`Error` names) | A would supersede [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)'s "Result by default" for Python (ER-001, ER-002, ER-004 met through `capture`). B supersedes nothing |
-| `max_queued` default ([PY-006](#py-006-how-is-a-utility-constructed-and-configured)) | How many jobs may wait when the caller does not say? Every queue is bounded (INV-3), but no portable default exists | **A** keep `max_queued` required in every binding until a number is chosen. **B** one portable number for all bindings. **C** a rule derived from the limit (for example a multiple of `concurrency`) | **A** now; then **B** or **C** decided once for every language, at which point Python makes the keyword optional with that default | New: closes the open item "Default `maxQueued` value" ([rate-controller open items](../../utilities/rate-controller.md#open-items), [queue-and-admission open items](../../subsystems/queue-and-admission.md#open-items)) |
+| **Decided:** `max_queued` default ([PY-006](#py-006-how-is-a-utility-constructed-and-configured)) | How many jobs may wait when the caller does not say? Every queue is bounded (INV-3), but no portable default existed | **A** keep `max_queued` required in every binding until a number is chosen. **B** one portable number for all bindings. **C** a rule derived from the limit (for example a multiple of `concurrency`) | Was **A** now, then **B** or **C** for every language. **Decided: B** ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)): 1024 on every queue owner and 32 for a dynamic group's child, so Python makes the keyword optional with those defaults | Closed the open item "Default `maxQueued` value" ([rate-controller open items](../../utilities/rate-controller.md#open-items), [queue-and-admission open items](../../subsystems/queue-and-admission.md#open-items)) |
 | Retry delay default ([PY-010](#py-010-what-is-the-retry-surface-and-how-does-it-compose)) | How long does a retry wait between attempts when the caller does not say? The portable default ([S-002](../../decisions.md#s-002-100-ms-as-the-default-retry-delay)) is `Undecided` | **A** require exactly one of `delay=` or `backoff=` in every binding until a default is chosen. **B** one portable fixed delay (S-002 proposes 100 ms). **C** a portable default backoff (for example exponential with jitter) | **A** now (Rust and Go already require it); then **B** or **C** decided once for every language, at which point Python makes both keywords optional | New: closes the retry-delay open item ([retry-decorator open items](../../utilities/retry-decorator.md#open-items)) |
 | [PY-017](#py-017-is-parallelworkers-exposed) | Should Python ship `ParallelWorkers`, which Rust and Go keep and TypeScript omits? | **A** omit it, as TypeScript does, and teach `TaskGroup`, executors, and the `ScaledWorkers` recipe. **B** ship it as an asyncio service under the contract name. **C** executor-backed workers. **D** ship the asyncio service under an honest name such as `TaskWorkers`, so the `PW-*` cases apply | **A**, narrowly; the round-2 reviewer leans **D**, and both are defensible | A supersedes nothing (D-216's reasoning, applied to Python). B, C, and D supersede nothing either; they extend the Rust/Go parity to Python |
 | [PY-027](#py-027-should-a-controller-refuse-a-retrying-function) | `controller.wrap(limitful.retry(...)(fn))` holds one slot through every retry and backoff. Should Python refuse that order at runtime? | **A** accept it, documented as the usually-wrong order with its one legitimate use (the neutral design). **B** raise `TypeError` from `wrap`, `run`, `map`, and an accumulator's `controller=` when given a `limitful.retry` function. **C** refuse by default, with an explicit opt-in for the legitimate case | **A** (the round-2 reviewer proposed **B**) | A supersedes nothing. B and C would supersede, for Python, the neutral composition guidance ([architecture § Retry inside the limiter](../../architecture.md#retry-inside-the-limiter--rarely-what-you-want), design-principles § Composability: order is the caller's decision) and would differ from Rust and Go (INV-13) |
@@ -1093,19 +1096,20 @@ arguments on `run` (`expand=True`), Option B's frozen options value would free
 
 ## PY-006 How is a utility constructed and configured?
 
-> **Owner decision needed for one value.** The portable `max_queued` default
-> is `Undecided`, so this record keeps `max_queued` a **required** keyword on
-> every utility that queues. Options and recommendation are in
-> [Owner decisions needed](#owner-decisions-needed); the rest of this record
-> needs no owner decision.
+> **Owner decision made (2026-12-22).** The portable `max_queued` default is
+> 1024, and 32 for a dynamic group's child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+> `max_queued` is therefore an **optional** keyword on every utility that
+> queues. Until then this record kept it required; that history stays below,
+> marked where it changed. The rest of this record needed no owner decision.
 
-**Status:** Proposed · **Affects:** every utility page
+**Status:** Proposed (amended after D-240: `max_queued` is optional) · **Affects:** every utility page
 
 ### Context
 
 Options include required defining values, optional knobs with defaults, values
-the portable spec leaves `Undecided` (for example the default `max_queued`),
-and parameterised choices (overflow, throughput strategy, quota).
+the portable spec leaves `Undecided` (for example the retry delay; the default
+`max_queued` was one until D-240), and parameterised choices (overflow,
+throughput strategy, quota).
 
 ### Options
 
@@ -1206,9 +1210,17 @@ choices are small frozen dataclasses: `Reject()`, `Wait(max_waiting=500)`,
 `RefillQuota(...)`. Durations are `float` seconds or `timedelta`. The validated
 configuration is readable as a frozen `options` value.
 
-**`max_queued` is required** while the portable default is `Undecided`
-([rate-controller open items](../../utilities/rate-controller.md#open-items)).
-Once a default is decided, making it optional is not a breaking change.
+**`max_queued` is optional.** It defaults to 1024 on every queue owner (rate
+and throughput controllers, each static group, both accumulators, the deferred
+retry queue) and to 32 for a dynamic group's child, whose bound is multiplied
+by the active-group cap
+([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+An unset `execution_timeout` means no execution timeout (the same record).
+
+*Amended after D-240.* This record first made `max_queued` required while the
+portable default was `Undecided`, and noted that making it optional once a
+default was decided would not be a breaking change. That is the change made
+here: explicit values keep working.
 
 ### Why
 
@@ -1217,20 +1229,27 @@ max_queued=100)`) is how `asyncio.Semaphore`, httpx, and anyio are configured,
 so it reads like the rest of a Python codebase. Choices that carry their own
 parameters become small frozen values (`Wait(max_waiting=500)`,
 `TokenBucket(capacity=200)`), which makes an invalid combination impossible to
-write and easy to reuse. `max_queued` is required for now because the portable
-default is `Undecided` and every queue must be bounded: requiring it is the
-only way to be safe without inventing a number (see
+write and easy to reuse. Every queue must be bounded, and a documented finite
+default does that without asking a newcomer to size a queue they cannot size
+yet. Until D-240 chose the number, requiring `max_queued` was the only way to
+be safe without inventing one (see
 [Owner decisions needed](#owner-decisions-needed)).
 
 ### Consequences
 
-The simple path is `RateController(8, max_queued=100)`: two values, both
-meaningful. TypeScript makes the same choice for `maxQueued`.
+The simple path is `RateController(8)`: the defining limit alone, with up to
+1024 jobs waiting. Pass `max_queued=` when that bound does not fit; the
+validated value is readable in `options` and in every snapshot. Every binding
+uses the same defaults (D-240). Before D-240 the simple path was
+`RateController(8, max_queued=100)`, and TypeScript made the same choice for
+`maxQueued`.
 
 ### What would change this decision
 
 The portable `max_queued` default being decided, which drops one required
-argument from every example.
+argument from every example. **This happened** (D-240); the Decision and
+Consequences above are amended. Examples that still pass `max_queued=` stay
+valid.
 
 ---
 
@@ -2206,7 +2225,9 @@ asyncio.run(main())
 
 **Option A**, named `DeferredRetryQueue` as in TypeScript. `submit` returns the
 accepted job id before any attempt can finish; ownership is the only thing it
-reports. `max_queued` is required and bounds accepted, unfinished jobs. It is
+reports. `max_queued` bounds accepted, unfinished jobs; it defaults to 1024
+([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child);
+this record first made it required while the default was `Undecided`). It is
 in-memory and non-durable (INV-14).
 
 ### Why
@@ -2358,7 +2379,7 @@ A move to anyio, whose cancel scopes would be the primitive instead (same shape)
 
 ## PY-013 How are lifecycle and shutdown expressed?
 
-**Status:** Proposed · **Affects:** every utility page
+**Status:** Proposed (amended after D-241: a later cancel-pending escalates a drain) · **Affects:** every utility page
 
 ### Context
 
@@ -2453,9 +2474,14 @@ async def stop_image_workers(images: ServerStyleController) -> None:
 ### Decision
 
 **Option A.** Every stateful utility is an async context manager whose exit
-drains; `aclose(mode="drain" | "cancel-pending")` is idempotent, and a repeated
-call awaits the same shutdown. Controllers and accumulators **may** be used
-without `async with`, because they start no background work before first use.
+drains; repeating `aclose(mode="drain" | "cancel-pending")` with the same mode
+is harmless, and a repeated call awaits the same shutdown. A drain may
+escalate, never relax: an `aclose(mode="cancel-pending")` made while a drain is
+in progress does what cancel-pending does, exactly as if it had been chosen
+first, and an `aclose()` (drain) after cancel-pending changes nothing
+([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+Controllers and accumulators **may** be used without `async with`, because
+they start no background work before first use.
 `Probe`, `ProbeScheduler`, `DeferredRetryQueue`, and the Redis healthcheck
 **must** be entered (or closed explicitly) because background work is their
 purpose. What each mode does differs per resource, as the neutral spec says
@@ -2477,24 +2503,38 @@ which would silently skip shutdown.
 
 - Cancelling `aclose()` (for example with `asyncio.timeout`) stops *waiting*;
   the controller stays closed and running jobs are not cancelled. Whether a
-  shutdown timeout should escalate to cancelling running work (C#
+  shutdown timeout should go further and cancel *running* work (C#
   [D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout))
-  is `Undecided` across languages, so Python v1 does not escalate.
+  is `Undecided` across languages, so Python v1 never does that. It is a
+  different question from escalating a drain to cancel-pending, which D-241
+  decided (below) and which never touches a running controller job.
 - What happens to callers already waiting to enter a full queue (`Wait`
   overflow) when shutdown begins is `Undecided` across languages
   ([queue-and-admission open items](../../subsystems/queue-and-admission.md#open-items));
   Python documents it as such and tests must not rely on either disposition.
-- A repeated `aclose()` awaits the shutdown already in progress. The first
-  call's mode stands; a later call neither relaxes nor escalates it, because the
-  neutral contract defines close as idempotent and nothing more.
+- A repeated `aclose()` awaits the shutdown already in progress. A later
+  `aclose(mode="cancel-pending")` during a drain escalates it: on a controller,
+  every job still queued raises `JobCancelledError(stage="queued")` and is
+  announced as cancelled by shutdown, while running jobs finish (LC-010). On
+  other resources it has the cancel-pending effect in the
+  [shutdown matrix](./controller.md#shutdown-by-resource). A drain after
+  cancel-pending changes nothing: cancelled jobs are never restored (LC-011).
+  Repeating the same mode is harmless. Escalation uses the existing call; there
+  is no new argument ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+  *Amended after D-241:* this bullet first said the first call's mode stands
+  and a later call neither relaxes nor escalates it, because the neutral
+  contract then defined close as idempotent and nothing more.
 - INV-10's "fail with cancellation" is the `controller-closed` category:
   `ControllerClosedError`, a `RejectedError`, never `asyncio.CancelledError`
   ([PY-008](#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins)).
 
 ### What would change this decision
 
-A cross-language decision on shutdown escalation, which would add an
-`escalate_after=` argument to `aclose`.
+A cross-language decision that shutdown may stop waiting for running work, or
+cancel it, after a deadline (C# D-227; still open), which could add a deadline
+argument to `aclose`. *Amended after D-241:* this section first expected an
+`escalate_after=` argument for any escalation; escalating a drain to
+cancel-pending needed no new argument, so that name is not part of the API.
 
 ---
 
@@ -3921,15 +3961,18 @@ print(configure("acme").per, configure("batch-7").per)  # None 1.0: D-230's mode
 
 ### Decision
 
-**Option C.** `GroupConfig.rate(limit, *, max_queued, ...)` builds a
+**Option C.** `GroupConfig.rate(limit, *, max_queued=32, ...)` builds a
 concurrency child: `limit` is its in-flight ceiling, `per` is `None`, and it
 rejects `cost` with `InvalidJobOptionsError`, exactly like a `RateController`
-(D-116). `GroupConfig.throughput(limit, per, *, strategy, max_queued, ...)`
+(D-116). `GroupConfig.throughput(limit, per, *, strategy, max_queued=32, ...)`
 builds a throughput child; `per` may be passed positionally or by keyword, and
 `strategy` is required. Both accept `overflow`, the stage timeouts, `adaptive`,
 `classify`, `synchronization`, and `clock`; only `throughput` accepts
 `minimum_start_spacing`, `smooth`, and `quota`. `GroupConfig(...)` has no
-public constructor.
+public constructor. `max_queued` is optional on both and defaults to 32 per
+child, because the active-group cap multiplies it
+([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child);
+it was required until that record).
 
 ### Why
 

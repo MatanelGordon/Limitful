@@ -34,15 +34,18 @@ the example counts. To isolate support checks after setup, from this directory:
 
 **Negative controls** (round 2). Compiling the published examples proves only
 that the stub accepts what the docs show; `negative/controls.py` proves it
-rejects what the docs say cannot be written (a controller without `max_queued`,
-`cost` on a rate controller, a coroutine object or job kwargs passed to `run`,
-a public `GroupConfig(...)` instead of `GroupConfig.rate`/`.throughput`, a
-retry without exactly one of `delay`/`backoff`, misuse of
-`limitful.sync.LoopThread`, `map` on a throughput controller without
-`max_pending`, an unchecked `None` from `estimated_start_at()`, ...).
-Every line marked `# expect-error` must fail strict Pyright and no other line
-may. The file is type-checked on its own, outside the main `include`, and the
-run prints `negative-controls=N rejected=R accepted=A stray=S`; `accepted` or
+rejects what the docs say cannot be written (an accumulator without
+`max_batch_size` or `accumulation_interval`, `cost` on a rate controller, a
+coroutine object or job kwargs passed to `run`, a public `GroupConfig(...)`
+instead of `GroupConfig.rate`/`.throughput`, a retry without exactly one of
+`delay`/`backoff`, misuse of `limitful.sync.LoopThread`, `map` on a throughput
+controller without `max_pending`, an unchecked `None` from
+`estimated_start_at()`, ...). Every line marked `# expect-error` must fail
+strict Pyright and no other line may. A few unmarked lines prove the opposite:
+since D-240, a controller, a static group or a `GroupConfig` without
+`max_queued` must be accepted. The file is type-checked on its own, outside the
+main `include`, and the run prints
+`negative-controls=N rejected=R accepted=A stray=S`; `accepted` or
 `stray` above zero fails the command. Ruff is deliberately not run on it.
 
 The ruff gate was proven in round 2 by appending a badly formatted block to a
@@ -63,8 +66,9 @@ whose worker threads share one limit through anyio's `BlockingPortal`
   must satisfy it structurally. Concrete queries take their page's job options;
   only throughput and dynamic groups accept `cost`. Grouped calls require a
   group; `map` is limited to the two peers per PY-022.
-- The optional but undecided execution timeout is represented as `None` in
-  signatures, not a prediction about the runtime default. Since round 2 the
+- An unset execution timeout is `None` in signatures, which means no execution
+  timeout (D-240). `max_queued` defaults to 1024, and to 32 in
+  `GroupConfig.rate` and `GroupConfig.throughput` (D-240). Since round 2 the
   pages publish the shapes the first stub had to infer: the provider contract
   (`ClaimIdentity`, `SynchronizationClaim`, `GrantedClaim`,
   `DeniedClaim(retry, retry_in)`, `wait_changed()`, `status()`) in

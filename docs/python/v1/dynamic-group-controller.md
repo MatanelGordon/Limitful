@@ -305,7 +305,7 @@ to scan the keywords to learn what `limit` means
 | --- | --- | --- |
 | `limit` (positional) | In-flight ceiling | Credits per `per` |
 | `per` (positional or keyword) | Not accepted | **Required**: the period, seconds or `timedelta` |
-| `max_queued` | **Required** while `Undecided` | **Required** while `Undecided` |
+| `max_queued` | Optional: `32` per child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Optional: `32` per child (D-240) |
 | `strategy` | Not accepted | **Required**: `FixedWindow()`, `SlidingWindow()`, or `TokenBucket(...)` |
 | `minimum_start_spacing`, `smooth`, `quota` | Not accepted | Optional, as on `ThroughputController` |
 | `overflow`, `pre_admission_timeout`, `queue_wait_timeout`, `execution_timeout` | As on `RateController` | As on `ThroughputController` |

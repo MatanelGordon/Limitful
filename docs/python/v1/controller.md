@@ -708,7 +708,7 @@ async def main() -> None:
     batch = RateController(4, max_queued=100)
     await batch.run(resize, "img-3")
     await batch.aclose(mode="cancel-pending")  # queued jobs raise JobCancelledError
-    await batch.aclose()  # idempotent
+    await batch.aclose()  # a drain after cancel-pending changes nothing (D-241)
 
 
 asyncio.run(main())
@@ -725,20 +725,66 @@ asyncio.run(main())
 - Controllers start no background work before their first submission, so
   `async with` is recommended but not required.
 - A repeated `aclose()` awaits the shutdown already in progress and returns when
-  it completes. The first call's mode stands: a later call cannot relax
-  `cancel-pending` to `drain` or escalate a drain
-  ([PY-013](./decisions.md#py-013-how-are-lifecycle-and-shutdown-expressed)).
+  it completes. A drain may escalate, never relax:
+  `aclose(mode="cancel-pending")` during a drain fails every job still queued with
+  `JobCancelledError(stage="queued")`, exactly as if cancel-pending had been
+  chosen first, and running jobs finish. An `aclose()` after cancel-pending
+  changes nothing; cancelled jobs are never restored
+  ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse),
+  [PY-013](./decisions.md#py-013-how-are-lifecycle-and-shutdown-expressed)).
 - INV-10 says post-shutdown submissions "fail with cancellation". Every binding
   reports that as the `controller-closed` category; Python raises
   `ControllerClosedError` (a `RejectedError`), never `asyncio.CancelledError`,
   which would be indistinguishable from the caller's own cancellation
   ([PY-008](./decisions.md#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins)).
 
+Drain first, then give up on the backlog when a deadline passes. Escalation is
+the same call with the other mode:
+
+```python
+import asyncio
+
+from limitful import RateController
+
+DRAIN_GRACE_SECONDS = 30.0
+
+
+async def resize(image_id: str) -> None:
+    await asyncio.sleep(0)
+
+
+async def stop(images: RateController) -> None:
+    try:
+        async with asyncio.timeout(DRAIN_GRACE_SECONDS):
+            await images.aclose()  # drain: queued jobs still run
+    except TimeoutError:
+        # Escalate: jobs still queued raise JobCancelledError(stage="queued").
+        # Running jobs finish, and this call waits for them.
+        await images.aclose(mode="cancel-pending")
+
+
+async def main() -> None:
+    images = RateController(4)  # up to 1024 jobs wait (D-240)
+    await images.run(resize, "img-1")
+    await stop(images)
+
+
+asyncio.run(main())
+```
+
+On a controller, escalating changes only queued work. Whether shutdown may
+stop waiting for, or cancel, *running* work after a deadline is a separate
+question that is still open ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+
 ### Shutdown by resource
 
 Drain and cancel-pending mean the same thing for queued work everywhere. What
 happens to work that is already **running** is defined per utility by the
-neutral spec, and it differs:
+neutral spec, and it differs. On every resource, `aclose(mode="cancel-pending")`
+during a drain escalates it: from then on the cancel-pending column applies,
+exactly as if it had been chosen first. `aclose()` after cancel-pending changes
+nothing
+([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)):
 
 | Resource | `drain` (`async with` exit, `aclose()`) | `aclose(mode="cancel-pending")` | Running work | Callers waiting to enter a full queue (`Wait`) | Submissions after close began |
 | --- | --- | --- | --- | --- | --- |

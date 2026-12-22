@@ -15,7 +15,7 @@ pip install "limitful[prometheus]"    # a prometheus_client collector
 ```
 
 > **Status: proposal.** This is the proposed Python v1 surface; nothing is
-> implemented yet. Six questions need an owner decision before
+> implemented yet. Five questions need an owner decision before
 > implementation ([owner decisions needed](./decisions.md#owner-decisions-needed)):
 > [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)
 > (what caller cancellation stops),
@@ -24,11 +24,12 @@ pip install "limitful[prometheus]"    # a prometheus_client collector
 > [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) (whether to ship
 > `ParallelWorkers`),
 > [PY-027](./decisions.md#py-027-should-a-controller-refuse-a-retrying-function)
-> (whether to refuse retry inside a controller), and the portable `max_queued`
-> and retry-delay defaults,
-> which is why `max_queued=` and one of `delay=`/`backoff=` are required today. Behavior is defined by the
-> language-neutral [docs](../../README.md); these pages define only the Python
-> expression of it.
+> (whether to refuse retry inside a controller), and the portable retry-delay
+> default, which is why one of `delay=`/`backoff=` is required today. The
+> portable `max_queued` default is decided: 1024, and 32 for a dynamic group's
+> child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+> Behavior is defined by the language-neutral [docs](../../README.md); these
+> pages define only the Python expression of it.
 
 ## Quick start
 
@@ -70,8 +71,9 @@ asyncio.run(main())
 ```
 
 - `RateController(8, max_queued=100)` allows 8 jobs to run and 100 to wait.
-  `max_queued` is required because every queue is bounded and the portable
-  default is still `Undecided` ([PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured)).
+  `max_queued` is optional: leave it out and up to 1024 jobs wait, because
+  every queue is bounded ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child),
+  [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured)).
 - `api.run(fn, *args)` submits one job and returns its result. The job's own
   exceptions reach you unchanged.
 - Pass the function and its arguments, never a coroutine:
@@ -321,9 +323,13 @@ are distinct. See [controller.md](./controller.md#cancellation-and-deadlines).
 
 **Lifecycle and shutdown.** Every stateful utility is an async context manager
 whose exit drains (`aclose()`); `await x.aclose(mode="cancel-pending")` cancels
-queued work instead. Both are idempotent: a repeated call awaits the shutdown
-already in progress. New submissions fail at once with `ControllerClosedError`,
-the `controller-closed` category that INV-10 calls "fail with cancellation".
+queued work instead. A repeated call awaits the shutdown already in progress.
+A drain may escalate, never relax: `aclose(mode="cancel-pending")` during a
+drain cancels what is still queued, and a drain after cancel-pending changes
+nothing
+([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+New submissions fail at once with `ControllerClosedError`, the
+`controller-closed` category that INV-10 calls "fail with cancellation".
 What each mode does to *running* work differs by resource: controllers never
 cancel it, accumulators' `cancel-pending` cancels running batches (D-187), and
 closing a `Probe` cancels its in-flight read. The
@@ -377,7 +383,7 @@ links the decision that records why.
 
 | Concept | TypeScript | C# | Python | Decision |
 | --- | --- | --- | --- | --- |
-| Create a controller | `createRateController({ concurrency, maxQueued })` | `RateController.Create(...)`, `RateLimiter.Create(...)` | `RateController(8, max_queued=100)` (`max_queued` required while its default is `Undecided`) | [PY-003](./decisions.md#py-003-one-controller-resource-or-a-controller-plus-a-shared-limiter), [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |
+| Create a controller | `createRateController({ concurrency, maxQueued })` | `RateController.Create(...)`, `RateLimiter.Create(...)` | `RateController(8)`; `max_queued=` defaults to 1024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | [PY-003](./decisions.md#py-003-one-controller-resource-or-a-controller-plus-a-shared-limiter), [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |
 | Submit one job | — (call the wrapper) | `RunAsync(input, ct)` | `await controller.run(fn, *args, **job_options)` | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) |
 | Bind a function | `controller.wrap(task, { name, deduplicateBy })` | `limiter.Wrap(fn, name)` | `controller.wrap(fn, name=..., deduplicate_by=...)` or `@controller.wrap` | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) (deviation: also a decorator) |
 | Limit a block | — | — | `async with controller.slot(**job_options):` (Python only) | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) |
@@ -412,9 +418,9 @@ links the decision that records why.
 | Static group routing | `groupBy` on the controller | `Matches` predicates | `group_by=` on `wrap`, `group=` on `run` and `slot` | [PY-020](./decisions.md#py-020-how-do-grouped-controllers-route-work) (deviation: routing per wrapper) |
 | Unmatched static group | `unmatched: { type: "use-group" }` | default group | `default_group="..."` | [PY-020](./decisions.md#py-020-how-do-grouped-controllers-route-work) |
 | Global ceiling | `globalConcurrency` | `GlobalConcurrency` | `global_concurrency=` | Contract name |
-| Dynamic group policy | `configureGroup` → `{ limit, per }` | `ConfigureGroup` | `configure_group=` → `GroupConfig.rate(limit, max_queued=...)` or `GroupConfig.throughput(limit, per, strategy=..., max_queued=...)`; the value keeps D-230's `limit` and nullable `per` | [PY-021](./decisions.md#py-021-how-is-a-dynamic-groups-policy-configured) (deviation: the policy is named at the call site, as in Rust and Go) |
+| Dynamic group policy | `configureGroup` → `{ limit, per }` | `ConfigureGroup` | `configure_group=` → `GroupConfig.rate(limit)` or `GroupConfig.throughput(limit, per, strategy=...)`, each with an optional `max_queued=` (default 32 per child, D-240); the value keeps D-230's `limit` and nullable `per` | [PY-021](./decisions.md#py-021-how-is-a-dynamic-groups-policy-configured) (deviation: the policy is named at the call site, as in Rust and Go) |
 | Awaited retry | `withRetry(fn, options)` | `RetryDecorator` | `limitful.retry(attempts=3, delay=0.2)` (or `backoff=`; one of the two is required) → `RetryPolicy`, used as `@retry(...)` above `wrap` | [PY-010](./decisions.md#py-010-what-is-the-retry-surface-and-how-does-it-compose) (deviation: decorator idiom; delay required while its default is `Undecided`) |
-| Deferred retry | `createDeferredRetryQueue` | stateful retry resource | `DeferredRetryQueue(fn, policy=..., max_queued=...)` | [PY-011](./decisions.md#py-011-how-is-the-deferred-retry-path-exposed) |
+| Deferred retry | `createDeferredRetryQueue` | stateful retry resource | `DeferredRetryQueue(fn, policy=...)`; `max_queued=` defaults to 1024 (D-240) | [PY-011](./decisions.md#py-011-how-is-the-deferred-retry-path-exposed) |
 | Accumulator submit | `createAsyncAccumulator(batch, ...)`, `submit(item)` | `AsyncAccumulator` | `AsyncAccumulator(batch, ...)`, `await acc.submit(item)` | [PY-018](./decisions.md#py-018-what-shape-do-the-accumulators-take) |
 | Keyed correlation | `correlation: { type: "keyed", ... }` | keyed mode | `key=` and a `Mapping` result | [PY-018](./decisions.md#py-018-what-shape-do-the-accumulators-take) |
 | Weighted over-max policy | `overMax: "reject" \| "run-alone"` | Strict, Flexible | `over_max="reject" \| "run-alone"` (required; a string literal, see Conventions) | Contract (TS) names |

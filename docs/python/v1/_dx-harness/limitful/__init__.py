@@ -600,10 +600,16 @@ _Strategy = FixedWindow | SlidingWindow | TokenBucket
 _Overflow = Reject | Wait | UnboundedWait
 _Quota = ManualQuota | RefillQuota | ResetQuota
 
+# D-240: every queue owner that does not set max_queued gets 1024; a dynamic
+# group's child gets 32, because the active-group cap multiplies it. An unset
+# execution_timeout (None) means no execution timeout.
+_DEFAULT_MAX_QUEUED = 1024
+_DEFAULT_CHILD_MAX_QUEUED = 32
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _QueueOptions:
-    max_queued: int
+    max_queued: int = _DEFAULT_MAX_QUEUED
     overflow: _Overflow = Reject()
     pre_admission_timeout: _Duration | None = None
     queue_wait_timeout: _Duration | None = None
@@ -702,7 +708,7 @@ class _Ungrouped(_NamedResource):
 
 class RateController(_Ungrouped):
     def __init__(
-        self, concurrency: int, *, max_queued: int, overflow: _Overflow = Reject(),
+        self, concurrency: int, *, max_queued: int = _DEFAULT_MAX_QUEUED, overflow: _Overflow = Reject(),
         pre_admission_timeout: _Duration | None = None, queue_wait_timeout: _Duration | None = None,
         execution_timeout: _Duration | None = None, adaptive: AdaptiveCapacityPolicy[Any] | None = None,
         classify: Callable[[Exception], OutcomeClass] | None = None,
@@ -750,7 +756,7 @@ class RateController(_Ungrouped):
 
 class ThroughputController(_Ungrouped):
     def __init__(
-        self, limit: int, per: _Duration, *, strategy: _Strategy, max_queued: int,
+        self, limit: int, per: _Duration, *, strategy: _Strategy, max_queued: int = _DEFAULT_MAX_QUEUED,
         overflow: _Overflow = Reject(), pre_admission_timeout: _Duration | None = None,
         queue_wait_timeout: _Duration | None = None, execution_timeout: _Duration | None = None,
         minimum_start_spacing: _Duration | None = None, smooth: bool = False, quota: _Quota | None = None,
@@ -834,6 +840,7 @@ class GroupConfig(_QueueOptions):
     Build it with `GroupConfig.rate(limit, ...)` (`per` is None: `limit` is the
     in-flight ceiling) or `GroupConfig.throughput(limit, per, ...)` (`limit`
     credits per `per`, with a required strategy). There is no public `__init__`.
+    Both constructors default `max_queued` to 32 per child (D-240).
     """
 
     limit: int
@@ -851,12 +858,14 @@ class GroupConfig(_QueueOptions):
         raise NotImplementedError
 
     @classmethod
-    def rate(cls, limit: int, *, max_queued: int, **options: Unpack[_ChildOptions]) -> Self:
+    def rate(cls, limit: int, *, max_queued: int = _DEFAULT_CHILD_MAX_QUEUED,
+             **options: Unpack[_ChildOptions]) -> Self:
         raise NotImplementedError
 
     @classmethod
     def throughput(
-        cls, limit: int, per: _Duration, *, strategy: _Strategy, max_queued: int,
+        cls, limit: int, per: _Duration, *, strategy: _Strategy,
+        max_queued: int = _DEFAULT_CHILD_MAX_QUEUED,
         minimum_start_spacing: _Duration | None = None, smooth: bool = False,
         quota: _Quota | None = None, **options: Unpack[_ChildOptions],
     ) -> Self:
@@ -1014,14 +1023,14 @@ class AsyncAccumulator(_NamedResource, Generic[I, T]):
     @overload
     def __init__(
         self, batch: Callable[[Sequence[I]], Awaitable[Sequence[T | Exception]]], /, *,
-        max_batch_size: int, accumulation_interval: _Duration, max_queued: int,
+        max_batch_size: int, accumulation_interval: _Duration, max_queued: int = _DEFAULT_MAX_QUEUED,
         key: None = None, **options: Unpack[_BatchOptions[I, T]],
     ) -> None: ...
 
     @overload
     def __init__(
         self, batch: Callable[[Sequence[I]], Awaitable[Mapping[K, T | Exception]]], /, *,
-        max_batch_size: int, accumulation_interval: _Duration, max_queued: int,
+        max_batch_size: int, accumulation_interval: _Duration, max_queued: int = _DEFAULT_MAX_QUEUED,
         key: Callable[[I], K], **options: Unpack[_BatchOptions[I, T]],
     ) -> None: ...
 
@@ -1043,7 +1052,8 @@ class WeightedAsyncAccumulator(AsyncAccumulator[I, T]):
     def __init__(
         self, batch: Callable[[Sequence[I]], Awaitable[Sequence[T | Exception]]], /, *,
         weight: Callable[[I], int], max_batch_weight: int, over_max: Literal["reject", "run-alone"],
-        accumulation_interval: _Duration, max_queued: int, max_batch_size: int | None = None,
+        accumulation_interval: _Duration, max_queued: int = _DEFAULT_MAX_QUEUED,
+        max_batch_size: int | None = None,
         key: None = None, **options: Unpack[_BatchOptions[I, T]],
     ) -> None: ...
 
@@ -1051,7 +1061,8 @@ class WeightedAsyncAccumulator(AsyncAccumulator[I, T]):
     def __init__(
         self, batch: Callable[[Sequence[I]], Awaitable[Mapping[K, T | Exception]]], /, *,
         weight: Callable[[I], int], max_batch_weight: int, over_max: Literal["reject", "run-alone"],
-        accumulation_interval: _Duration, max_queued: int, max_batch_size: int | None = None,
+        accumulation_interval: _Duration, max_queued: int = _DEFAULT_MAX_QUEUED,
+        max_batch_size: int | None = None,
         key: Callable[[I], K], **options: Unpack[_BatchOptions[I, T]],
     ) -> None: ...
 
@@ -1140,7 +1151,8 @@ class _DeferredSnapshot:
 
 class DeferredRetryQueue(_NamedResource, Generic[*Ts]):
     def __init__(self, fn: Callable[[*Ts], Awaitable[object]], /, *, policy: RetryPolicy,
-                 max_queued: int, name: str | None = None, clock: Clock | None = None) -> None:
+                 max_queued: int = _DEFAULT_MAX_QUEUED, name: str | None = None,
+                 clock: Clock | None = None) -> None:
         raise NotImplementedError
 
     async def submit(self, *args: *Ts) -> str:

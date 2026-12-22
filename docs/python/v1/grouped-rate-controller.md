@@ -244,10 +244,10 @@ asyncio.run(main())
 | --- | --- | --- | --- |
 | `groups` | `Mapping[str, Group]` | **required**, non-empty | The static groups |
 | `Group.concurrency` | `int` | **required** | Group ceiling |
-| `Group.max_queued` | `int` | **required** while `Undecided` | Group queue capacity |
+| `Group.max_queued` | `int` | `1024` per group ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Group queue capacity |
 | `Group.overflow` | `Reject \| Wait \| UnboundedWait` | `Reject()` | Per-group full-queue behavior |
 | `Group.pre_admission_timeout`, `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Per-group stage timeouts |
-| `Group.execution_timeout` | `float \| timedelta \| None` | `Undecided`; `None` means none | Cancels the running job |
+| `Group.execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
 | `default_group` | `str \| None` | `None`: unknown names raise `UnmatchedGroupError` | Fallback group |
 | `global_concurrency` | `int \| None` | `None` (off) | Shared ceiling across groups |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Needs an atomic grouped claim when accurate |
