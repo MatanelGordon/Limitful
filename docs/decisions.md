@@ -384,6 +384,119 @@ other queue owner keeps D-240's default of 1024.
 falls back to a default. Binding guides that adopted 32 under D-240 follow this
 record. Matrix case DGC-035.
 
+### D-247 Python raises by default and offers an Ok or Err form
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-23) on [PY-007](./python/v1/decisions.md#py-007-how-are-expected-outcomes-represented) · **Amends:** [D-185](#d-185-expected-outcomes-use-semantic-library-errors-and-result-values) for Python
+
+**Context.** D-185 makes a `Result` or value-or-error form the default in every
+binding, with throwing as opt-in. TypeScript follows it
+([D-239](#d-239-typescript-results-and-promises-expose-orthrow)). Python's idiom
+is the opposite: a failed `await` raises.
+
+**Decision.** In Python the default is to raise: `await controller.run(...)` returns
+the value or raises the library's semantic error. The library supports both
+forms, so a caller can also get the outcome as an `Ok | Err` value
+(`capture(...)` in the PY-007 recommendation). The semantic error categories, and
+when each failure happens, stay identical across bindings.
+
+**Consequences.** D-185's "Result by default" is read as "the idiomatic failure
+channel by default" for Python only; TypeScript, Rust, Go and C# are unchanged.
+The Python binding guide, ER-001/ER-002/ER-004 and the "Result by default" line in
+`design-principles.md` and `CLAUDE.md` still need to follow. Not yet edited.
+
+**Open.** The exact name and shape of the value form (`capture` or another).
+
+### D-248 Running work gets a graceful shutdown period before it is stopped
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-23) on [PY-001](./python/v1/decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop), RS-007 and GO-007 · **Supersedes in part:** [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) (what caller cancellation does to running work)
+
+**Context.** D-182 never stops work that has started. That fights Python task
+cancellation, Rust future drop and Go context forwarding, which is why the owner
+changed it.
+
+**Decision.** Who cancels decides what happens to running work. Queued work is still
+removed at once in every case.
+- **A caller cancels** (a timeout, a disconnected client, a cancelled token): the
+  library aborts the work's token or signal immediately. There is no grace period.
+- **The system cancels** (for example a controller shutdown or drain): the library
+  waits `gracefulShutdownPeriod` for the work to finish, then aborts the token or
+  signal.
+
+**Caller outcome.** The caller hears "cancelled" at once, while the work may still
+be running. This states the timing D-182 left open.
+
+**Configuration.** `gracefulShutdownPeriod` is set per controller, not per call. It
+has no default value: enabling it requires a number.
+
+**What "abort" means.** The library aborts the work's token or signal (a C# token, a
+TypeScript `AbortSignal`, a Go context, a Python task cancel, Rust's equivalent)
+and does nothing else. It never kills a thread or process, so work that ignores the
+signal keeps running.
+
+**Slot.** The slot stays held until the work actually ends, including after the
+abort.
+
+**Consequences.** The Python PY-001 option A (controller-owned task, D-182 kept) and
+Go's GO-007 / D-243 (no forwarding of the caller's cancellation) no longer stand
+as written. Binding guides, TypeScript `controller.md` and the matrix still need to
+follow. Not yet edited.
+
+**No period configured.** When the system cancels and no `gracefulShutdownPeriod`
+is configured, running work is aborted at once, the same as a caller cancel.
+
+### D-249 Retry with no arguments uses a fixed default delay
+
+**Status:** Accepted, with open items · **Source:** Owner decision (2026-12-23) on the shared retry defaults · **Closes in part:** the "default attempts, default delay, backoff curve and jitter" item of [D-010](#d-010-the-retry-budget-is-named-attempts-and-includes-the-initial-execution), [D-011](#d-011-retrydecorator-retries-every-ordinary-failure-by-default) and S-002
+
+**Context.** Attempts and delay were required in every binding because no portable
+default existed. Options were A (keep both required), B (fixed delay and a default
+attempt count) and C (exponential backoff with full jitter). Claude and Codex both
+recommended C. Their strongest rival was B: easy to explain, but clients that fail
+together retry together.
+
+**Decision.** Option B. A retry created with no arguments makes **3 attempts in
+total** (the first call included) and waits a **fixed 100 ms** before each retry,
+with no jitter. The default is simple on purpose. Exponential backoff, jitter and
+`Retry-After` handling are explicit opt-ins through `delay=`, `backoff=` and the
+existing backoff helpers.
+
+**Consequences.** Every binding makes `attempts` and the delay optional, with these
+defaults. Supplying both a fixed delay and a backoff function stays a configuration
+error. Python PY-010, the Rust and Go "delay required" rules and the TypeScript
+"no stated behavior when neither is given" gap follow this record. Not yet edited.
+
+**Open.** Whether the exponential helpers apply jitter by default.
+`DeferredRetryQueue` delays. (The "ordinary failure" definition is now
+[D-250](#d-250-what-retry-treats-as-an-ordinary-failure).)
+
+### D-250 What retry treats as an ordinary failure
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-23), taking Codex's side on queue pressure · **Closes:** the "ordinary failure" open item of [D-011](#d-011-retrydecorator-retries-every-ordinary-failure-by-default)
+
+**Decision.** With no `on=` or `classify=`, retry repeats a failure that the wrapped
+task reports through its language's normal error channel: a Python `Exception`, a
+Rust task `Err`, a Go non-nil task error, or a TypeScript throw, rejection or typed
+failure result. A dependency's own timeout, reported as a task failure while the
+caller is live, is ordinary.
+
+**Not retried by default, but a classifier may opt in:** queue-full, queue-wait
+timeout and other admission refusals, execution-stage timeout (the work may already
+have had effects), and a nested `RetryExhausted`.
+
+**Always terminal, never overridable (D-012):** caller cancellation or expiry of the
+caller's deadline, Limitful cancelling the job, a closed controller, invalid
+configuration, and process-control exceptions and panics.
+
+**No programmer-error blacklist.** `TypeError` and similar are not excluded, since
+JavaScript `fetch` reports network failures as `TypeError`.
+
+**Reason.** A full queue signals overload, and retrying adds load to it.
+
+**Consequences.** Python's PY-010 and the TypeScript, Rust and Go retry guides follow
+this record. Not yet edited. Rust's "retry everything except `Cancelled` and `Closed`"
+and Go's undecided queue-full handling both change. The Python draft's default for
+execution timeout also changes.
+
 ## Accumulators
 
 ### D-040 AsyncAccumulator invokes one true batch function per batch
