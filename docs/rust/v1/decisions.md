@@ -60,7 +60,7 @@ They are open items in the shared specification, not Rust decisions.
 | [RS-018](#rs-018-is-the-shared-controller-contract-a-rust-trait) | Shared contract | A sealed `Controller` trait plus inherent methods |
 | [RS-019](#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached) | Adaptive ceiling vs nominal | Follow the spec: ceiling for rate, nominal for throughput; **needs owner decision** |
 | [RS-020](#rs-020-is-asyncband-limitfuls-building-block) | Building block | Asyncband, private: semaphore, shutdown, completion, oneshot |
-| [RS-021](#rs-021-how-does-rust-expose-call-coalescing) | Call coalescing | `coalesce_by` → `Coalesced`; outcome `Result<T, Error<Arc<E>>>` |
+| [RS-021](#rs-021-how-does-rust-expose-call-coalescing) | Call coalescing | `share_job_by` (D-251) → `Coalesced`; outcome `Result<T, Error<Arc<E>>>` |
 | [RS-022](#rs-022-what-ships-in-rust-v1) | v1 scope | Three controllers, accumulator, retry, telemetry, tower; Redis in v1.1 |
 
 ## RS-001 What is the primary entry point, and which shapes are adapters?
@@ -3287,7 +3287,11 @@ controller-specific bounds.
 
 ## RS-020 Is Asyncband Limitful's building block?
 
-**Status:** Proposed · **Affects:** [building-blocks](./building-blocks.md), [README](./README.md#install), [research](./research.md)
+**Status:** Accepted (owner, 2026-12-30) · **Affects:** [building-blocks](./building-blocks.md), [README](./README.md#install), [research](./research.md)
+
+**PR review reminder (owner, 2026-12-30):** at the implementation PR, question
+whether Asyncband was really needed. Compare it with Option A (tokio plus
+Limitful's own code) against what was actually built.
 
 ### Context
 
@@ -3421,7 +3425,13 @@ make Option A cheaper, but would not by itself justify a swap.
 
 ## RS-021 How does Rust expose call coalescing?
 
-**Status:** Proposed · **Affects:** [controller](./controller.md#coalesce-concurrent-identical-calls), [observability](./observability.md)
+**Status:** Accepted (owner, 2026-12-30) · **Affects:** [controller](./controller.md#coalesce-concurrent-identical-calls), [observability](./observability.md)
+
+**Amended on acceptance:** `coalesce_by` is renamed `share_job_by`
+([D-251](../../decisions.md#d-251-the-coalescing-key-option-is-named-sharejobby)), and
+`call_with` also accepts a start deadline and id per caller
+([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
+The examples and rules below still show the earlier form.
 
 ### Context
 
@@ -3547,7 +3557,7 @@ matter, `call_with` widens to accept them, and the output type does not change.
 
 ## RS-022 What ships in Rust v1?
 
-**Status:** Proposed · **Affects:** [README](./README.md#what-ships-in-v1), every utility page, [integrations](./integrations.md)
+**Status:** Accepted (owner, 2026-12-30) · **Affects:** [README](./README.md#what-ships-in-v1), every utility page, [integrations](./integrations.md)
 
 ### Context
 
