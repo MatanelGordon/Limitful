@@ -497,6 +497,193 @@ this record. Not yet edited. Rust's "retry everything except `Cancelled` and `Cl
 and Go's undecided queue-full handling both change. The Python draft's default for
 execution timeout also changes.
 
+### D-251 The coalescing key option is named shareJobBy
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-27)
+
+**Context.** "Coalesce" reads like C#'s null-coalescing operator. `partitionBy`
+and `groupBy` suggest a separate limit per key, which is what the grouped
+controllers do.
+
+**Decision.** The option that enables [D-244](#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)
+with a key function is named `shareJobBy`, in each language's casing
+(`share_job_by` in Python and Rust).
+
+**Consequences.** Rust's `coalesce_by` ([RS-021](./rust/v1/decisions.md#rs-021-how-does-rust-expose-call-coalescing))
+is renamed. Not yet edited.
+
+**Open.** Whether the related names (`Coalesced`, `CoalescedCall`,
+`CallCoalesced` and the feature's name in prose) change too.
+
+### D-252 A caller joining a shared job keeps its own start deadline, id and cancellation
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-28), choosing the flexible option (Claude's verdict) over cancellation-only · **Closes:** part of the open item of [D-244](#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)
+
+**Decision.** On a coalesced call, `deadline`, `id` and cancellation belong to
+each caller, including the first. A caller whose start deadline cannot be met or
+expires leaves with that outcome; the shared job stays for the other callers.
+
+`priority` and `cost` are still rejected as `InvalidJobOptions`.
+
+**Consequences.** Replaces D-244's interim cancellation-only rule. Each caller
+with a deadline needs its own timer, and `CallCoalesced` needs the caller's id.
+Binding docs and the controller contract: not yet edited.
+
+**Open.** Whether `priority` is accepted later (Claude proposed the highest among
+callers still attached), which waits on the priority bands of
+[D-112](#d-112-priority-is-optional-banded-and-protected-by-aging).
+
+### D-253 TypeScript v1 ships the deferred retry queue
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-29). Claude advised
+removing it and Codex advised deferring it to v1.x.
+
+**Decision.** `createDeferredRetryQueue` is part of TypeScript v1, as documented
+in [the retry decorator](./typescript/v1/retry-decorator.md#deferred-retries-are-a-resource).
+It applies [D-014](#d-014-two-retry-api-styles-awaited-and-deferred). Rust is
+unaffected ([D-245](#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
+
+**Consequences.** The queue is in memory: pending retries are lost when the
+process stops.
+
+**Open.** Dead-letter storage, overflow behavior, and how a subscriber avoids
+missing a result published before it subscribed.
+
+### D-254 Rust checks required options at compile time
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-29); Claude and Codex
+both advised it.
+
+**Decision.** In Rust v1, a required builder option is enforced by a type-state
+builder, so `build()` does not compile until it is set. This covers
+`idle_time_to_live`, `max_active_groups`, `max_batch_size` (or `weigh_by`) and
+`accumulation_interval`, which has no default. The token bucket's starting level
+becomes a required argument of its strategy, for example
+`ThroughputStrategy::token_bucket(100, Start::Empty)`.
+
+**Consequences.** Call sites of the builders do not change; builder types gain
+type parameters. `build()` still returns an error for invalid values. Binding
+docs: not yet edited.
+
+**Open.** The shared variants of the token bucket's starting level, and the
+`RedisHealthcheck` options (v1.1).
+
+### D-255 Go static groups are built with NewGroup
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30); Claude and Codex
+both advised it.
+
+**Decision.** A Go static group is built with
+`NewGroup(name, concurrency, match, ...options)`; `Group[I]` has no exported
+fields. A left-out name, concurrency or match does not compile. Other settings,
+including the queue bound, are options.
+
+**Consequences.** Invalid values (an empty name, a non-positive concurrency, a
+nil predicate, a zero `Group[I]{}`, a duplicate name) are still rejected by
+`NewGroupedRateController`. Binding docs: not yet edited.
+
+### D-256 Deferred retry results are available through a callback and per job
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30), modeled on
+react-query's `useMutation`
+
+**Decision.** In the TypeScript deferred retry queue
+([D-253](#d-253-typescript-v1-ships-the-deferred-retry-queue)), a job's outcome
+is available two ways: a queue-wide `onFinished` callback given when the queue
+is created, and a per-job `done` promise returned on acceptance, which resolves
+to the outcome and does not reject.
+
+**Consequences.** A caller cannot miss a result by listening late. `onFinished`
+and `done` are working names. Binding docs: not yet edited.
+
+The per-job handle also exposes a readable `status`
+(owner, same day), so a caller can check a job without waiting. The set of
+status values is not yet fixed.
+
+**Open.** The status values.
+
+### D-257 A full deferred retry queue rejects, and there is no dead-letter storage
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30); Claude and Codex
+both advised it.
+
+**Decision.** In the TypeScript deferred retry queue, `submit` on a full queue
+returns a `QueueFull` error at once; it neither waits nor drops an older job.
+When attempts run out, the failed outcome is delivered through `onFinished`,
+`done` and the `retry-finished` event. v1 stores no failed jobs; a caller who
+needs them saves them.
+
+**Consequences.** Settles the overflow and dead-letter items left open by
+[D-253](#d-253-typescript-v1-ships-the-deferred-retry-queue) for TypeScript.
+Binding docs: not yet edited.
+
+### D-258 TypeScript wrapResult envelopes the task's returned error
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30); Claude and Codex
+both advised it · **Amends:** [D-239](#d-239-typescript-results-and-promises-expose-orthrow)
+
+**Context.** `E | LimitfulError` cannot say who failed when the task's error has
+the same tag as a library error, or has no `type` field.
+
+**Decision.** In `wrapResult`, an error the task returned arrives as
+`{ type: "task-failed", cause: E }`, so the error type is
+`TaskFailed<E> | LimitfulError`. A thrown or rejected task stays `task-threw`.
+`wrap` is unchanged.
+
+**Consequences.** A caller reads its own error at `error.cause`. Binding docs:
+not yet edited.
+
+**Open.** Whether other operations that interpret a task's `Result`, such as
+retries, use the same envelope; any further fields on `TaskFailed`.
+
+### D-259 TypeScript wrapped functions offer map
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30). Claude and Codex
+both advised a method on the wrapped function; the owner then chose its return
+type.
+
+**Decision.** In TypeScript v1, the function returned by `wrap` or `wrapResult`
+has `map(items, options?)`. It returns a list with one promise per item, in input
+order, each the same `LimitfulPromise` a single call returns, so none of them
+rejects. `map` submits gradually and waits for queue room whatever the
+controller's overflow setting is; single calls keep following that setting. On
+cancellation, each unfinished item's promise resolves as cancelled and finished
+results are kept.
+
+**Consequences.** `Promise.all` over the list waits for every item;
+`orThrow()` on an item's promise gives the usual rejecting behavior. There is no
+batch-level `all`, `allSettled` or `orThrow`, and no `controller.map` or
+`mapControlled` in v1. Binding docs: not yet edited.
+
+**Open.** Which input types are accepted; the submission limit when a controller
+has no concurrency limit.
+
+### D-260 Python v1 does not ship ParallelWorkers
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30); Claude and Codex
+both advised it. Settles PY-017 with its option A.
+
+**Decision.** The Python binding does not expose `ParallelWorkers` or a renamed
+equivalent. The docs show `TaskGroup`, executors and a tested recipe for a
+resizable poller pool.
+
+**Consequences.** The `PW-*` cases do not apply to Python. Adding a utility later
+breaks no caller. Binding docs and PY-017's status: not yet edited.
+
+### D-261 A controller accepts a retrying function, in every binding
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30); Claude and Codex
+both advised it. Settles PY-027 with its option A.
+
+**Decision.** No binding refuses, warns about or asks for an opt-in to wrap a
+retrying function in a controller. That order holds one slot across all attempts
+and backoff waits. The docs show both orders, retry outside the controller first,
+and say when each is right.
+
+**Consequences.** A conformance test covers that the inner retry holds one slot.
+The docs also say that start-rate limits do not see the later attempts in this
+order. Binding docs and PY-027's status: not yet edited.
+
 ## Accumulators
 
 ### D-040 AsyncAccumulator invokes one true batch function per batch
@@ -2891,6 +3078,8 @@ call with `K` does not submit a job: it attaches to the existing one.
 
 **Open item.** How an attached caller's `priority`, `deadline`, and `cost`
 apply to a job it did not create.
+[D-252](#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)
+settles `deadline` and `id`; `priority` and `cost` stay rejected.
 
 **Consequences.** Coalescing suits idempotent reads. A coalesced value is
 handed to several callers, so bindings require it to be shareable: Rust
