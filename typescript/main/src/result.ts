@@ -62,6 +62,12 @@ class Failure<E extends object> {
   }
 }
 
+/** True for results Limitful made, and not for plain data of the same shape. */
+export const isLimitfulResult = (
+  value: unknown,
+): value is LimitfulResult<unknown, object> =>
+  value instanceof Success || value instanceof Failure;
+
 export const succeed = <T>(value: T): LimitfulResult<T, never> =>
   new Success(value);
 

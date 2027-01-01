@@ -10,7 +10,14 @@ import type {
 } from "../controller.js";
 import { libraryError, type TaskFailed } from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
-import { invalidCallOptions, isSignal } from "./call-options.js";
+import {
+  invalidCallOptions,
+  isSignal,
+  jobIdOf,
+  readCallOptions,
+  refuseSingleCallOptions,
+} from "./call-options.js";
+import { markControlled } from "./controlled.js";
 import { Coalescer } from "./coalescer.js";
 import type { CallError, JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
@@ -192,7 +199,12 @@ function control<
   ): LimitfulPromise<Value, Failure> => {
     const { promise, settle } = pending<Value, Failure>();
     const call = readCallOptions(callOptions);
-    submit({ input, id: jobIdOf(call, host), options: call, settle });
+    submit({
+      input,
+      id: jobIdOf(call, host.createJobId),
+      options: call,
+      settle,
+    });
     return promise;
   };
 
@@ -201,11 +213,7 @@ function control<
     mapOptions?: MapOptions<Options>,
   ): LimitfulPromise<Value, Failure>[] => {
     const shared = readCallOptions(mapOptions);
-    if (shared.id !== undefined || shared.startDeadline !== undefined) {
-      throw new TypeError(
-        "map does not accept id or startDeadline: they belong to a single call.",
-      );
-    }
+    refuseSingleCallOptions(shared);
     const entries = Array.from(items, (input) => ({
       input,
       id: host.createJobId(),
@@ -238,26 +246,10 @@ function control<
     return entries.map((entry) => entry.promise);
   };
 
-  return Object.freeze(Object.assign(controlled, { map }));
+  return markControlled(Object.freeze(Object.assign(controlled, { map })), {
+    acceptsPriority: keyOf?.mode !== "share",
+  });
 }
-
-/** Reads every option once, so that later changes to the object have no effect. */
-const readCallOptions = (options: CallOptions = {}): CallOptions => {
-  const { cost, id, priority, signal, startDeadline } = options;
-  return {
-    ...(cost === undefined ? {} : { cost }),
-    ...(id === undefined ? {} : { id }),
-    ...(priority === undefined ? {} : { priority }),
-    ...(signal === undefined ? {} : { signal }),
-    ...(startDeadline === undefined ? {} : { startDeadline }),
-  };
-};
-
-/** The caller's id, or a new one if it is missing or unusable. */
-const jobIdOf = (options: CallOptions, host: Host): string =>
-  typeof options.id === "string" && options.id !== ""
-    ? options.id
-    : host.createJobId();
 
 const metadata = ({ cost, priority, signal, startDeadline }: CallOptions) => ({
   cost,

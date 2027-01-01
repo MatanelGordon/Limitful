@@ -11,9 +11,12 @@ import {
   type LimitfulResult,
   milliseconds,
   type Result,
+  type RetryError,
   startWithin,
   type TaskContext,
   type TaskFailed,
+  type TaskThrewError,
+  withRetry,
 } from "../../src/index.js";
 
 type Equal<A, B> =
@@ -149,5 +152,42 @@ expectType<
   Equal<
     Awaited<ReturnType<typeof routed>>,
     LimitfulResult<number, LimitfulError | GroupRoutingError>
+  >
+>();
+
+// Retrying adds its own errors and keeps the input and the call options.
+const retried = withRetry(find, {
+  classify: (error) =>
+    error.type === "task-failed" && error.cause.type === "not-found"
+      ? { type: "caller-error" }
+      : { type: "transient-failure" },
+});
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof retried>>,
+    LimitfulResult<User, RetryError<TaskFailed<Missing> | LimitfulError>>
+  >
+>();
+void retried({ userId: "1" }, { priority: 1 });
+// @ts-expect-error A rate controller takes no cost, also when retried.
+void retried({ userId: "1" }, { cost: 1 });
+const plain = withRetry(async (input: { url: string }) => input.url.length);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof plain>>,
+    LimitfulResult<number, RetryError<TaskThrewError>>
+  >
+>();
+// @ts-expect-error Without a controller there is no queue.
+void plain({ url: "" }, { priority: 1 });
+// A retried function can be wrapped again, in either order.
+const outer = createRateController({ concurrency: 1 }).wrapResult(plain);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof outer>>,
+    LimitfulResult<
+      number,
+      LimitfulError | TaskFailed<RetryError<TaskThrewError>>
+    >
   >
 >();

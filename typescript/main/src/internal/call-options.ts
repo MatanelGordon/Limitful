@@ -52,3 +52,31 @@ function invalidCost(
     ? `cost ${cost} can never start: the most this controller can spend at once is ${maxCost}.`
     : undefined;
 }
+
+/** Reads every option once, so that later changes to the object have no effect. */
+export const readCallOptions = ({
+  cost,
+  id,
+  priority,
+  signal,
+  startDeadline,
+}: CallOptions = {}): CallOptions => ({
+  cost,
+  id,
+  priority,
+  signal,
+  startDeadline,
+});
+
+/** The caller's id, or a new one if it is missing or unusable. */
+export const jobIdOf = ({ id }: CallOptions, createId: () => string): string =>
+  typeof id === "string" && id !== "" ? id : createId();
+
+/** Throws for options that cannot apply to every item of a `map`. */
+export function refuseSingleCallOptions(options: CallOptions): void {
+  if (options.id !== undefined || options.startDeadline !== undefined) {
+    throw new TypeError(
+      "map does not accept id or startDeadline: they belong to a single call.",
+    );
+  }
+}

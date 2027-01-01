@@ -1,0 +1,80 @@
+import type { CallOptions, TaskContext } from "../../controller.js";
+import { libraryError } from "../../errors.js";
+import {
+  fail,
+  isLimitfulResult,
+  type LimitfulResult,
+  succeed,
+} from "../../result.js";
+import type { RetryPriority } from "../../retry.js";
+import { type Controlled, controlledInfo } from "../controlled.js";
+
+export type AttemptResult = LimitfulResult<unknown, object>;
+
+/** How a retry calls its function: with call options if Limitful wrapped it, else with a context. */
+export type Starter = Readonly<{
+  controlled: Controlled | undefined;
+  /** Calls the function once. The promise settles when the call has really ended, and never rejects. */
+  start: (
+    input: object,
+    call: CallOptions & Readonly<{ id: string }>,
+  ) => Promise<AttemptResult>;
+}>;
+
+type AnyFunction = (input: never, second: never) => unknown;
+
+export function createStarter(task: AnyFunction): Starter {
+  const controlled = controlledInfo(task);
+  const call = task as (input: object, second: unknown) => unknown;
+  if (controlled !== undefined) {
+    return {
+      controlled,
+      start: (input, options) => call(input, options) as Promise<AttemptResult>,
+    };
+  }
+  return {
+    controlled,
+    start: async (input, { id, signal }) => {
+      try {
+        const value = await call(input, createContext(id, signal));
+        // A function that calls a controller itself already returns a result.
+        return isLimitfulResult(value) ? value : succeed(value);
+      } catch (cause) {
+        return fail(libraryError({ type: "task-threw", jobId: id, cause }));
+      }
+    },
+  };
+}
+
+/** Creates a signal only if the task asks for one and the caller gave none. */
+function createContext(
+  jobId: string,
+  signal: AbortSignal | undefined,
+): TaskContext {
+  let own: AbortSignal | undefined;
+  return {
+    jobId,
+    get signal() {
+      return signal ?? (own ??= new AbortController().signal);
+    },
+  };
+}
+
+/** Throws if retries should go first where there is no order. */
+export function requireQueueFor(
+  priority: RetryPriority | undefined,
+  { controlled }: Starter,
+): void {
+  if (
+    priority === undefined ||
+    priority.type === "none" ||
+    controlled?.acceptsPriority
+  ) {
+    return;
+  }
+  throw new TypeError(
+    controlled === undefined
+      ? "retryPriority needs a function wrapped by a controller, because only that has a queue."
+      : "retryPriority cannot be used with shareJobBy, because a shared job has no priority of its own.",
+  );
+}

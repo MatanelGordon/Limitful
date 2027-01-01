@@ -16,6 +16,21 @@ export type {
   UnmatchedGroup,
 } from "./grouped-rate-controller.js";
 export { createGroupedRateController } from "./grouped-rate-controller.js";
+export type { RandomSource } from "./backoff.js";
+export { exponentialBackoff, exponentialBackoffPolicy } from "./backoff.js";
+export type {
+  OutcomeClass,
+  RetryCallOptions,
+  RetryContext,
+  RetryError,
+  RetryEvent,
+  RetryExhaustedError,
+  RetryOptions,
+  RetryPolicyError,
+  RetryPriority,
+  TaskThrewError,
+} from "./retry.js";
+export { withRetry } from "./retry.js";
 export type { Clock, ClockTimer, ClockTimerOptions } from "./clock.js";
 export { systemClock } from "./clock.js";
 export type {
