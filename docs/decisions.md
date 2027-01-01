@@ -731,6 +731,40 @@ not the default; a caller may choose it.
 page still says freshness is slightly longer than the interval. Binding docs:
 not yet edited.
 
+### D-265 A Go dynamic group states its queue bound as `MaxQueued(n)`
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30); Claude and Codex
+both advised it.
+
+**Decision.** `ConcurrencyGroup` and `ThroughputGroup` take the required queue
+bound as a labelled value, `ConcurrencyGroup(5, limitful.MaxQueued(20))`.
+`MaxQueued` returns an opaque struct, not a defined integer type, which untyped
+constants would still satisfy. Static groups use the same `MaxQueued(n)` as their
+optional setting.
+
+**Consequences.** Swapped or missing arguments do not compile. A zero-value
+struct is rejected when the group is built. Keeps D-246. Binding docs: not yet
+edited.
+
+### D-266 The controller's number is the ceiling, and policies report warnings
+
+**Status:** Accepted, with open items · **Source:** Owner decision (2026-12-30)
+· **Amends:** [D-167](#d-167-adaptivecapacitypolicy-proposes-controllers-validate-and-clamp)
+
+**Decision.**
+
+- With an adaptive policy attached, the number given to a controller is its hard
+  ceiling, on every controller and in every binding. The default overclock
+  policy states only the normal (nominal) value, so no number is written twice.
+- A setup that can run but does not make sense builds with a warning, not an
+  error. Example: a normal value at or above the ceiling, which leaves no room
+  to overclock; the ceiling still holds.
+- Every policy has a check that a controller's builder calls to collect these
+  warnings and tell the user.
+
+**Open.** How each binding delivers a warning, and the names of the check and of
+the nominal setter. Binding docs and the shared spec: not yet edited.
+
 ## Accumulators
 
 ### D-040 AsyncAccumulator invokes one true batch function per batch
