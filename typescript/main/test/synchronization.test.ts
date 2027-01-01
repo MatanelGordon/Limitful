@@ -286,6 +286,34 @@ describe("a controller with a scope", () => {
     expect(peak).toBe(5);
   });
 
+  // SP-024, SP-025: a loose scope is an in-memory one that divides the limit
+  it("holds back until it is within a share that became smaller", async () => {
+    let instances = 1;
+    const provider = createInMemorySynchronization({
+      share: (limit) => limit / instances,
+    });
+    const scope = new ScriptedScope(provider.scope("x"));
+    scope.mode = "loose";
+    const { run, task } = setupRate({ concurrency: 4 }, scope);
+    for (let id = 0; id < 8; id++) void run(item(id));
+    await settle();
+    expect(task.running).toBe(4);
+
+    instances = 2;
+    task.succeed(0);
+    task.succeed(1);
+    await settle();
+    expect(task.running).toBe(2);
+    task.succeed(2);
+    await settle();
+    expect(task.running).toBe(2);
+
+    instances = 1;
+    scope.signal();
+    await settle();
+    expect(task.running).toBe(4);
+  });
+
   it("does not let one busy controller starve another", async () => {
     const provider = createInMemorySynchronization();
     const order: string[] = [];
@@ -545,6 +573,24 @@ describe("claims", () => {
     cancel.abort();
     await settle();
     expect(task.started).toEqual([2]);
+  });
+});
+
+describe("denials that arrive together", () => {
+  it("keep the time at which the cheapest job may ask again", async () => {
+    const { clock, run, scope, task } = setupThroughput({ limit: 5 });
+    scope.onClaim = (request) => {
+      const cost = request.type === "throughput" ? request.cost : 1;
+      const retry = { type: "after", delay: seconds(cost * 10) } as const;
+      return answerOf({ type: "denied", retry });
+    };
+    void run(item(1), { cost: 1 });
+    void run(item(2), { cost: 4 });
+    await settle();
+    expect(scope.claims).toHaveLength(2);
+    scope.onClaim = undefined;
+    await clock.advance(10_000);
+    expect(task.started).toEqual([1, 2]);
   });
 });
 
@@ -989,4 +1035,118 @@ describe("a grouped controller with a scope", () => {
     await settle();
     expect(tasks[1].started).toEqual([11, 2]);
   });
+});
+
+/** A small generator, so that a failure can be repeated from its seed. */
+const randomFrom = (seed: number) => {
+  let state = seed;
+  return (below: number): number => {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return Math.floor((state / 2_147_483_648) * below);
+  };
+};
+
+describe("under random load", () => {
+  // SP-029, LC-007
+  it.each(Array.from({ length: 30 }, (_, seed) => seed + 1))(
+    "keeps the limit and leaks nothing (seed %i)",
+    async (seed) => {
+      const random = randomFrom(seed);
+      const clock = new VirtualClock();
+      const provider = createInMemorySynchronization({ clock });
+      const outcomes: Promise<unknown>[] = [];
+      let submitted = 0;
+      let running = 0;
+      let peak = 0;
+      const processes = [1, 2, 3].map(() => {
+        const scope = new ScriptedScope(provider.scope("x"));
+        const { controller, task } = setupRate(
+          { clock, concurrency: 4, queueWaitTimeout: seconds(3) },
+          scope,
+        );
+        const run = controller.wrap(async (input: Item, context) => {
+          peak = Math.max(peak, ++running);
+          try {
+            return await task.run(input, context);
+          } finally {
+            running--;
+          }
+        });
+        return { controller, run, scope, task };
+      });
+      const cancels: AbortController[] = [];
+      for (let step = 0; step < 300; step++) {
+        const process = processes[random(3)];
+        if (process === undefined) continue;
+        const { run, scope, task } = process;
+        const action = random(10);
+        if (action < 4) {
+          const cancel = new AbortController();
+          cancels.push(cancel);
+          outcomes.push(run(item(submitted++), { signal: cancel.signal }));
+        } else if (action < 5) cancels[random(cancels.length)]?.abort();
+        else if (action < 7) {
+          task.succeedAll();
+        } else if (action < 8) scope.isPaused = !scope.isPaused;
+        else if (action < 9) scope.answer();
+        else await clock.advance(random(1_000));
+        if (random(2) === 0) await settle();
+      }
+      const closing = processes.map(({ controller }) =>
+        controller.close({ mode: random(2) ? "drain" : "cancel-pending" }),
+      );
+      for (let round = 0; round < 200; round++) {
+        for (const { scope, task } of processes) {
+          scope.isPaused = false;
+          scope.answer();
+          task.succeedAll();
+        }
+        await clock.advance(10);
+      }
+      await Promise.all(closing);
+      expect(await Promise.all(outcomes)).toHaveLength(submitted);
+      expect(peak).toBeLessThanOrEqual(4);
+      expect(peak).toBeGreaterThan(1);
+      for (const { controller, scope } of processes) {
+        expect(scope.held).toBe(0);
+        expect(scope.listeners).toBe(0);
+        const { accepted, cancelled, failed, succeeded, timedOut } =
+          controller.snapshot().totals;
+        expect(succeeded + cancelled + timedOut + failed).toBe(accepted);
+      }
+      expect(clock.pendingTimers).toBe(0);
+    },
+  );
+
+  // SP-030
+  it.each(Array.from({ length: 15 }, (_, seed) => seed + 1))(
+    "survives a scope that fails at random (seed %i)",
+    async (seed) => {
+      const random = randomFrom(seed);
+      const scope = new ScriptedScope();
+      const claim = scope.claim;
+      scope.claim = (request, options) => {
+        const answer = claim(request, options);
+        if (random(3) > 0) return answer;
+        // The backend has decided, but the answer is lost on the way.
+        return answer.then(() => {
+          throw new Error("lost");
+        }) as never;
+      };
+      const { controller } = setupRate({ concurrency: 4 }, scope);
+      let running = 0;
+      let peak = 0;
+      const run = controller.wrap(async () => {
+        peak = Math.max(peak, ++running);
+        for (let turn = random(20); turn > 0; turn--) await Promise.resolve();
+        running--;
+      });
+      const calls = Array.from({ length: 100 }, (_, id) => run({ id }));
+      const results = await Promise.all(calls);
+      expect(results.every((it) => it.ok)).toBe(true);
+      expect(peak).toBe(4);
+      await controller.close().orThrow();
+      expect(scope.held).toBe(0);
+    },
+  );
 });

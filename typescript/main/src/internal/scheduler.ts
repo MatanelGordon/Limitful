@@ -680,9 +680,7 @@ export class Scheduler {
     if (grant === undefined) return;
     job.grant = undefined;
     this.#unblockLanes();
-    this.#claims?.giveBack(grant, () =>
-      this.#change(() => this.#unblockLanes()),
-    );
+    this.#claims?.giveBack(grant, () => this.wake());
   }
 
   #unblockLanes(): void {

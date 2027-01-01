@@ -225,10 +225,13 @@ export function describeSynchronizationProvider(
 
     // SP-015
     it("never raises the limit for an older epoch", async () => {
-      const { scope } = await setup();
+      const { advance, scope } = await setup();
       const strict = { ...PER_MINUTE, limit: 1 };
       await take(scope, credits(1, strict, 2));
       const obsolete = { ...PER_MINUTE, limit: 9 };
+      expect(await isGranted(scope, credits(1, obsolete, 1))).toBe(false);
+      await advance(60_000);
+      expect(await isGranted(scope, credits(1, obsolete, 1))).toBe(true);
       expect(await isGranted(scope, credits(1, obsolete, 1))).toBe(false);
     });
 
