@@ -188,6 +188,18 @@ async fn a_panic_releases_the_slot() {
     limit.run(ok()).await.unwrap();
 }
 
+// RC-007: work that panics in its destructor after it finished is reported as
+// a panic, not as a cancellation nobody asked for
+#[tokio::test]
+async fn work_that_panics_in_its_destructor_is_reported_as_panicked() {
+    let limit = RateController::builder(1).build().unwrap();
+    let events = record(&limit);
+    let job = limit.spawn(common::ExplodesWhenDropped(common::Bomb));
+    assert!(tokio::spawn(job).await.unwrap_err().is_panic());
+    assert_eq!(events.outcomes()[0].1, JobOutcome::Panicked);
+    assert_eq!(limit.snapshot().in_flight, 0);
+}
+
 // RC-011: the snapshot matches what can be observed
 #[tokio::test]
 async fn a_snapshot_matches_the_state() {

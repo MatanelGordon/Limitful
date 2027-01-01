@@ -288,6 +288,35 @@ async fn listeners_may_read_the_controller() {
     assert_eq!(seen.all(), [(1, None, 1), (1, None, 0)]);
 }
 
+// OB-003 for throughput limits: a listener whose destructor panics when it
+// detaches itself harms neither the job nor delivery
+#[tokio::test(start_paused = true)]
+async fn a_listener_whose_destructor_panics_is_isolated() {
+    let pace = per_second(5, FIXED).build().unwrap();
+    common::listen_once_then_explode(&pace);
+    let job = tokio::spawn({
+        let pace = pace.clone();
+        async move { pace.run(ok()).await }
+    });
+    assert!(matches!(job.await, Ok(Ok(()))), "the job is not harmed");
+    assert_eq!(pace.snapshot().listener_panics, 1);
+    let events = record(&pace);
+    pace.run(ok()).await.unwrap();
+    assert_eq!(events.outcomes().len(), 1, "events are still delivered");
+}
+
+// RC-007 for throughput limits: work that panics in its destructor after it
+// finished is reported as a panic
+#[tokio::test(start_paused = true)]
+async fn work_that_panics_in_its_destructor_is_reported_as_panicked() {
+    let pace = per_second(5, FIXED).build().unwrap();
+    let events = record(&pace);
+    let job = pace.spawn(common::ExplodesWhenDropped(common::Bomb));
+    assert!(tokio::spawn(job).await.unwrap_err().is_panic());
+    assert_eq!(events.outcomes()[0].1, limitful::JobOutcome::Panicked);
+    assert_eq!(pace.snapshot().in_flight, 0);
+}
+
 // TC-021: a drain keeps to the limit
 #[tokio::test(start_paused = true)]
 async fn a_drain_keeps_to_the_limit() {

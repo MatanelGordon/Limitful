@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 
 use pin_project_lite::pin_project;
@@ -155,10 +155,13 @@ where
             return polled_after_completion();
         };
         admitted.polling = true;
-        let polled = work.poll(cx);
-        admitted.polling = false;
-        let result = ready!(polled);
+        let Poll::Ready(result) = work.poll(cx) else {
+            admitted.polling = false;
+            return Poll::Pending;
+        };
+        // Still the work's own code: a destructor that panics is a panic of the job.
         this.work.set(None);
+        admitted.polling = false;
         admitted.finish(match &result {
             Ok(_) => JobOutcome::Succeeded,
             Err(_) => JobOutcome::Failed,

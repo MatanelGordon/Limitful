@@ -526,7 +526,8 @@ impl State {
 pub(crate) struct Admitted {
     engine: Arc<Engine>,
     ticket: Option<Arc<Ticket>>,
-    /// Set while the work is being polled, so that an unwinding drop is a panic.
+    /// Set while the work is polled, and while it is dropped after it finished, so
+    /// that an unwinding drop is a panic.
     pub(crate) polling: bool,
 }
 

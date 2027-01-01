@@ -10,10 +10,12 @@
 use std::{
     convert::Infallible,
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
 };
 
 use limitful::{
@@ -162,6 +164,38 @@ pub fn runtime(paused: bool) -> tokio::runtime::Runtime {
         .start_paused(paused)
         .build()
         .expect("a runtime")
+}
+
+/// Panics when it is dropped, unless its thread is unwinding already.
+pub struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking(), "a destructor panics");
+    }
+}
+
+/// Work that succeeds at once, and panics when it is dropped afterwards.
+pub struct ExplodesWhenDropped(pub Bomb);
+
+impl Future for ExplodesWhenDropped {
+    type Output = Result<(), Infallible>;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Attaches a listener that detaches itself at its first event. The hub then
+/// holds the last reference to it, and dropping it panics.
+pub fn listen_once_then_explode(limit: &impl Observed) {
+    let slot: Arc<Mutex<Option<Subscription>>> = Arc::default();
+    let (mine, bomb) = (Arc::clone(&slot), Bomb);
+    let subscription = limit.listen(move |_| {
+        let _bomb = &bomb;
+        drop(mine.lock().unwrap().take());
+    });
+    *slot.lock().unwrap() = Some(subscription);
 }
 
 /// Work that fails the test if it is ever polled.
