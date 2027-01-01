@@ -29,13 +29,24 @@ export function readRetryOptions(
     classify,
     clock = systemClock,
     delay,
+    onEvent,
+    onListenerError,
     random = Math.random,
   } = options;
+  if ("retries" in options) {
+    throw new TypeError(
+      "There is no retries option. Use attempts, which includes the first call: 2 retries are 3 attempts.",
+    );
+  }
   if (backoff !== undefined && delay !== undefined) {
     throw new TypeError("Use either delay or backoff, not both.");
   }
   if (backoff !== undefined) requireFunction("backoff", backoff);
   if (classify !== undefined) requireFunction("classify", classify);
+  if (onEvent !== undefined) requireFunction("onEvent", onEvent);
+  if (onListenerError !== undefined) {
+    requireFunction("onListenerError", onListenerError);
+  }
   requireFunction("random", random);
   requireMethod("clock", clock, "now");
   requireMethod("clock", clock, "setTimer");

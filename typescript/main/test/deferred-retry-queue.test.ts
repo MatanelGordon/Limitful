@@ -132,6 +132,99 @@ describe("jobs", () => {
     expect(task.peak).toBe(2);
   });
 
+  // D-256, D-257: a job that is reported is no longer in the queue
+  it("has room and a true snapshot while it reports a job", async () => {
+    const seen: unknown[] = [];
+    const look = (name: string): void => {
+      const { running, totals } = queue.snapshot();
+      seen.push([name, running, totals.succeeded]);
+    };
+    const { queue, submit, task } = setup({
+      maxQueued: 1,
+      onFinished: ({ input }) => {
+        look("onFinished");
+        if (input.id === 1) accepted.push(queue.submit(item(2)));
+      },
+    });
+    const accepted: ReturnType<typeof queue.submit>[] = [];
+    queue.subscribe(({ type }) => look(type));
+    await submit(1);
+    task.succeed(1);
+    await settle();
+    expect(seen).toEqual([
+      ["onFinished", 0, 1],
+      ["retry-finished", 1, 1],
+    ]);
+    expect((await accepted[0])?.ok).toBe(true);
+    expect(task.started).toEqual([1, 2]);
+  });
+
+  it("can be closed from onFinished, after every report", async () => {
+    const order: string[] = [];
+    const { queue, submit, task } = setup({
+      onFinished: () => {
+        void queue.close().then(() => order.push("closed"));
+        order.push(`finished while ${queue.snapshot().state}`);
+      },
+    });
+    queue.subscribe(({ type }) =>
+      order.push(`${type} while ${queue.snapshot().state}`),
+    );
+    await submit(1);
+    task.succeed(1);
+    await settle();
+    expect(order).toEqual([
+      "finished while draining",
+      "retry-finished while draining",
+      "closed",
+    ]);
+  });
+
+  it("does not strand a job or close() if the clock throws", async () => {
+    let isBroken = false;
+    class BreakableClock extends VirtualClock {
+      override now(): number {
+        if (isBroken) throw new Error("clock");
+        return super.now();
+      }
+    }
+    for (const breaksWhile of ["running", "waiting"]) {
+      const clock = new BreakableClock(0);
+      const { fail, queue, submit } = setup({ clock });
+      const job = await submit(1);
+      if (breaksWhile === "waiting") await fail(1);
+      isBroken = true;
+      if (breaksWhile === "running") await fail(1);
+      else await clock.advance(100).catch(() => {});
+      isBroken = false;
+      await settle();
+      expect(job.status).toBe("failed");
+      expect(await job.done).toMatchObject({
+        error: { type: "retry-policy-threw", cause: new Error("clock") },
+      });
+      await queue.close().orThrow();
+    }
+  });
+
+  it("is not affected by a subscriber that throws", async () => {
+    const errors: unknown[] = [];
+    const { clock, fail, queue, submit, task } = setup({
+      onListenerError: (error) => errors.push(error),
+    });
+    queue.subscribe(({ type }) => {
+      throw new Error(type);
+    });
+    const { types } = recordEvents(queue);
+    const job = await submit(1);
+    await fail(1);
+    await clock.advance(100);
+    task.succeed(1);
+    expect((await job.done).ok).toBe(true);
+    await queue.close().orThrow();
+    expect(types()).toEqual(["attempt-failed", "retry-finished"]);
+    expect(errors).toEqual(types().map((type) => new Error(type)));
+  });
+
   it("is not affected by callbacks that throw", async () => {
     const errors: unknown[] = [];
     const { queue, submit, task } = setup({
@@ -191,9 +284,14 @@ describe("closing", () => {
       gracefulShutdownPeriod: milliseconds(50),
     });
     const jobs = [await submit(1), await submit(2), await submit(3)];
+    const { events } = recordEvents(queue);
     const closed = queue.close({ mode: "cancel-pending" });
     task.succeed(1);
     await fail(2);
+    // No retry is announced, because none will come.
+    expect(events.find(({ type }) => type === "attempt-failed")).toMatchObject({
+      nextDelay: undefined,
+    });
     expect((await jobs[0]?.done)?.ok).toBe(true);
     expect(await jobs[1]?.done).toMatchObject({ error: { type: "cancelled" } });
     expect(task.contexts.get(3)?.signal.aborted).toBe(false);
@@ -214,6 +312,92 @@ describe("closing", () => {
     await clock.advance(50);
     expect(await job.done).toMatchObject({ error: { type: "cancelled" } });
     await closed.orThrow();
+  });
+
+  it("gives no retry to a job whose failure makes a listener close", async () => {
+    const { clock, fail, queue, submit, task } = setup({
+      gracefulShutdownPeriod: milliseconds(500),
+    });
+    queue.subscribe(({ type }) => {
+      if (type === "attempt-failed")
+        void queue.close({ mode: "cancel-pending" });
+    });
+    const job = await submit(1);
+    await fail(1);
+    expect(await job.done).toMatchObject({
+      error: { type: "cancelled", reason: "shutdown" },
+    });
+    await clock.advance(1_000);
+    expect(task.started).toEqual([1]);
+  });
+
+  it("cancels the rest when a drain is escalated", async () => {
+    const { fail, queue, submit, task } = setup();
+    const waiting = await submit(1);
+    await fail(1);
+    const running = await submit(2);
+    const drained = queue.close();
+    await settle();
+    expect(waiting.status).toBe("waiting");
+    const cancelled = queue.close({ mode: "cancel-pending" });
+    for (const job of [waiting, running]) {
+      expect(await job.done).toMatchObject({
+        error: { type: "cancelled", reason: "shutdown" },
+      });
+    }
+    task.succeed(2);
+    await drained.orThrow();
+    await cancelled.orThrow();
+    expect(queue.snapshot().state).toBe("closed");
+  });
+
+  it("lets a caller stop waiting for the close", async () => {
+    const { queue, submit, task } = setup();
+    const job = await submit(1);
+    const abort = new AbortController();
+    const closed = queue.close({ signal: abort.signal });
+    abort.abort();
+    expect(await closed).toMatchObject({ error: { type: "close-cancelled" } });
+    expect(queue.snapshot().state).toBe("draining");
+    task.succeed(1);
+    expect((await job.done).ok).toBe(true);
+    await queue.close().orThrow();
+  });
+
+  it("cancels jobs that wait, queue and run in a controller", async () => {
+    const clock = new VirtualClock(0);
+    const controller = createRateController({ concurrency: 1, clock });
+    const task = new ManualTask();
+    const queue = createDeferredRetryQueue(controller.wrap(task.run), {
+      clock,
+    });
+    const submit = (id: number) => queue.submit(item(id)).orThrow();
+    const jobs = [await submit(1), await submit(2), await submit(3)];
+    task.fail(1, new Error("boom"));
+    await settle();
+    expect(jobs.map(({ status }) => status)).toEqual([
+      "waiting",
+      "running",
+      "running",
+    ]);
+    const closed = queue.close({ mode: "cancel-pending" });
+    for (const [index, stage] of [
+      "executing",
+      "executing",
+      "queued",
+    ].entries()) {
+      expect(await jobs[index]?.done).toMatchObject({
+        error: { type: "cancelled", stage, reason: "shutdown" },
+      });
+    }
+    expect(task.started).toEqual([1, 2]);
+    // The controller owns the cancelled task, and waits for it.
+    await closed.orThrow();
+    expect(controller.snapshot().inFlight).toBe(1);
+    const controllerClosed = controller.close();
+    task.succeed(2);
+    await controllerClosed.orThrow();
+    expect(queue.snapshot().totals.cancelled).toBe(3);
   });
 });
 

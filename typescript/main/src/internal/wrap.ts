@@ -209,15 +209,14 @@ function control<
     return promise;
   };
 
-  const map = (
-    items: Iterable<Readonly<Input>>,
-    mapOptions?: MapOptions<Options>,
+  const mapWithIds = (
+    inputs: readonly object[],
+    ids: readonly string[],
+    shared: CallOptions,
   ): LimitfulPromise<Value, Failure>[] => {
-    const shared = readCallOptions(mapOptions);
-    refuseSingleCallOptions(shared);
-    const entries = Array.from(items, (input) => ({
+    const entries = inputs.map((input, index) => ({
       input,
-      id: host.createJobId(),
+      id: ids[index] as string,
       route: undefined as Route | Refusal | undefined,
       ...pending<Value, Failure>(),
     }));
@@ -247,7 +246,20 @@ function control<
     return entries.map((entry) => entry.promise);
   };
 
+  const map = (
+    items: Iterable<Readonly<Input>>,
+    mapOptions?: MapOptions<Options>,
+  ): LimitfulPromise<Value, Failure>[] => {
+    const shared = readCallOptions(mapOptions);
+    refuseSingleCallOptions(shared);
+    const inputs = Array.from(items);
+    const ids = inputs.map(() => host.createJobId());
+    return mapWithIds(inputs, ids, shared);
+  };
+
   return markControlled(Object.freeze(Object.assign(controlled, { map })), {
+    hasQueue: true,
+    mapWithIds,
     acceptsPriority: keyOf?.mode !== "share",
   });
 }

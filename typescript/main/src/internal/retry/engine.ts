@@ -1,10 +1,15 @@
 import type { CallOptions } from "../../controller.js";
 import { startWithin } from "../../controller.js";
 import type { Duration } from "../../duration.js";
-import { type CancellationReason, libraryError } from "../../errors.js";
+import {
+  type CancellationReason,
+  isLibraryError,
+  type LimitfulError,
+  libraryError,
+} from "../../errors.js";
 import { fail } from "../../result.js";
 import type { RetryContext, RetryEvent } from "../../retry.js";
-import { cancelled } from "../outcomes.js";
+import { cancelled, timedOut } from "../outcomes.js";
 import { isAdmissionRefusal, isTerminal } from "./failures.js";
 import type { RetryPolicy } from "./policy.js";
 import type { AttemptResult } from "./starter.js";
@@ -27,41 +32,61 @@ export type RetriedCall = Readonly<{
   /** Waits for `delay`, or until the signal aborts. Nothing else is held meanwhile. */
   sleep: (delay: Duration, signal: AbortSignal | undefined) => Promise<void>;
   cancelReason?: () => CancellationReason;
+  /** Called before a retry is announced. It may abort the signal to prevent the retry. */
+  beforeRetry?: () => void;
   onEvent: (event: RetryEvent<object>) => void;
 }>;
 
-/** Repeats a call until it succeeds, may not be repeated, or has no attempts left. */
+/**
+ * Repeats a call until it succeeds, may not be repeated, or has no attempts
+ * left. Never rejects: whatever a policy function or the clock throws becomes
+ * the result.
+ */
 export async function runAttempts(call: RetriedCall): Promise<AttemptResult> {
+  const errors: object[] = [];
+  try {
+    return await repeat(call, errors);
+  } catch (cause) {
+    return fail(
+      libraryError({
+        type: "retry-policy-threw",
+        jobId: call.callId,
+        cause,
+        errors: Object.freeze([...errors]),
+      }),
+    );
+  }
+}
+
+/** Adds the error of each failed attempt to `errors`. Throws what the policy throws. */
+async function repeat(
+  call: RetriedCall,
+  errors: object[],
+): Promise<AttemptResult> {
   const { callId, input, options, policy } = call;
   const { priority, signal, startDeadline } = options;
   const begunAt = policy.clock.now();
-  const errors: object[] = [];
+  const deadlineAt = begunAt + (startDeadline?.duration ?? Infinity);
+  /** What is left of the deadline. It is about the first start, so it ends with that. */
+  let deadline = startDeadline;
   let hasStarted = false;
 
   const isCancelled = (): boolean => signal?.aborted ?? false;
   const cancelledAt = (stage: "pre-admission" | "executing") =>
     fail(cancelled(callId, stage, call.cancelReason?.() ?? "caller"));
+  /** Between attempts, `stage` tells whether the task ever ran. */
+  const cancelledBetween = () =>
+    cancelledAt(hasStarted ? "executing" : "pre-admission");
 
+  if (isCancelled()) return cancelledAt("pre-admission");
   for (let attempt = 1; ; attempt++) {
-    if (isCancelled()) return cancelledAt("pre-admission");
     const goesFirst = attempt > 1 && policy.goesFirst();
     const started = call.start(
       {
         ...options,
         id: callId,
         priority: goesFirst ? FIRST : priority,
-        // The deadline is about the first start, so it ends with that.
-        startDeadline:
-          startDeadline === undefined || hasStarted
-            ? undefined
-            : attempt === 1
-              ? startDeadline
-              : startWithin(
-                  Math.max(
-                    0,
-                    begunAt + startDeadline.duration - policy.clock.now(),
-                  ) as Duration,
-                ),
+        startDeadline: deadline,
       },
       attempt,
     );
@@ -72,14 +97,15 @@ export async function runAttempts(call: RetriedCall): Promise<AttemptResult> {
     if (result.ok) return result;
 
     const { error } = result;
+    if (isTerminal(error)) {
+      return isCancelled() ? withReason(result, call.cancelReason?.()) : result;
+    }
     errors.push(error);
     const elapsedMs = policy.clock.now() - begunAt;
     hasStarted ||= !isAdmissionRefusal(error);
-    const missedDeadline =
-      !hasStarted &&
-      startDeadline !== undefined &&
-      elapsedMs >= startDeadline.duration;
-    const mayRepeat = !isTerminal(error) && !missedDeadline && !isCancelled();
+    const isTooLate = (wait: number): boolean =>
+      !hasStarted && begunAt + elapsedMs + wait >= deadlineAt;
+    const mayRepeat = !isTooLate(0) && !isCancelled();
 
     const context: RetryContext<object, object> = Object.freeze({
       input,
@@ -89,7 +115,18 @@ export async function runAttempts(call: RetriedCall): Promise<AttemptResult> {
       elapsedMs,
       random: policy.random,
     });
-    let retryable: boolean;
+    const announce = (nextDelay: Duration | undefined): void =>
+      call.onEvent(
+        Object.freeze({
+          type: "attempt-failed",
+          callId,
+          attempt,
+          error,
+          elapsedMs,
+          nextDelay,
+        }),
+      );
+    let retryable = false;
     let delay: Duration | undefined;
     try {
       retryable = mayRepeat && policy.shouldRetry(context);
@@ -97,30 +134,13 @@ export async function runAttempts(call: RetriedCall): Promise<AttemptResult> {
         delay = policy.delayAfter(context);
       }
     } catch (cause) {
-      return fail(
-        libraryError({
-          type: "retry-policy-threw",
-          jobId: callId,
-          cause,
-          errors: context.errors,
-        }),
-      );
+      announce(undefined);
+      throw cause;
     }
-    call.onEvent(
-      Object.freeze({
-        type: "attempt-failed",
-        callId,
-        attempt,
-        error,
-        elapsedMs,
-        nextDelay: delay,
-      }),
-    );
-    if (!mayRepeat) {
-      return isCancelled() && !isTerminal(error)
-        ? cancelledAt("executing")
-        : result;
-    }
+    if (delay !== undefined) call.beforeRetry?.();
+    const mayWait = delay !== undefined && !isCancelled() && !isTooLate(delay);
+    announce(mayWait ? delay : undefined);
+    if (!mayRepeat) return isCancelled() ? cancelledBetween() : result;
     if (delay === undefined) {
       return !retryable && attempt === 1
         ? result
@@ -133,8 +153,34 @@ export async function runAttempts(call: RetriedCall): Promise<AttemptResult> {
             }),
           );
     }
-    await call.sleep(delay, signal);
+    if (mayWait) await call.sleep(delay, signal);
+    if (isCancelled()) return cancelledBetween();
+    if (!mayWait) {
+      return fail(
+        libraryError({ type: "deadline-unreachable", jobId: callId }),
+      );
+    }
+    if (hasStarted) {
+      deadline = undefined;
+    } else if (startDeadline !== undefined) {
+      const left = deadlineAt - policy.clock.now();
+      // The timer of the wait may have been late.
+      if (left <= 0) return fail(timedOut(callId, "pre-admission"));
+      deadline = startWithin(left as Duration);
+    }
   }
+}
+
+/** A controller that saw the signal abort blames the caller, but this queue may have closed. */
+function withReason(
+  result: AttemptResult,
+  reason: CancellationReason | undefined,
+): AttemptResult {
+  if (result.ok || reason !== "shutdown") return result;
+  const error = result.error as LimitfulError;
+  return isLibraryError(error) && error.type === "cancelled"
+    ? fail(cancelled(error.jobId, error.stage, reason))
+    : result;
 }
 
 /** Stops waiting for a task when the signal aborts. The task may go on. */
