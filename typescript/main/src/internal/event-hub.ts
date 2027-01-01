@@ -1,0 +1,41 @@
+/** Delivers events synchronously and keeps a throwing listener away from the emitter. */
+export class EventHub<Event> {
+  readonly #listeners = new Map<symbol, (event: Event) => void>();
+  readonly #onListenerError: ((error: unknown) => void) | undefined;
+
+  constructor(onListenerError?: (error: unknown) => void) {
+    this.#onListenerError = onListenerError;
+  }
+
+  /** False when building an event would be wasted work. */
+  get active(): boolean {
+    return this.#listeners.size > 0;
+  }
+
+  subscribe(listener: (event: Event) => void): () => void {
+    const id = Symbol("subscription");
+    this.#listeners.set(id, listener);
+    return () => {
+      this.#listeners.delete(id);
+    };
+  }
+
+  emit(event: Event): void {
+    Object.freeze(event);
+    for (const listener of [...this.#listeners.values()]) {
+      try {
+        listener(event);
+      } catch (error) {
+        this.#report(error);
+      }
+    }
+  }
+
+  #report(error: unknown): void {
+    try {
+      this.#onListenerError?.(error);
+    } catch {
+      // The hook is the last place a telemetry failure can go.
+    }
+  }
+}

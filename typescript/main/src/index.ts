@@ -1,7 +1,69 @@
 /**
- * Limitful — load-leveling utilities (TypeScript).
+ * Queues, limits and batching for asynchronous functions.
  *
- * This package is a work-in-progress scaffold. No runtime behavior is implemented yet.
+ * @packageDocumentation
  */
 
-export {};
+export type { Clock, ClockTimer, ClockTimerOptions } from "./clock.js";
+export { systemClock } from "./clock.js";
+export type {
+  AdmissionOptions,
+  Awaitable,
+  CallOptions,
+  CloseOptions,
+  CommonControllerOptions,
+  ConcurrencyCallOptions,
+  ConfigurationWarning,
+  ControlledFunction,
+  Controller,
+  ControllerEvent,
+  ControllerSnapshot,
+  ControllerState,
+  DuplicatePolicy,
+  JobTotals,
+  MapOptions,
+  Overflow,
+  OwnerOptions,
+  QueueOptions,
+  ResultTask,
+  StartDeadline,
+  StartEstimate,
+  Task,
+  TaskContext,
+  WrapOptions,
+} from "./controller.js";
+export { startWithin } from "./controller.js";
+export type { Duration } from "./duration.js";
+export { milliseconds, minutes, seconds } from "./duration.js";
+export type {
+  CancellationReason,
+  CloseError,
+  LimitfulError,
+  TaskFailed,
+} from "./errors.js";
+export type {
+  RateController,
+  RateControllerEvent,
+  RateControllerOptions,
+  RateControllerSnapshot,
+  SlotEvent,
+} from "./rate-controller.js";
+export { createRateController } from "./rate-controller.js";
+export type { LimitfulPromise, LimitfulResult, Result } from "./result.js";
+export { LimitfulException } from "./result.js";
+export type {
+  ClaimDecision,
+  ClaimIdentity,
+  GrantedClaim,
+  SynchronizationCapability,
+  SynchronizationClaim,
+  SynchronizationError,
+  SynchronizationMode,
+  SynchronizationScope,
+  SynchronizationSnapshot,
+} from "./synchronization/types.js";
+export type {
+  Quota,
+  ThroughputRule,
+  ThroughputStrategy,
+} from "./throughput-rule.js";

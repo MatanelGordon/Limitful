@@ -1,0 +1,97 @@
+import type { Awaitable, StartDeadline, TaskContext } from "../controller.js";
+import type { LimitfulError, TaskFailed } from "../errors.js";
+import type { GrantedClaim } from "../synchronization/types.js";
+import type { JobList } from "./job-list.js";
+import type { TimeEntry } from "./time-queue.js";
+
+/** What a job's caller learns. `value` and domain errors stay untyped inside the scheduler. */
+export type JobOutcome =
+  | Readonly<{ ok: true; value: unknown }>
+  | Readonly<{ ok: false; error: LimitfulError | TaskFailed<object> }>;
+
+/** Everything the scheduler needs to know about a submitted call. */
+export type JobRequest = Readonly<{
+  id: string;
+  lane: number;
+  name?: string | undefined;
+  priority?: number | undefined;
+  cost?: number | undefined;
+  startDeadline?: StartDeadline | undefined;
+  signal?: AbortSignal | undefined;
+  /** Rejects this job while another queued job has the same key. */
+  key?: Readonly<{ unique: string; display: string }> | undefined;
+  run: (context: TaskContext) => Awaitable<unknown>;
+  /** Turns the fulfilled value of `run` into an outcome. */
+  interpret: (value: unknown) => JobOutcome;
+  onStart?: (() => void) | undefined;
+  onSettle: (outcome: JobOutcome) => void;
+}>;
+
+export type JobStage =
+  | "submitted"
+  | "waiting"
+  | "queued"
+  /** Still queued, while a synchronization scope decides. */
+  | "claiming"
+  | "executing";
+
+const NEUTRAL_BAND = 5;
+export const BANDS = 11;
+
+/** Priorities from -5 to 5 map to bands 0 to 10. */
+export const bandOf = (priority: number | undefined): number =>
+  Math.min(5, Math.max(-5, priority ?? 0)) + NEUTRAL_BAND;
+
+/** A submitted call. Only the scheduler changes it. */
+export class Job {
+  readonly request: JobRequest;
+  readonly sequence: number;
+  readonly submittedAt: number;
+  readonly band: number;
+  readonly cost: number;
+  stage: JobStage = "submitted";
+  /** The caller has its outcome. */
+  settled = false;
+  startedAt: number | undefined;
+  timer: TimeEntry | undefined;
+  claim: GrantedClaim | undefined;
+  claimAttempts = 0;
+  onAbort: (() => void) | undefined;
+  previous: Job | undefined;
+  next: Job | undefined;
+  list: JobList | undefined;
+  #controller: AbortController | undefined;
+
+  constructor(request: JobRequest, sequence: number, submittedAt: number) {
+    this.request = request;
+    this.sequence = sequence;
+    this.submittedAt = submittedAt;
+    this.band = bandOf(request.priority);
+    this.cost = request.cost ?? 1;
+  }
+
+  get id(): string {
+    return this.request.id;
+  }
+
+  /** When the caller's start deadline passes, or Infinity. */
+  get deadlineAt(): number {
+    const deadline = this.request.startDeadline;
+    return deadline === undefined
+      ? Infinity
+      : this.submittedAt + deadline.duration;
+  }
+
+  /** Created on first use: most tasks never look at it. */
+  get signal(): AbortSignal {
+    return this.#abortController().signal;
+  }
+
+  abort(reason: unknown): void {
+    this.#abortController().abort(reason);
+  }
+
+  #abortController(): AbortController {
+    return (this.#controller ??= new AbortController());
+  }
+}
