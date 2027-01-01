@@ -1,146 +1,115 @@
-# Observability
+# Events and snapshots
 
-> [TypeScript v1](./README.md) follows
-> [observability.md](../../subsystems/observability.md).
+Every controller and accumulator reports what it does in two ways:
 
-Every stateful utility exposes two dependency-free surfaces:
-
-- `snapshot()` returns an immutable point-in-time value.
-- `subscribe(listener)` receives a readonly discriminated event union and
-  returns an idempotent unsubscribe function.
-
-The core does not depend on Node's `EventEmitter`, a logger, OpenTelemetry, or a
-reactive-stream library.
-
-## Simple metric collection
+- `subscribe(listener)` calls you for each event, and returns a function that
+  unsubscribes.
+- `snapshot()` returns the current state.
 
 ```ts
-const controller = createRateController({
-  concurrency: 8,
-  maxQueued: 100,
-});
+const controller = createRateController({ concurrency: 8 });
 
 const unsubscribe = controller.subscribe((event) => {
   switch (event.type) {
     case "job-started":
-      metrics.increment("limitful.jobs.started");
-      return;
+      metrics.observe("queue_time_ms", event.queuedForMs);
+      break;
     case "job-finished":
-      metrics.observe("limitful.job.duration", event.durationMs);
-      return;
+      metrics.observe("run_time_ms", event.durationMs);
+      break;
     case "job-rejected":
-      metrics.increment("limitful.jobs.rejected", { reason: event.reason });
-      return;
-    default:
-      return assertNever(event);
+      metrics.increment("rejected", { reason: event.reason });
+      break;
+  }
+});
+
+await controller.close().orThrow();
+unsubscribe();
+```
+
+Limitful never logs by itself. The language-neutral rules are in
+[observability](../../subsystems/observability.md).
+
+## Controller events
+
+Every event has a `type`, the `controllerId` and `occurredAt`. Events about a job
+also have its `jobId`, the `taskName` if you gave `wrap` a `name`, and the `group`
+on grouped controllers.
+
+| Event | Extra fields | When |
+| --- | --- | --- |
+| `job-queued` | `queueDepth` | A call enters the queue |
+| `job-started` | `queuedForMs` | The task starts |
+| `job-finished` | `outcome`, `durationMs`, `error?` | The caller has its outcome |
+| `job-rejected` | `reason` | The call was refused |
+| `call-coalesced` | `callId` | A call joined the job `jobId` through `shareJobBy` |
+| `controller-state-changed` | `from`, `to` | Closing begins or ends |
+| `synchronization-failed` | `operation`, `error` | A synchronization scope broke its contract |
+
+`job-finished` is about the **caller**. A task that timed out or was cancelled may
+still run. `durationMs` is 0 if the task never started.
+
+The `reason` of a rejection is the `type` of its [error](./controller.md#error-model).
+
+Rate and grouped controllers add:
+
+| Event | Extra fields | When |
+| --- | --- | --- |
+| `slot-acquired`, `slot-released` | `inFlight` | A task starts or has really ended |
+
+Throughput controllers add:
+
+| Event | Extra fields | When |
+| --- | --- | --- |
+| `credits-spent` | `cost` | A task starts |
+| `eligibility-delayed` | `waitMs` | Queued work has to wait for the limit |
+| `quota-adjusted` | `balance`, `previousBalance` | `adjustQuota()` succeeded |
+| `configuration-updated` | `generation`, `previousGeneration` | `update()` succeeded |
+
+Events of the [accumulator](./async-accumulator.md#snapshot-and-events) and of
+[retries](./retry-decorator.md) are on their own pages.
+
+## Snapshots
+
+Every controller snapshot has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `running`, `draining`, `cancelling` or `closed` |
+| `inFlight` | Tasks that have not ended, also if their caller has an outcome already |
+| `queued` | Calls in the queue |
+| `waitingForQueue` | Callers that wait for room in the queue |
+| `totals` | `accepted`, `started`, `succeeded`, `failed`, `rejected`, `cancelled` and `timedOut` since creation |
+| `synchronization` | How the limit is shared. `{ type: "none" }` for one process |
+
+The pages of the controllers list what they add. Snapshots and events are
+read-only. They never contain the input of a call.
+
+## What listeners can rely on
+
+- Listeners run synchronously, after the change is complete. They may call the
+  controller again.
+- One controller delivers its events in order. There is no order between
+  different controllers.
+- A listener that throws affects neither the job nor other listeners. Pass
+  `onListenerError` to hear about it. Without it the error is dropped.
+- Without subscribers, no event objects are created.
+
+Do not use `jobId` as a metric label. It has too many different values. `type`,
+`reason`, `outcome` and your own `taskName` are safe.
+
+## Forward to OpenTelemetry
+
+`limitful` does not depend on OpenTelemetry, and v1 has no package for it. Pass
+the events to your own instruments:
+
+```ts
+const controller = createRateController({ concurrency: 8 });
+const finished = meter.createCounter("limitful.jobs.finished");
+
+controller.subscribe((event) => {
+  if (event.type === "job-finished") {
+    finished.add(1, { outcome: event.outcome, task: event.taskName ?? "none" });
   }
 });
 ```
-
-## Shared event envelope
-
-```ts
-type ControllerEvent =
-  | Readonly<{
-      type: "job-queued";
-      controllerId: string;
-      taskName?: string;
-      jobId: string;
-      queueDepth: number;
-      occurredAt: number;
-    }>
-  | Readonly<{
-      type: "job-started";
-      controllerId: string;
-      taskName?: string;
-      jobId: string;
-      queuedForMs: number;
-      occurredAt: number;
-    }>
-  | Readonly<{
-      type: "job-finished";
-      controllerId: string;
-      taskName?: string;
-      jobId: string;
-      outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
-      durationMs: number;
-      occurredAt: number;
-    }>
-  | Readonly<{
-      type: "job-rejected";
-      controllerId: string;
-      taskName?: string;
-      jobId: string;
-      reason: "queue-full" | "waiting-room-full" | "deadline-unreachable";
-      occurredAt: number;
-    }>
-  | Readonly<{
-      type: "controller-state-changed";
-      controllerId: string;
-      from: ControllerState;
-      to: ControllerState;
-      occurredAt: number;
-    }>;
-```
-
-Concrete utilities extend this union with bounded, utility-specific variants.
-Event types and reason values are string unions, not numeric enums.
-
-## Delivery contract
-
-- Scheduler state is committed before an event is delivered.
-- Listener code never runs inside a scheduling critical section.
-- A listener that throws cannot alter the task outcome or stop the controller.
-- Events from one controller are observed in commit order. Delivery across
-  different controllers has no global order.
-- With no subscribers, no rich event payload is allocated on the hot path beyond
-  counters already required for snapshots.
-- The library never logs automatically.
-
-The implementation should report listener failures to an optional
-`onListenerError` hook. Silently rethrowing on a later tick would turn telemetry
-code into an application crash.
-
-## Snapshot example
-
-```ts
-type RateControllerSnapshot = Readonly<{
-  state: "running" | "draining" | "cancelling" | "closed";
-  concurrency: number;
-  inFlight: number;
-  queued: number;
-  waitingForQueue: number;
-  totals: Readonly<{
-    accepted: number;
-    started: number;
-    succeeded: number;
-    failed: number;
-    rejected: number;
-    cancelled: number;
-    timedOut: number;
-  }>;
-  synchronization: SynchronizationSnapshot;
-}>;
-```
-
-Snapshots contain no mutable arrays, task inputs, error objects, or controller
-internals. High-cardinality identifiers belong in raw events and are excluded
-from metric dimensions by default.
-
-## OpenTelemetry adapter
-
-```ts
-import { instrumentController } from "@limitful/opentelemetry";
-
-const stopInstrumentation = instrumentController(controller, {
-  meter,
-  tracer,
-  attributes: { component: "payments" },
-  allowTaskNames: ["charge-card", "refund-charge"],
-});
-```
-
-The adapter consumes public events and snapshots. Removing it changes no queue,
-timer, cancellation, or retry behavior. User-function spans remain the dominant
-trace; targeted library spans cover admission wait, batch formation, and retry
-backoff only.
