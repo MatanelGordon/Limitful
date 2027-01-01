@@ -32,6 +32,13 @@ export type GroupRoutingError =
       cause: unknown;
     }>;
 
+/** A dynamic group controller tracks as many groups as it may, and all are in use. */
+export type GroupCapacityError = Readonly<{
+  type: "group-capacity-reached";
+  jobId: string;
+  group: string;
+}>;
+
 /** The error a `wrapResult` task returned, kept apart from Limitful's own errors. */
 export type TaskFailed<E extends object> = Readonly<{
   type: "task-failed";

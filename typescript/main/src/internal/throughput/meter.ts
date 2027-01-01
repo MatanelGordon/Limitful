@@ -81,6 +81,19 @@ export class ThroughputMeter {
     return Math.floor(this.#strategy.usage(now).available + 1e-9);
   }
 
+  /** When a new meter for the same rule would allow nothing that this one does not. */
+  freshAt(now: number): number {
+    const quota = this.rule.quota;
+    const initial =
+      quota?.type === "reset" ? quota.credits : (quota?.initialCredits ?? 0);
+    return Math.max(
+      this.#strategy.eligibleAt(this.#strategy.maxCost, now),
+      this.#quota?.eligibleAt(initial, now) ?? -Infinity,
+      this.#pacedUntil,
+      this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
+    );
+  }
+
   setLimit(limit: number, now: number): void {
     this.#limit = limit;
     this.#strategy.setLimit(limit, now);

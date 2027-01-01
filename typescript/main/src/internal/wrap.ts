@@ -126,6 +126,8 @@ function control<
     }
     const route = call.route ?? host.route(input, id);
     if (!route.ok) return refuse(route.error);
+    // Selectors are user code. None may run between opening a queue and submitting to it.
+    const key = keyOf?.read(input as Readonly<Input>);
     const destination = route.open();
     if (!destination.ok) return refuse(destination.error);
     const { lane, maxCost, scheduler } = destination;
@@ -143,7 +145,7 @@ function control<
       call.onLeftQueue?.();
       call.settle(outcome);
     };
-    if (keyOf === undefined) {
+    if (keyOf === undefined || key === undefined) {
       const request = {
         ...base,
         ...metadata(call.options),
@@ -153,7 +155,6 @@ function control<
       return scheduler.submit(scheduler.createJob(request));
     }
 
-    const key = keyOf.read(input as Readonly<Input>);
     if (!key.ok) return invalid(key.reason);
     if (keyOf.mode === "reject") {
       const request = {

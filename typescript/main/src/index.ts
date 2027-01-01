@@ -16,6 +16,22 @@ export type {
   UnmatchedGroup,
 } from "./grouped-rate-controller.js";
 export { createGroupedRateController } from "./grouped-rate-controller.js";
+export type {
+  DynamicGroupAdmission,
+  DynamicGroupConfiguration,
+  DynamicGroupController,
+  DynamicGroupControllerOptions,
+  DynamicGroupEvent,
+  DynamicGroupQueueOptions,
+  DynamicGroupSnapshot,
+  DynamicRateGroup,
+  DynamicThroughputGroup,
+  GroupConfigurationSource,
+  GroupLifecycleEvent,
+  MaxConcurrency,
+  UnknownGroup,
+} from "./dynamic-group-controller.js";
+export { createDynamicGroupController } from "./dynamic-group-controller.js";
 export type { RandomSource } from "./backoff.js";
 export { exponentialBackoff, exponentialBackoffPolicy } from "./backoff.js";
 export type {
@@ -76,6 +92,7 @@ export { milliseconds, minutes, seconds } from "./duration.js";
 export type {
   CancellationReason,
   CloseError,
+  GroupCapacityError,
   GroupRoutingError,
   LimitfulError,
   TaskFailed,

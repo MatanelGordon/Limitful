@@ -1,5 +1,6 @@
 import type { Awaitable, StartDeadline, TaskContext } from "../controller.js";
 import type {
+  GroupCapacityError,
   GroupRoutingError,
   LimitfulError,
   TaskFailed,
@@ -9,7 +10,7 @@ import type { JobList } from "./job-list.js";
 import type { TimeEntry } from "./time-queue.js";
 
 /** Errors of every kind of controller. Each controller's type names the ones it can report. */
-export type CallError = LimitfulError | GroupRoutingError;
+export type CallError = LimitfulError | GroupRoutingError | GroupCapacityError;
 
 /** What a job's caller learns. `value` and domain errors stay untyped inside the scheduler. */
 export type JobOutcome =

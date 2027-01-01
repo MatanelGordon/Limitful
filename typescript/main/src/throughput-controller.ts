@@ -132,7 +132,7 @@ export interface ThroughputController extends Controller<
 }
 
 /** Starts committed before other work on the event loop gets a turn. */
-const DISPATCH_BATCH = 256;
+export const DISPATCH_BATCH = 256;
 
 /**
  * Creates a controller that starts at most `limit` credits of work per `per`
@@ -281,7 +281,7 @@ function invalidAdjustment(
 }
 
 /** Spends credits at the start of a job and never gives them back when it ends. */
-class ThroughputGate implements Gate {
+export class ThroughputGate implements Gate {
   meter: ThroughputMeter;
   spentCredits = 0;
 
