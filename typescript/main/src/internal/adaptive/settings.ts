@@ -1,0 +1,116 @@
+import type {
+  AdaptiveDecision,
+  AdaptiveSettings,
+  CapacityProposal,
+  CapacityReason,
+  SafetySignal,
+} from "../../adaptive-capacity.js";
+import { type Duration, minutes, seconds } from "../../duration.js";
+import {
+  optionalDuration,
+  requireFunction,
+  requireInteger,
+} from "../validate.js";
+
+/** Checked {@link AdaptiveSettings} with their defaults applied. */
+export type PolicySettings = Readonly<{
+  /** Undefined means the ceiling of the controller. */
+  nominal: number | undefined;
+  minimum: number;
+  every: Duration;
+  enterAfter: Duration;
+  overclockFor: Duration;
+  cooldown: Duration;
+  classify: AdaptiveSettings["classify"];
+  safety: AdaptiveSettings["safety"];
+}>;
+
+export function readSettings(settings: AdaptiveSettings): PolicySettings {
+  const { classify, nominal, safety } = settings;
+  if (classify !== undefined) requireFunction("classify", classify);
+  if (safety !== undefined) requireFunction("safety", safety);
+  return {
+    nominal:
+      nominal === undefined ? undefined : requireInteger("nominal", nominal),
+    minimum: requireInteger("minimum", settings.minimum ?? 1),
+    every: optionalDuration("every", settings.every) ?? seconds(1),
+    enterAfter:
+      optionalDuration("enterAfter", settings.enterAfter) ?? seconds(10),
+    overclockFor:
+      optionalDuration("overclockFor", settings.overclockFor) ?? minutes(1),
+    cooldown: optionalDuration("cooldown", settings.cooldown) ?? minutes(1),
+    classify,
+    safety,
+  };
+}
+
+const REASONS: ReadonlySet<unknown> = new Set(
+  // A record, so that the compiler finds a reason that is missing here.
+  Object.keys({
+    steady: true,
+    "sustained-demand": true,
+    "demand-fell": true,
+    "downstream-throttled": true,
+    "downstream-overloaded": true,
+    "safety-pressure": true,
+    "stale-safety-signal": true,
+    recovered: true,
+    custom: true,
+    "invalid-safety-signal": true,
+    "invalid-proposal": true,
+    "policy-threw": true,
+    "classifier-threw": true,
+    "not-sustained": true,
+    "cooling-down": true,
+    "above-ceiling": true,
+    "below-minimum": true,
+    "overclock-expired": true,
+    "limit-updated": true,
+    closing: true,
+  } satisfies Record<CapacityReason, true>),
+);
+
+const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null;
+
+/** What a policy returned, or undefined if it cannot be used. */
+export function readDecision(returned: unknown): AdaptiveDecision | undefined {
+  if (!isObject(returned)) return undefined;
+  const { proposal, state } = returned;
+  return isObject(state) && isProposal(proposal)
+    ? { state, proposal }
+    : undefined;
+}
+
+const isProposal = (value: unknown): value is CapacityProposal =>
+  isObject(value) &&
+  REASONS.has(value["reason"]) &&
+  (value["type"] === "keep" ||
+    value["type"] === "nominal" ||
+    (value["type"] === "set" && Number.isFinite(value["capacity"])));
+
+/** Reads the cached safety measurement. A source that fails is as bad as a wrong value. */
+export function readSafety(source: AdaptiveSettings["safety"]): Readonly<{
+  signal: SafetySignal;
+  error?: unknown;
+}> {
+  if (source === undefined) return { signal: { type: "none" } };
+  try {
+    return { signal: signalOf(source()) };
+  } catch (error) {
+    return { signal: { type: "invalid" }, error };
+  }
+}
+
+function signalOf(reading: unknown): SafetySignal {
+  if (!isObject(reading)) return { type: "invalid" };
+  const { isFresh, type, value: pressure } = reading;
+  if (type === "empty") return { type: "stale" };
+  if (type !== "value" || typeof isFresh !== "boolean") {
+    return { type: "invalid" };
+  }
+  if (!isFresh) return { type: "stale" };
+  return typeof pressure === "number" && pressure >= 0 && pressure <= 1
+    ? { type: "fresh", pressure }
+    : { type: "invalid" };
+}

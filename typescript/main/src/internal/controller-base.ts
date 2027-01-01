@@ -11,6 +11,7 @@ import {
   type LimitfulError,
   libraryError,
 } from "../errors.js";
+import { Adaptation, type AdaptiveLimit } from "./adaptive/adaptation.js";
 import type { ClaimSource } from "./claims.js";
 import { invalidCallOptions } from "./call-options.js";
 import { EventHub } from "./event-hub.js";
@@ -51,6 +52,8 @@ export type ScheduledControllerOptions = Readonly<{
   maxCost?: (() => number) | undefined;
   announces?: "slots" | "credits";
   dispatchBatch?: number;
+  /** Lets a policy move the limit. Undefined when the user gave none. */
+  adaptive?: AdaptiveLimit | undefined;
 }>;
 
 /** Builds the scheduler of a single-queue controller and the methods around it. */
@@ -66,15 +69,19 @@ export function createScheduledController<
 ): {
   controller: SharedMethods<Event, Options, Failure, Admission>;
   scheduler: Scheduler;
+  adaptation: Adaptation | undefined;
 } {
   const { owner } = options;
   const id = createId(options.idPrefix);
   const events = new EventHub<Event | ControllerEvent>(owner.onListenerError);
+  const adaptation =
+    options.adaptive && new Adaptation(options.adaptive, owner.clock);
   const scheduler = new Scheduler({
     controllerId: id,
     clock: owner.clock,
     gracefulShutdownPeriod: owner.gracefulShutdownPeriod,
-    gate: options.gate,
+    gate: adaptation?.watch(options.gate) ?? options.gate,
+    onOutcome: adaptation && ((outcome) => adaptation.observe(outcome)),
     lanes: options.lanes,
     claims: options.claims,
     events: events as EventHub<Readonly<{ type: string }>>,
@@ -83,6 +90,7 @@ export function createScheduledController<
       ? {}
       : { dispatchBatch: options.dispatchBatch }),
   });
+  adaptation?.attach(scheduler);
   const maxCost = (): number | undefined => options.maxCost?.();
   const { router } = options;
   const routes = options.lanes.map((_, lane): Route => {
@@ -119,9 +127,13 @@ export function createScheduledController<
 
   return {
     scheduler,
+    adaptation,
     controller: {
       id,
-      warnings: announceWarnings(options.warnings, owner),
+      warnings: announceWarnings(
+        [...options.warnings, ...(adaptation?.warnings ?? [])],
+        owner,
+      ),
       wrap: (task, wrapOptions) => wrapTask(host, task, wrapOptions),
       wrapResult: (task, wrapOptions) =>
         wrapResultTask(host, task, wrapOptions),

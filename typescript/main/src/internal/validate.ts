@@ -49,6 +49,15 @@ export function requireMethod<Owner extends object>(
   requireFunction(`${name}.${method}`, owner[method]);
 }
 
+/** Refuses a policy where no limit could follow it. */
+export function requireNoAdaptive(path: string, options: object): void {
+  if ((options as { adaptive?: unknown }).adaptive !== undefined) {
+    throw new TypeError(
+      `${path}adaptive is not supported by grouped controllers.`,
+    );
+  }
+}
+
 /** Temporary: refuses the option until controllers can use a scope. */
 export function requireNoSynchronization(scope: unknown): void {
   if (scope !== undefined) {

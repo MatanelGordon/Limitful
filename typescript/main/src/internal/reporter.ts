@@ -1,3 +1,4 @@
+import type { AdaptiveEvent } from "../adaptive-capacity.js";
 import type { ControllerEvent, JobTotals } from "../controller.js";
 import type { SlotEvent } from "../rate-controller.js";
 import type { ThroughputOnlyEvent } from "../throughput-controller.js";
@@ -19,7 +20,7 @@ type WithoutKeys<Union, Keys extends PropertyKey> = Union extends unknown
 
 /** An event without the fields the reporter fills in. */
 export type EventBody = WithoutKeys<
-  ControllerEvent | ThroughputOnlyEvent,
+  ControllerEvent | ThroughputOnlyEvent | AdaptiveEvent,
   "controllerId" | "occurredAt"
 >;
 

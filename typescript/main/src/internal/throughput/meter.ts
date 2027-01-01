@@ -22,10 +22,19 @@ export class ThroughputMeter {
   #lastStart = -Infinity;
   #pacedUntil = -Infinity;
 
-  constructor(rule: ThroughputRule, now: number, carried?: Carried) {
+  constructor(
+    rule: ThroughputRule,
+    now: number,
+    limit = rule.limit,
+    carried?: Carried,
+  ) {
     this.rule = rule;
-    this.#limit = rule.limit;
-    this.#strategy = createStrategyMeter(rule, now, carried?.strategy);
+    this.#limit = limit;
+    this.#strategy = createStrategyMeter(
+      { ...rule, limit },
+      now,
+      carried?.strategy,
+    );
     this.#quota =
       rule.quota === undefined
         ? undefined
@@ -70,6 +79,12 @@ export class ThroughputMeter {
     }
   }
 
+  /** Whether a job of this cost waits for the limit, and not for the quota or minimum spacing. */
+  isLimiting(cost: number, now: number): boolean {
+    const at = Math.max(this.#strategy.eligibleAt(cost, now), this.#pacedUntil);
+    return at > now && at >= this.eligibleAt(cost, now);
+  }
+
   /** Takes back the credits of a start that did not happen. Pacing is not undone. */
   refund(cost: number, spentAt: number): void {
     this.#strategy.refund(cost, spentAt);
@@ -88,10 +103,15 @@ export class ThroughputMeter {
 
   /**
    * A meter for a new rule. Starts already made keep counting, and a higher
-   * limit creates no credit for time that has passed.
+   * limit creates no credit for time that has passed. `limit` is what to enforce
+   * now, if adaptation holds it below the limit of the rule.
    */
-  replaceRule(rule: ThroughputRule, now: number): ThroughputMeter {
-    return new ThroughputMeter(rule, now, {
+  replaceRule(
+    rule: ThroughputRule,
+    now: number,
+    limit = rule.limit,
+  ): ThroughputMeter {
+    return new ThroughputMeter(rule, now, limit, {
       strategy: this.#strategy,
       quota: this.#quota,
       lastStart: this.#lastStart,

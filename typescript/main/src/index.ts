@@ -5,6 +5,28 @@
  */
 
 export type {
+  AdaptiveCapacityPolicy,
+  AdaptiveDecision,
+  AdaptiveEvent,
+  AdaptiveOutcome,
+  AdaptivePolicyOptions,
+  AdaptivePolicyState,
+  AdaptiveSample,
+  AdaptiveSettings,
+  AdaptiveSnapshot,
+  CapacityPhase,
+  CapacityProposal,
+  CapacityReason,
+  OverclockOptions,
+  PolicyCheck,
+  SafetyReading,
+  SafetySignal,
+} from "./adaptive-capacity.js";
+export {
+  createAdaptivePolicy,
+  createDefaultOverclockPolicy,
+} from "./adaptive-capacity.js";
+export type {
   GroupAdmission,
   GroupDefinition,
   GroupDefinitions,

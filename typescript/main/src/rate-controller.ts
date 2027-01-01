@@ -1,4 +1,9 @@
 import type {
+  AdaptiveCapacityPolicy,
+  AdaptiveEvent,
+  AdaptiveSnapshot,
+} from "./adaptive-capacity.js";
+import type {
   CommonControllerOptions,
   ConcurrencyCallOptions,
   Controller,
@@ -21,13 +26,21 @@ export type RateControllerOptions = CommonControllerOptions &
   Readonly<{
     /** The most tasks that may run at the same time. */
     concurrency: number;
+    /** Moves the limit with the load, never above `concurrency`. Without it, the limit is fixed. */
+    adaptive?: AdaptiveCapacityPolicy | undefined;
   }>;
 
 export type RateControllerSnapshot = ControllerSnapshot &
-  Readonly<{ concurrency: number }>;
+  Readonly<{
+    concurrency: number;
+    /** The limit in force now. It differs from `concurrency` only with an adaptive policy. */
+    effectiveConcurrency: number;
+    /** Only with an adaptive policy. */
+    adaptive?: AdaptiveSnapshot;
+  }>;
 
 /** Events of a {@link RateController}. */
-export type RateControllerEvent = ControllerEvent | SlotEvent;
+export type RateControllerEvent = ControllerEvent | SlotEvent | AdaptiveEvent;
 
 /** Slots follow the physical task, not the outcome its caller already has. */
 export type SlotEvent = Readonly<{
@@ -62,7 +75,8 @@ export function createRateController(
   const concurrency = requireInteger("concurrency", options.concurrency);
   requireNoSynchronization(options.synchronization);
   const lane = readQueueOptions(options);
-  const { controller, scheduler } = createScheduledController<
+  const gate = new ConcurrencyGate(concurrency);
+  const { adaptation, controller, scheduler } = createScheduledController<
     RateControllerEvent,
     ConcurrencyCallOptions
   >({
@@ -70,30 +84,56 @@ export function createRateController(
     owner: readOwnerOptions(options),
     warnings: queueWarnings(lane),
     lanes: [lane],
-    gate: createConcurrencyGate(concurrency),
+    gate,
     announces: "slots",
+    adaptive: options.adaptive && {
+      policy: options.adaptive,
+      ceiling: concurrency,
+      setCapacity: (capacity) => {
+        gate.limit = capacity;
+      },
+      used: () => gate.inFlight,
+      holdsBack: () => gate.inFlight >= gate.limit,
+    },
   });
   return Object.freeze({
     ...controller,
     kind: "rate-controller",
-    snapshot: () => Object.freeze({ ...scheduler.snapshot(), concurrency }),
+    snapshot: () =>
+      Object.freeze({
+        ...scheduler.snapshot(),
+        concurrency,
+        effectiveConcurrency: gate.limit,
+        ...(adaptation && { adaptive: adaptation.snapshot() }),
+      }),
   });
 }
 
 /** Counts running tasks. Time never makes a start possible here, only a release does. */
-function createConcurrencyGate(concurrency: number): Gate {
-  let inFlight = 0;
-  return {
-    eligibleAt: () => (inFlight < concurrency ? -Infinity : Infinity),
-    reserve: () => {
-      inFlight++;
-    },
-    confirm: () => {},
-    rollback: () => {
-      inFlight--;
-    },
-    release: () => {
-      inFlight--;
-    },
-  };
+class ConcurrencyGate implements Gate {
+  /** May be lowered below the tasks that run already. They keep their slots. */
+  limit: number;
+  inFlight = 0;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  eligibleAt(): number {
+    return this.inFlight < this.limit ? -Infinity : Infinity;
+  }
+
+  reserve(): void {
+    this.inFlight++;
+  }
+
+  confirm(): void {}
+
+  rollback(): void {
+    this.inFlight--;
+  }
+
+  release(): void {
+    this.inFlight--;
+  }
 }
