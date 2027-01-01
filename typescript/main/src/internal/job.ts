@@ -4,8 +4,8 @@ import type {
   LimitfulError,
   TaskFailed,
 } from "../errors.js";
-import type { GrantedClaim } from "../synchronization/types.js";
 import type { JobList } from "./job-list.js";
+import type { Grant } from "./synchronization/claim-desk.js";
 import type { TimeEntry } from "./time-queue.js";
 
 /** Errors of every kind of controller. Each controller's type names the ones it can report. */
@@ -66,8 +66,8 @@ export class Job {
   startedAt: number | undefined;
   timer: TimeEntry | undefined;
   reservedAt = 0;
-  claim: GrantedClaim | undefined;
-  claimAttempts = 0;
+  /** What a synchronization scope granted, until it is given back. */
+  grant: Grant | undefined;
   onAbort: (() => void) | undefined;
   previous: Job | undefined;
   next: Job | undefined;

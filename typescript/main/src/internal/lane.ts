@@ -21,8 +21,9 @@ export class Lane {
   readonly keys = new Set<string>();
   /** Callbacks that want to submit as soon as the queue has room. */
   readonly roomListeners = new Set<() => void>();
-  /** A synchronization scope denied this lane until this time. */
-  blockedUntil = -Infinity;
+  /** When a synchronization scope may be asked again for a job of `#deniedCost` or more. */
+  #askAgainAt = -Infinity;
+  #deniedCost = 0;
   /** Queued jobs, including the ones a scope is deciding on. */
   queued = 0;
   inFlight = 0;
@@ -35,6 +36,22 @@ export class Lane {
 
   get hasRoom(): boolean {
     return this.queued < this.options.maxQueued;
+  }
+
+  /** When a synchronization scope lets this lane ask for a job of this cost. */
+  blockedUntil(cost: number): number {
+    return cost < this.#deniedCost ? -Infinity : this.#askAgainAt;
+  }
+
+  /** Remembers a denial. A cheaper job may still be granted, so it is not held up. */
+  block(cost: number, until: number, now: number): void {
+    if (this.#askAgainAt > now && cost > this.#deniedCost) return;
+    this.#askAgainAt = until;
+    this.#deniedCost = cost;
+  }
+
+  unblock(): void {
+    this.#askAgainAt = -Infinity;
   }
 
   append(job: Job): void {

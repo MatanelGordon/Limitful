@@ -11,7 +11,6 @@ import {
   type LimitfulError,
   libraryError,
 } from "../errors.js";
-import type { ClaimSource } from "./claims.js";
 import { invalidCallOptions } from "./call-options.js";
 import { EventHub } from "./event-hub.js";
 import type { Gate } from "./gate.js";
@@ -19,6 +18,8 @@ import { createId, createIdSource } from "./identity.js";
 import type { LaneOptions } from "./lane.js";
 import { announceWarnings, type Owner } from "./options.js";
 import { Scheduler } from "./scheduler.js";
+import type { ClaimSource } from "./synchronization/claim-desk.js";
+import { limitClaims } from "./synchronization/claim-window.js";
 import { type Host, type Route, wrapResultTask, wrapTask } from "./wrap.js";
 
 /** The methods every controller shares. Only `snapshot` and `kind` differ. */
@@ -46,7 +47,8 @@ export type ScheduledControllerOptions = Readonly<{
   lanes: readonly LaneOptions[];
   gate: Gate;
   router?: Router;
-  claims?: ClaimSource | undefined;
+  /** Asks a synchronization scope before every start. */
+  claims?: Omit<ClaimSource, "clock"> | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
   maxCost?: (() => number) | undefined;
   announces?: "slots" | "credits";
@@ -67,16 +69,19 @@ export function createScheduledController<
   controller: SharedMethods<Event, Options, Failure, Admission>;
   scheduler: Scheduler;
 } {
-  const { owner } = options;
+  const { claims, owner } = options;
   const id = createId(options.idPrefix);
   const events = new EventHub<Event | ControllerEvent>(owner.onListenerError);
   const scheduler = new Scheduler({
     controllerId: id,
     clock: owner.clock,
     gracefulShutdownPeriod: owner.gracefulShutdownPeriod,
-    gate: options.gate,
+    gate:
+      claims === undefined
+        ? options.gate
+        : limitClaims(options.gate, options.lanes.length),
     lanes: options.lanes,
-    claims: options.claims,
+    claims: claims && { ...claims, clock: owner.clock },
     events: events as EventHub<Readonly<{ type: string }>>,
     announces: options.announces,
     ...(options.dispatchBatch === undefined
