@@ -5,6 +5,24 @@
  */
 
 export type {
+  AccumulatorError,
+  AccumulatorEvent,
+  AccumulatorSnapshot,
+  AsyncAccumulator,
+  AsyncAccumulatorOptions,
+  BatchBounds,
+  BatchContext,
+  BatchController,
+  BatchError,
+  BatchFunction,
+  BatchTrigger,
+  CompensationContext,
+  Correlation,
+  FlushError,
+  OverMaxPolicy,
+} from "./async-accumulator.js";
+export { createAsyncAccumulator } from "./async-accumulator.js";
+export type {
   GroupAdmission,
   GroupDefinition,
   GroupDefinitions,

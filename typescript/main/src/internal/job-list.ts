@@ -1,18 +1,27 @@
 import type { Job } from "./job.js";
 
+/** What an object needs to be in one {@link JobList} at a time. */
+export type Linked<Self extends Linked<Self>> = {
+  /** Grows with the order of submission. */
+  readonly sequence: number;
+  previous: Self | undefined;
+  next: Self | undefined;
+  list: JobList<Self> | undefined;
+};
+
 /** A doubly linked list of jobs, so a cancelled job leaves the middle in constant time. */
-export class JobList {
-  first: Job | undefined;
-  last: Job | undefined;
+export class JobList<Member extends Linked<Member> = Job> {
+  first: Member | undefined;
+  last: Member | undefined;
   length = 0;
 
-  append(job: Job): void {
+  append(job: Member): void {
     this.#insertAfter(this.last, job);
   }
 
   /** Puts a job back where its sequence belongs. */
-  restore(job: Job): void {
-    let before: Job | undefined;
+  restore(job: Member): void {
+    let before: Member | undefined;
     let next = this.first;
     while (next !== undefined && next.sequence < job.sequence) {
       before = next;
@@ -21,7 +30,7 @@ export class JobList {
     this.#insertAfter(before, job);
   }
 
-  remove(job: Job): void {
+  remove(job: Member): void {
     if (job.list !== this) return;
     if (job.previous === undefined) this.first = job.next;
     else job.previous.next = job.next;
@@ -34,7 +43,7 @@ export class JobList {
   }
 
   /** The job that was just yielded may be removed while iterating. */
-  *[Symbol.iterator](): IterableIterator<Job> {
+  *[Symbol.iterator](): IterableIterator<Member> {
     let job = this.first;
     while (job !== undefined) {
       const { next } = job;
@@ -43,7 +52,7 @@ export class JobList {
     }
   }
 
-  #insertAfter(previous: Job | undefined, job: Job): void {
+  #insertAfter(previous: Member | undefined, job: Member): void {
     const next = previous === undefined ? this.first : previous.next;
     job.previous = previous;
     job.next = next;

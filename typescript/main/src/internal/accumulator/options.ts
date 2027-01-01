@@ -63,14 +63,16 @@ export function readAccumulatorOptions<
   if (compensate !== undefined) requireFunction("compensate", compensate);
   if (controller !== undefined) requireMethod("controller", controller, "wrap");
   const queue = readQueueOptions(options);
+  const bounds = readBounds(options);
+  const accumulationInterval = requireDuration(
+    "accumulationInterval",
+    options.accumulationInterval,
+  );
   return {
     settings: {
       queue,
-      ...readBounds(options),
-      accumulationInterval: requireDuration(
-        "accumulationInterval",
-        options.accumulationInterval,
-      ),
+      ...bounds,
+      accumulationInterval,
       maxConcurrentBatches: requireInteger(
         "maxConcurrentBatches",
         options.maxConcurrentBatches ?? 1,
@@ -88,8 +90,36 @@ export function readAccumulatorOptions<
       controller,
     },
     owner: readOwnerOptions(options),
-    warnings: queueWarnings(queue),
+    warnings: [
+      ...queueWarnings(queue),
+      ...batchWarnings(queue, bounds.maxBatchSize, accumulationInterval),
+    ],
   };
+}
+
+/** Warnings about batches that can never fill, or items that can never join one. */
+function batchWarnings(
+  { maxQueued, queueWaitTimeout }: AccumulatorSettings["queue"],
+  maxBatchSize: number,
+  accumulationInterval: Duration,
+): ConfigurationWarning[] {
+  const warnings: ConfigurationWarning[] = [];
+  if (Number.isFinite(maxBatchSize) && maxQueued < maxBatchSize) {
+    warnings.push({
+      code: "queue-below-batch-size",
+      message: `maxQueued (${maxQueued}) is below maxBatchSize (${maxBatchSize}), so the queue is full before a batch is.`,
+    });
+  }
+  if (
+    queueWaitTimeout !== undefined &&
+    queueWaitTimeout <= accumulationInterval
+  ) {
+    warnings.push({
+      code: "queue-wait-within-interval",
+      message: `queueWaitTimeout (${queueWaitTimeout} ms) is not above accumulationInterval (${accumulationInterval} ms), so an item can time out before its batch starts.`,
+    });
+  }
+  return warnings;
 }
 
 function readBounds(
