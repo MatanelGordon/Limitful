@@ -260,8 +260,19 @@ export type ControllerEvent =
       Readonly<{
         /** A synchronization scope broke its contract. Work continued on a local share. */
         type: "synchronization-failed";
-        operation: "claim" | "release";
+        operation: "claim" | "release" | "disconnect";
         error: unknown;
+      }>)
+  | (EventEnvelope &
+      Readonly<{
+        /**
+         * `synchronization-degraded`: the shared limit is now enforced as a local
+         * share, and is no longer a guarantee across processes.
+         * `synchronization-recovered`: it is shared again.
+         */
+        type: "synchronization-degraded" | "synchronization-recovered";
+        /** Processes last known to share the limit. */
+        instances: number | undefined;
       }>);
 
 /** What every controller offers. All functions wrapped by one controller share its limit. */

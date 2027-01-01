@@ -28,7 +28,7 @@ export class StartOrder {
       const job = isOwed ? this.#owed : fair ? lane.oldest() : lane.highest();
       if (job === undefined) continue;
       const eligibleAt = Math.max(
-        lane.blockedUntil,
+        lane.blockedUntil(job.cost),
         gate.eligibleAt(lane.index, job.cost, now),
       );
       if (eligibleAt > now) wakeAt = Math.min(wakeAt, eligibleAt);

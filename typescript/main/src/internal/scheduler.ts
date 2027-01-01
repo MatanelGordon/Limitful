@@ -7,7 +7,6 @@ import type {
   StartEstimate,
 } from "../controller.js";
 import type { Duration } from "../duration.js";
-import type { ClaimDecision } from "../synchronization/types.js";
 import {
   type CancellationReason,
   type CloseError,
@@ -20,7 +19,6 @@ import {
   type LimitfulPromise,
   succeed,
 } from "../result.js";
-import { type ClaimSource, requestClaim, returnClaim } from "./claims.js";
 import { readCloseMode, waitUnlessAborted } from "./closing.js";
 import { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
@@ -42,6 +40,11 @@ import {
   Reporter,
 } from "./reporter.js";
 import { StartOrder } from "./start-order.js";
+import {
+  ClaimDesk,
+  type ClaimSource,
+  type Permission,
+} from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
 
 // Shared by all schedulers, so that age can be compared between them.
@@ -80,7 +83,8 @@ export class Scheduler {
   readonly #reporter: Reporter;
   readonly #closed = deferResult<void, never>();
   readonly #closingListeners = new Set<() => void>();
-  readonly #stopListening: (() => void) | undefined;
+  /** Asks a synchronization scope before every start. */
+  readonly #claims: ClaimDesk | undefined;
   #state: ControllerState = "running";
   #pumping = false;
   #drainScheduled = false;
@@ -88,10 +92,6 @@ export class Scheduler {
   #isStale = false;
   /** Waits for other work on the event loop before starting more. */
   #yielding = false;
-  /** Jobs a synchronization scope is deciding on, also if their caller has left. */
-  readonly #claiming = new Set<Job>();
-  readonly #stopClaims = new AbortController();
-  #pendingReleases = 0;
   #wakeUp: TimeEntry | undefined;
 
   constructor(options: SchedulerOptions) {
@@ -104,9 +104,13 @@ export class Scheduler {
     );
     this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
     this.timers = new TimeQueue(options.clock, () => this.wake());
-    this.#stopListening = options.claims?.scope.onChange(() =>
-      this.#change(() => this.#unblockLanes()),
-    );
+    this.#claims =
+      options.claims &&
+      new ClaimDesk(options.claims, options.controllerId, this.#effects, {
+        onCapacity: () => this.#change(() => this.#unblockLanes()),
+        announce: (body) =>
+          this.#effects.change(() => this.#reporter.emit(() => body)),
+      });
   }
 
   get accepting(): boolean {
@@ -160,7 +164,10 @@ export class Scheduler {
 
   /** The highest cost of a job in this lane that has not started, or 0. */
   highestPendingCost(laneIndex: number): number {
-    return this.#lane(laneIndex).highestPendingCost();
+    return Math.max(
+      this.#lane(laneIndex).highestPendingCost(),
+      this.#claims?.highestPendingCost(laneIndex) ?? 0,
+    );
   }
 
   /** Lets queued jobs take capacity that has just been freed. */
@@ -189,7 +196,7 @@ export class Scheduler {
       return;
     }
     this.#listenForAbort(job);
-    if (this.#options.claims === undefined && this.#canStart(lane, job.cost)) {
+    if (this.#claims === undefined && this.#canStart(lane, job.cost)) {
       this.#reporter.countAccepted();
       this.#reserve(job, lane, this.now);
       this.#launch(job);
@@ -270,6 +277,8 @@ export class Scheduler {
   ): StartEstimate {
     const lane = this.#lane(laneIndex);
     const cost = call.cost ?? 1;
+    // Only the scope knows what other controllers and processes have taken.
+    if (this.#claims !== undefined) return { type: "unknown" };
     if (this.#canStart(lane, cost)) return { type: "now" };
     if (!this.accepting) return { type: "unknown" };
     const startAt = this.#projectStart(lane, bandOf(call.priority), cost);
@@ -295,9 +304,7 @@ export class Scheduler {
       queued,
       waitingForQueue,
       totals: this.#reporter.totals(),
-      synchronization: this.#options.claims?.scope.snapshot() ?? {
-        type: "none",
-      },
+      synchronization: this.#claims?.snapshot() ?? { type: "none" },
     };
   }
 
@@ -354,7 +361,7 @@ export class Scheduler {
       lane.queued === 0 &&
       lane.waiting.length === 0 &&
       !this.#yielding &&
-      lane.blockedUntil <= now &&
+      lane.blockedUntil(cost) <= now &&
       this.#options.gate.eligibleAt(lane.index, cost, now) <= now &&
       // Jobs of other lanes may be about to take the capacity that just freed.
       (!this.#isStale ||
@@ -368,7 +375,7 @@ export class Scheduler {
     cost: number,
     giveUpAt = Infinity,
   ): number | undefined {
-    if (this.#options.claims !== undefined) return undefined;
+    if (this.#claims !== undefined) return undefined;
     // A call without a place in the queue has no place to count from.
     if (!lane.hasRoom || lane.waiting.length > 0) return undefined;
     const now = this.now;
@@ -435,8 +442,13 @@ export class Scheduler {
     const lane = this.#laneOf(job);
     this.#order.countStart(job, this.lanes);
     job.list?.remove(job);
-    if (this.#options.claims !== undefined) {
-      this.#claim(job, lane);
+    if (this.#claims !== undefined) {
+      job.stage = "claiming";
+      this.#reserve(job, lane, now);
+      // A cancelled job still waits for its answer: a grant has to be given back.
+      this.#claims.request(job, (permission) =>
+        this.#change(() => this.#settleClaim(job, lane, permission)),
+      );
       return;
     }
     this.#reserve(job, lane, now);
@@ -635,76 +647,46 @@ export class Scheduler {
     }
   }
 
-  #claim(job: Job, lane: Lane): void {
-    const claims = this.#options.claims as ClaimSource;
-    job.stage = "claiming";
-    this.#reserve(job, lane, this.now);
-    this.#claiming.add(job);
-    const attempt = ++job.claimAttempts;
-    const request = claims.describe(
-      { id: job.id, cost: job.cost, attempt },
-      lane.index,
-    );
-    const { signal } = this.#stopClaims;
-    // A cancelled job still waits for its answer: a grant has to be given back.
-    void requestClaim(claims, request, signal, (operation, error) =>
-      this.#reportClaimFailure(operation, error),
-    ).then((decision) =>
-      this.#change(() => this.#settleClaim(job, lane, decision)),
-    );
-  }
-
-  #settleClaim(job: Job, lane: Lane, decision: ClaimDecision): void {
-    this.#claiming.delete(job);
-    if (decision.type === "denied") {
+  #settleClaim(job: Job, lane: Lane, permission: Permission): void {
+    // The answer may be late: a job that expired or was aborted must not start.
+    this.timers.runDue();
+    if (!job.settled && job.isAborted) this.#cancel(job, "caller");
+    if (permission.type === "denied") {
+      const { retry } = permission;
+      const { now } = this;
       this.#rollBack(job, lane);
-      lane.blockedUntil =
-        decision.retry.type === "after"
-          ? this.now + decision.retry.delay
-          : Infinity;
-      if (!job.settled) {
-        job.stage = "queued";
-        lane.restore(job);
-      }
+      lane.block(
+        job.cost,
+        retry.type === "after" ? now + retry.delay : Infinity,
+        now,
+      );
+      if (job.settled) return;
+      job.stage = "queued";
+      lane.restore(job);
+      return;
+    }
+    job.grant = permission.grant;
+    if (job.settled) {
+      this.#rollBack(job, lane);
+      this.#returnClaim(job);
     } else {
-      job.claim = decision.claim;
-      if (job.settled) {
-        this.#rollBack(job, lane);
-        this.#returnClaim(job);
-      } else {
-        this.#leaveQueue(job, lane);
-        this.#launch(job);
-      }
+      this.#leaveQueue(job, lane);
+      this.#launch(job);
     }
   }
 
   #returnClaim(job: Job): void {
-    const claims = this.#options.claims;
-    const claim = job.claim;
-    if (claims === undefined || claim === undefined) return;
-    job.claim = undefined;
+    const { grant } = job;
+    if (grant === undefined) return;
+    job.grant = undefined;
     this.#unblockLanes();
-    this.#pendingReleases++;
-    void returnClaim(claims, claim, (operation, error) =>
-      this.#reportClaimFailure(operation, error),
-    ).then(() => {
-      this.#pendingReleases--;
-      this.wake();
-    });
+    this.#claims?.giveBack(grant, () =>
+      this.#change(() => this.#unblockLanes()),
+    );
   }
 
   #unblockLanes(): void {
-    for (const lane of this.lanes) lane.blockedUntil = -Infinity;
-  }
-
-  #reportClaimFailure(operation: "claim" | "release", error: unknown): void {
-    this.#effects.change(() =>
-      this.#reporter.emit(() => ({
-        type: "synchronization-failed",
-        operation,
-        error,
-      })),
-    );
+    for (const lane of this.lanes) lane.unblock();
   }
 
   #beginClose(mode: "drain" | "cancel-pending"): void {
@@ -740,10 +722,10 @@ export class Scheduler {
     for (const lane of this.lanes) {
       for (const job of lane.jobs()) this.#cancel(job, "shutdown");
     }
-    for (const job of this.#claiming) {
+    for (const job of this.#claims?.deciding ?? []) {
       if (!job.settled) this.#cancel(job, "shutdown");
     }
-    this.#stopClaims.abort();
+    this.#claims?.stop();
   }
 
   #stopRunning(): void {
@@ -756,13 +738,12 @@ export class Scheduler {
     if (
       (this.#state !== "draining" && this.#state !== "cancelling") ||
       this.#running.size > 0 ||
-      this.#claiming.size > 0 ||
-      this.#pendingReleases > 0 ||
+      this.#claims?.isBusy ||
       this.lanes.some((lane) => lane.queued > 0)
     ) {
       return;
     }
-    this.#stopListening?.();
+    this.#claims?.disconnect();
     this.timers.clear();
     this.#enter("closed");
     this.#closed.settle(succeed(undefined));
