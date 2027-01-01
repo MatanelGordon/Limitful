@@ -55,7 +55,7 @@ fn main() {}
 not valid Rust
 ```
 """)
-            command = [str(harness / "check.sh")]
+            command = ["sh", str(harness / "check.sh")]  # a .sh is not executable on Windows
             bad = subprocess.run(command, cwd=docs, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("p.md:2 § Bad test", bad.stderr)
@@ -78,7 +78,7 @@ not valid Rust
             )
             page = docs / "p.md"
             page.write_text("## Messy\n```rust\nfn main() { let x=1; println!(\"{x}\"); }\n```\n")
-            command = [str(harness / "check.sh")]
+            command = ["sh", str(harness / "check.sh")]  # a .sh is not executable on Windows
             messy = subprocess.run(command, cwd=docs, capture_output=True, text=True)
             self.assertNotEqual(messy.returncode, 0)
             self.assertIn("p.md:2 § Messy: not rustfmt-clean", messy.stderr)
