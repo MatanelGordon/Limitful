@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type Clock,
   createThroughputController,
@@ -8,6 +8,7 @@ import {
   type ThroughputControllerOptions,
   type ThroughputStrategy,
 } from "../src/index.js";
+import { ThroughputMeter } from "../src/internal/throughput/meter.js";
 import { item, type Item, ManualTask, recordEvents } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
 
@@ -348,6 +349,23 @@ describe("quota", () => {
   });
 });
 
+/** 600 calls that may all start, of which the first 256 have. */
+async function setupPaused(options: Partial<ThroughputControllerOptions>) {
+  const quota = { type: "manual", capacity: 1_000, initialCredits: 0 };
+  const all = setup({
+    limit: 1_000,
+    quota: quota as never,
+    ...options,
+  });
+  const abort = new AbortController();
+  for (let id = 0; id < 600; id++) {
+    void all.run(item(id), { signal: abort.signal });
+  }
+  const credits = () =>
+    all.controller.adjustQuota({ type: "set", credits: 1_000 });
+  return { ...all, abort, credits };
+}
+
 describe("scheduling", () => {
   // TC-019: one timer, whatever the queue holds
   it("arms at most one timer", () => {
@@ -383,6 +401,47 @@ describe("scheduling", () => {
     await clock.advance(0);
     expect(seen[0]).toBe(256);
     expect(started()).toBe(601);
+  });
+
+  it("leaves no timer behind when it closes during the pause", async () => {
+    const { clock, controller, credits } = await setupPaused({});
+    void credits();
+    await settle();
+    expect(controller.snapshot().totals.started).toBe(256);
+    await controller.close({ mode: "cancel-pending" }).orThrow();
+    expect(controller.snapshot().totals.started).toBe(256);
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("does not pause for jobs that have left", async () => {
+    const { abort, controller, credits, run, starts } = await setupPaused({});
+    void credits();
+    abort.abort();
+    expect(controller.canStartNow()).toBe(true);
+    const call = run(item(999), {
+      startDeadline: startWithin(milliseconds(0)),
+    });
+    expect((await call).ok).toBe(true);
+    expect(starts).toHaveLength(257);
+  });
+
+  it("goes on after a clock that failed to set the pause", async () => {
+    const clock = new VirtualClock(0);
+    let isBroken = false;
+    const failing: Clock = {
+      now: () => clock.now(),
+      setTimer: (callback, delay) => {
+        if (isBroken) throw new Error("clock");
+        return clock.setTimer(callback, delay);
+      },
+    };
+    const { controller, credits } = await setupPaused({ clock: failing });
+    isBroken = true;
+    expect(() => credits()).toThrow("clock");
+    isBroken = false;
+    await controller.adjustQuota({ type: "add", credits: 1 }).orThrow();
+    await clock.advance(0);
+    expect(controller.snapshot().totals.started).toBe(600);
   });
 
   // TC-020: user code may call back in
@@ -533,6 +592,51 @@ describe("estimates count what is ahead", () => {
     expect(estimate).toMatchObject({ type: "at", startsIn: startedAt });
   });
 
+  // D-115: beyond a bounded look ahead nothing is proven, so the call is accepted
+  it("looks at a bounded number of queued jobs", async () => {
+    const { clock, controller, run } = setup({
+      limit: 1,
+      maxQueued: 100_000,
+      strategy: FIXED,
+    });
+    for (let id = 0; id < 5_000; id++) void run(item(id));
+    const asked = vi.spyOn(ThroughputMeter.prototype, "eligibleAt");
+    try {
+      expect(controller.estimateStart()).toEqual({ type: "unknown" });
+      expect(asked.mock.calls.length).toBeLessThan(1_100);
+      asked.mockClear();
+      const far = run(item(1), { startDeadline: startWithin(seconds(3_000)) });
+      expect(asked.mock.calls.length).toBeLessThan(1_100);
+      // What can be proven early still is.
+      expect(
+        await run(item(2), { startDeadline: startWithin(seconds(1_000)) }),
+      ).toMatchObject({ error: { type: "deadline-unreachable" } });
+      expect(controller.snapshot().queued).toBe(5_000);
+      await clock.advance(3_000_000);
+      expect(await far).toMatchObject({ error: { type: "timed-out" } });
+    } finally {
+      asked.mockRestore();
+    }
+  });
+
+  it("knows the start of the last job that fits in a queue of the default size", () => {
+    const { controller, submit } = setup({ limit: 1 });
+    submit(1_024);
+    expect(controller.estimateStart()).toMatchObject({ startsIn: 1_024_000 });
+  });
+
+  it("changes nothing by looking ahead", async () => {
+    const { clock, controller, submit, times } = setup({ limit: 3 });
+    submit(1);
+    await clock.advance(400);
+    submit(7);
+    for (let turn = 0; turn < 3; turn++) {
+      expect(controller.estimateStart()).toMatchObject({ startsIn: 2_000 });
+    }
+    await clock.advance(5_000);
+    expect(times()).toEqual([0, 400, 400, 1_000, 1_400, 1_400, 2_000, 2_400]);
+  });
+
   it("is unknown without a place in the queue", () => {
     const full = setup({ limit: 1, maxQueued: 1 });
     full.submit(2);
@@ -663,15 +767,16 @@ describe("update", () => {
 });
 
 describe("repeated updates", () => {
-  const rules: [string, ThroughputStrategy][] = [
-    ["sliding-window", SLIDING],
-    ["fixed-window", FIXED],
-    ["token-bucket", { type: "token-bucket", capacity: 2 }],
+  /** The most starts within one second, at no more than 3 a second. */
+  const rules: [string, ThroughputStrategy, number][] = [
+    ["sliding-window", SLIDING, 3],
+    ["fixed-window", FIXED, 6],
+    ["token-bucket", { type: "token-bucket", capacity: 2 }, 5],
   ];
 
-  it.each(rules)("never hold up a %s", async (_, strategy) => {
+  it.each(rules)("never hold up a %s", async (_, strategy, mostPerSecond) => {
     const { clock, controller, submit, times } = setup({ strategy });
-    submit(8);
+    submit(40);
     for (let turn = 0; turn < 12; turn++) {
       await clock.advance(300);
       await controller
@@ -680,6 +785,10 @@ describe("repeated updates", () => {
     }
     await clock.advance(400);
     expect(times().length).toBeGreaterThanOrEqual(7);
+    for (const from of times()) {
+      const inSecond = times().filter((at) => at >= from && at < from + 1_000);
+      expect(inSecond.length).toBeLessThanOrEqual(mostPerSecond);
+    }
   });
 
   it("keep the rhythm of a quota", async () => {

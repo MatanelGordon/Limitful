@@ -192,9 +192,9 @@ export interface DynamicGroupController<
  * A group is created by its first call and removed once it has been idle for
  * `idleTimeToLive`. A group with queued or running work is never removed.
  *
- * With `globalConcurrency`, all groups also share one limit. The call that has
- * waited longest then goes first, and a group that is full does not hold up the
- * others.
+ * With `globalConcurrency`, all groups also share one limit. The call with the
+ * highest priority then goes first, and among equals the one that has waited
+ * longest. A group that is full does not hold up the others.
  *
  * `canStartNow` and `estimateStart` create no group. For one that does not exist
  * yet, they assume that its first call may start.
