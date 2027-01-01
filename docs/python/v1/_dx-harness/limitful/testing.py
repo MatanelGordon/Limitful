@@ -17,6 +17,11 @@ class ManualClock:
         """Settle, then step to each due deadline in order (settling after each), then to the target."""
         raise NotImplementedError
 
+    @property
+    def pending_timers(self) -> int:
+        """Sleepers not yet woken, for asserting that nothing left a timer armed."""
+        raise NotImplementedError
+
     def now(self) -> float:
         raise NotImplementedError
 

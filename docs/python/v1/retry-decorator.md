@@ -306,9 +306,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Pick one of the two. Stacking both multiplies attempts (3 × 3 calls), and once
-the inner batch policy is exhausted the item fails with `RetryExhaustedError`,
-which the outer `on=httpx.TransportError` no longer matches.
+Pick one of the two. Stacked, the outer policy adds nothing: an exhausted inner
+policy raises `RetryExhaustedError`, which is not retried unless a `classify`
+opts it in, and then attempts multiply (3 × 3 calls).
 
 ### Reuse one policy across functions, with variants
 
@@ -438,6 +438,10 @@ asyncio.run(main())
   [the backoff recipe](#exponential-backoff-with-jitter-for-transient-http-failures)
   does. An execution-stage timeout means the call may already have happened:
   opt it in only for a pure read or a call with an idempotency key.
+- The caller's deadline that D-250 makes terminal is your own
+  `asyncio.timeout`, which arrives as `CancelledError`. `deadline=` is a start
+  limit for one attempt and raises `TimedOutError` or
+  `DeadlineUnreachableError`.
 
 ## Composition
 
