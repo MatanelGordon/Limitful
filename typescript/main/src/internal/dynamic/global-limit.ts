@@ -183,7 +183,7 @@ export class Member implements Gate {
     if (this.lane.queued === 0) {
       return at > now || this.#limit.isOpen ? at : Infinity;
     }
-    if (at > now || this.lane.blockedUntil > now) {
+    if (at > now || this.lane.blockedUntil(cost) > now) {
       this.#limit.leave(this);
       return at;
     }

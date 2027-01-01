@@ -14,7 +14,6 @@ import {
   requireFunction,
   requireInteger,
   requireMethod,
-  requireNoSynchronization,
 } from "../validate.js";
 
 /** The checked configuration of one group. Any number of children can be made from it. */
@@ -100,6 +99,7 @@ const MISPLACED = [
   ["onListenerError", "belongs to the dynamic group controller itself"],
   ["onWarning", "belongs to the dynamic group controller itself"],
   ["adaptive", "is not supported yet"],
+  ["synchronization", "is not supported yet"],
 ] as const;
 
 const THROUGHPUT_ONLY = [
@@ -130,7 +130,6 @@ function readGroupPolicy(
       `${path}maxQueued is required. Every group has its own queue, so up to maxActiveGroups times this many calls may wait.`,
     );
   }
-  requireNoSynchronization(config.synchronization);
   const { clock } = config;
   if (clock !== undefined) {
     requireMethod(`${path}clock`, clock, "now");

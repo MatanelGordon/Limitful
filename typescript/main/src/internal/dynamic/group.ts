@@ -1,7 +1,7 @@
 import type { Clock } from "../../clock.js";
 import type { ControllerEvent } from "../../controller.js";
 import type { DynamicGroupEvent } from "../../dynamic-group-controller.js";
-import { createConcurrencyGate } from "../../rate-controller.js";
+import { ConcurrencyGate } from "../../rate-controller.js";
 import { DISPATCH_BATCH, ThroughputGate } from "../../throughput-controller.js";
 import { EventHub } from "../event-hub.js";
 import type { Gate } from "../gate.js";
@@ -51,7 +51,7 @@ export class Group {
 
     let gate: Gate;
     if (limit.type === "rate") {
-      gate = createConcurrencyGate(limit.concurrency);
+      gate = new ConcurrencyGate(limit.concurrency);
       this.#usedFor = () => 0;
     } else {
       const throughput = new ThroughputGate(

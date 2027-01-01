@@ -62,6 +62,8 @@ export type SchedulerOptions = Readonly<{
   announces?: "slots" | "credits" | undefined;
   /** Starts committed before control returns to the event loop. Defaults to no limit. */
   dispatchBatch?: number;
+  /** Receives the outcome of every job that started. */
+  onOutcome?: ((outcome: JobOutcome) => void) | undefined;
 }>;
 
 /**
@@ -215,6 +217,11 @@ export class Scheduler {
     this.#effects.change(() =>
       this.#reporter.finished(call, 0, { ok: false, error }),
     );
+  }
+
+  /** Emits an event without looking at the queue again. */
+  emit(event: () => EventBody): void {
+    this.#effects.change(() => this.#reporter.emit(event));
   }
 
   /** Emits an event about a call, in order with the other events. */
@@ -379,7 +386,8 @@ export class Scheduler {
     // A call without a place in the queue has no place to count from.
     if (!lane.hasRoom || lane.waiting.length > 0) return undefined;
     const now = this.now;
-    const trial = this.#options.gate.trial?.(now);
+    // Only the ceiling makes it certain that a deadline cannot be met.
+    const trial = this.#options.gate.trial?.(now, giveUpAt < Infinity);
     return trial === undefined
       ? undefined
       : this.#order.rehearse(lane, { band, cost }, trial, now, giveUpAt);
@@ -568,6 +576,10 @@ export class Scheduler {
       outcome,
     );
     job.request.onSettle(outcome);
+    const { onOutcome } = this.#options;
+    if (startedAt !== undefined && onOutcome !== undefined) {
+      this.#effects.push(() => onOutcome(outcome));
+    }
   }
 
   #cancel(job: Job, reason: CancellationReason, abortReason?: unknown): void {

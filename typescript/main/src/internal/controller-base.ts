@@ -11,6 +11,8 @@ import {
   type LimitfulError,
   libraryError,
 } from "../errors.js";
+import type { AdaptiveOutcome } from "../adaptive-capacity.js";
+import { Adaptation, type AdaptiveLimit } from "./adaptive/adaptation.js";
 import { invalidCallOptions } from "./call-options.js";
 import { EventHub } from "./event-hub.js";
 import type { Gate } from "./gate.js";
@@ -53,6 +55,8 @@ export type ScheduledControllerOptions = Readonly<{
   maxCost?: (() => number) | undefined;
   announces?: "slots" | "credits";
   dispatchBatch?: number;
+  /** Lets a policy move the limit. Undefined when the user gave none. */
+  adaptive?: AdaptiveLimit | undefined;
 }>;
 
 /** Builds the scheduler of a single-queue controller and the methods around it. */
@@ -68,18 +72,25 @@ export function createScheduledController<
 ): {
   controller: SharedMethods<Event, Options, Failure, Admission>;
   scheduler: Scheduler;
+  adaptation: Adaptation | undefined;
 } {
   const { claims, owner } = options;
   const id = createId(options.idPrefix);
   const events = new EventHub<Event | ControllerEvent>(owner.onListenerError);
+  const adaptation =
+    options.adaptive && new Adaptation(options.adaptive, owner.clock);
   const scheduler = new Scheduler({
     controllerId: id,
     clock: owner.clock,
     gracefulShutdownPeriod: owner.gracefulShutdownPeriod,
     gate:
       claims === undefined
-        ? options.gate
+        ? (adaptation?.watch(options.gate) ?? options.gate)
         : limitClaims(options.gate, options.lanes.length),
+    // A task that ran was routed to its group, so its error is never about routing.
+    onOutcome:
+      adaptation &&
+      ((outcome) => adaptation.observe(outcome as AdaptiveOutcome)),
     lanes: options.lanes,
     claims: claims && { ...claims, clock: owner.clock },
     events: events as EventHub<Readonly<{ type: string }>>,
@@ -88,6 +99,7 @@ export function createScheduledController<
       ? {}
       : { dispatchBatch: options.dispatchBatch }),
   });
+  adaptation?.attach(scheduler);
   const maxCost = (): number | undefined => options.maxCost?.();
   const { router } = options;
   const routes = options.lanes.map((_, lane): Route => {
@@ -124,9 +136,13 @@ export function createScheduledController<
 
   return {
     scheduler,
+    adaptation,
     controller: {
       id,
-      warnings: announceWarnings(options.warnings, owner),
+      warnings: announceWarnings(
+        [...options.warnings, ...(adaptation?.warnings ?? [])],
+        owner,
+      ),
       wrap: (task, wrapOptions) => wrapTask(host, task, wrapOptions),
       wrapResult: (task, wrapOptions) =>
         wrapResultTask(host, task, wrapOptions),

@@ -1,7 +1,10 @@
 // Compile-time checks. `npm run typecheck` runs them; nothing here is executed.
 import {
+  type AdaptiveCapacityPolicy,
   type CallOptions,
+  type CapacityProposal,
   type Controller,
+  createDefaultOverclockPolicy,
   createDeferredRetryQueue,
   createDynamicGroupController,
   createGroupedRateController,
@@ -270,3 +273,37 @@ createDeferredRetryQueue(find, {
     if (result.ok) expectType<Equal<typeof result.value, User>>();
   },
 });
+
+// A plain function is a policy, and a probe of a number is a safety source.
+const plainPolicy: AdaptiveCapacityPolicy = (previous, sample) => ({
+  state: previous,
+  proposal:
+    sample.outcome.type === "throttled"
+      ? { type: "set", capacity: sample.effective - 2, reason: "custom" }
+      : { type: "keep", reason: "steady" },
+});
+declare const pressureProbe: Readonly<{
+  current(): Readonly<
+    | { type: "empty" }
+    | {
+        type: "value";
+        value: number;
+        isFresh: boolean;
+        sampledAt: number;
+        generation: number;
+      }
+  >;
+}>;
+createRateController({ concurrency: 1, adaptive: plainPolicy });
+createRateController({
+  concurrency: 30,
+  adaptive: createDefaultOverclockPolicy({
+    nominal: 20,
+    safety: () => pressureProbe.current(),
+  }),
+});
+// The ceiling is the controller's own number, so it is not written twice.
+// @ts-expect-error
+createDefaultOverclockPolicy({ nominal: 20, maximum: 30 });
+// @ts-expect-error a reason comes from a fixed set
+export const freeReason: CapacityProposal = { type: "keep", reason: "user 42" };

@@ -48,3 +48,23 @@ export function requireMethod<Owner extends object>(
 ): void {
   requireFunction(`${name}.${method}`, owner[method]);
 }
+
+/** Refuses a policy where no limit could follow it. */
+export function requireNoAdaptive(path: string, options: object): void {
+  if ((options as { adaptive?: unknown }).adaptive !== undefined) {
+    throw new TypeError(
+      `${path}adaptive is not supported by grouped controllers.`,
+    );
+  }
+}
+
+/** Processes that share a limit would each raise it on their own. */
+export function refuseSharedAdaptive(
+  options: Readonly<{ adaptive?: unknown; synchronization?: unknown }>,
+): void {
+  if (options.adaptive !== undefined && options.synchronization !== undefined) {
+    throw new TypeError(
+      "adaptive cannot be combined with synchronization: every process would adapt the shared limit on its own.",
+    );
+  }
+}
