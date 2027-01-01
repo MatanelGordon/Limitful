@@ -34,7 +34,7 @@
       "cache": false
     },
     "ci": {
-      "dependsOn": ["^build"],
+      "dependsOn": ["^ci"],
       "outputs": ["dist/**", "coverage/**"]
     }
   }

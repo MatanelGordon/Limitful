@@ -38,7 +38,7 @@
     "build": "npm run clean:dist && tsc --project tsconfig.json",
     "test": "vitest run --no-coverage",
     "test:coverage": "vitest run --coverage",
-    "lint": "oxlint --config ../.oxlintrc.json --deny-warnings --no-error-on-unmatched-pattern src test",
+    "lint": "oxlint --type-aware --config ../.oxlintrc.json --deny-warnings --no-error-on-unmatched-pattern src test",
     "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.test.json",
     "format:check": "prettier --check --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"*.{json,ts,mts}\"",
     "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"*.{json,ts,mts}\"",
