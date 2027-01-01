@@ -1,10 +1,12 @@
 import type {
+  AdaptiveCapacityPolicy,
   AdaptiveDecision,
   AdaptiveSettings,
   CapacityProposal,
   CapacityReason,
   SafetySignal,
 } from "../../adaptive-capacity.js";
+import type { ConfigurationWarning } from "../../controller.js";
 import { type Duration, minutes, seconds } from "../../duration.js";
 import {
   optionalDuration,
@@ -24,6 +26,38 @@ export type PolicySettings = Readonly<{
   classify: AdaptiveSettings["classify"];
   safety: AdaptiveSettings["safety"];
 }>;
+
+/** A policy that was checked for one limit. Any number of controllers can use it. */
+export type CheckedPolicy = Readonly<{
+  decide: AdaptiveCapacityPolicy;
+  settings: PolicySettings;
+  /** The number the user gave the controller. */
+  ceiling: number;
+  warnings: readonly ConfigurationWarning[];
+}>;
+
+/** Runs the policy's own check. `path` prefixes names in messages. */
+export function readPolicy(
+  policy: AdaptiveCapacityPolicy,
+  ceiling: number,
+  path = "",
+): CheckedPolicy {
+  requireFunction(`${path}adaptive`, policy);
+  const settings = readSettings(policy.settings ?? {});
+  const warnings = policy.check?.({ ceiling }) ?? [];
+  return {
+    decide: policy,
+    settings,
+    ceiling,
+    warnings:
+      path === ""
+        ? warnings
+        : warnings.map(({ code, message }) => ({
+            code,
+            message: `${path}adaptive: ${message}`,
+          })),
+  };
+}
 
 export function readSettings(settings: AdaptiveSettings): PolicySettings {
   const { classify, nominal, safety } = settings;

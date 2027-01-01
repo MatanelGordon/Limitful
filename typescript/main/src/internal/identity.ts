@@ -12,3 +12,9 @@ export function createIdSource(prefix: string): () => string {
 }
 
 export const createId = (prefix: string): string => `${prefix}-${randomPart()}`;
+
+/** Counts from 1. */
+export function createCounter(): () => number {
+  let count = 0;
+  return () => ++count;
+}

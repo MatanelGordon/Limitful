@@ -103,12 +103,17 @@ export class LocalLimit {
     for (const { listener } of listeners) listener();
   }
 
+  /** When a new limit would allow nothing that this one does not. */
+  freshAt(now: number): number {
+    return this.#meter?.freshAt(now) ?? -Infinity;
+  }
+
   /** True if nobody uses this limit and forgetting it would allow nothing more. */
   isIdle(now: number): boolean {
     return (
       this.#listeners.size === 0 &&
       this.#held.size === 0 &&
-      (this.#meter?.isIdle(now) ?? true)
+      this.freshAt(now) <= now
     );
   }
 

@@ -11,17 +11,12 @@ import {
   type LimitfulError,
   libraryError,
 } from "../errors.js";
-import type { AdaptiveOutcome } from "../adaptive-capacity.js";
-import { Adaptation, type AdaptiveLimit } from "./adaptive/adaptation.js";
 import { invalidCallOptions } from "./call-options.js";
 import { EventHub } from "./event-hub.js";
-import type { Gate } from "./gate.js";
 import { createId, createIdSource } from "./identity.js";
 import type { LaneOptions } from "./lane.js";
+import { enforce, type Enforced, type Limit } from "./limit.js";
 import { announceWarnings, type Owner } from "./options.js";
-import { Scheduler } from "./scheduler.js";
-import type { ClaimSource } from "./synchronization/claim-desk.js";
-import { limitClaims } from "./synchronization/claim-window.js";
 import { type Host, type Route, wrapResultTask, wrapTask } from "./wrap.js";
 
 /** The methods every controller shares. Only `snapshot` and `kind` differ. */
@@ -47,16 +42,8 @@ export type ScheduledControllerOptions = Readonly<{
   owner: Owner;
   warnings: readonly ConfigurationWarning[];
   lanes: readonly LaneOptions[];
-  gate: Gate;
+  limit: Limit;
   router?: Router;
-  /** Asks a synchronization scope before every start. */
-  claims?: Omit<ClaimSource, "clock"> | undefined;
-  /** The most credits one call may cost. Undefined refuses `cost`. */
-  maxCost?: (() => number) | undefined;
-  announces?: "slots" | "credits";
-  dispatchBatch?: number;
-  /** Lets a policy move the limit. Undefined when the user gave none. */
-  adaptive?: AdaptiveLimit | undefined;
 }>;
 
 /** Builds the scheduler of a single-queue controller and the methods around it. */
@@ -69,47 +56,28 @@ export function createScheduledController<
   ],
 >(
   options: ScheduledControllerOptions,
-): {
-  controller: SharedMethods<Event, Options, Failure, Admission>;
-  scheduler: Scheduler;
-  adaptation: Adaptation | undefined;
-} {
-  const { claims, owner } = options;
+): Enforced &
+  Readonly<{
+    controller: SharedMethods<Event, Options, Failure, Admission>;
+  }> {
+  const { limit, owner } = options;
   const id = createId(options.idPrefix);
   const events = new EventHub<Event | ControllerEvent>(owner.onListenerError);
-  const adaptation =
-    options.adaptive && new Adaptation(options.adaptive, owner.clock);
-  const scheduler = new Scheduler({
+  const enforced = enforce(limit, {
     controllerId: id,
     clock: owner.clock,
     gracefulShutdownPeriod: owner.gracefulShutdownPeriod,
-    gate:
-      claims === undefined
-        ? (adaptation?.watch(options.gate) ?? options.gate)
-        : limitClaims(options.gate, options.lanes.length),
-    // A task that ran was routed to its group, so its error is never about routing.
-    onOutcome:
-      adaptation &&
-      ((outcome) => adaptation.observe(outcome as AdaptiveOutcome)),
     lanes: options.lanes,
-    claims: claims && { ...claims, clock: owner.clock },
     events: events as EventHub<Readonly<{ type: string }>>,
-    announces: options.announces,
-    ...(options.dispatchBatch === undefined
-      ? {}
-      : { dispatchBatch: options.dispatchBatch }),
   });
-  adaptation?.attach(scheduler);
-  const maxCost = (): number | undefined => options.maxCost?.();
+  const { scheduler } = enforced;
+  const maxCost = (): number | undefined => limit.maxCost?.();
   const { router } = options;
-  const routes = options.lanes.map((_, lane): Route => {
-    const room = scheduler.roomIn(lane);
-    return {
-      ok: true,
-      open: () => ({ ok: true, scheduler, lane, maxCost: maxCost() }),
-      room: () => room,
-    };
-  });
+  const routes = scheduler.lanes.map(({ index, room }): Route => ({
+    ok: true,
+    open: () => ({ ok: true, scheduler, lane: index, maxCost: maxCost() }),
+    room: () => room,
+  }));
   const host: Host = {
     createJobId: createIdSource("job"),
     accepting: () => scheduler.accepting,
@@ -135,12 +103,11 @@ export function createScheduledController<
   };
 
   return {
-    scheduler,
-    adaptation,
+    ...enforced,
     controller: {
       id,
       warnings: announceWarnings(
-        [...options.warnings, ...(adaptation?.warnings ?? [])],
+        [...options.warnings, ...(limit.adaptive?.policy.warnings ?? [])],
         owner,
       ),
       wrap: (task, wrapOptions) => wrapTask(host, task, wrapOptions),

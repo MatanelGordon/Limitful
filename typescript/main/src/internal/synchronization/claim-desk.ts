@@ -1,18 +1,17 @@
 import type { Clock } from "../../clock.js";
 import type { Duration } from "../../duration.js";
-import { createInMemorySynchronization } from "../../synchronization/in-memory.js";
 import type {
   ClaimDecision,
   ClaimIdentity,
   CoordinatedSnapshot,
   GrantedClaim,
-  InMemoryScope,
   SynchronizationClaim,
   SynchronizationScope,
 } from "../../synchronization/types.js";
 import type { Effects } from "../effects.js";
 import type { Job } from "../job.js";
 import type { EventBody } from "../reporter.js";
+import { LocalLimit } from "./local-limit.js";
 import { readDecision, readRelease } from "./read-answer.js";
 
 /** Connects a scheduler to a synchronization scope. */
@@ -21,6 +20,8 @@ export type ClaimSource = Readonly<{
   clock: Clock;
   /** A concurrency claim ends with its task. A spent rate credit never comes back. */
   heldWhileRunning: boolean;
+  /** Numbers every claim under one `controllerId`. Never returns a number twice. */
+  nextReservation: () => number;
   describe: (
     identity: ClaimIdentity,
     job: Readonly<{ cost: number }>,
@@ -70,10 +71,9 @@ export class ClaimDesk {
   readonly #controllerId: string;
   readonly #effects: Effects;
   readonly #hooks: Hooks;
-  readonly #local: InMemoryScope;
+  readonly #local: LocalLimit;
   readonly #stopping = new AbortController();
   readonly #stopListening: () => void;
-  #reservations = 0;
   #releasing = 0;
   /** Counts the times capacity may have become free. */
   #signals = 0;
@@ -88,7 +88,7 @@ export class ClaimDesk {
     effects: Effects,
     hooks: Hooks,
   ) {
-    const { clock, scope } = source;
+    const { scope } = source;
     this.#source = source;
     this.#controllerId = controllerId;
     this.#effects = effects;
@@ -99,10 +99,9 @@ export class ClaimDesk {
       health: "healthy",
       instances: undefined,
     };
-    this.#local = createInMemorySynchronization({
-      clock,
-      share: (limit) => limit / (this.#look().instances ?? 1),
-    }).scope("local share");
+    this.#local = new LocalLimit(
+      (limit) => limit / (this.#look().instances ?? 1),
+    );
     this.#announcedHealth = this.snapshot().health;
     const onSignal = (): void => {
       this.#signals++;
@@ -116,6 +115,11 @@ export class ClaimDesk {
   /** True while the scope owes an answer. */
   get isBusy(): boolean {
     return this.deciding.size > 0 || this.#releasing > 0;
+  }
+
+  /** When a new local share would allow nothing that this one does not. */
+  freshAt(now: number): number {
+    return this.#local.freshAt(now);
   }
 
   highestPendingCost(lane: number): number {
@@ -183,7 +187,7 @@ export class ClaimDesk {
     const identity = {
       controllerId: this.#controllerId,
       jobId: job.id,
-      reservation: ++this.#reservations,
+      reservation: this.#source.nextReservation(),
     };
     return this.#source.describe(identity, job, job.request.lane);
   }
@@ -198,14 +202,15 @@ export class ClaimDesk {
       this.#setBroken(false);
       if (answer.value.type === "denied") return answer.value;
       const { claim } = answer.value;
-      this.#local.adopt({ request, coordinated: claim.coordinated });
+      const { coordinated } = claim;
+      this.#local.adopt({ request, coordinated }, this.#source.clock.now());
       return { type: "granted", grant: { request, claim } };
     }
     const grant = { request, claim: { request, coordinated: false } };
     if (!signal.aborted) {
       this.#fail("claim", answer.error);
       this.#setBroken(true);
-      const local = (await this.#local.claim(request, { signal })).orThrow();
+      const local = this.#local.claim(request, this.#source.clock.now());
       if (local.type === "granted") {
         return { type: "granted", grant };
       }
@@ -220,7 +225,7 @@ export class ClaimDesk {
   async #release({ claim, request }: Grant): Promise<void> {
     const { signal } = new AbortController();
     // Releasing what is not held is harmless, so nobody has to know who granted it.
-    void this.#local.release({ request, coordinated: false }, { signal });
+    this.#local.release({ request, coordinated: false });
     const answer = await attempt(
       () => this.#source.scope.release(claim, { signal }),
       readRelease,
