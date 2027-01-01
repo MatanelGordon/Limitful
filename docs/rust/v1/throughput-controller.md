@@ -390,7 +390,7 @@ pub async fn search(
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `limit` | `u32` (`builder` argument) | **required** | Credits per period. This is the **ceiling**: the rate never goes above it ([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)) |
+| `limit` | `u32` (`builder` argument) | **required** | Credits per period. This is the **ceiling**: no policy raises it. A token bucket can also spend its stored burst ([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)) |
 | `per` | `Duration` (`builder` argument) | **required** | The period |
 | `strategy` | `ThroughputStrategy` (`builder` argument) | **required** — no default strategy | `FixedWindow`, `SlidingWindow`, `TokenBucket { capacity, start }`, built with `token_bucket(capacity, start)` |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |

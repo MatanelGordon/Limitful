@@ -71,7 +71,8 @@ idempotency key and decide which failures may repeat
   `Retry::new()` (also `Default`) waits a fixed 100 ms with no jitter,
   `with_delay(d)` a fixed `d`, `with_backoff(|ctx| ..)` what the function
   returns, and `with_backoff_schedule(|| iterator)` what the iterator yields.
-  Each makes 3 attempts until `.attempts(n)` says otherwise.
+  Each makes 3 attempts until `.attempts(n)` says otherwise. A schedule that
+  ends before the attempts do ends retrying, with `RetryExhausted`.
 - **By default only your own failure is retried**: `Error::Task`
   ([D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)).
   Everything else is returned as it is. `classify` replaces that rule, and may
@@ -81,8 +82,14 @@ idempotency key and decide which failures may repeat
 - **Some failures are always terminal** and `classify` never sees them:
   `Cancelled`, `Closed`, `DeadlineUnreachable`, `InvalidJobOptions`,
   `InvalidGroupConfiguration`, `UnmatchedGroup`, `AlreadyQueued`,
-  `ContractViolation` (INV-5). Retrying also stops once the caller's own
-  deadline (`StartDeadline::at`) has passed.
+  `ContractViolation` (INV-5).
+- **The caller's deadline ends retrying.** `Retry` sees only the deadline in the
+  `JobOptions` given to its own `run_with`. `StartDeadline::at(instant)` is one
+  budget: once it has passed, no further attempt starts, and a backoff that
+  would end after it is not waited for. The result is then `RetryExhausted`
+  with the errors gathered so far. `StartDeadline::within(d)` restarts for each
+  attempt, so it never ends retrying; an attempt that misses it fails with
+  `TimedOut { stage: QueueWait }`, which `classify` may opt in.
 - The closure creates a fresh future per attempt, so each attempt is a new
   `run`: it re-enters admission and the backoff holds no slot (INV-6,
   [D-015](../../decisions.md#d-015-awaited-retries-re-enter-normal-admission)).
@@ -230,6 +237,7 @@ pub async fn put_object(
         ExponentialBuilder::default()
             .with_min_delay(Duration::from_millis(50))
             .with_max_delay(Duration::from_secs(5))
+            .with_max_times(5) // backon's default is 3 delays, too few for 6 attempts
             .with_jitter()
             .build()
     })
@@ -577,7 +585,8 @@ impl Store {
   attempt, it stops any attempt from *starting* after it.
   `StartDeadline::within(d)` is resolved when each attempt is submitted, so it
   bounds each attempt's queue wait separately and restarts per attempt.
-  Limitful does not shorten a backoff to meet a deadline.
+  Limitful does not shorten a backoff to meet a deadline: a backoff that would
+  end after `at` is not waited for.
 - A hard bound on the whole operation, running attempts included, is
   `tokio::time::timeout(d, policy.run(..))`. It drops the operation, so for
   this PUT the outcome is then unknown.
@@ -919,6 +928,6 @@ is tested the same way, against an ordinary queued job
 | Backoff context | `RetryContext` | — | `RetryContext<'_, E>` | — |
 | Backoff interop | Function | Delegate | Also any `Iterator<Item = Duration>` (backon) | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Aggregate | `RetryExhaustedError { errors }` | aggregate exception | `Error::RetryExhausted { errors }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Cancellation | Signal | Token | Token in `run_with`'s `JobOptions`: interrupts backoff, flows into each attempt. Dropping the future only for cancellation-safe work | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Cancellation | Signal | Token | Token in `run_with`'s `JobOptions`: interrupts backoff, flows into each attempt. Token in `run_with`'s `JobOptions`, or drop the future: both end a backoff and drop a running attempt | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Hook payload | Owned event object | — | Borrowed `RetryEvent<'_, E>`; copy into an owned value to send it | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
 | Deferred | `createDeferredRetryQueue` | — | None: `tokio::spawn` around `Retry::run` | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |

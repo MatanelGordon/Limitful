@@ -400,7 +400,7 @@ it had no queued or running work, so nothing is lost.
 | `GroupPolicy::rate(concurrency)` | `usize` | — | `RateGroup`: `max_queued` (**required**, [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)), `overflow`, stage timeouts (`execution_timeout`: none unless set), `graceful_shutdown_period` (none unless set, [lifecycle](./controller.md#lifecycle-and-shutdown)), `clock`. `.build()` → `Result<GroupPolicy, ConfigError>` validates it now; `.into()` defers validation to child creation. Both need `max_queued` first |
 | `GroupPolicy::throughput(limit, per, strategy)` | `u32, Duration, ThroughputStrategy` | — | `ThroughputGroup`: the above plus `pacing`, `minimum_start_spacing`, `quota` |
 | Per-group scheduler (ADR-0012) | — | the group's `clock` | The scheduler seam is `Clock::sleep_until`; a group's `clock` overrides the owner's |
-| Per-group priority scheduling (ADR-0012) | — | per job | `JobOptions::priority` on each call; no per-group priority settings until band count and aging are decided ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)) |
+| Per-group priority scheduling (ADR-0012) | — | per job | `JobOptions::priority` on each call ([rule](./controller.md#per-call-options-joboptions)); a group policy has no priority settings |
 | `GroupPolicy::reject()` | — | — | Refuse this key: `Error::UnmatchedGroup` |
 | `clock` | `impl Clock` | `TokioClock` | Owner lifecycle clock and default for children |
 | `name`, `on_event` | — | generated, none | Identity; listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |

@@ -191,7 +191,7 @@ cancellation token. Every step takes the lock briefly and never across an
 
 1. **Call.** If an entry exists for the key, add one caller and clone its
    `Completion`. Otherwise insert an entry and spawn the job.
-2. **Caller leaves** (cancelled or dropped). Subtract one caller. The last one
+2. **Caller leaves** (cancelled, dropped, or its start deadline passed while the job was queued). Subtract one caller. The last one
    out removes the entry and cancels the job, following
    [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped):
    queued work is removed and running work is dropped.

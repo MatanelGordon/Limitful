@@ -526,12 +526,13 @@ impl Crm {
 | `AlreadyQueued { key }` | `deduplicate_by` found the key queued | No | `true` | No: the queued twin will run |
 | `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`) | No | `true` | No: a bug in the call |
 | `UnmatchedGroup { group }` | Grouped controllers: no group and no default | No | `true` | No: a routing bug |
+| `InvalidGroupConfiguration { group, reason }` | The group's policy could not build its controller | No | `true` | No: a bug in the group policy |
 | `GroupCapacityReached { .. }` | `DynamicGroupController` at `max_active_groups` | No | `true` | Yes, after idle groups expire |
 | `Closed` | Submitted after `close` (INV-10) | No | `true` | No: this controller is shutting down for good |
 | `TimedOut { stage: PreAdmission }` | Waited for queue room too long | No | `false` | Yes, after backoff |
 | `TimedOut { stage: QueueWait }` | Queued too long, or the deadline passed before launch | No | `false` | Yes, after backoff |
 | `TimedOut { stage: Execution }` | Ran past `execution_timeout`; no longer polled | **Yes** — outcome unknown | `false` | Only if the work is idempotent |
-| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired, or shutdown cancelled it, before launch | No | `false` | No: cancellation is terminal (INV-5) |
+| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch, or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
@@ -693,7 +694,8 @@ pub fn payments_limit() -> Result<RateController, ConfigError> {
 ```
 
 It has no default, and zero is a `ConfigError::Invalid`. It counts from the
-first `close` call. With no period, `Drain` waits for the work without a limit.
+first `close` call. Work that finishes within the period returns its own result.
+With no period, `Drain` waits for the work without a limit.
 A dropped job's event carries `CancelCause::Shutdown`.
 
 **The creator closes; borrowers never do.** Every clone can call `close`,

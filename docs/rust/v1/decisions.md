@@ -5,7 +5,7 @@ Language-specific decision records for the Rust v1 surface. They are
 *expressed* in Rust. None of them changes portable semantics: where the owner
 has since decided a question they raised, the record says which D-record
 applies. One reading, in [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop),
-is awaiting the owner. [RS-020](#rs-020-is-asyncband-limitfuls-building-block), [RS-021](#rs-021-how-does-rust-expose-call-coalescing), and
+is awaiting the owner, as is its companion there: work that finishes within a grace period returns its own result. [RS-020](#rs-020-is-asyncband-limitfuls-building-block), [RS-021](#rs-021-how-does-rust-expose-call-coalescing), and
 [RS-022](#rs-022-what-ships-in-rust-v1) record owner decisions from the 2026-12-22 review: Asyncband as the
 private building block, call coalescing, and the v1 scope.
 
@@ -1131,6 +1131,11 @@ classifier may opt in the failures listed by
 retry is a spawned task running the policy. Option D is not shipped;
 `limitful-tower` users retry outside the service call.
 
+**A choice for the owner.** D-250 lets a classifier opt in "other admission
+refusals". Rust keeps `AlreadyQueued`, `UnmatchedGroup` and
+`DeadlineUnreachable` always terminal, which is narrower: a retry cannot usefully
+change any of them.
+
 Construction ([D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay)):
 
 - `Retry::new()` (also `Default`) is 3 attempts with a fixed 100 ms delay and
@@ -1502,19 +1507,22 @@ The first version of this record let the first mode win, so a later
 escalation is another `close(Shutdown::CancelPending)` call. `ParallelWorkers`,
 `Probe`, and `ProbeScheduler` have no pending queue, so their `close()` takes
 no mode.
+
 **Running work at shutdown (D-248).** The rate and throughput builders and both
 group policies take `graceful_shutdown_period(Duration)`. It has no default, and
 zero is `ConfigError::Invalid`. It counts from the first `close` call.
 
 | Mode | With a period | With none |
 | --- | --- | --- |
-| `CancelPending` | Queued jobs are cancelled at once. Running work gets the period, then is dropped with `Cancelled { stage: Executing }` | Queued jobs are cancelled and running work is dropped at once |
+| `CancelPending` | Queued jobs are cancelled at once. Running work gets the period, then is dropped with `Cancelled { stage: Executing }`. Work that finishes within the period returns its own result | Queued jobs are cancelled and running work is dropped at once |
 | `Drain` | Queued and running jobs complete. When the period ends, running work is dropped and jobs still queued are cancelled | Queued and running jobs complete, without a limit |
 
 `CancelCause::Shutdown` marks these events. D-248 also says that with no period
 a system cancel aborts running work at once, and names drain; read literally that
 would contradict D-070 and LC-001, which it does not supersede. Our reading is
-that a drain with no period waits for the work: **awaiting the owner**.
+that a drain with no period waits for the work: **awaiting the owner**. We also
+read the period as follows: work that finishes within it returns its own result,
+not `Cancelled`: **awaiting the owner**.
 
 Accumulators have no grace period:
 [D-187](../../decisions.md#d-187-accumulator-item-and-instance-signals-have-distinct-effects)

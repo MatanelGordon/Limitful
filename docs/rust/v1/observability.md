@@ -97,7 +97,7 @@ stamps `SystemTime::now()` in its listener, which runs right after the commit. F
 | `CreditsSpent` | Throughput: cost spent at launch | `cost`, `remaining` |
 | `EligibilityDelayed` | Throughput: the next start must wait | `until` |
 | `QuotaAdjusted`, `ConfigurationUpdated` | Throughput: quota or live update | `balance`; generations |
-| `EffectiveConcurrencyChanged` | A sampler or adaptive policy moved capacity | `from`, `to`, `reason` |
+| `EffectiveConcurrencyChanged` | The sampler moved capacity | `from`, `to`, `reason` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | Dynamic groups | `group`, `policy`, `idle_for`, `active_groups` |
 | `ControllerStateChanged` | Lifecycle: `Created → Running → Draining/Cancelling → Closed`; `Draining → Cancelling` when `CancelPending` escalates a drain ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)) | `from`, `to` |
 | `Sample` | Periodic sample (when sampling is configured) | `queued`, `in_flight` |
