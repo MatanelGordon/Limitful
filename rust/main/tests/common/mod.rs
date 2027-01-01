@@ -16,7 +16,9 @@ use std::{
     },
 };
 
-use limitful::{ControllerEvent, JobHandle, JobOutcome, RateController};
+use limitful::{
+    ControllerEvent, JobHandle, JobOutcome, RateController, Subscription, ThroughputController,
+};
 use tokio::sync::oneshot;
 
 pub const MS: std::time::Duration = std::time::Duration::from_millis(1);
@@ -108,13 +110,27 @@ impl<T: Clone> Log<T> {
 }
 
 /// Every event of a controller, in order.
-pub fn record(limit: &RateController) -> Log<ControllerEvent> {
+pub fn record(limit: &impl Observed) -> Log<ControllerEvent> {
     let log = Log::default();
     let sink = log.clone();
-    limit
-        .subscribe(move |event| sink.push(event.clone()))
-        .detach();
+    limit.listen(move |event| sink.push(event.clone())).detach();
     log
+}
+
+pub trait Observed {
+    fn listen(&self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Subscription;
+}
+
+impl Observed for RateController {
+    fn listen(&self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Subscription {
+        self.subscribe(listener)
+    }
+}
+
+impl Observed for ThroughputController {
+    fn listen(&self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Subscription {
+        self.subscribe(listener)
+    }
 }
 
 impl Log<ControllerEvent> {

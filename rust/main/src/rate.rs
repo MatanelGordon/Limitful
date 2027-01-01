@@ -4,7 +4,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use crate::{
     Clock, ConfigError, Controller, ControllerEvent, ControllerState, JobOptions, SampleContext,
-    Shutdown, StartEstimate, Subscription, TokioClock,
+    Shutdown, Subscription, TokioClock,
     builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
     controller::{admission_methods, sealed::Sealed},
     engine::{Admission, Engine, Gate, Sampler},
@@ -67,9 +67,10 @@ impl RateController {
     #[must_use]
     pub fn snapshot(&self) -> RateSnapshot {
         let reading = self.engine.read();
-        let (concurrency, effective_concurrency) = self
-            .engine
-            .with_gate(|Gate::Slots { limit, effective }| (*limit, *effective));
+        let (concurrency, effective_concurrency) = self.engine.with_gate(|gate, _| match gate {
+            Gate::Slots { limit, effective } => (*limit, *effective),
+            Gate::Credits(_) => unreachable!("a rate controller is built with a slot gate"),
+        });
         RateSnapshot {
             state: reading.state,
             concurrency,
@@ -109,14 +110,9 @@ impl Sealed for RateController {
         Arc::clone(&self.engine) as Arc<dyn Admission>
     }
 
-    fn starts_now(&self, options: &JobOptions) -> bool {
-        self.engine.can_start_now(options)
-    }
-
-    /// A slot frees when your work ends, which nobody can compute.
-    fn estimate(&self, options: &JobOptions) -> Option<StartEstimate> {
-        self.starts_now(options)
-            .then(|| StartEstimate::computed(Duration::ZERO))
+    fn estimate(&self, options: &JobOptions) -> Option<Duration> {
+        // A slot frees when your work ends, which nobody can compute.
+        self.engine.estimate(options)
     }
 }
 

@@ -1,6 +1,6 @@
 //! The submission surface every controller shares.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::{
     Controlled, JobHandle, JobOptions, Run, StartEstimate,
@@ -9,13 +9,13 @@ use crate::{
 };
 
 pub(crate) mod sealed {
-    use super::{Admission, Arc, JobOptions, StartEstimate};
+    use super::{Admission, Arc, Duration, JobOptions};
 
     pub trait Sealed {
         #[allow(private_interfaces)]
         fn admission(&self) -> Arc<dyn Admission>;
-        fn starts_now(&self, options: &JobOptions) -> bool;
-        fn estimate(&self, options: &JobOptions) -> Option<StartEstimate>;
+        /// How long a job with these options would wait, if that is known.
+        fn estimate(&self, options: &JobOptions) -> Option<Duration>;
     }
 }
 
@@ -79,12 +79,12 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
 
     /// Whether a job with these options would start at once. Reserves nothing.
     fn can_start_now(&self, options: &JobOptions) -> bool {
-        self.starts_now(options)
+        self.estimate(options) == Some(Duration::ZERO)
     }
 
     /// When a job with these options would start, if that can be said honestly.
     fn estimated_start_at(&self, options: &JobOptions) -> Option<StartEstimate> {
-        self.estimate(options)
+        self.estimate(options).map(StartEstimate::computed)
     }
 }
 

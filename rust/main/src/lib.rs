@@ -30,6 +30,7 @@ mod options;
 mod rate;
 mod run;
 mod spawn;
+pub mod throughput;
 mod wrap;
 
 pub use clock::{BoxFuture, Clock, ManualClock, TokioClock};
@@ -46,5 +47,9 @@ pub use options::{
 pub use rate::{RateBuilder, RateController, RateSnapshot, Totals};
 pub use run::Run;
 pub use spawn::JobHandle;
+pub use throughput::{
+    Pacing, Quota, QuotaAdjustment, QuotaAdjustmentError, Start, ThroughputBuilder,
+    ThroughputController, ThroughputSnapshot, ThroughputStrategy, ThroughputUpdate, UpdateError,
+};
 pub use tokio_util::sync::CancellationToken;
 pub use wrap::{Controlled, Deduplicating, Plain};

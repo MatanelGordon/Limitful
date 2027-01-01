@@ -5,11 +5,13 @@
 //! them after unlocking.
 
 mod ceiling;
+mod credits;
 mod gate;
 mod queue;
 mod schedule;
 mod ticket;
 mod timer;
+mod window;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -27,12 +29,14 @@ use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use ceiling::Ceiling;
+pub(crate) use credits::{Balance, Change, Credits, Rate, Spacing};
 pub(crate) use gate::{Gate, Readiness};
 pub(crate) use ticket::{Step, Ticket};
+pub(crate) use window::Rule;
 
 use crate::{
-    Clock, ControllerEvent, ControllerState, Error, JobId, JobOptions, JobOutcome, Overflow,
-    RejectReason, Shutdown, error::Refusal, events::Hub,
+    Clock, ControllerEvent, ControllerState, JobId, JobOptions, JobOutcome, Overflow, RejectReason,
+    Shutdown, error::Refusal, events::Hub,
 };
 use queue::Queue;
 use timer::Timer;
@@ -99,6 +103,7 @@ struct State {
     now: Instant,
     phase: ControllerState,
     gate: Gate,
+    max_queued: usize,
     jobs: BTreeMap<u64, Job>,
     queue: Queue,
     /// Callers waiting outside a full queue, in arrival order.
@@ -110,6 +115,8 @@ struct State {
     keys: HashSet<DedupeKey>,
     /// When time alone lets the queue's head start.
     eligible_at: Option<Instant>,
+    /// The `eligible_at` that listeners know about.
+    announced: Option<Instant>,
     /// The job registered with the shared ceiling.
     registered: Option<u64>,
     /// When shutdown stops waiting for running work.
@@ -162,6 +169,18 @@ struct Effects {
     closed: Option<Completer<()>>,
 }
 
+/// The parts of an engine that change while it runs.
+pub(crate) struct Adjustable<'a> {
+    pub(crate) gate: &'a mut Gate,
+    pub(crate) max_queued: &'a mut usize,
+    /// The highest cost of a job that has not started.
+    pub(crate) largest_queued: Option<u32>,
+    pub(crate) now: Instant,
+}
+
+/// Builds the event that announces a change.
+pub(crate) type ChangeEvent = Box<dyn FnOnce(Arc<str>, Instant) -> ControllerEvent>;
+
 /// Counters and sizes, read together.
 pub(crate) struct Reading {
     pub(crate) state: ControllerState,
@@ -187,6 +206,7 @@ impl Engine {
         ceiling: Option<Arc<Ceiling>>,
         sampler: Option<Sampler>,
     ) -> Arc<Self> {
+        let max_queued = settings.max_queued;
         let (closer, closed) = asyncband::completion::new();
         let now = clock.now();
         Arc::new_cyclic(|me| Self {
@@ -202,6 +222,7 @@ impl Engine {
                 now,
                 phase: ControllerState::Created,
                 gate,
+                max_queued,
                 jobs: BTreeMap::new(),
                 queue: Queue::default(),
                 waiting: VecDeque::new(),
@@ -209,6 +230,7 @@ impl Engine {
                 expiries: BTreeSet::new(),
                 keys: HashSet::new(),
                 eligible_at: None,
+                announced: None,
                 registered: None,
                 abort_at: None,
                 sampling: Sampling::default(),
@@ -255,6 +277,35 @@ impl Engine {
         let _ = self.closed.wait().await;
     }
 
+    /// Changes the gate or the queue bound, then starts what that allows.
+    /// A refused change must leave the state as it was.
+    pub(crate) fn reconfigure<R, E>(
+        &self,
+        closed: E,
+        change: impl FnOnce(&mut Adjustable<'_>) -> Result<(R, ChangeEvent), E>,
+    ) -> Result<R, E> {
+        self.commit(|engine, state, effects| {
+            if state.phase == ControllerState::Closed {
+                return Err(closed);
+            }
+            let largest_queued = state
+                .jobs
+                .values()
+                .filter(|job| !matches!(job.place, Place::Running { .. }))
+                .map(|job| job.cost)
+                .max();
+            let (result, event) = change(&mut Adjustable {
+                gate: &mut state.gate,
+                max_queued: &mut state.max_queued,
+                largest_queued,
+                now: state.now,
+            })?;
+            engine.announce(state, event);
+            engine.pump(state, effects);
+            Ok(result)
+        })
+    }
+
     /// Starts what the shared ceiling now has room for.
     fn resume(&self) {
         self.commit(Self::pump);
@@ -275,27 +326,37 @@ impl Engine {
         self.lock().timer.ended(generation);
     }
 
-    /// Whether a job with these options would start at once. Changes nothing.
-    pub(crate) fn can_start_now(&self, options: &JobOptions) -> bool {
+    /// When a job with these options would start, if time alone decides it.
+    /// Changes nothing.
+    pub(crate) fn estimate(&self, options: &JobOptions) -> Option<Duration> {
         let now = self.clock.now();
-        let state = self.lock();
-        let Ok(cost) = state.gate.cost(options) else {
-            return false;
-        };
+        let mut state = self.lock();
+        let now = now.max(state.now);
+        let cost = state.gate.cost(options).ok()?;
         let open = matches!(
             state.phase,
             ControllerState::Created | ControllerState::Running
         );
-        open && state.queue.is_empty()
-            && state.waiting.is_empty()
-            && state
-                .gate
-                .readiness(cost, state.in_flight, now.max(state.now))
-                == Readiness::Ready
-            && self
-                .ceiling
-                .as_ref()
-                .is_none_or(|ceiling| ceiling.has_room(u64::MAX))
+        let ceiling = self.ceiling.as_ref();
+        if !open || ceiling.is_some_and(|ceiling| !ceiling.has_room(u64::MAX)) {
+            return None;
+        }
+        if state.queue.is_empty() && state.waiting.is_empty() {
+            let in_flight = state.in_flight;
+            return match state.gate.readiness(cost, in_flight, now) {
+                Readiness::Ready => Some(Duration::ZERO),
+                Readiness::At(at) if state.max_queued > 0 => Some(at - now),
+                Readiness::At(_) | Readiness::Blocked => None,
+            };
+        }
+        let refused =
+            state.queue.len() >= state.max_queued && self.settings.overflow == Overflow::Reject;
+        if refused {
+            return None;
+        }
+        state
+            .start_behind_queue(cost, options.priority.unwrap_or(0), now)
+            .map(|at| at - now)
     }
 
     pub(crate) fn read(&self) -> Reading {
@@ -310,8 +371,21 @@ impl Engine {
         }
     }
 
-    pub(crate) fn with_gate<R>(&self, read: impl FnOnce(&Gate) -> R) -> R {
-        read(&self.lock().gate)
+    pub(crate) fn with_gate<R>(&self, read: impl FnOnce(&mut Gate, Instant) -> R) -> R {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let now = now.max(state.now);
+        read(&mut state.gate, now)
+    }
+
+    /// How long until the next queued job may start. Zero when something other
+    /// than time holds it, `None` with an empty queue or a manual quota in the way.
+    pub(crate) fn next_start_in(&self) -> Option<Duration> {
+        let now = self.clock.now();
+        let state = self.lock();
+        state
+            .eligible_at
+            .map(|at| at.saturating_duration_since(now))
     }
 
     /// Runs the sampler once before the first job, so its value applies from the
@@ -329,8 +403,7 @@ impl Engine {
         let now = self.clock.now();
         let mut state = self.lock();
         state.sampling.next = now.checked_add(sampler.every);
-        let Gate::Slots { limit, effective } = &mut state.gate;
-        if let Some(sampled) = sampled {
+        if let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) {
             *effective = sampled.clamp(1, *limit);
         }
     }
@@ -407,10 +480,13 @@ impl Drop for Engine {
 
 impl State {
     fn sample_context(&mut self) -> SampleContext {
-        let Gate::Slots { limit, effective } = self.gate;
+        let (concurrency, effective_concurrency) = match self.gate {
+            Gate::Slots { limit, effective } => (limit, effective),
+            Gate::Credits(_) => (usize::MAX, usize::MAX),
+        };
         SampleContext {
-            concurrency: limit,
-            effective_concurrency: effective,
+            concurrency,
+            effective_concurrency,
             in_flight: self.in_flight,
             queued: self.queue.len(),
             completed_since_last_sample: std::mem::take(&mut self.sampling.completed),
@@ -431,18 +507,6 @@ impl State {
         .into_iter()
         .flatten()
         .min()
-    }
-}
-
-impl Gate {
-    /// The job's cost, or why it can never run here.
-    fn cost(&self, options: &JobOptions) -> Result<u32, Refusal> {
-        match (self, options.cost) {
-            (Self::Slots { .. }, Some(_)) => Err(Error::InvalidJobOptions {
-                reason: "`cost` is not supported by a rate limit; remove it".into(),
-            }),
-            (_, cost) => Ok(cost.unwrap_or(1)),
-        }
     }
 }
 

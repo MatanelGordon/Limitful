@@ -164,7 +164,7 @@ impl JobOptions {
     }
 
     /// Credits the job spends on a
-    /// `ThroughputController`. Counts as `1` when
+    /// [`ThroughputController`](crate::ThroughputController). Counts as `1` when
     /// not set. A `RateController` refuses any explicit cost.
     #[must_use]
     pub fn cost(mut self, cost: u32) -> Self {

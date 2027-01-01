@@ -69,7 +69,7 @@ impl Engine {
             return Ok(ticket);
         }
         let full = match self.settings.overflow {
-            _ if state.queue.len() < self.settings.max_queued => {
+            _ if state.queue.len() < state.max_queued => {
                 self.enqueue(state, seq);
                 self.pump(state, effects);
                 return Ok(ticket);
@@ -93,7 +93,7 @@ impl Engine {
     /// Everything that can refuse a job before the queue is looked at.
     fn check(
         &self,
-        state: &State,
+        state: &mut State,
         options: &crate::JobOptions,
         dedupe: Option<&super::DedupeKey>,
         start_by: Option<Instant>,
@@ -103,22 +103,31 @@ impl Engine {
             return Err(Error::Closed);
         }
         let cost = state.gate.cost(options)?;
-        let timed = start_by.is_some()
+        let timed = state.gate.is_timed()
+            || start_by.is_some()
             || self.sampler.is_some()
             || self.settings.pre_admission_timeout.is_some()
             || self.settings.queue_wait_timeout.is_some()
             || self.settings.execution_timeout.is_some();
         if timed && !has_runtime {
             return Err(Error::InvalidJobOptions {
-                reason: "deadlines and timeouts need a tokio runtime; submit from inside one"
+                reason: "throughput limits, deadlines and timeouts need a tokio runtime; submit from inside one"
                     .into(),
             });
         }
         if let Some(key) = dedupe.filter(|key| state.keys.contains(*key)) {
             return Err(Error::AlreadyQueued { key: key.1.clone() });
         }
-        if start_by.is_some_and(|start_by| start_by < state.now) {
-            return Err(Error::DeadlineUnreachable);
+        if let Some(start_by) = start_by {
+            let priority = options.priority.unwrap_or(0);
+            let now = state.now;
+            let too_late = start_by < now
+                || state
+                    .start_behind_queue(cost, priority, now)
+                    .is_some_and(|start| start > start_by);
+            if too_late {
+                return Err(Error::DeadlineUnreachable);
+            }
         }
         Ok(cost)
     }
@@ -143,6 +152,20 @@ impl Engine {
     /// outside into the queue as room appears.
     pub(super) fn pump(&self, state: &mut State, effects: &mut Effects) {
         state.eligible_at = None;
+        self.start_ready(state, effects);
+        let known = std::mem::replace(&mut state.announced, state.eligible_at);
+        if let Some(until) = state.eligible_at.filter(|&at| Some(at) != known) {
+            self.announce(state, |controller_id, occurred_at| {
+                ControllerEvent::EligibilityDelayed {
+                    controller_id,
+                    occurred_at,
+                    until,
+                }
+            });
+        }
+    }
+
+    fn start_ready(&self, state: &mut State, effects: &mut Effects) {
         loop {
             let next = state
                 .queue
@@ -155,7 +178,7 @@ impl Engine {
             } else {
                 self.settle_registration(state, effects, None);
             }
-            if state.queue.len() >= self.settings.max_queued {
+            if state.queue.len() >= state.max_queued {
                 return;
             }
             let Some(seq) = state.waiting.pop_front() else {
@@ -191,7 +214,8 @@ impl Engine {
         let Some(job) = state.jobs.get(&seq) else {
             return false;
         };
-        match state.gate.readiness(job.cost, state.in_flight, state.now) {
+        let cost = job.cost;
+        match state.gate.readiness(cost, state.in_flight, state.now) {
             Readiness::Ready => {}
             Readiness::At(at) => {
                 state.eligible_at = Some(at);
@@ -213,6 +237,18 @@ impl Engine {
             }
         }
         self.start(state, effects, seq);
+        if let Gate::Credits(credits) = &mut state.gate {
+            credits.spend(cost, state.now);
+            let remaining = credits.quota.as_ref().map(|quota| quota.credits);
+            self.announce(state, |controller_id, occurred_at| {
+                ControllerEvent::CreditsSpent {
+                    controller_id,
+                    occurred_at,
+                    cost,
+                    remaining,
+                }
+            });
+        }
         true
     }
 
@@ -476,8 +512,9 @@ impl Engine {
                 in_flight,
             }
         });
-        let Gate::Slots { limit, effective } = &mut state.gate;
-        let Some(sampled) = sampled else { return };
+        let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) else {
+            return;
+        };
         let from = *effective;
         let to = sampled.clamp(1, *limit).clamp(
             from.saturating_sub(max_delta),
@@ -555,6 +592,39 @@ impl Engine {
 }
 
 impl State {
+    /// When a new job would start behind everything accepted so far, if only
+    /// time decides that.
+    pub(super) fn start_behind_queue(
+        &self,
+        cost: u32,
+        priority: i32,
+        now: Instant,
+    ) -> Option<Instant> {
+        const NEWCOMER: u64 = u64::MAX;
+        let Gate::Credits(credits) = &self.gate else {
+            return None;
+        };
+        let rank = |seq: u64| self.jobs.get(&seq).map_or(priority, |job| job.priority);
+        let mut queue = self.queue.clone();
+        let mut outside = self.waiting.iter().copied().chain([NEWCOMER]);
+        let order = std::iter::from_fn(|| {
+            // With no queue at all, callers start straight from outside.
+            while queue.len() < self.max_queued.max(1) {
+                let Some(seq) = outside.next() else { break };
+                queue.push(seq, rank(seq));
+            }
+            queue.pop()
+        });
+        let mut costs = Vec::with_capacity(self.queue.len() + self.waiting.len() + 1);
+        for seq in order {
+            costs.push(self.jobs.get(&seq).map_or(cost, |job| job.cost));
+            if seq == NEWCOMER {
+                break;
+            }
+        }
+        credits.start_of_last(costs, now)
+    }
+
     fn set_expiry(&mut self, seq: u64, expiry: Option<Instant>) {
         let Some(job) = self.jobs.get_mut(&seq) else {
             return;
