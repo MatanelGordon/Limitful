@@ -1,13 +1,20 @@
 import type { Awaitable, StartDeadline, TaskContext } from "../controller.js";
-import type { LimitfulError, TaskFailed } from "../errors.js";
+import type {
+  GroupRoutingError,
+  LimitfulError,
+  TaskFailed,
+} from "../errors.js";
 import type { GrantedClaim } from "../synchronization/types.js";
 import type { JobList } from "./job-list.js";
 import type { TimeEntry } from "./time-queue.js";
 
+/** Errors of every kind of controller. Each controller's type names the ones it can report. */
+export type CallError = LimitfulError | GroupRoutingError;
+
 /** What a job's caller learns. `value` and domain errors stay untyped inside the scheduler. */
 export type JobOutcome =
   | Readonly<{ ok: true; value: unknown }>
-  | Readonly<{ ok: false; error: LimitfulError | TaskFailed<object> }>;
+  | Readonly<{ ok: false; error: CallError | TaskFailed<object> }>;
 
 /** Everything the scheduler needs to know about a submitted call. */
 export type JobRequest = Readonly<{

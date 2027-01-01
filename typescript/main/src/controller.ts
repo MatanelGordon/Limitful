@@ -1,6 +1,11 @@
 import type { Clock } from "./clock.js";
 import type { Duration } from "./duration.js";
-import type { CloseError, LimitfulError, TaskFailed } from "./errors.js";
+import type {
+  CloseError,
+  GroupRoutingError,
+  LimitfulError,
+  TaskFailed,
+} from "./errors.js";
 import type { LimitfulPromise, Result } from "./result.js";
 import type {
   SynchronizationScope,
@@ -225,7 +230,7 @@ export type ControllerEvent =
         outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
         /** Time since the task started, or 0 if it never did. */
         durationMs: number;
-        error?: LimitfulError | TaskFailed<object>;
+        error?: LimitfulError | GroupRoutingError | TaskFailed<object>;
       }>)
   | (JobEnvelope &
       Readonly<{
@@ -236,7 +241,8 @@ export type ControllerEvent =
           | "deadline-unreachable"
           | "already-queued"
           | "invalid-call-options"
-          | "controller-closed";
+          | "controller-closed"
+          | GroupRoutingError["type"];
       }>)
   | (JobEnvelope &
       Readonly<{
@@ -265,7 +271,9 @@ export interface Controller<
   Options extends ConcurrencyCallOptions = CallOptions,
   Routing extends object = object,
   Failure extends object = LimitfulError,
-  Admission = Omit<Options, "id" | "signal">,
+  Admission extends readonly unknown[] = [
+    options?: Omit<Options, "id" | "signal">,
+  ],
 > {
   /** Identifies this controller in its events. */
   readonly id: string;
@@ -288,9 +296,9 @@ export interface Controller<
   ): ControlledFunction<Input, Value, TaskFailed<E> | Failure, Options>;
 
   /** Whether a call would start immediately. Reserves nothing. */
-  canStartNow(options?: Admission): boolean;
+  canStartNow(...call: Admission): boolean;
   /** When a call would start, if that can be computed. Reserves nothing. */
-  estimateStart(options?: Admission): StartEstimate;
+  estimateStart(...call: Admission): StartEstimate;
   /** An immutable view of the current state. */
   snapshot(): Snapshot;
   /** Observes events synchronously and in order. Returns an unsubscribe function. */

@@ -2,8 +2,10 @@
 import {
   type CallOptions,
   type Controller,
+  createGroupedRateController,
   createRateController,
   createThroughputController,
+  type GroupRoutingError,
   type LimitfulError,
   type LimitfulPromise,
   type LimitfulResult,
@@ -118,5 +120,34 @@ expectType<
       { readonly name: string; readonly aborted: boolean },
       LimitfulError | TaskFailed<LimitfulError>
     >
+  >
+>();
+
+// Group names are a union, and inputs must have the fields that routing reads.
+const grouped = createGroupedRateController({
+  groups: { premium: { concurrency: 2 }, free: { concurrency: 1 } },
+  groupBy: (input: { readonly tier: "premium" | "free" }) => input.tier,
+});
+expectType<
+  Equal<keyof ReturnType<typeof grouped.snapshot>["groups"], "premium" | "free">
+>();
+void grouped.wrap(async (_: { tier: "free"; path: string }) => 1);
+// @ts-expect-error The input has no tier.
+void grouped.wrap(async (_: { path: string }) => 1);
+// @ts-expect-error A query has to name its group.
+grouped.canStartNow();
+// @ts-expect-error There is no such group.
+grouped.canStartNow({ group: "gold" });
+createGroupedRateController({
+  groups: { premium: { concurrency: 2 } },
+  // @ts-expect-error The name is misspelled.
+  groupBy: (_: { a: 1 }) => "premuim",
+});
+// Only grouped controllers report routing errors.
+const routed = grouped.wrap(async (_: { tier: "free" }) => 1);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof routed>>,
+    LimitfulResult<number, LimitfulError | GroupRoutingError>
   >
 >();

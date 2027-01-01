@@ -6,6 +6,11 @@ import type {
   Controller,
   ControllerEvent,
 } from "../controller.js";
+import {
+  type GroupRoutingError,
+  type LimitfulError,
+  libraryError,
+} from "../errors.js";
 import type { ClaimSource } from "./claims.js";
 import { invalidCallOptions } from "./call-options.js";
 import { EventHub } from "./event-hub.js";
@@ -20,7 +25,19 @@ import { type Host, type Route, wrapResultTask, wrapTask } from "./wrap.js";
 type SharedMethods<
   Event extends Readonly<{ type: string }>,
   Options extends ConcurrencyCallOptions,
-> = Omit<Controller<never, Event, Options>, "snapshot">;
+  Failure extends object,
+  Admission extends readonly unknown[],
+> = Omit<
+  Controller<never, Event, Options, object, Failure, Admission>,
+  "snapshot"
+>;
+
+/** Sends each call to one of several queues. Without it, every call goes to lane 0. */
+export type Router = Readonly<{
+  route: (input: object, jobId: string) => number | GroupRoutingError;
+  /** The lane a hypothetical call asks about, or undefined if it does not exist. */
+  laneOf: (call: object) => number | undefined;
+}>;
 
 export type ScheduledControllerOptions = Readonly<{
   idPrefix: string;
@@ -28,6 +45,7 @@ export type ScheduledControllerOptions = Readonly<{
   warnings: readonly ConfigurationWarning[];
   lanes: readonly LaneOptions[];
   gate: Gate;
+  router?: Router;
   claims?: ClaimSource | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
   maxCost?: (() => number) | undefined;
@@ -39,9 +57,16 @@ export type ScheduledControllerOptions = Readonly<{
 export function createScheduledController<
   Event extends Readonly<{ type: string }>,
   Options extends ConcurrencyCallOptions = CallOptions,
+  Failure extends object = LimitfulError,
+  Admission extends readonly unknown[] = [
+    options?: Omit<Options, "id" | "signal">,
+  ],
 >(
   options: ScheduledControllerOptions,
-): { controller: SharedMethods<Event, Options>; scheduler: Scheduler } {
+): {
+  controller: SharedMethods<Event, Options, Failure, Admission>;
+  scheduler: Scheduler;
+} {
   const { owner } = options;
   const id = createId(options.idPrefix);
   const events = new EventHub<Event | ControllerEvent>(owner.onListenerError);
@@ -59,21 +84,38 @@ export function createScheduledController<
       : { dispatchBatch: options.dispatchBatch }),
   });
   const maxCost = (): number | undefined => options.maxCost?.();
-  const route: Route = {
-    ok: true,
-    open: () => ({ ok: true, scheduler, lane: 0, maxCost: maxCost() }),
-    room: () => scheduler.roomIn(0),
-  };
+  const { router } = options;
+  const routes = options.lanes.map((_, lane): Route => {
+    const room = scheduler.roomIn(lane);
+    return {
+      ok: true,
+      open: () => ({ ok: true, scheduler, lane, maxCost: maxCost() }),
+      room: () => room,
+    };
+  });
   const host: Host = {
     createJobId: createIdSource("job"),
     accepting: () => scheduler.accepting,
     onClosing: (listener) => scheduler.onClosing(listener),
-    route: () => route,
+    route: (input, jobId) => {
+      const lane = router?.route(input, jobId) ?? 0;
+      return typeof lane === "number"
+        ? (routes[lane] as Route)
+        : { ok: false, error: libraryError(lane) };
+    },
     report: (call, error) => scheduler.report(call, error),
   };
-  // `Options` differs per controller only in whether it has `cost`, which is checked here.
-  const couldStart = (call: AdmissionOptions): boolean =>
-    invalidCallOptions(call, { maxCost: maxCost() }) === undefined;
+  /** What a query is about, or undefined if such a call would be refused. */
+  const readQuery = (
+    asked: readonly unknown[],
+  ): (AdmissionOptions & { lane: number }) | undefined => {
+    const call = (asked[0] ?? {}) as AdmissionOptions;
+    const lane = router === undefined ? 0 : router.laneOf(call);
+    return lane === undefined ||
+      invalidCallOptions(call, { maxCost: maxCost() }) !== undefined
+      ? undefined
+      : { ...call, lane };
+  };
 
   return {
     scheduler,
@@ -83,15 +125,17 @@ export function createScheduledController<
       wrap: (task, wrapOptions) => wrapTask(host, task, wrapOptions),
       wrapResult: (task, wrapOptions) =>
         wrapResultTask(host, task, wrapOptions),
-      canStartNow: (call) => {
-        const asked = (call ?? {}) as AdmissionOptions;
-        return couldStart(asked) && scheduler.canStartNow(0, asked.cost);
+      canStartNow: (...asked) => {
+        const query = readQuery(asked);
+        return (
+          query !== undefined && scheduler.canStartNow(query.lane, query.cost)
+        );
       },
-      estimateStart: (call) => {
-        const asked = (call ?? {}) as AdmissionOptions;
-        return couldStart(asked)
-          ? scheduler.estimateStart(0, asked)
-          : { type: "unknown" };
+      estimateStart: (...asked) => {
+        const query = readQuery(asked);
+        return query === undefined
+          ? { type: "unknown" }
+          : scheduler.estimateStart(query.lane, query);
       },
       subscribe: (listener) => events.subscribe(listener as never),
       close: (closeOptions) => scheduler.close(closeOptions),

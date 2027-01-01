@@ -22,6 +22,16 @@ export type LimitfulError =
   | Readonly<{ type: "controller-closed"; jobId: string }>
   | Readonly<{ type: "task-threw"; jobId: string; cause: unknown }>;
 
+/** A call that a grouped controller could not assign to a group. */
+export type GroupRoutingError =
+  /** `groupBy` returned a name that is not one of the groups. */
+  | Readonly<{ type: "unmatched-group"; jobId: string; group: string }>
+  | Readonly<{
+      type: "group-resolution-failed";
+      jobId: string;
+      cause: unknown;
+    }>;
+
 /** The error a `wrapResult` task returned, kept apart from Limitful's own errors. */
 export type TaskFailed<E extends object> = Readonly<{
   type: "task-failed";

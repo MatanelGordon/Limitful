@@ -135,6 +135,8 @@ function rejectionReason(error: Readonly<{ type: string }>) {
     case "already-queued":
     case "invalid-call-options":
     case "controller-closed":
+    case "unmatched-group":
+    case "group-resolution-failed":
       return error.type;
     default:
       return undefined;

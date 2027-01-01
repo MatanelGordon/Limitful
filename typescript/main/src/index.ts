@@ -4,6 +4,18 @@
  * @packageDocumentation
  */
 
+export type {
+  GroupAdmission,
+  GroupDefinition,
+  GroupDefinitions,
+  GroupedRateController,
+  GroupedRateControllerOptions,
+  GroupedRateEvent,
+  GroupedRateSnapshot,
+  GroupSnapshot,
+  UnmatchedGroup,
+} from "./grouped-rate-controller.js";
+export { createGroupedRateController } from "./grouped-rate-controller.js";
 export type { Clock, ClockTimer, ClockTimerOptions } from "./clock.js";
 export { systemClock } from "./clock.js";
 export type {
@@ -38,6 +50,7 @@ export { milliseconds, minutes, seconds } from "./duration.js";
 export type {
   CancellationReason,
   CloseError,
+  GroupRoutingError,
   LimitfulError,
   TaskFailed,
 } from "./errors.js";

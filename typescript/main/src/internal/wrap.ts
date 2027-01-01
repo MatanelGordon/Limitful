@@ -8,15 +8,11 @@ import type {
   TaskContext,
   WrapOptions,
 } from "../controller.js";
-import {
-  type LimitfulError,
-  libraryError,
-  type TaskFailed,
-} from "../errors.js";
+import { libraryError, type TaskFailed } from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
 import { invalidCallOptions, isSignal } from "./call-options.js";
 import { Coalescer } from "./coalescer.js";
-import type { JobOutcome } from "./job.js";
+import type { CallError, JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
 import { cancelled } from "./outcomes.js";
 import type { CallIdentity } from "./reporter.js";
@@ -32,7 +28,7 @@ export type Destination = Readonly<{
   maxCost: number | undefined;
 }>;
 
-type Refusal = Readonly<{ ok: false; error: LimitfulError }>;
+export type Refusal = Readonly<{ ok: false; error: CallError }>;
 
 /** Where one call belongs. It is found once per call and opened when the call is submitted. */
 export type Route = Readonly<{
@@ -51,7 +47,7 @@ export type Host = Readonly<{
   /** Finds where an input belongs, or explains why it belongs nowhere. */
   route: (input: object, jobId: string) => Route | Refusal;
   /** Counts and announces a call that never reached a queue. */
-  report: (call: CallIdentity, error: LimitfulError) => void;
+  report: (call: CallIdentity, error: CallError) => void;
 }>;
 
 type Settle = (outcome: JobOutcome) => void;
@@ -110,7 +106,7 @@ function control<
 
   const submit = (call: Call): void => {
     const { id, input } = call;
-    const refuse = (error: LimitfulError): void => {
+    const refuse = (error: CallError): void => {
       host.report({ id, name }, error);
       call.onLeftQueue?.();
       call.settle({ ok: false, error });
@@ -204,7 +200,7 @@ function control<
     items: Iterable<Readonly<Input>>,
     mapOptions?: MapOptions<Options>,
   ): LimitfulPromise<Value, Failure>[] => {
-    const shared = readCallOptions(mapOptions as CallOptions | undefined);
+    const shared = readCallOptions(mapOptions);
     if (shared.id !== undefined || shared.startDeadline !== undefined) {
       throw new TypeError(
         "map does not accept id or startDeadline: they belong to a single call.",

@@ -25,7 +25,13 @@ import { readCloseMode, waitUnlessAborted } from "./closing.js";
 import { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
 import type { Gate } from "./gate.js";
-import { bandOf, Job, type JobOutcome, type JobRequest } from "./job.js";
+import {
+  bandOf,
+  type CallError,
+  Job,
+  type JobOutcome,
+  type JobRequest,
+} from "./job.js";
 import { Lane, type LaneOptions } from "./lane.js";
 import type { RoomSource } from "./mapper.js";
 import { cancelled, threw, timedOut, waitingStageOf } from "./outcomes.js";
@@ -189,7 +195,7 @@ export class Scheduler {
   }
 
   /** Counts and announces a call that ended before it became a job. */
-  report(call: CallIdentity, error: LimitfulError): void {
+  report(call: CallIdentity, error: CallError): void {
     this.#effects.change(() =>
       this.#reporter.finished(call, 0, { ok: false, error }),
     );
