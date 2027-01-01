@@ -1,6 +1,8 @@
 [tool.uv.workspace]
-members = ["*"]
-exclude = ["dist", ".venv"]
+members = ["main"]
+
+# Every command runs from this directory, as the Makefile and the publish
+# workflow do: `uv --directory python run ...`.
 
 [tool.ruff]
 target-version = "py311"
@@ -10,5 +12,47 @@ line-length = 100
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
 ignore = ["E501"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["limitful"]
+
 [tool.pytest.ini_options]
+testpaths = ["main/tests"]
 pythonpath = ["main/src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+xfail_strict = true
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+filterwarnings = ["error"]
+markers = [
+    "redis: needs a real Redis server; set LIMITFUL_TEST_REDIS_URL to run it",
+]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["main/src", "main/tests"]
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[tool.pyright]
+include = ["main/src", "main/tests"]
+strict = ["main/src"]
+typeCheckingMode = "standard"
+pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
+
+[tool.coverage.run]
+source_pkgs = ["limitful"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "@overload",
+    "raise NotImplementedError",
+    "^\\s*\\.\\.\\.$",
+]
