@@ -5,14 +5,6 @@ import (
 	"time"
 )
 
-// StartupSampling selects when the first worker sample runs.
-type StartupSampling int
-
-const (
-	SamplingImmediate StartupSampling = iota
-	SamplingDeferred
-)
-
 // ParallelWorkers runs one recurring function (parallel-workers.md).
 type ParallelWorkers struct{}
 

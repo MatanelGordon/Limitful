@@ -4,9 +4,15 @@ Pass a shared `limitful.Controller`, not a per-request constructor. These
 examples are independent adapters. The application owns the gate; stop
 incoming traffic, drain it, then release downstream dependencies.
 
-**Require an explicit execution timeout on every protocol gate below.**
-The request context controls admission and outcome, not running I/O. This
-gate supplies a separate two-second deadline to downstream transports.
+**Two rules for every adapter below.**
+
+- The work's context derives from the request's, so a disconnect or a
+  deadline stops downstream I/O. Set `WithExecutionTimeout` as well, for
+  requests that carry no deadline.
+- `Do` returns as soon as its caller leaves, while your function may still run
+  ([who stops what](controller.md#who-stops-what)). A protocol handler must not
+  return while something still uses its `ResponseWriter`, stream or reply, so
+  these adapters wait for the function in that case.
 
 ```go
 package examples
@@ -25,12 +31,11 @@ func protocolGate() (*limitful.RateController, error) {
 
 ## HTTP client: a RoundTripper for small responses
 
-`http.Client.Timeout` cannot stop a detached running transaction. Set
-`WithExecutionTimeout` on the gate. For a JSON API capped at 1 MiB, buffer the body **inside**
-the gate. Otherwise `RoundTrip` returns at headers and a released slot no
-longer bounds the download. Only use this adapter for bounded, non-streaming
-endpoints, never upgrades. It does not retry, follow redirects or reinterpret
-status codes. A rejection before launch must close the request body too.
+For a JSON API capped at 1 MiB, buffer the body **inside** the gate. Otherwise
+`RoundTrip` returns at headers and a released slot no longer bounds the
+download. Only use this adapter for bounded, non-streaming endpoints, never
+upgrades. It does not retry, follow redirects or reinterpret status codes. The
+inner transport closes the request body; a job that never ran has to close it here.
 
 ```go
 package examples
@@ -51,9 +56,7 @@ type transport struct {
 }
 
 func (tr transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	started := false
 	resp, err := limitful.Call(req.Context(), tr.gate, func(work context.Context) (*http.Response, error) {
-		started = true
 		r, err := tr.base.RoundTrip(req.Clone(work))
 		if err != nil {
 			return nil, err
@@ -70,10 +73,17 @@ func (tr transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		r.Request = req
 		return r, nil
 	})
-	if !started && req.Body != nil {
+	if req.Body != nil && neverRan(err) {
 		err = errors.Join(err, req.Body.Close())
 	}
 	return resp, err
+}
+
+// neverRan reports whether the gate refused the job before its function
+// started. A flag set inside the function would be a data race.
+func neverRan(err error) bool {
+	e, ok := err.(*limitful.Error)
+	return ok && e.Stage != limitful.Executing && e.Stage != limitful.Execution
 }
 
 func catalog(c limitful.Controller) *http.Client {
@@ -82,21 +92,17 @@ func catalog(c limitful.Controller) *http.Client {
 ```
 
 The caller still closes `resp.Body`. For streaming downloads put `Do`
-around the entire application read and close instead. The request's
-deadline also bounds the round trip, and when it passes after launch the
-caller gets `ErrCancelled` ([GO-007](decisions.md#go-007-whose-context-runs-the-work)). Set a **controller execution timeout**
-as well, for requests that carry no deadline. Rebuild request bodies for
+around the entire application read and close instead. `http.Client.Timeout`
+bounds the wait and the round trip together. Rebuild request bodies for
 every idempotent retry.
 
-## HTTP server: avoid writing twice
+## HTTP server: wait for the handler, write once
 
-The handler no longer sees disconnect cancellation; pass a gate with
-`WithExecutionTimeout` and have downstream code honor the work context.
-Map pressure to 429 only before handler entry. A late cancellation cannot
-undo bytes already written. This adapter uses `ErrAbortHandler` for an
-unexpected panic after entry rather than writing another status. The work
-context isolates the handler from caller cancellation, not from a broken
-socket. Read any required input before performing irreversible work.
+`net/http` forbids using the `ResponseWriter` after the handler has returned.
+When the client disconnects, `Do` returns at stage `Executing` while `next` may
+still be writing, so the middleware waits for a channel that the function
+closes. It maps pressure to 429 only when the handler never ran, and uses
+`ErrAbortHandler` for a panic after entry rather than writing a second status.
 
 ```go
 package examples
@@ -112,9 +118,9 @@ import (
 
 func middleware(c limitful.Controller, log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started := false
+		finished := make(chan struct{})
 		err := c.Do(r.Context(), func(work context.Context) error {
-			started = true
+			defer close(finished)
 			next.ServeHTTP(w, r.WithContext(work))
 			return nil
 		})
@@ -122,11 +128,12 @@ func middleware(c limitful.Controller, log *slog.Logger, next http.Handler) http
 			return
 		}
 		log.Warn("handler outcome", "error", err)
-		if started {
-			if p, ok := errors.AsType[*limitful.PanicError](err); ok {
-				log.Error("handler panic", "stack", string(p.Stack))
-				panic(http.ErrAbortHandler)
-			}
+		if p, ok := errors.AsType[*limitful.PanicError](err); ok {
+			log.Error("handler panic", "stack", string(p.Stack))
+			panic(http.ErrAbortHandler)
+		}
+		if e, ok := err.(*limitful.Error); ok && e.Stage == limitful.Executing {
+			<-finished // next still uses w; its context is already cancelled
 			return
 		}
 		if errors.Is(err, limitful.ErrQueueFull) || errors.Is(err, limitful.ErrWaitingRoomFull) {
@@ -138,12 +145,15 @@ func middleware(c limitful.Controller, log *slog.Logger, next http.Handler) http
 }
 ```
 
+The wait lasts as long as the handler ignores its context, exactly as it would
+without the middleware. Work that must finish after a disconnect, such as a
+payment, gets [`context.WithoutCancel(r.Context())`](controller.md#finish-work-whose-caller-leaves)
+as the argument of `Do`.
+
 ## gRPC unary interceptors
 
-Both interceptors require `WithExecutionTimeout`, which bounds calls that
-arrive without a deadline. The deadline sent as `grpc-timeout` and
-propagated by server handlers is the earlier of the incoming deadline and
-that timeout ([GO-007](decisions.md#go-007-whose-context-runs-the-work)). A disconnect may still break the transport.
+The deadline that handlers propagate, and the one sent as `grpc-timeout`, is
+the earlier of the incoming deadline and the gate's `WithExecutionTimeout`.
 The optional `go/grpc` module packages the two interceptor shapes below.
 Its `UnaryServerInterceptor`, `UnaryClientInterceptor` and
 `StreamServerInterceptor` accept `limitful.Controller` and return the
@@ -172,7 +182,9 @@ the following local versions instead.
 
 Install `grpc.UnaryInterceptor(server(c))` on the server and
 `grpc.WithUnaryInterceptor(client(c))` on the dial side. A server task's
-status must survive wrapping. On the client, ignore the reply on error.
+status must survive wrapping. A unary server call may return before its
+handler: the reply travels through `Call`, and the handler keeps its slot until
+it ends. A client call may not, because `invoke` writes into the caller's `reply`.
 
 ```go
 package examples
@@ -217,15 +229,22 @@ func server(c limitful.Controller) grpc.UnaryServerInterceptor {
 
 func client(c limitful.Controller) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return rpcError(c.Do(ctx, func(work context.Context) error {
+		finished := make(chan struct{})
+		err := c.Do(ctx, func(work context.Context) error {
+			defer close(finished)
 			return invoke(work, method, req, reply, cc, opts...)
-		}))
+		})
+		if e, ok := err.(*limitful.Error); ok && e.Stage == limitful.Executing {
+			<-finished // invoke returns promptly: its context is cancelled
+		}
+		return rpcError(err)
 	}
 }
 ```
 
 For a server stream, the handler lifetime is a scope. Override its context
-while forwarding every other stream method. For a client stream, creation
+while forwarding every other stream method, and wait for the handler: gRPC
+invalidates the stream when the interceptor returns. For a client stream, creation
 alone does **not** cover later sends and receives. Wrap the entire client
 conversation in `Do` instead of advertising a concurrency-safe dial hook.
 
@@ -250,9 +269,15 @@ func (s stream) Context() context.Context {
 
 func streamServer(c limitful.Controller) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
-		return c.Do(ss.Context(), func(work context.Context) error {
+		finished := make(chan struct{})
+		err := c.Do(ss.Context(), func(work context.Context) error {
+			defer close(finished)
 			return next(srv, stream{ss, work})
 		})
+		if e, ok := err.(*limitful.Error); ok && e.Stage == limitful.Executing {
+			<-finished // next still uses ss
+		}
+		return err
 	}
 }
 ```
@@ -260,8 +285,9 @@ func streamServer(c limitful.Controller) grpc.StreamServerInterceptor {
 ## errgroup: stop independent producers on first failure
 
 `SetLimit` bounds the goroutines this operation creates, even when the
-shared controller has a larger budget. `Wait` joins all started calls.
-Sibling cancellation removes waiting jobs; already running work finishes.
+shared controller has a larger budget. The first failure cancels the group's
+context, which removes queued jobs and cancels running ones. `Wait` joins the
+calls; a function that ignores its context is joined by the gate's `Close`.
 
 ```go
 package examples

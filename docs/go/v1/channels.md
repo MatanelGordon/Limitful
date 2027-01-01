@@ -35,9 +35,11 @@ type MapResult[I, O any] struct {
 - **Every input is accounted for.** Each input yields exactly one
   `MapResult` unless the loop stops early. Calls the context cancels are
   still reported, as `ErrCancelled` results.
-- **Early exit joins.** Breaking out of the loop (or returning from it) stops
-  feeding, cancels the calls still queued in the controller, waits for
-  running calls to return, and only then lets the `for` statement finish.
+- **Early exit cleans up.** Breaking out of the loop (or returning from it)
+  stops feeding, cancels every outstanding call, queued or running, and waits
+  for those calls before the `for` statement finishes. A function that ignores
+  its context [can outlive its call](controller.md#who-stops-what); the
+  controller's `Close` waits for it.
 - **Completion order.** Carry an index in `I` when you need input order.
 - **Bounded by you, not the gate.** `workers` bounds this loop's
   submissions; other callers share the gate. Keep `workers` at or below the
@@ -67,7 +69,7 @@ func Reprice(ctx context.Context, pricing limitful.Controller, skus iter.Seq[str
 			continue
 		}
 		if err := save(r.Input, r.Value); err != nil {
-			return fmt.Errorf("save sku %s: %w", r.Input, err) // Map joins running quotes first
+			return fmt.Errorf("save sku %s: %w", r.Input, err) // Map cancels the other quotes first
 		}
 	}
 	return errors.Join(failed...)
@@ -80,7 +82,7 @@ unbuffered channel until a `stop` channel closes; `workers` goroutines call
 the wrapped function and send each result unless `stop` closed; a closer
 waits for the workers and closes the results channel; and a deferred step in
 the iterator closes `stop`, cancels the context and drains the results
-channel, which is what makes early exit join. For lazy, one-at-a-time reads
+channel, which is what makes early exit wait. For lazy, one-at-a-time reads
 that stop at the first match, use [`iter.Seq2`](#lazy-reads-with-iterseq2);
 for error-only work with first-error cancellation, use
 [errgroup](integrations.md).
@@ -179,8 +181,7 @@ func prices(ctx context.Context, c limitful.Controller, ids []string, read func(
 ```
 
 Read the entire stream to account for every job. On early exit cancel the
-producer context **and drain** before closing the gate. Running callbacks
-still finish. Memory is proportional to page size, not just producer count.
+producer context **and drain** before closing the gate. Memory is proportional to page size, not just producer count.
 
 ## A pipeline with constant buffering
 
@@ -263,12 +264,13 @@ func affordable(seq iter.Seq2[int, error], budget int) (int, error) {
 ## Completion is a broadcast
 
 `Done()` is closed when shutdown has finished, so any number of goroutines
-can `select` on it. A host with a grace period runs the blocking `Close` in a
-goroutine and waits on `Done()` and its own timer. When the timer wins, a
-`Close(CancelPending)` escalates the drain: the jobs still queued are
-cancelled, running ones finish, and the call returns when they have
-([GO-008](decisions.md#go-008-how-does-shutdown-join)). The reverse never
-happens: a later `Close(Drain)` restores nothing.
+can `select` on it. For a fixed grace period you need none of this:
+configure [`WithGracefulShutdownPeriod`](controller.md#shutdown) and call
+`Close(Drain)`. When the host decides at run time, run the blocking `Close` in a
+goroutine and wait on `Done()` and the host's own signal. If the signal wins,
+`Close(CancelPending)` escalates the drain: queued jobs and the contexts of
+running ones are cancelled, and the call returns when their functions have
+([GO-008](decisions.md#go-008-how-does-shutdown-join)).
 
 ```go
 package examples
@@ -283,7 +285,7 @@ import (
 )
 
 // serveUntilSignal drains on SIGTERM and, when the host's grace context
-// expires first, cancels what is still queued and waits for running jobs.
+// expires first, cancels every job and waits for the running functions.
 func serveUntilSignal(grace func() (context.Context, context.CancelFunc), c *limitful.RateController, log *slog.Logger) {
 	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
@@ -296,7 +298,7 @@ func serveUntilSignal(grace func() (context.Context, context.CancelFunc), c *lim
 		log.Info("drained")
 	case <-ctx.Done():
 		s := c.Snapshot()
-		log.Warn("grace period over, cancelling the backlog", "in_flight", s.InFlight, "queued", s.Queued)
+		log.Warn("grace period over, cancelling", "in_flight", s.InFlight, "queued", s.Queued)
 		c.Close(limitful.CancelPending)
 	}
 }

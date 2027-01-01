@@ -45,10 +45,10 @@ type Quotes struct {
 }
 
 func NewQuotes(base string) (*Quotes, error) {
-	// README § 60-second quick start: WithMaxQueued is required. FRICTION: no
-	// page says how to size it; 64 is a guess (eight deep per slot). The
-	// execution timeout is set because the work context drops my deadline
-	// (README § Runtime model), so nothing else would bound the HTTP call.
+	// Sized with controller.md § Sizing the bounds: eight deep per slot. The
+	// caller's deadline reaches the HTTP call through the work context
+	// (README § Runtime model); the execution timeout also covers a caller
+	// without one.
 	gate, err := limitful.NewRateController(8,
 		limitful.WithMaxQueued(64),
 		limitful.WithQueueWaitTimeout(2*time.Second),
@@ -62,11 +62,9 @@ func NewQuotes(base string) (*Quotes, error) {
 // Close follows README § Lifecycle and shutdown: the creator closes.
 func (q *Quotes) Close() { q.gate.Close(limitful.Drain) }
 
-// shouldRetry narrows the default set. retry-decorator.md § Cancellation and
-// deadlines says the ordinary-failure set is Undecided and tells me to supply
-// a predicate, so this is explicit: only the task's own transient failures
-// are retried. An execution timeout is an unknown outcome and a queue
-// refusal is local pressure, so neither is retried.
+// shouldRetry narrows the default set. retry-decorator.md § What is retried:
+// by default every error of the task is repeated, and no timeout or refusal.
+// Here only the task's transient failures are.
 func shouldRetry(err error) bool {
 	task, ok := err.(*limitful.TaskError) // the direct result, per controller.md
 	if !ok {
@@ -93,12 +91,10 @@ func backoff(a limitful.Attempt) time.Duration {
 	return rand.N(capped + 1)
 }
 
-// Quote fetches one symbol. The caller's deadline becomes the latest
-// acceptable START (README § Cancellation and deadlines). FRICTION: nothing
-// lets that deadline bound the HTTP call itself: the work context drops it
-// by design (GO-007) and the only execution bound is the gate-wide
-// WithExecutionTimeout. Re-attaching it with context.WithDeadline(work, dl)
-// is neither shown nor forbidden, so I stayed inside the documented path.
+// Quote fetches one symbol. The caller's deadline is also the latest
+// acceptable START (README § Cancellation and deadlines), so a request that
+// cannot start in time is refused before it waits. The same deadline bounds
+// the HTTP call, because the work context derives from ctx (GO-007).
 func (q *Quotes) Quote(ctx context.Context, symbol string) ([]byte, error) {
 	return limitful.Retry(ctx, func(attempt context.Context) ([]byte, error) {
 		var job limitful.JobOptions
@@ -108,7 +104,7 @@ func (q *Quotes) Quote(ctx context.Context, symbol string) ([]byte, error) {
 		return limitful.CallWith(attempt, q.gate, job, func(work context.Context) ([]byte, error) {
 			return q.get(work, symbol)
 		})
-	}, 4, backoff, limitful.WithShouldRetry(shouldRetry))
+	}, limitful.WithAttempts(4), limitful.WithBackoff(backoff), limitful.WithShouldRetry(shouldRetry))
 }
 
 func (q *Quotes) get(ctx context.Context, symbol string) ([]byte, error) {
