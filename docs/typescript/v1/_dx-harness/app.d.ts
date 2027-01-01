@@ -7,6 +7,7 @@ type Payment = Readonly<{ paymentId: string }>;
 type Settings = Readonly<{ theme: string }>;
 type Webhook = Readonly<{ url: string }>;
 type Order = Readonly<{ orderId: string }>;
+type Health = Readonly<{ isUp: boolean }>;
 type Outcome<Value> =
   | Readonly<{ ok: true; value: Value }>
   | Readonly<{ ok: false; error: Readonly<{ type: "refused" }> }>;
@@ -50,11 +51,24 @@ declare function placeOrders(
 ): Promise<Outcome<string>[]>;
 declare function cancelOrder(orderId: string): Promise<void>;
 declare function countTokens(text: string): number;
+declare function readVendorQuota(
+  context: Readonly<{ signal: AbortSignal }>,
+): Promise<number>;
+declare function readDatabaseHealth(
+  context: Readonly<{ signal: AbortSignal }>,
+): Promise<Health>;
+/** From 0, no pressure, to 1. */
+declare function readDatabasePressure(
+  context: Readonly<{ signal: AbortSignal }>,
+): Promise<number>;
+declare function isTooManyRequests(cause: unknown): boolean;
+declare function planOf(tenantId: string): "free" | "paid";
 
 declare function render(user: User): void;
 declare function report(error: unknown): void;
 declare function showMissing(id: string): void;
 declare function showFreeCapacity(): void;
+declare function showHealth(health: Health): void;
 declare function requestCount(): number;
 
 declare const request: Readonly<{ signal: AbortSignal }>;
@@ -81,6 +95,9 @@ declare const database: {
   insertMany(
     rows: readonly Row[],
   ): Promise<readonly Readonly<{ id: string; problem?: string }>[]>;
+};
+declare const vendor: {
+  readHealth(options: Readonly<{ signal: AbortSignal }>): Promise<Health>;
 };
 declare const provider: {
   send(message: Message): Promise<string>;

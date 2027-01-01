@@ -1,206 +1,251 @@
 # DynamicGroupController
 
-> **Not in the package yet.** This page describes the design.
-> [TypeScript v1](./README.md) follows
-> [DynamicGroupController](../../utilities/dynamic-group-controller-draft.md).
-
-`DynamicGroupController` creates and owns one child controller per runtime key.
-The child is a `RateController` when `per` is absent or `null`, and a
-`ThroughputController` when `per` is a duration.
-
-`Key` is constrained to `string`; branded strings remain valid. Stable string
-keys avoid accidental object-identity grouping and can be encoded safely for
-distributed scopes.
-
-## Simple user: per-tenant concurrency
+Gives every key its own limit and its own queue. A key can be a tenant, an API key
+or an address. You do not need to know the keys in advance.
 
 ```ts
-type TenantRequest = Readonly<{
-  tenantId: string;
-  payload: Payload;
-}>;
+type TenantRequest = Readonly<{ tenantId: string }>;
 
-const controller = createDynamicGroupController<TenantRequest, string>({
-  groupBy: (input) => input.tenantId,
-  configureGroup: () => ({
-    limit: 8,
-    per: null,
-    maxQueued: 100,
-  }),
+const controller = createDynamicGroupController({
+  groupBy: (input: TenantRequest) => input.tenantId,
+  configureGroup: () => ({ limit: 8, maxQueued: 100 }),
   idleTimeToLive: minutes(10),
   maxActiveGroups: 5_000,
   globalConcurrency: 200,
 });
 
-const handle = controller.wrap(processTenantRequest);
-const result = await handle({ tenantId: "tenant-42", payload });
+const handle = controller.wrap(processRequest);
+
+const result = await handle({ tenantId: "tenant-42" });
 if (!result.ok) report(result.error);
 ```
 
-Every group states its own `maxQueued`. There is no default, because the bound
-counts once per active group
-([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
+Every tenant runs at most 8 requests at once, and all tenants together at most 200.
 
-`idleTimeToLive` and `maxActiveGroups` are required because group keys are often
-attacker-controlled. `globalConcurrency` is strongly recommended: without it,
-per-group ceilings multiply.
+Is the set of groups small and known in advance, such as plan tiers? Then a
+[GroupedRateController](./grouped-rate-controller.md) is simpler.
 
-## Moderate user: known configurations as data
+[Controllers](./controller.md) explains results, call options, queues, timeouts
+and shutdown. The language-neutral rules are in
+[DynamicGroupController](../../utilities/dynamic-group-controller-draft.md).
 
-`configureGroup` accepts either a resolver function or a readonly array of
-group definitions. Functions and arrays are unambiguous at runtime and both are
-strongly typed.
+## What you have to decide
+
+Clients often choose the keys. Three options are therefore required, so that they
+cannot fill your memory:
+
+- `maxQueued`, for each group: the calls that may wait in its queue. There is no
+  default, because the total is this number times `maxActiveGroups`.
+- `maxActiveGroups`: the groups that may exist at once.
+- `idleTimeToLive`: how long an idle group is kept.
+
+`globalConcurrency` is optional, but set it if you can. Without it, 5,000 groups
+with a limit of 8 may run 40,000 tasks at once.
+
+## Limit calls per second
+
+`per` decides what `limit` counts. Without it, a group limits **running tasks**.
+With it, a group limits **starts per period**, as a
+[ThroughputController](./throughput-controller.md) does, and needs a `strategy`.
 
 ```ts
-const controller = createDynamicGroupController<TenantRequest, string>({
-  groupBy: (input) => input.tenantId,
-  configureGroup: [
-    {
-      key: "tenant-a",
-      config: { limit: 20, per: null, maxQueued: 500 },
-    },
-    {
-      key: "tenant-b",
-      config: {
-        limit: 100,
-        per: seconds(1),
-        strategy: { type: "sliding-window" },
-        maxQueued: 1_000,
-      },
-    },
-  ],
-  unknownGroup: { type: "reject" },
+const controller = createDynamicGroupController({
+  groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
+  configureGroup: () => ({
+    limit: 100,
+    per: seconds(1),
+    strategy: { type: "sliding-window" },
+    maxQueued: 500,
+  }),
   idleTimeToLive: minutes(10),
-  maxActiveGroups: 1_000,
-  globalConcurrency: 100,
+  maxActiveGroups: 5_000,
 });
 ```
 
-The table describes permitted policies; child controllers are still created
-only when used and still expire. For a small, permanently known set of
-concurrency-only groups, `GroupedRateController` remains simpler.
-The creator validates duplicate table keys synchronously and builds a private
-map, so submission is not an O(n) array scan.
+Only such groups accept a `cost` for a call. They do not limit how many tasks run
+at once, so `globalConcurrency` matters even more.
 
-## Advanced user: derive complete child configuration
+## Give groups different limits
+
+`configureGroup` gets the key:
 
 ```ts
-const controller = createDynamicGroupController<TenantRequest, TenantId>({
-  groupBy: (input) => input.tenantId,
-  configureGroup: (tenantId) => {
-    const policy = policyCache.require(tenantId); // synchronous cached read
-
-    return policy.kind === "burst"
-      ? {
-          limit: policy.credits,
-          per: seconds(1),
-          strategy: {
-            type: "token-bucket",
-            capacity: policy.burstCapacity,
-          },
-          maxQueued: policy.maxQueued,
-          overflow: { type: "wait", maxWaiting: policy.maxWaiting },
-          queueWaitTimeout: policy.queueWaitTimeout,
-          executionTimeout: policy.executionTimeout,
-          synchronization: redis.scope(`tenant:${tenantId}`),
-        }
-      : {
-          limit: policy.concurrency,
-          per: null,
-          maxQueued: policy.maxQueued,
-          overflow: { type: "reject" },
-          queueWaitTimeout: policy.queueWaitTimeout,
-          executionTimeout: policy.executionTimeout,
-          synchronization: redis.scope(`tenant:${tenantId}`),
-        };
-  },
-  idleTimeToLive: minutes(5),
-  maxActiveGroups: 10_000,
-  globalConcurrency: 500,
-  clock,
+const controller = createDynamicGroupController({
+  groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
+  configureGroup: (tenantId) =>
+    planOf(tenantId) === "paid"
+      ? { limit: 50, maxQueued: 1_000 }
+      : { limit: 2, maxQueued: 20, queueWaitTimeout: seconds(5) },
+  idleTimeToLive: minutes(10),
+  maxActiveGroups: 5_000,
 });
 ```
 
-The resolver is synchronous, pure, and cheap. It runs exactly once for each
-child creation; an evicted key is resolved again if it returns. Fetch remote
-policy into a cache outside the controller.
+It runs once each time a group is created, also when a removed group comes back. It
+must be fast, synchronous and free of side effects. Load remote settings into a
+cache first. A group keeps its settings until it is removed.
 
-## Proposed configuration types
+If you know all keys, pass a table. Calls for other keys fail with
+`unmatched-group`.
 
 ```ts
-export type DynamicRateGroup = CommonControllerOptions &
-  Readonly<{
-    limit: number;
-    maxQueued: number;
-    per?: null;
-    adaptive?: AdaptiveCapacityPolicy;
-  }>;
-
-export type DynamicThroughputGroup = CommonControllerOptions &
-  Readonly<{
-    limit: number;
-    maxQueued: number;
-    per: Duration;
-    strategy: ThroughputStrategy;
-    minimumStartSpacing?: Duration;
-    smooth?: boolean;
-    adaptive?: AdaptiveCapacityPolicy;
-  }>;
-
-export type DynamicGroupConfiguration =
-  DynamicRateGroup | DynamicThroughputGroup;
-
-export type GroupConfigurationSource<Key> =
-  | ((key: Key) => DynamicGroupConfiguration)
-  | readonly Readonly<{
-      key: Key;
-      config: DynamicGroupConfiguration;
-    }>[];
+const controller = createDynamicGroupController({
+  groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
+  configureGroup: [
+    { key: "tenant-a", config: { limit: 20, maxQueued: 500 } },
+    { key: "tenant-b", config: { limit: 5, maxQueued: 50 } },
+  ],
+  idleTimeToLive: minutes(10),
+  maxActiveGroups: 100,
+});
 ```
 
-The creator is generic over `Key extends string`. A throwing selector or resolver
-becomes a typed per-call `group-resolution-failed` error; an invalid owner-level
-configuration still throws synchronously at creation.
+The table is checked when you create the controller. Its groups are still created
+by their first call.
 
-`per` is the discriminant requested by the domain design:
+## When groups come and go
 
-- `per` omitted or `null`: `limit` means maximum in-flight work.
-- `per: Duration`: `limit` means credits per period and `strategy` is required.
+- The first call for a key creates its group. The same key always reaches the same
+  group while that exists.
+- A group is idle when nothing of it is queued, waiting or running. It is removed
+  after `idleTimeToLive`, counted from the end of its last work or from a later
+  call.
+- A group with work is **never** removed. A throughput group also stays while its
+  past starts still count against its limit. A client cannot get a fresh budget by
+  waiting for the removal.
+- When `maxActiveGroups` exist, a call for a new key first removes groups that have
+  been idle long enough. If there are none, the call fails with
+  `group-capacity-reached`.
 
-Both variants require `maxQueued` and accept all common controller configuration.
-Throughput-only fields cannot appear on a rate child.
+## The limit across all groups
 
-## Group lifecycle
+With `globalConcurrency`, free slots go to the queued call with the highest
+priority, and among equals to the one that has waited longest. Every eighth slot
+goes to the call that has waited longest, so no group starves. A full group does
+not hold up the others.
 
-An existing group is a lock-free/low-contention lookup on the hot path. First
-creation for a key is single-flight: simultaneous first calls share exactly one
-new child.
+It counts the tasks of this process, also if groups share their limits with other
+processes.
 
-A group is idle only when its child has no queued or executing work. Only idle
-groups may expire or be evicted. If `maxActiveGroups` is reached and no group is
-evictable, the new call returns a distinct `group-capacity-reached` error; live
-work is never sacrificed to make room.
+## Errors
 
-One expiry timer or ordered due-time structure manages all groups. The design
-does not create a permanent interval per key. Closing the owner rejects new
-groups and propagates the chosen close mode to every live child.
+Next to the [common errors](./controller.md#error-model), a call can fail with:
 
-## Aggregate exposure
+| Error | When |
+| --- | --- |
+| `group-capacity-reached` | The call needs a new group, and `maxActiveGroups` are in use |
+| `unmatched-group` | The key is not in the table |
+| `group-resolution-failed` | `groupBy` or `configureGroup` threw, or returned something unusable. See `cause` |
 
-If every one of 5,000 groups can run eight calls, the theoretical aggregate is
-40,000. A throughput child has no concurrency ceiling at all. Therefore:
+`queue-full` means that one group has too much to do. `group-capacity-reached`
+means that there are too many groups.
 
-- `globalConcurrency` bounds total unsettled work across all children.
-- Without it, the snapshot reports aggregate concurrency as `unbounded` or as a
-  computed worst case when that is honest.
-- Documentation and events never describe a per-group limit as an application-
-  wide safety bound.
+## Options
 
-## Events and metrics
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `groupBy` | **required** | Returns the key of a call, a string. Runs once per call |
+| `configureGroup` | **required** | A function, or a table of all groups |
+| `idleTimeToLive` | **required** | How long an idle group is kept |
+| `maxActiveGroups` | **required** | The most groups at once |
+| `globalConcurrency` | none | The most tasks that may run across all groups |
+| `unknownGroup` | `{ type: "reject" }` | Only with a table. There is no other choice yet |
 
-Events include `group-created`, `group-evicted`, `group-capacity-reached`, and
-tagged child-controller events. Raw events may carry the group key; metric
-exporters must not use arbitrary keys as labels. Aggregate snapshots expose
-active group counts and bounded policy counts. Enumerating every live group is
-an explicit diagnostic operation with a caller-provided limit, not part of the
-normal snapshot.
+Also `gracefulShutdownPeriod`, `clock`, `onWarning` and `onListenerError`, as for
+[all controllers](./controller.md#options-every-controller-takes).
+
+Each group takes:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `limit` | **required** | Running tasks, or credits per `per` |
+| `maxQueued` | **required** | The calls that may wait in the queue of this group |
+| `per`, `strategy` | none | See [calls per second](#limit-calls-per-second). Set both or neither |
+| `smooth`, `minimumStartSpacing`, `quota` | none | Only with `per`. As for a [ThroughputController](./throughput-controller.md#options), but without `manual` quotas |
+| `overflow`, `queueWaitTimeout`, `executionTimeout` | as for [controllers](./controller.md#queue-and-admission) | For this group only |
+| `gracefulShutdownPeriod`, `clock` | those of the controller | For this group only |
+| `synchronization`, `adaptive` | none | See [below](#share-or-adapt-the-limit-of-a-group) |
+
+Problems with a group's settings are [warnings](./controller.md#warnings). Those of
+a table are in `controller.warnings`. Those of a function are known only when the
+group is created, so they reach only `onWarning`, once per code.
+
+## Share or adapt the limit of a group
+
+Each group can have its own [synchronization scope](./synchronization-provider.md)
+or its own [adaptive policy](./adaptive-capacity-policy.md), but not both.
+
+Give every group a scope of its own. Groups with the same scope would share one
+limit.
+
+<!-- dx: later -->
+```ts
+const synchronization = createInMemorySynchronization();
+
+const controller = createDynamicGroupController({
+  groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
+  configureGroup: (tenantId) => ({
+    limit: 8,
+    maxQueued: 100,
+    synchronization: synchronization.scope(`tenant:${tenantId}`),
+  }),
+  idleTimeToLive: minutes(10),
+  maxActiveGroups: 5_000,
+});
+```
+
+<!-- dx: later -->
+```ts
+const controller = createDynamicGroupController({
+  groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
+  configureGroup: () => ({
+    limit: 30,
+    maxQueued: 100,
+    adaptive: createDefaultOverclockPolicy({ nominal: 20 }),
+  }),
+  idleTimeToLive: minutes(10),
+  maxActiveGroups: 5_000,
+});
+```
+
+Do not put secrets, such as raw API keys, in scope names.
+
+## Snapshot and events
+
+```ts
+const controller = createDynamicGroupController({
+  groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
+  configureGroup: () => ({ limit: 8, maxQueued: 100 }),
+  idleTimeToLive: minutes(10),
+  maxActiveGroups: 5_000,
+});
+
+if (controller.canStartNow({ group: "tenant-42" })) showFreeCapacity();
+
+const { activeGroups, maxConcurrency } = controller.snapshot();
+metrics.observe("groups", activeGroups);
+if (maxConcurrency.type === "computed") {
+  metrics.observe("possible_tasks", maxConcurrency.limit);
+}
+```
+
+`canStartNow()` and `estimateStart()` need the group. They never create one.
+
+The snapshot adds up all groups. It has the
+[common fields](./observability.md#snapshots) and:
+
+| Field | Meaning |
+| --- | --- |
+| `activeGroups`, `peakActiveGroups`, `maxActiveGroups` | Groups now, the most so far, and the limit |
+| `rateGroups`, `throughputGroups` | The groups that exist now, by kind |
+| `evictedGroups` | Idle groups removed since creation |
+| `refusedCalls` | Calls refused with `group-capacity-reached` |
+| `globalConcurrency` | The limit across all groups |
+| `maxConcurrency` | How many tasks could run at once: `global-limit`, `computed` from the groups that exist now, or `unbounded` if one of them has a `per` |
+
+The events are `group-created`, `group-evicted`, `group-capacity-reached` and the
+[common ones](./observability.md#controller-events), with the `group` they belong
+to. Do not use `group` as a metric label. It can have any number of values.
+
+[`close()`](./controller.md#lifecycle) closes all groups in the same way and
+resolves when all have ended.

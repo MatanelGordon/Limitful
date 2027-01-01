@@ -132,7 +132,8 @@ const users = createAsyncAccumulator(
 
 By position, which is the default, too few or too many results fail the whole
 batch. With `{ type: "positional", mismatch: "fail-missing" }`, too few results
-fail only the items at the end that have none.
+fail only the items at the end that have none. They get
+`batch-contract-violated`.
 
 ## Flush
 
@@ -168,7 +169,8 @@ const log = createAsyncAccumulator(withRetry(writeLines), {
 
 With `controller`, every batch is one job of that controller. The accumulator
 borrows it and never closes it. If the controller refuses a batch, its items fail
-with `batch-failed`, and the `cause` says why.
+with `batch-failed`, and the `cause` says why. The same happens if it stops a
+running batch, for example because of its own `executionTimeout`.
 
 `withRetry` around the batch function repeats the whole batch if the function
 throws.
@@ -179,8 +181,9 @@ throws.
 | --- | --- | --- |
 | `signal` aborts or `queueWaitTimeout` passes in the queue | Gets its outcome at once | Never contains the item |
 | `signal` aborts after the batch started | Gets `cancelled` at once | Goes on |
-| `itemExecutionTimeout` passes, counted from the start of the batch | Gets `timed-out` at once | Goes on |
-| `batchExecutionTimeout` passes | All callers get `timed-out` | Its signal aborts |
+| `itemExecutionTimeout` passes, counted from the start of the batch | Gets `timed-out` at once, stage `execution` | Goes on |
+| `batchExecutionTimeout` passes | All callers get `timed-out` at once, stage `batch-execution` | Its signal aborts |
+| The `controller` stops the batch | All callers get `batch-failed` at once | Its signal aborts |
 
 One caller can never stop a batch that others wait for. A batch keeps its slot
 until the function has really ended.
@@ -204,9 +207,18 @@ const orders = createAsyncAccumulator(placeOrders, {
 ```
 
 It runs once per batch, after the function has really ended, and only if callers
-timed out or cancelled while the batch ran. `items` are those callers' items.
-`result` is the late result, or `undefined` if the batch failed. The work may or
-may not have happened, so undoing it must be safe in both cases.
+got their outcome before that: they cancelled, they timed out, or the batch was
+stopped. It receives:
+
+| Field | Meaning |
+| --- | --- |
+| `batchId` | The batch, as in the events |
+| `items` | The items of those callers, each with `jobId`, `input` and `result` |
+| `interruptedBy` | What stopped the whole batch: `batch-timeout`, `shutdown` or `controller`. Otherwise `undefined` |
+| `error` | Why the batch failed in the end, or `undefined` if it did not |
+
+`result` is the late result, or `undefined` if the batch failed. The work may or may
+not have happened, so undoing it must be safe in both cases.
 
 If `compensate` throws, you get a `compensation-failed` event. It is not retried.
 
@@ -225,7 +237,11 @@ await log.close().orThrow();
 - `drain`, the default, sends what is queued and waits for all batches.
 - `cancel-pending` cancels queued items. Running batches see their signal abort,
   at once or when the `gracefulShutdownPeriod` ends.
+- When the period of a drain ends, queued items are cancelled and running batches
+  are stopped. All their callers get `cancelled`.
 - Both wait for `compensate`.
+
+After `close()`, `submit()` fails with `controller-closed`.
 
 ## Options
 
@@ -250,6 +266,17 @@ Also `gracefulShutdownPeriod`, `clock`, `onWarning` and `onListenerError`, as fo
 
 `submit()` accepts an `id` and a `signal`.
 
+### Warnings
+
+Some settings work but probably do not do what you want. Read
+`accumulator.warnings`, or pass `onWarning`:
+
+| Code | Meaning |
+| --- | --- |
+| `queue-below-batch-size` | `maxQueued` is below `maxBatchSize`, so the queue is full before a batch is |
+| `queue-wait-within-interval` | `queueWaitTimeout` is not above `accumulationInterval`, so items can time out before their batch starts |
+| `unbounded-waiting` | As for [controllers](./controller.md#warnings) |
+
 ## Snapshot and events
 
 `snapshot()` has `queued`, `queuedWeight`, `waitingForQueue`, `inFlightBatches`,
@@ -258,7 +285,17 @@ Also `gracefulShutdownPeriod`, `clock`, `onWarning` and `onListenerError`, as fo
 | Event | When |
 | --- | --- |
 | `item-queued`, `item-rejected`, `item-finished` | An item enters, is refused, or has its outcome |
-| `batch-started` | With `size`, `weight` and the `trigger` that closed the batch |
+| `batch-started` | A batch starts, with its `size`, `weight` and `trigger` |
 | `batch-finished` | The batch function has really ended |
 | `compensation-failed` | `compensate` threw |
 | `accumulator-state-changed` | The accumulator starts or finishes closing |
+
+The `trigger` says what closed the batch:
+
+| `trigger` | Meaning |
+| --- | --- |
+| `size`, `weight` | The batch was full |
+| `interval` | `accumulationInterval` passed |
+| `backlog` | The items had been waiting for a free batch slot |
+| `flush` | `flush()` was called |
+| `shutdown` | The accumulator was closing |
