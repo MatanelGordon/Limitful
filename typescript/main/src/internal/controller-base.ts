@@ -67,6 +67,7 @@ export function createScheduledController<
   const host: Host = {
     createJobId: createIdSource("job"),
     accepting: () => scheduler.accepting,
+    onClosing: (listener) => scheduler.onClosing(listener),
     route: () => route,
     report: (call, error) => scheduler.report(call, error),
   };

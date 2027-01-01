@@ -222,25 +222,27 @@ describe("deduplicateBy", () => {
 
   it("refuses a duplicate that was waiting for room", async () => {
     const { controller, task } = setup({
-      maxQueued: 1,
+      maxQueued: 2,
       overflow: { type: "wait", maxWaiting: 5 },
     });
     const run = controller.wrap(task.run, {
       deduplicateBy: (it) => String(it.id % 10),
     });
-    void run(item(1));
-    void run(item(2));
-    const first = run(item(3));
-    const second = run(item(13));
+    for (const id of [1, 2, 3]) void run(item(id));
+    const first = run(item(4));
+    const second = run(item(14), { id: "late" });
     task.succeed(1);
     await settle();
+    expect(controller.snapshot().waitingForQueue).toBe(1);
     task.succeed(2);
     await settle();
+    expect(await second).toMatchObject({
+      error: { type: "already-queued", jobId: "late", key: "4" },
+    });
     task.succeed(3);
-    expect((await first).ok).toBe(true);
     await settle();
-    task.succeed(13);
-    expect((await second).ok).toBe(true);
+    task.succeed(4);
+    expect((await first).ok).toBe(true);
   });
 
   it.each([
@@ -384,16 +386,15 @@ describe("shareJobBy", () => {
     });
   });
 
-  it("settles every caller when the shared job is refused", async () => {
+  it("does not keep a refused job for the next caller", async () => {
     const { run } = sharing({ maxQueued: 1 });
     void run(item(1));
     void run(item(2));
-    expect(await run(item(3), { id: "x" })).toMatchObject({
-      error: { type: "queue-full", jobId: "x" },
-    });
-    expect(await run(item(3), { id: "y" })).toMatchObject({
-      error: { type: "queue-full", jobId: "y" },
-    });
+    for (const id of ["x", "y"]) {
+      expect(await run(item(3), { id })).toMatchObject({
+        error: { type: "queue-full", jobId: id },
+      });
+    }
   });
 
   it("refuses an aborted signal and a closed controller", async () => {

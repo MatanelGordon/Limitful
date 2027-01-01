@@ -8,7 +8,7 @@ export function invalidCallOptions(
   options: CallOptions,
   rules: Readonly<{ maxCost: number | undefined }>,
 ): string | undefined {
-  const { cost, id, priority, startDeadline } = options;
+  const { cost, id, priority, signal, startDeadline } = options;
   if (id !== undefined && (typeof id !== "string" || id === "")) {
     return "id must be a non-empty string.";
   }
@@ -25,8 +25,18 @@ export function invalidCallOptions(
   ) {
     return "startDeadline must come from startWithin(duration).";
   }
+  if (signal !== undefined && !isSignal(signal)) {
+    return "signal must be an AbortSignal, such as the signal of an AbortController.";
+  }
   return cost === undefined ? undefined : invalidCost(cost, rules.maxCost);
 }
+
+/** Checks the shape, since a signal may come from another realm or a polyfill. */
+export const isSignal = (value: unknown): value is AbortSignal =>
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as AbortSignal).aborted === "boolean" &&
+  typeof (value as AbortSignal).addEventListener === "function";
 
 function invalidCost(
   cost: number,

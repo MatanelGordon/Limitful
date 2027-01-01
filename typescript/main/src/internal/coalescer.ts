@@ -1,12 +1,13 @@
 import type { CallOptions } from "../controller.js";
 import { type LimitfulError, libraryError } from "../errors.js";
 import type { Job, JobOutcome, JobRequest } from "./job.js";
-import { cancelled, timedOut } from "./outcomes.js";
+import { cancelled, timedOut, waitingStageOf } from "./outcomes.js";
 import type { Scheduler } from "./scheduler.js";
 import type { TimeEntry } from "./time-queue.js";
 
 type Caller = {
   readonly id: string;
+  readonly signal: AbortSignal | undefined;
   readonly settle: (outcome: JobOutcome) => void;
   deadline: TimeEntry | undefined;
   stopListening: () => void;
@@ -25,8 +26,10 @@ export type SharedCall = Readonly<{
   scheduler: Scheduler;
   /** Builds the job, if this call turns out to be the first with its key. */
   request: (
-    hooks: Required<Pick<JobRequest, "onStart" | "onSettle">>,
+    hooks: Required<Pick<JobRequest, "isAborted" | "onStart" | "onSettle">>,
   ) => JobRequest;
+  /** Called once this call occupies no queue position. */
+  onLeftQueue?: (() => void) | undefined;
   settle: (outcome: JobOutcome) => void;
 }>;
 
@@ -56,6 +59,7 @@ export class Coalescer {
       type: "call-coalesced",
       callId: call.id,
     }));
+    call.onLeftQueue?.();
   }
 
   #refusal(
@@ -77,7 +81,9 @@ export class Coalescer {
     const callers = new Set<Caller>();
     const job = scheduler.createJob(
       call.request({
+        isAborted: () => everyCallerAborted(callers),
         onStart: () => {
+          call.onLeftQueue?.();
           for (const caller of callers) {
             scheduler.timers.remove(caller.deadline);
           }
@@ -93,33 +99,56 @@ export class Coalescer {
     );
     const shared: SharedJob = { callers, job };
     this.#jobs.set(call.key, shared);
-    this.#attach(shared, call);
+    const submittedAt = scheduler.now;
+    const caller = this.#listen(shared, call);
     scheduler.submit(job);
+    // Only now is it known whether the job has to wait at all.
+    if (callers.has(caller)) this.#limitWait(shared, caller, call, submittedAt);
   }
 
   #attach(shared: SharedJob, call: SharedCall): void {
-    const { options, scheduler } = call;
+    const caller = this.#listen(shared, call);
+    this.#limitWait(shared, caller, call, call.scheduler.now);
+  }
+
+  #listen(shared: SharedJob, call: SharedCall): Caller {
+    const { signal } = call.options;
     const caller: Caller = {
       id: call.id,
+      signal,
       settle: call.settle,
       deadline: undefined,
       stopListening: () => {},
     };
     shared.callers.add(caller);
-
-    const { signal, startDeadline } = options;
     if (signal !== undefined) {
       const onAbort = (): void =>
         this.#leave(shared, caller, call, signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
       caller.stopListening = () => signal.removeEventListener("abort", onAbort);
     }
-    if (startDeadline !== undefined && shared.job.stage !== "executing") {
-      caller.deadline = scheduler.timers.add(
-        scheduler.now + startDeadline.duration,
-        () => this.#expire(shared, caller, call),
-      );
-    }
+    return caller;
+  }
+
+  #limitWait(
+    shared: SharedJob,
+    caller: Caller,
+    { key, options, scheduler }: SharedCall,
+    from: number,
+  ): void {
+    const { startDeadline } = options;
+    if (startDeadline === undefined || shared.job.stage === "executing") return;
+    caller.deadline = scheduler.timers.add(
+      from + startDeadline.duration,
+      () => {
+        this.#detach(shared, caller, scheduler);
+        const stage = waitingStageOf(shared.job);
+        caller.settle({ ok: false, error: timedOut(caller.id, stage) });
+        if (shared.callers.size > 0) return;
+        this.#forget(key, shared);
+        scheduler.expire(shared.job);
+      },
+    );
   }
 
   #leave(
@@ -130,21 +159,6 @@ export class Coalescer {
   ): void {
     this.#detach(shared, caller, call.scheduler);
     caller.settle({ ok: false, error: cancelledBy(caller.id, shared.job) });
-    this.#cancelIfAlone(shared, call, reason);
-  }
-
-  #expire(shared: SharedJob, caller: Caller, call: SharedCall): void {
-    this.#detach(shared, caller, call.scheduler);
-    const stage =
-      shared.job.stage === "waiting" ? "pre-admission" : "queue-wait";
-    caller.settle({
-      ok: false,
-      error: timedOut(caller.id, stage),
-    });
-    this.#cancelIfAlone(shared, call, undefined);
-  }
-
-  #cancelIfAlone(shared: SharedJob, call: SharedCall, reason: unknown): void {
     if (shared.callers.size > 0) return;
     this.#forget(call.key, shared);
     call.scheduler.cancel(shared.job, "caller", reason);
@@ -159,6 +173,11 @@ export class Coalescer {
   #forget(key: string, shared: SharedJob): void {
     if (this.#jobs.get(key) === shared) this.#jobs.delete(key);
   }
+}
+
+function everyCallerAborted(callers: ReadonlySet<Caller>): boolean {
+  for (const { signal } of callers) if (!signal?.aborted) return false;
+  return true;
 }
 
 function cancelledBy(jobId: string, job: Job | undefined): LimitfulError {

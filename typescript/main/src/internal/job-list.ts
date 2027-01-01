@@ -33,8 +33,14 @@ export class JobList {
     this.length--;
   }
 
+  /** The job that was just yielded may be removed while iterating. */
   *[Symbol.iterator](): IterableIterator<Job> {
-    for (let job = this.first; job !== undefined; job = job.next) yield job;
+    let job = this.first;
+    while (job !== undefined) {
+      const { next } = job;
+      yield job;
+      job = next;
+    }
   }
 
   #insertAfter(previous: Job | undefined, job: Job): void {

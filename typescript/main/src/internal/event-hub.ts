@@ -26,7 +26,11 @@ export class EventHub<Event> {
     const listeners = Array.from(this.#listeners.values());
     for (const listener of listeners) {
       try {
-        listener(event);
+        // `void` in the listener type also admits async functions.
+        const returned: unknown = listener(event);
+        if (returned instanceof Promise) {
+          returned.catch((error: unknown) => this.#report(error));
+        }
       } catch (error) {
         this.#report(error);
       }

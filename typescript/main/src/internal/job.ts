@@ -18,6 +18,8 @@ export type JobRequest = Readonly<{
   cost?: number | undefined;
   startDeadline?: StartDeadline | undefined;
   signal?: AbortSignal | undefined;
+  /** True once nobody waits for this job, even if no abort listener has run yet. */
+  isAborted?: (() => boolean) | undefined;
   /** Rejects this job while another queued job has the same key. */
   key?: Readonly<{ unique: string; display: string }> | undefined;
   run: (context: TaskContext) => Awaitable<unknown>;
@@ -72,6 +74,11 @@ export class Job {
 
   get id(): string {
     return this.request.id;
+  }
+
+  get isAborted(): boolean {
+    const { isAborted, signal } = this.request;
+    return isAborted?.() ?? signal?.aborted ?? false;
   }
 
   /** When the caller's start deadline passes, or Infinity. */

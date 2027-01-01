@@ -28,17 +28,15 @@ import type { Gate } from "./gate.js";
 import { bandOf, Job, type JobOutcome, type JobRequest } from "./job.js";
 import { Lane, type LaneOptions } from "./lane.js";
 import type { RoomSource } from "./mapper.js";
-import { cancelled, threw, timedOut } from "./outcomes.js";
+import { cancelled, threw, timedOut, waitingStageOf } from "./outcomes.js";
 import {
   type CallIdentity,
   type EventBody,
   type JobEventBody,
   Reporter,
 } from "./reporter.js";
+import { StartOrder } from "./start-order.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
-
-/** Every eighth start goes to the oldest job, so no priority starves. */
-const FAIR_START_INTERVAL = 8;
 
 // Shared by all schedulers, so that age can be compared between them.
 let lastSequence = 0;
@@ -62,7 +60,8 @@ export type SchedulerOptions = Readonly<{
  *
  * State changes are synchronous and finish before any outside code runs. Tasks
  * and event listeners run afterwards, as effects in commit order. They may call
- * back into the scheduler.
+ * back into the scheduler. So may the key selectors of `map` items, which are
+ * the one kind of outside code that runs during a change.
  */
 export class Scheduler {
   readonly lanes: readonly Lane[];
@@ -70,14 +69,15 @@ export class Scheduler {
   readonly timers: TimeQueue;
   readonly #options: SchedulerOptions;
   readonly #effects = new Effects();
+  readonly #order = new StartOrder();
   readonly #running = new Set<Job>();
   readonly #reporter: Reporter;
   readonly #closed = deferResult<void, never>();
+  readonly #closingListeners = new Set<() => void>();
   readonly #stopListening: (() => void) | undefined;
   #state: ControllerState = "running";
   #pumping = false;
   #drainScheduled = false;
-  #startsSinceFair = 0;
   /** Jobs a synchronization scope is deciding on, also if their caller has left. */
   readonly #claiming = new Set<Job>();
   readonly #stopClaims = new AbortController();
@@ -123,6 +123,12 @@ export class Scheduler {
     };
   }
 
+  /** Calls `listener` once, when closing begins. Returns an unsubscribe function. */
+  onClosing(listener: () => void): () => void {
+    this.#closingListeners.add(listener);
+    return () => this.#closingListeners.delete(listener);
+  }
+
   /** Re-examines the queue after something outside the scheduler changed. */
   wake(): void {
     this.#effects.change(() => this.#pump());
@@ -156,6 +162,7 @@ export class Scheduler {
     this.#effects.change(() => {
       // A slot may be free already, with queued jobs about to take it.
       if (this.#drainScheduled) this.#pump();
+      if (job.settled) return;
       this.#admit(job, this.#laneOf(job));
     });
   }
@@ -196,7 +203,19 @@ export class Scheduler {
   /** Stops waiting for a job. Running work keeps its place until it really ends. */
   cancel(job: Job, reason: CancellationReason, abortReason?: unknown): void {
     if (job.settled) return;
-    this.#change(() => this.#cancel(job, reason, abortReason));
+    this.#effects.change(() => {
+      this.#cancel(job, reason, abortReason);
+      // One signal often cancels many jobs. None of them may start in between.
+      this.#scheduleDrain();
+    });
+  }
+
+  /** Ends a job that has not started because its time to do so is over. */
+  expire(job: Job): void {
+    if (job.settled) return;
+    this.#effects.change(() =>
+      this.#abandon(job, timedOut(job.id, waitingStageOf(job))),
+    );
   }
 
   /** Why a call with this deadline cannot be accepted, if that is certain. */
@@ -359,48 +378,39 @@ export class Scheduler {
   #pump(): void {
     if (this.#pumping) return;
     this.#pumping = true;
+    let wakeAt: number;
+    try {
+      wakeAt = this.#startEligible();
+    } finally {
+      // A clock that throws once must not stop the controller for good.
+      this.#pumping = false;
+    }
+    this.#wakeAt(wakeAt);
+    this.#finishClosing();
+  }
+
+  /** Starts every job that may start, and returns when the next one could. */
+  #startEligible(): number {
     let budget = this.#options.dispatchBatch ?? Infinity;
-    let wakeAt = Infinity;
     for (;;) {
       // A late timer must not let an expired job start.
       this.timers.runDue();
       this.#admitWaiting();
       const now = this.now;
-      const next = this.#select(now);
-      wakeAt = next.wakeAt;
-      if (next.job === undefined) break;
-      if (budget-- <= 0) {
-        wakeAt = now;
-        break;
+      const next = this.#order.next(this.lanes, this.#options.gate, now);
+      if (next.job === undefined) return next.wakeAt;
+      if (next.job.isAborted) {
+        this.#cancel(next.job, "caller");
+        continue;
       }
+      if (budget-- <= 0) return now;
       this.#start(next.job, now);
     }
-    this.#pumping = false;
-    this.#wakeAt(wakeAt);
-    this.#finishClosing();
-  }
-
-  /** Picks the next job to start, or reports when the earliest one could. */
-  #select(now: number): { job: Job | undefined; wakeAt: number } {
-    const fair = this.#startsSinceFair + 1 >= FAIR_START_INTERVAL;
-    let best: Job | undefined;
-    let wakeAt = Infinity;
-    for (const lane of this.lanes) {
-      const job = fair ? lane.oldest() : lane.highest();
-      if (job === undefined) continue;
-      const eligibleAt = Math.max(
-        lane.blockedUntil,
-        this.#options.gate.eligibleAt(lane.index, job.cost, now),
-      );
-      if (eligibleAt > now) wakeAt = Math.min(wakeAt, eligibleAt);
-      else if (best === undefined || goesFirst(job, best, fair)) best = job;
-    }
-    return { job: best, wakeAt };
   }
 
   #start(job: Job, now: number): void {
     const lane = this.#laneOf(job);
-    this.#startsSinceFair = (this.#startsSinceFair + 1) % FAIR_START_INTERVAL;
+    this.#order.countStart();
     job.list?.remove(job);
     if (this.#options.claims !== undefined) {
       this.#claim(job, lane);
@@ -562,10 +572,7 @@ export class Scheduler {
     this.timers.remove(job.timer);
     const at = Math.min(this.now + (stageTimeout ?? Infinity), job.deadlineAt);
     if (!Number.isFinite(at)) return;
-    const stage = job.stage === "waiting" ? "pre-admission" : "queue-wait";
-    job.timer = this.timers.add(at, () =>
-      this.#abandon(job, timedOut(job.id, stage)),
-    );
+    job.timer = this.timers.add(at, () => this.expire(job));
   }
 
   /** Moves waiting callers, then gradual submitters, into free queue positions. */
@@ -672,10 +679,9 @@ export class Scheduler {
     this.#enter(mode === "drain" ? "draining" : "cancelling");
     for (const lane of this.lanes) {
       for (const job of lane.waiting) this.#cancel(job, "shutdown");
-      const listeners = [...lane.roomListeners];
-      lane.roomListeners.clear();
-      for (const listener of listeners) listener();
     }
+    for (const listener of this.#closingListeners) listener();
+    this.#closingListeners.clear();
     if (mode === "cancel-pending") this.#cancelQueued();
     const period = this.#options.gracefulShutdownPeriod;
     if (period !== undefined) {
@@ -700,9 +706,7 @@ export class Scheduler {
 
   #cancelQueued(): void {
     for (const lane of this.lanes) {
-      // Cancelling unlinks a job, so the list cannot be walked while it shrinks.
-      const queued = Array.from(lane.jobs());
-      for (const job of queued) this.#cancel(job, "shutdown");
+      for (const job of lane.jobs()) this.#cancel(job, "shutdown");
     }
     for (const job of this.#claiming) {
       if (!job.settled) this.#cancel(job, "shutdown");
@@ -772,8 +776,3 @@ export class Scheduler {
     return this.lanes[index] as Lane;
   }
 }
-
-const goesFirst = (job: Job, other: Job, fair: boolean): boolean =>
-  fair || job.band === other.band
-    ? job.sequence < other.sequence
-    : job.band > other.band;

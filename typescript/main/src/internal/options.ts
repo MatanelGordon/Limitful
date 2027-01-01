@@ -100,6 +100,6 @@ export function announceWarnings(
   owner: Owner,
 ): readonly ConfigurationWarning[] {
   const frozen = Object.freeze(warnings.map((it) => Object.freeze({ ...it })));
-  if (owner.onWarning !== undefined) frozen.forEach(owner.onWarning);
+  for (const warning of frozen) owner.onWarning?.(warning);
   return frozen;
 }

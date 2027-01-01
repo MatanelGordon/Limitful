@@ -38,17 +38,17 @@ export const startWithin = (duration: Duration): StartDeadline =>
 /** Optional scheduling metadata of one call. */
 export type CallOptions = Readonly<{
   /** A correlation ID for events and errors. It does not deduplicate calls. */
-  id?: string;
+  id?: string | undefined;
   /** Cancels the call. A queued call never starts; a running task sees its signal abort. */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
   /**
    * A whole number; higher starts sooner, and values beyond -5 to 5 count as the nearest bound.
    * Every eighth start goes to the oldest queued call, so low priorities still progress.
    */
-  priority?: number;
+  priority?: number | undefined;
   /** Credits this call spends. Only throughput limits accept it. */
-  cost?: number;
-  startDeadline?: StartDeadline;
+  cost?: number | undefined;
+  startDeadline?: StartDeadline | undefined;
 }>;
 
 /** {@link CallOptions} where no cost applies, because the limit counts running tasks. */
@@ -99,7 +99,7 @@ export type DuplicatePolicy<Input extends object> =
 
 export type WrapOptions<Input extends object> = Readonly<{
   /** Names the function in events. */
-  name?: string;
+  name?: string | undefined;
 }> &
   DuplicatePolicy<Input>;
 
@@ -114,7 +114,7 @@ export type Overflow =
        */
       maxWaiting: number | "unbounded";
       /** The longest wait for queue room. */
-      preAdmissionTimeout?: Duration;
+      preAdmissionTimeout?: Duration | undefined;
     }>;
 
 /** A configuration that works but probably does not do what was intended. */
@@ -125,13 +125,13 @@ export type ConfigurationWarning = Readonly<{
 
 export type QueueOptions = Readonly<{
   /** The most calls that may wait in the queue. Defaults to 1024. */
-  maxQueued?: number;
+  maxQueued?: number | undefined;
   /** Defaults to rejecting calls while the queue is full. */
-  overflow?: Overflow;
+  overflow?: Overflow | undefined;
   /** The longest a call may stay queued before it is removed. */
-  queueWaitTimeout?: Duration;
+  queueWaitTimeout?: Duration | undefined;
   /** The longest a task may run before its caller is released and its signal aborts. */
-  executionTimeout?: Duration;
+  executionTimeout?: Duration | undefined;
 }>;
 
 export type OwnerOptions = Readonly<{
@@ -139,8 +139,8 @@ export type OwnerOptions = Readonly<{
    * How long running tasks may continue after `close()` before their signals abort.
    * Without it, `cancel-pending` aborts them at once and `drain` lets them finish.
    */
-  gracefulShutdownPeriod?: Duration;
-  clock?: Clock;
+  gracefulShutdownPeriod?: Duration | undefined;
+  clock?: Clock | undefined;
   /** Receives errors thrown by event listeners. They never affect a job. */
   onListenerError?: (error: unknown) => void;
   /** Receives each configuration warning once, during creation. */
@@ -151,7 +151,7 @@ export type CommonControllerOptions = QueueOptions &
   OwnerOptions &
   Readonly<{
     /** Shares the limit with other processes. Omit it for one in-process limit. */
-    synchronization?: SynchronizationScope;
+    synchronization?: SynchronizationScope | undefined;
   }>;
 
 /** A hypothetical call, for asking whether it could start. */
@@ -175,9 +175,9 @@ export type CloseOptions = Readonly<{
    * `drain` starts everything already queued. `cancel-pending` cancels it.
    * A later `cancel-pending` escalates a drain. Defaults to `drain`.
    */
-  mode?: "drain" | "cancel-pending";
+  mode?: "drain" | "cancel-pending" | undefined;
   /** Stops waiting for the close to finish. It does not undo the close. */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 }>;
 
 export type ControllerState = "running" | "draining" | "cancelling" | "closed";

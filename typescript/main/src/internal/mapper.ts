@@ -1,7 +1,7 @@
 /** The queue an item is going to, and how to hear about room in it. */
 export type RoomSource = Readonly<{
   hasRoom: () => boolean;
-  /** Calls `listener` once, when there may be room or the controller closes. */
+  /** Calls `listener` once, when there may be room. Returns an unsubscribe function. */
   onRoom: (listener: () => void) => () => void;
 }>;
 
@@ -18,7 +18,7 @@ const MAX_QUEUED_PER_MAP = 16;
 export function submitGradually<Item>(
   items: readonly Item[],
   work: Readonly<{
-    accepting: () => boolean;
+    onClosing: (listener: () => void) => () => void;
     roomFor: (item: Item) => RoomSource | undefined;
     submit: (item: Item, onLeftQueue: () => void) => void;
     abandon: (item: Item, reason: "caller" | "shutdown") => void;
@@ -34,6 +34,7 @@ export function submitGradually<Item>(
     stopWaiting?.();
     stopWaiting = undefined;
     signal?.removeEventListener("abort", onAbort);
+    stopWatching();
   };
   const abandonRest = (reason: "caller" | "shutdown"): void => {
     const rest = items.slice(next);
@@ -42,6 +43,10 @@ export function submitGradually<Item>(
   };
   const onAbort = (): void => {
     abandonRest("caller");
+    finish();
+  };
+  const onClosing = (): void => {
+    abandonRest("shutdown");
     finish();
   };
   const leaveOnce = (): (() => void) => {
@@ -60,24 +65,25 @@ export function submitGradually<Item>(
     stopWaiting?.();
     stopWaiting = undefined;
     while (next < items.length && queued < MAX_QUEUED_PER_MAP) {
-      if (signal?.aborted) abandonRest("caller");
-      else if (!work.accepting()) abandonRest("shutdown");
-      else {
-        const item = items[next] as Item;
-        const room = work.roomFor(item);
-        if (room !== undefined && !room.hasRoom()) {
-          stopWaiting = room.onRoom(advance);
-          break;
-        }
-        next++;
-        queued++;
-        work.submit(item, leaveOnce());
+      if (signal?.aborted) {
+        abandonRest("caller");
+        break;
       }
+      const item = items[next] as Item;
+      const room = work.roomFor(item);
+      if (room !== undefined && !room.hasRoom()) {
+        stopWaiting = room.onRoom(advance);
+        break;
+      }
+      next++;
+      queued++;
+      work.submit(item, leaveOnce());
     }
     advancing = false;
     if (next >= items.length) finish();
   }
 
   signal?.addEventListener("abort", onAbort, { once: true });
+  const stopWatching = work.onClosing(onClosing);
   advance();
 }

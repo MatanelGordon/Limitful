@@ -14,7 +14,7 @@ import {
   type TaskFailed,
 } from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
-import { invalidCallOptions } from "./call-options.js";
+import { invalidCallOptions, isSignal } from "./call-options.js";
 import { Coalescer } from "./coalescer.js";
 import type { JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
@@ -46,6 +46,8 @@ export type Route = Readonly<{
 export type Host = Readonly<{
   createJobId: () => string;
   accepting: () => boolean;
+  /** Calls `listener` as soon as the controller starts to close. Returns an unsubscribe function. */
+  onClosing: (listener: () => void) => () => void;
   /** Finds where an input belongs, or explains why it belongs nowhere. */
   route: (input: object, jobId: string) => Route | Refusal;
   /** Counts and announces a call that never reached a queue. */
@@ -183,10 +185,9 @@ function control<
       options: call.options,
       scheduler,
       request: (hooks) => ({ ...base, ...hooks }),
+      onLeftQueue: call.onLeftQueue,
       settle,
     });
-    // An item that joined a running job occupies no queue position.
-    call.onLeftQueue?.();
   };
 
   const controlled = (
@@ -215,10 +216,14 @@ function control<
       route: undefined as Route | Refusal | undefined,
       ...pending<Value, Failure>(),
     }));
+    if (!host.accepting()) {
+      for (const entry of entries) submit({ ...entry, options: shared });
+      return entries.map((entry) => entry.promise);
+    }
     submitGradually(
       entries,
       {
-        accepting: host.accepting,
+        onClosing: host.onClosing,
         roomFor: (entry) => {
           entry.route ??= host.route(entry.input, entry.id);
           return entry.route.ok ? entry.route.room() : undefined;
@@ -231,7 +236,8 @@ function control<
           entry.settle({ ok: false, error });
         },
       },
-      shared.signal,
+      // Each item reports an unusable signal itself.
+      isSignal(shared.signal) ? shared.signal : undefined,
     );
     return entries.map((entry) => entry.promise);
   };
