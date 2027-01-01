@@ -6,7 +6,7 @@ mod common;
 use std::{convert::Infallible, future::pending, pin::pin, time::Duration};
 
 use common::{LateClock, Log, MS, must_not_run, ok, record, runtime, was_queued};
-use futures::{future::join_all, poll};
+use futures::{FutureExt, future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, ConfigError, ControllerEvent, ControllerState, Error,
     EstimateBasis, JobOptions, ManualClock, Overflow, Pacing, Quota, QuotaAdjustment,
@@ -266,6 +266,35 @@ fn a_queued_job_starts_after_the_timers_runtime_is_dropped() {
     drop(first);
     let outcome = second.block_on(async { tokio::time::timeout(hour * 3, waiting).await });
     assert_eq!(outcome, Ok(Ok(())));
+}
+
+// TC-019 across runtimes: with a credit gate only time starts a job, so a timer
+// that went with its runtime is replaced at once, not at the next commit
+#[test]
+fn queued_jobs_survive_the_runtime_that_owned_the_timer() {
+    let clock = ManualClock::new();
+    let pace = per_second(1, FIXED).clock(clock.clone()).build().unwrap();
+    // One thread each, so that `advance` returns only after the woken tasks ran.
+    let (first, second) = (runtime(false), runtime(false));
+    let mut older = Box::pin(pace.run(ok()));
+    first.block_on(async {
+        pace.run(ok()).await.unwrap();
+        assert!(poll!(older.as_mut()).is_pending()); // waits for the next window
+        common::settle().await; // the timer runs as a task of `first`, and sleeps
+    });
+    let queued = second.block_on(async { pace.spawn(ok()) });
+    // Nothing is submitted or finished from here on: only a timer starts jobs.
+    drop(first);
+    let started = second.block_on(async {
+        clock.advance(SECOND * 2).await; // one window for each waiting job
+        queued.now_or_never()
+    });
+    assert_eq!(
+        started,
+        Some(Ok(())),
+        "still queued after its window opened"
+    );
+    assert_eq!(pace.snapshot().queued, 0);
 }
 
 // TC-020: a listener may read the controller while the scheduler is at work
