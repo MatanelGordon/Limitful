@@ -61,8 +61,8 @@ Creating the Redis provider is on [redis-synchronization.md](./redis-synchroniza
   the adapter's future at `backend_timeout`. Controllers await `claim` and
   `release` as they are and never add a second timer.
 - **Releases go through the scope's releaser.** `Drop` cannot await, so when a
-  running job ends — it returns, hits its execution timeout, or its `run`
-  future is dropped — its guard hands the `Claim` to a releaser task owned by
+  running job ends — it returns, hits its execution timeout, is cancelled, or
+  is dropped at shutdown — its guard hands the `Claim` to a releaser task owned by
   the scope, which calls `release` and repeats it after an outage. The local
   slot is free at once; the backend learns a moment later. If the process
   dies first, the claim's lease (`Leases`; for Redis, `stale_after` pruning)
@@ -557,8 +557,9 @@ reported through health, snapshots, and events.
 ## Cancellation and deadlines
 
 A queued job that is cancelled or times out never claims. A running job
-gives its claim back when it finishes, at its execution timeout, or when its
-`run` future is dropped (no further polls). In every case the job's guard hands
+gives its claim back when it finishes, or when it is dropped (no further
+polls): at its execution timeout, on caller cancellation, at shutdown, or with
+its `run` future. In every case the job's guard hands
 the `Claim` to the scope's releaser task, because `Drop` cannot await: the
 local slot is free immediately, and the backend release follows from that
 task. A claim future dropped mid-flight (the caller dropped `run` during

@@ -6,14 +6,20 @@ pub enum ThroughputStrategy {
     SlidingWindow,
     TokenBucket {
         capacity: u32,
-        initial_tokens: Option<u32>,
+        start: Start,
     },
 }
+/// A token bucket's level at activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    Empty,
+    Full,
+    Tokens(u32),
+}
 impl ThroughputStrategy {
-    pub fn token_bucket(capacity: u32) -> Self {
+    pub fn token_bucket(capacity: u32, start: Start) -> Self {
         todo!()
     }
-    options!(with_initial_tokens: u32);
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pacing {

@@ -35,8 +35,8 @@ dependency set, not just the README install snippet. Type checking cannot
 prove scheduling, error disposition, cancellation, or shutdown behavior.
 
 Where prose is incomplete, README/controller win, followed by the owning
-page and RS records. Inferred types include builder names, the intermediate
-retry state, opaque IDs, event field widths (`usize` counts, `u32` policy
+page and RS records. Inferred types include builder names,
+opaque IDs, event field widths (`usize` counts, `u32` policy
 capacities), `adjust_quota`'s signed delta, an async `flush` barrier, and
 boxed compensation failures. `Clock` uses RS-015; `CancellationToken` is
 tokio-util's type. `RedisAdapter` is a marker pending a method contract;

@@ -12,7 +12,7 @@ slot or a credit *means* stays on each controller's page.
 | Run one job and await its outcome | `controller.run(future)` |
 | …with an id, priority, cost, deadline, or cancellation | `controller.run_with(JobOptions, future)` |
 | Give a limited operation a name and reuse it | `controller.wrap(f)` → `Controlled`, then `.call(input)` |
-| Let the job finish even if you stop waiting | `controller.spawn(future)` → `JobHandle` |
+| Let the job finish even if you stop waiting | `controller.spawn(future)` → `JobHandle`, then `detach()` |
 | Shed load before submitting | `can_start_now(&opts)`, `estimated_start_at(&opts)` |
 | Read state | `snapshot()`; observe with `on_event` / `subscribe` |
 | Shut down | `close(Shutdown::Drain)`, then `closed().await` |
@@ -100,7 +100,7 @@ impl Renderer {
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `id` | `impl Into<JobId>` | generated | Correlation id in events and snapshots. Not an idempotency key |
-| `priority` | `i32` | neutral (FIFO) | Order among *queued* work only; never bypasses a gate ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)). Band count and aging policy are `Undecided` |
+| `priority` | `i32` | `0` | A higher number starts first; equal priorities start first in, first out. So that low priorities cannot starve, the oldest queued job is started after at most 8 consecutive starts that overtook it. Order among *queued* work only; never bypasses a gate ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)) |
 | `cost` | `u32` | unset (counts as `1`) | `ThroughputController`: credits spent at launch, never refunded. Rate-limited controllers: see the table below ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
 | `deadline` | `StartDeadline::within(Duration)` or `::at(tokio::time::Instant)` | none | Latest acceptable **start** ([D-115](../../decisions.md#d-115-deadline-aware-admission-rejects-at-submission-with-controller-bounded-accuracy)). `within(d)` is measured from each submission, so a cloned `JobOptions` restarts it for every job or retry attempt; `at(instant)` is one absolute budget shared by every job that carries it |
 | `cancellation` | `CancellationToken` | none | Caller cancellation; see [below](#cancellation-and-deadlines) |
@@ -178,9 +178,6 @@ impl Db {
   Keys are namespaced by wrapper name, so two wrappers with equal keys do not
   collide. Send the same idempotency key downstream: queue deduplication cannot
   prove a request did not already reach the service.
-- `classify(|result| OutcomeClass)` tells an
-  [adaptive policy](./adaptive-capacity-policy.md) what each outcome meant. Only
-  a wrapper can classify, because only it knows `T` and `E`.
 
 ### Storing a wrapper
 
@@ -264,7 +261,7 @@ impl Db {
 
 ## Coalesce concurrent identical calls
 
-`coalesce_by(key)` turns a wrapper into a `Coalesced` value. While a job for a
+`share_job_by(key)` turns a wrapper into a `Coalesced` value. While a job for a
 key is queued or running, another call with that key does not start a job: it
 attaches to the one already there and gets the same outcome. A burst of
 identical reads costs one queue entry, one slot, and one call downstream
@@ -293,7 +290,7 @@ impl SettingsClient {
         let load = limit
             .wrap(load)
             .name("tenant-settings")
-            .coalesce_by(|tenant: &TenantId| tenant.to_string());
+            .share_job_by(|tenant: &TenantId| tenant.to_string());
         Self { load }
     }
 
@@ -339,19 +336,26 @@ impl SettingsService {
   `Send + 'static`, `T: Clone + Sync`, and `E: Sync`.
 - **Leaving detaches one caller.** Cancelling or dropping a `CoalescedCall` gives
   that caller its cancelled outcome. When the last caller leaves, the job is
-  cancelled as `JobHandle::cancel` would: removed if queued, left to finish if
-  running, with its result discarded.
+  cancelled: removed if queued, its work future dropped if running
+  ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
 - **Nothing is cached.** Once the outcome is delivered, the next call with the
   key starts a new job. A panic in the job is raised again in every attached
   caller.
-- **Only `cancellation` per call, for now.** `call_with` rejects a `priority`,
-  `deadline`, `cost`, or `id` with `Error::InvalidJobOptions`: how they would
-  apply to a job another caller created is not decided yet.
+- **Each caller keeps its own `deadline`, `id` and `cancellation`**, the first
+  caller included ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
+  A caller whose deadline passes before the job starts leaves with
+  `TimedOut { stage: QueueWait }`, or `DeadlineUnreachable` when that is
+  provable at submission. The job stays for the others; when the last caller
+  leaves, the job is cancelled. A job that has already started meets every
+  joining caller's deadline.
+- **`priority` and `cost` are rejected** with `Error::InvalidJobOptions`: one
+  job cannot have two of either.
 - **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper
-  that has no `coalesce_by`, so the mix does not compile. Deduplication refuses
+  that has no `share_job_by`, so the mix does not compile. Deduplication refuses
   a duplicate; coalescing answers it.
 - **Each attachment emits `ControllerEvent::CallCoalesced`** with the shared
-  `job_id`; the job itself emits its events once.
+  job's `job_id` and the joining caller's `caller_id`; the job itself emits its
+  events once.
 
 Use it for idempotent reads: settings, a product page, a token refresh. A write
 that must happen once per caller wants `deduplicate_by` or no duplicate policy.
@@ -367,7 +371,7 @@ pub fn send_receipt_email(
     mailer: Arc<Mailer>,
     to: String,
 ) -> JobHandle<(), MailError> {
-    // Runs as a tokio task: it completes even if nobody awaits the handle.
+    // Runs as a tokio task: it runs even if nobody awaits the handle.
     limit.spawn(async move { mailer.send_receipt(&to).await })
 }
 
@@ -393,26 +397,36 @@ impl Mailer {
 `E: Send + 'static`, because the output crosses from the spawned task to the
 handle. It needs a running tokio runtime (it panics outside one, like
 `tokio::spawn`). Dropping a `JobHandle` detaches it — the
-job is not cancelled. `JobHandle::cancel()` follows D-182: a queued job is
-removed; a running job finishes in the background while the handle resolves to
-`Err(Cancelled { stage: Executing })` immediately. A panic inside spawned work
-is resumed in the task that awaits the handle.
+job is not cancelled. That is how to let work finish when its caller leaves:
+`spawn` it, then `detach()` or drop the handle. `JobHandle::cancel()` removes a
+queued job; for a running job it drops the work future and the handle resolves
+to `Err(Cancelled { stage: Executing })` at once
+([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+A panic inside spawned work is resumed in the task that awaits the handle.
 
 ## Cancellation and deadlines
 
-Two mechanisms, deliberately different ([RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182),
-**Proposed — needs owner decision**):
+A caller who cancels stops the work. Queued work is removed. Running work is
+**dropped**: the work future is never polled again, the caller gets
+`Cancelled { stage: Executing }` at once, and the slot is released because the
+work has ended. An `execution_timeout` stops work the same way
+([RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182)).
 
-| Stage | `JobOptions::cancellation(token)` with `run` | Same token with `spawn` / `JobHandle::cancel()` | Dropping the `run` future |
+| Stage | `JobOptions::cancellation(token)` with `run` | Same token with `spawn`, or `JobHandle::cancel()` | Dropping the `run` future |
 | --- | --- | --- | --- |
 | Waiting for queue room | `Cancelled { stage: PreAdmission }`, never enters | Same | Removed, never enters |
 | Queued | Removed, never runs; `Cancelled { stage: Queued }` | Same | Removed, never runs |
-| Executing | Limitful keeps polling the work to completion; then `Cancelled { stage: Executing }`, value discarded | Handle resolves to `Cancelled { stage: Executing }` **now**; the task keeps running to completion, value discarded | Never polled again; slot released. Effects the work already started outside its own future (a spawned task, a blocking thread, a request the server received) may still complete |
+| Executing | Work future dropped; `Cancelled { stage: Executing }` at once; slot released | Same | Work future dropped; slot released |
 
-Dropping is the right tool for cancellation-safe work — a read, a search, a
-cache fill. For work with side effects, use the token (or `spawn`) so a started
-write is never abandoned half-way, and send an idempotency key downstream so a
-later retry cannot apply it twice.
+- **Work handed elsewhere can still complete.** Dropping a future does not
+  stop a task it spawned, a `spawn_blocking` closure, or a request a server has
+  already received. So the outcome of a cancelled write is unknown: send an
+  idempotency key and reconcile.
+- **A drop takes effect between polls.** A poll already running finishes first,
+  and blocking code inside a future is never interrupted.
+- **To let work finish when the caller leaves**, `spawn` it without the
+  caller's token, then `detach()` or drop the `JobHandle`. Dropping a handle
+  never cancels.
 
 ```rust
 use limitful::{
@@ -441,7 +455,7 @@ pub async fn search(
         }) => Err("client left before we started".into()),
         Err(Error::Cancelled {
             stage: CancelStage::Executing,
-        }) => Err("client left; the search finished and was discarded".into()),
+        }) => Err("client left; the running search was stopped".into()),
         Err(Error::Task(error)) => Err(format!("search failed: {error}")),
         Err(other) => Err(other.to_string()),
     }
@@ -517,8 +531,8 @@ impl Crm {
 | `TimedOut { stage: PreAdmission }` | Waited for queue room too long | No | `false` | Yes, after backoff |
 | `TimedOut { stage: QueueWait }` | Queued too long, or the deadline passed before launch | No | `false` | Yes, after backoff |
 | `TimedOut { stage: Execution }` | Ran past `execution_timeout`; no longer polled | **Yes** — outcome unknown | `false` | Only if the work is idempotent |
-| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired, or `CancelPending` shutdown, before launch | No | `false` | No: cancellation is terminal (INV-5) |
-| `Cancelled { stage: Executing }` | Your token fired while it ran; the work finished and its value was discarded | **Yes** — and it completed | `false` | No: cancellation is terminal |
+| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired, or shutdown cancelled it, before launch | No | `false` | No: cancellation is terminal (INV-5) |
+| `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
 | `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): every attempt failed | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
@@ -659,8 +673,28 @@ pub async fn on_sigterm(limit: RateController) {
 
 | Mode | Queued jobs | Running jobs |
 | --- | --- | --- |
-| `Shutdown::Drain` | Still start, under normal admission | Finish |
-| `Shutdown::CancelPending` | Resolve `Err(Cancelled { stage: Queued })` | Finish (never cancelled mid-task) |
+| `Shutdown::Drain` | Still start, under normal admission. With a grace period, those still queued when it ends are cancelled | Finish. With a grace period, those still running when it ends are dropped |
+| `Shutdown::CancelPending` | Resolve `Err(Cancelled { stage: Queued })` at once | Get the grace period, then are dropped with `Err(Cancelled { stage: Executing })`. With no period they are dropped at once |
+
+The grace period is a builder option, on `RateController`,
+`ThroughputController` and both kinds of group policy
+([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+[RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop)):
+
+```rust
+use limitful::{ConfigError, RateController};
+use std::time::Duration;
+
+pub fn payments_limit() -> Result<RateController, ConfigError> {
+    RateController::builder(8)
+        .graceful_shutdown_period(Duration::from_secs(20)) // running work gets this long at shutdown
+        .build()
+}
+```
+
+It has no default, and zero is a `ConfigError::Invalid`. It counts from the
+first `close` call. With no period, `Drain` waits for the work without a limit.
+A dropped job's event carries `CancelCause::Shutdown`.
 
 **The creator closes; borrowers never do.** Every clone can call `close`,
 because a handle is one `Clone` type, so this is a convention, the same one
@@ -678,9 +712,9 @@ A drain may escalate, never relax
 ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
 Calling `close(Shutdown::CancelPending)` while a drain is in progress cancels
 every job still queued at once — each resolves
-`Err(Cancelled { stage: Queued })` and is announced as cancelled by shutdown —
-exactly as if `CancelPending` had been chosen first; running jobs still
-finish. `close(Shutdown::Drain)` after `CancelPending` changes nothing, and
+`Err(Cancelled { stage: Queued })` and is announced as cancelled by shutdown.
+Running jobs are dropped when the grace period that began with the drain ends,
+or at once if there is none. `close(Shutdown::Drain)` after `CancelPending` changes nothing, and
 repeating a mode is harmless. Use it when the drain is taking too long:
 
 ```rust
@@ -693,7 +727,9 @@ pub async fn on_sigterm_with_deadline(limit: RateController) {
         .await
         .is_err()
     {
-        limit.close(Shutdown::CancelPending); // give up on the backlog; running jobs finish
+        // Give up on the backlog. Running jobs get the rest of the grace period,
+        // or are dropped now if there is none.
+        limit.close(Shutdown::CancelPending);
         limit.closed().await;
     }
 }
@@ -768,7 +804,7 @@ question 22). Retry always goes outside both
 ## Generic code: the `Controller` trait
 
 `limitful::Controller` is a sealed trait implemented by `RateController`,
-`ThroughputController`, `Group<G>`, and `DynamicGroup<K>`. Ordinary calls do
+`ThroughputController`, and `DynamicGroup<K>`. Ordinary calls do
 not need it (the methods are also inherent); write generic code against it.
 
 ```rust
@@ -802,7 +838,7 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | `Run<F>` | waiting for room or queued | Removed; never runs (INV-7); `JobFinished { outcome: Cancelled { .. } }` event |
 | `Run<F>` | executing | Your future is dropped at its current `.await` and never polled again; slot released. Effects it already started elsewhere are not undone |
 | `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
-| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed if queued, left to finish if running |
+| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed if queued, its work future dropped if running |
 | `closed()` | — | Nothing; shutdown continues |
 
 ## Differences from TypeScript and C#
@@ -812,7 +848,7 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | Entry point | `wrap` only | `RunAsync` on controller or wrapper | `run(future)`; `wrap` is an adapter | Futures are lazy ([RS-001](./decisions.md#rs-001-what-is-the-primary-entry-point-and-which-shapes-are-adapters)) |
 | Shared budget | One controller | `RateLimiter` | One `Clone` handle | [RS-002](./decisions.md#rs-002-one-controller-handle-or-a-controller-plus-a-shared-limiter) |
 | Input | One readonly object | One reference type | Captured by the future; `wrap` takes one `I` | [RS-003](./decisions.md#rs-003-how-does-work-receive-its-input) |
-| Running-job cancellation | Caller settled at once; signal aborted | Caller settled at once; work continues | Token: eventual (`run`) or immediate (`spawn`); drop stops polling | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Running-job cancellation | Caller settled at once; signal aborted | Caller settled at once; token cancelled | Caller settled at once; work future dropped | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Execution timeout | Caller settled; slot held until the promise settles | Token cancelled | Work future dropped (no further polls); slot released | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Detached work | Not retaining the promise | Not awaiting the task | `spawn` → `JobHandle` (`Send + 'static`) | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Errors | `Outcome` union | `Result<T, LimitfulError>` | `Result<T, Error<E>>`, `Task(E)` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |

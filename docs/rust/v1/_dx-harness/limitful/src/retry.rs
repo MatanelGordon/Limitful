@@ -52,30 +52,35 @@ impl<E> Clone for Retry<E> {
         todo!()
     }
 }
-pub struct NeedsDelay<E>(PhantomData<fn(E)>);
-impl<E> NeedsDelay<E> {
-    pub fn delay(self, d: Duration) -> Retry<E> {
-        todo!()
-    }
-    pub fn backoff(
-        self,
-        f: impl Fn(&RetryContext<'_, E>) -> Duration + Send + Sync + 'static,
-    ) -> Retry<E> {
-        todo!()
-    }
-    pub fn backoff_schedule<S: Iterator<Item = Duration>>(
-        self,
-        f: impl Fn() -> S + Send + Sync + 'static,
-    ) -> Retry<E> {
+/// `new()`: 3 attempts, a fixed 100 ms delay, no jitter (D-249).
+impl<E> Default for Retry<E> {
+    fn default() -> Self {
         todo!()
     }
 }
 impl<E> Retry<E> {
-    /// Panics when `n == 0`, like `slice::chunks(0)`; use `try_attempts` for runtime values.
-    pub fn attempts(n: u32) -> NeedsDelay<E> {
+    pub fn new() -> Self {
         todo!()
     }
-    pub fn try_attempts(n: u32) -> Result<NeedsDelay<E>, ConfigError> {
+    pub fn with_delay(delay: Duration) -> Self {
+        todo!()
+    }
+    pub fn with_backoff(
+        f: impl Fn(&RetryContext<'_, E>) -> Duration + Send + Sync + 'static,
+    ) -> Self {
+        todo!()
+    }
+    pub fn with_backoff_schedule<S: Iterator<Item = Duration>>(
+        f: impl Fn() -> S + Send + Sync + 'static,
+    ) -> Self {
+        todo!()
+    }
+    /// Total executions, the first included. Panics when `n == 0`, like
+    /// `slice::chunks(0)`; use `try_attempts` for runtime values.
+    pub fn attempts(self, n: u32) -> Self {
+        todo!()
+    }
+    pub fn try_attempts(self, n: u32) -> Result<Self, ConfigError> {
         todo!()
     }
     options!(classify: impl Fn(&Error<E>) -> OutcomeClass + Send + Sync + 'static,

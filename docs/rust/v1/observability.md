@@ -93,7 +93,7 @@ stamps `SystemTime::now()` in its listener, which runs right after the commit. F
 | `JobStarted` | A job was admitted and started | `queued_for` |
 | `JobFinished` | A job reached its terminal outcome | `outcome: JobOutcome`, `duration` |
 | `JobRejected` | Admission failed; nothing ran | `reason: RejectReason` |
-| `CallCoalesced` | A [coalesced call](./controller.md#coalesce-concurrent-identical-calls) attached to a queued or running job instead of starting one ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | `task_name`, `group`, `job_id` of the shared job |
+| `CallCoalesced` | A [coalesced call](./controller.md#coalesce-concurrent-identical-calls) attached to a queued or running job instead of starting one ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | `task_name`, `group`, `job_id` of the shared job, `caller_id` of the joining caller |
 | `CreditsSpent` | Throughput: cost spent at launch | `cost`, `remaining` |
 | `EligibilityDelayed` | Throughput: the next start must wait | `until` |
 | `QuotaAdjusted`, `ConfigurationUpdated` | Throughput: quota or live update | `balance`; generations |
@@ -104,7 +104,8 @@ stamps `SystemTime::now()` in its listener, which runs right after the commit. F
 
 `JobOutcome` is `Succeeded`, `Failed`, `Cancelled { stage, cause }`,
 `TimedOut { stage }`, or `Panicked`; `cause` tells a caller's cancellation
-from a `CancelPending` shutdown.
+(`CancelCause::Caller`) from a shutdown (`CancelCause::Shutdown`, from either
+mode).
 
 | Utility | Event enum | Delivered via |
 | --- | --- | --- |

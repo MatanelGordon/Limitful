@@ -236,8 +236,8 @@ async fn first_after_backoff(draw: f64) -> anyhow::Result<Vec<&'static str>> {
     // 1. A retrying job: attempt 1 runs at once and fails.
     let (failed_tx, failed_rx) = oneshot::channel();
     let failed_tx = Mutex::new(Some(failed_tx));
-    let policy = Retry::<Flaky>::attempts(2)
-        .delay(Duration::from_millis(10))
+    let policy = Retry::<Flaky>::with_delay(Duration::from_millis(10))
+        .attempts(2)
         .retry_priority(RetryPriority::Probabilistic(0.5))
         .random(move || draw) // the injected draw decides, so the outcome is fixed
         .on_event(move |event| {

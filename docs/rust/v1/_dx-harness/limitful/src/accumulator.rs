@@ -78,36 +78,39 @@ impl<I: Send + 'static, T: Send + 'static, E: Send + Sync + 'static> AsyncAccumu
         todo!()
     }
 }
-macro_rules! accumulator {
-    ($handle:ident, $builder:ident) => {
-        pub struct $handle<I,T,E>(PhantomData<fn(I,T,E)>);
-        impl<I,T,E> Clone for $handle<I,T,E> {
-            fn clone(&self) -> Self { todo!() }
-        }
-        impl<I,T,E> $handle<I,T,E> {
-            pub fn submit(&self, input:I) -> Submit<T,E> { todo!() }
-            pub fn submit_with(&self, input:I, opts:JobOptions) -> Submit<T,E> { todo!() }
-            pub async fn flush(&self) { todo!() }
-            lifecycle!(mode);
-            observe!(AccumulatorEvent, AccumulatorSnapshot);
-        }
-        pub struct $builder<I,T,E>(PhantomData<fn(I,T,E)>);
-        impl<I,T,E> $builder<I,T,E> {
-            options!(max_batch_size: usize, accumulation_interval: Duration, max_queued: usize,
-                max_concurrent_batches: usize, overflow: Overflow, pre_admission_timeout: Duration,
-                queue_wait_timeout: Duration, item_execution_timeout: Duration, batch_execution_timeout: Duration,
-                correlation: Correlation<I,T,E>, controller: impl Controller, clock: impl Clock,
-                synchronization: SynchronizationScope, name: impl Into<Arc<str>>,
-                on_event: impl Fn(&AccumulatorEvent) + Send + Sync + 'static);
-            pub fn compensate<Fut>(
-                self, f: impl Fn(Compensation<I,T,E>) -> Fut + Send + Sync + 'static,
-            ) -> Self where I: Clone, Fut: Future<Output=Result<(),CompensationError>> + Send + 'static { todo!() }
-            pub fn build(self) -> Result<$handle<I,T,E>,ConfigError> { todo!() }
-        }
-    };
+pub struct AsyncAccumulator<I, T, E>(PhantomData<fn(I, T, E)>);
+impl<I, T, E> Clone for AsyncAccumulator<I, T, E> {
+    fn clone(&self) -> Self {
+        todo!()
+    }
 }
-accumulator!(AsyncAccumulator, AccumulatorBuilder);
-impl<I, T, E> AccumulatorBuilder<I, T, E> {
+impl<I, T, E> AsyncAccumulator<I, T, E> {
+    pub fn submit(&self, input: I) -> Submit<T, E> {
+        todo!()
+    }
+    pub fn submit_with(&self, input: I, opts: JobOptions) -> Submit<T, E> {
+        todo!()
+    }
+    pub async fn flush(&self) {
+        todo!()
+    }
+    lifecycle!(mode);
+    observe!(AccumulatorEvent, AccumulatorSnapshot);
+}
+/// `build()` exists only once a batch bound (`max_batch_size` or `weigh_by`) and
+/// `accumulation_interval` are set (D-254).
+pub struct AccumulatorBuilder<I, T, E, Bound = Unset, Interval = Unset>(
+    PhantomData<(fn(I, T, E), Bound, Interval)>,
+);
+impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
+    options!(max_queued: usize, max_concurrent_batches: usize, overflow: Overflow,
+        pre_admission_timeout: Duration, queue_wait_timeout: Duration, item_execution_timeout: Duration,
+        batch_execution_timeout: Duration, correlation: Correlation<I,T,E>, controller: impl Controller,
+        clock: impl Clock, synchronization: SynchronizationScope, name: impl Into<Arc<str>>,
+        on_event: impl Fn(&AccumulatorEvent) + Send + Sync + 'static);
+    pub fn max_batch_size(self, value: usize) -> AccumulatorBuilder<I, T, E, Set, Interval> {
+        todo!()
+    }
     /// Close batches on a weight budget (tokens, bytes, rows). The weight function,
     /// the budget, and the over-max policy are given together, so none can be missing.
     pub fn weigh_by(
@@ -115,7 +118,28 @@ impl<I, T, E> AccumulatorBuilder<I, T, E> {
         weight: impl Fn(&I) -> u32 + Send + Sync + 'static,
         max_batch_weight: u32,
         over_max: OverMaxPolicy,
-    ) -> Self {
+    ) -> AccumulatorBuilder<I, T, E, Set, Interval> {
+        todo!()
+    }
+    pub fn accumulation_interval(
+        self,
+        value: Duration,
+    ) -> AccumulatorBuilder<I, T, E, Bound, Set> {
+        todo!()
+    }
+    pub fn compensate<Fut>(
+        self,
+        f: impl Fn(Compensation<I, T, E>) -> Fut + Send + Sync + 'static,
+    ) -> Self
+    where
+        I: Clone,
+        Fut: Future<Output = Result<(), CompensationError>> + Send + 'static,
+    {
+        todo!()
+    }
+}
+impl<I, T, E> AccumulatorBuilder<I, T, E, Set, Set> {
+    pub fn build(self) -> Result<AsyncAccumulator<I, T, E>, ConfigError> {
         todo!()
     }
 }

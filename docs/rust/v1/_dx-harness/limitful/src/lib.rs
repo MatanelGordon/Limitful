@@ -74,6 +74,11 @@ pub use retry::*;
 pub use sync::*;
 pub use throughput::*;
 
+/// Type-state marker: a required builder option has not been set (D-254).
+pub struct Unset;
+/// Type-state marker: a required builder option has been set.
+pub struct Set;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;

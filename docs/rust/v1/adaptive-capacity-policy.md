@@ -31,10 +31,9 @@ pub fn search_limit() -> anyhow::Result<RateController> {
 }
 ```
 
-Here 30 is a **ceiling** and 20 the nominal. On a `ThroughputController` the
-builder number is the *nominal* instead — read
-[ceiling or nominal](#ceiling-or-nominal-what-the-builder-number-means) before
-attaching a policy to one.
+Here 30 is the **ceiling** and 20 the nominal, the normal running value. The
+[builder number is the ceiling](#the-builder-number-is-the-ceiling) on every
+controller.
 
 ## How it behaves
 
@@ -43,6 +42,8 @@ attaching a policy to one.
 - A policy is a pure function of an immutable [`AdaptiveSample`] and its own
   previous state; it returns a new state and a `CapacityProposal`
   (`Keep`, `Nominal`, or `Set { capacity }`) with a bounded `CapacityReason`.
+- On a `RateController`, a policy and a `concurrency_sampler` set the same
+  number: configuring both is a `ConfigError::Invalid` at `build()`.
 - The controller clamps every proposal to `[minimum, maximum]` and the hard
   ceiling. A panicking policy, an invalid proposal, or stale safety data
   returns capacity to **nominal** — never to an overclock.
@@ -59,26 +60,28 @@ attaching a policy to one.
 
 [`AdaptiveSample`]: #write-your-own-policy-as-a-pure-function
 
-## Ceiling or nominal: what the builder number means
+## The builder number is the ceiling
 
-The shared specification gives the two controllers different envelopes on
-purpose ([controller-specific bounds](../../utilities/adaptive-capacity-policy.md#controller-specific-bounds)),
-and this binding keeps them
-([RS-019](./decisions.md#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached),
-*needs owner decision*):
+With a policy attached, the number given to a controller's builder is its hard
+ceiling, on every controller
+([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings),
+[RS-019](./decisions.md#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached)):
 
 | | `RateController::builder(concurrency)` | `ThroughputController::builder(limit, per, strategy)` |
 | --- | --- | --- |
-| The builder number is | the **ceiling** `N`: never more than `N` in flight | the **nominal** rate: what you get with no policy |
-| The policy's `nominal` defaults to | `concurrency`, so set `.nominal(..)` lower to leave room to grow | `limit` |
-| The policy's `maximum` must be | `≤ concurrency` — `build()` returns `ConfigError::Invalid` otherwise | `≥ nominal`; it may exceed `limit`, and is then the **absolute ceiling** |
-| Effective capacity above the builder number | never | only up to the `maximum` you wrote down |
+| The ceiling | never more than `concurrency` in flight | never more than `limit` per `per` |
+| The policy's `nominal` | the normal running value, below the ceiling to leave room to grow | the same |
+| The policy's `maximum` | `≤ concurrency`, or `build()` returns `ConfigError::Invalid` | `≤ limit`, the same |
 | With no policy | exactly `concurrency` | exactly `limit` |
 
-"Overclock" therefore means two things. On a rate controller it is running
-*closer to* a ceiling you already set; on a throughput controller it is running
-*above* the nominal rate, up to an absolute maximum you state explicitly.
-Neither ever exceeds a number you wrote.
+"Overclock" means running closer to the ceiling than usual. A setup that can
+run but makes no sense, such as a `nominal` at or above the ceiling, builds
+with a warning, not an error.
+
+D-266 also has the default policy state only the nominal value, so that no
+number is written twice. The Rust names for that setter and for reading
+warnings are not decided, so the examples here still write
+`builder(maximum)` with the controller's number.
 
 ```rust
 use limitful::{ConfigError, DefaultOverclockPolicy, RateController};
@@ -103,28 +106,27 @@ pub fn checkout_slots() -> Result<RateController, ConfigError> {
 use limitful::{ConfigError, DefaultOverclockPolicy, ThroughputController, ThroughputStrategy};
 use std::time::Duration;
 
-/// Throughput: the builder number is the nominal rate; the policy's maximum is the ceiling.
+/// Throughput: 150/s is the ceiling; the policy normally runs at 100/s.
 pub fn partner_pace() -> Result<ThroughputController, ConfigError> {
-    let policy = DefaultOverclockPolicy::builder(150) // absolute maximum: 150/s, stated explicitly
+    let policy = DefaultOverclockPolicy::builder(150) // maximum = the ceiling below
+        .nominal(100) // normal running point
         .enter_after(Duration::from_secs(30))
         .exit_after(Duration::from_secs(10))
         .cooldown(Duration::from_secs(300))
-        .build()?; // nominal defaults to the controller's limit, 100
+        .build()?;
     ThroughputController::builder(
-        100,
+        150, // ceiling: never more than 150/s
         Duration::from_secs(1),
         ThroughputStrategy::SlidingWindow,
-    ) // nominal
+    )
     .max_queued(5_000)
     .adaptive(policy)
     .build()
 }
 ```
 
-To make a throughput controller's builder number a hard ceiling as well, write
-it that way: `ThroughputController::builder(150, ..)` with a policy of
-`maximum` 150 and `.nominal(100)`. Quota, credit cost, queue bounds, and any
-chained controller still win over every policy.
+Quota, credit cost, queue bounds, and any chained controller still win over
+every policy.
 
 ## Recipes
 
@@ -183,25 +185,29 @@ impl Vendor {
 }
 ```
 
-Only `wrap` can classify, because only a wrapper knows the task's `T` and `E`
+`classify(|result| OutcomeClass)` on a `Controlled` or `Coalesced` wrapper
+tells the policy what each outcome meant. Only a wrapper can classify, because
+only it knows `T` and `E`
 ([controller.md](./controller.md#wrap-a-function-you-call-from-many-places)).
+It arrives with the policy: v1 wrappers have no `classify`.
 
-### Overclock a throughput controller up to an explicit maximum
+### Overclock a throughput controller up to its ceiling
 
 ```rust
 use limitful::{ConfigError, DefaultOverclockPolicy, ThroughputController, ThroughputStrategy};
 use std::time::Duration;
 
 pub fn ingest_pace() -> Result<ThroughputController, ConfigError> {
-    // Nominal 100/s (the builder number). The provider allows bursts to 150/s, so
-    // the policy's maximum says so explicitly: 150/s is the absolute ceiling.
+    // The provider allows bursts to 150/s, so that is the ceiling. Run at 100/s
+    // normally.
     let overclock = DefaultOverclockPolicy::builder(150)
+        .nominal(100)
         .enter_after(Duration::from_secs(30))
         .exit_after(Duration::from_secs(10))
         .cooldown(Duration::from_secs(300))
         .build()?;
     ThroughputController::builder(
-        100,
+        150,
         Duration::from_secs(1),
         ThroughputStrategy::SlidingWindow,
     )
@@ -211,10 +217,9 @@ pub fn ingest_pace() -> Result<ThroughputController, ConfigError> {
 }
 ```
 
-For a throughput controller, `nominal` defaults to `limit`, and only an
-explicit `maximum` above it permits overclock
-([ceiling or nominal](#ceiling-or-nominal-what-the-builder-number-means)).
-Quota, cost, and queue bounds still win.
+Only a `nominal` below the ceiling leaves room to overclock
+([the ceiling](#the-builder-number-is-the-ceiling)). Quota, cost, and queue
+bounds still win.
 
 ### Write your own policy as a pure function
 
@@ -304,8 +309,8 @@ pub fn guarded(db_pressure: Probe<f64>) -> Result<RateController, ConfigError> {
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `adaptive(policy)` on a controller builder | `AdaptiveCapacityPolicy` | none — **off** | Opt-in only |
-| `DefaultOverclockPolicy::builder(maximum)` | `usize` | **required** | Absolute maximum. `RateController`: must be ≤ `concurrency` (the ceiling). `ThroughputController`: must be ≥ nominal and may exceed `limit` ([table](#ceiling-or-nominal-what-the-builder-number-means)) |
-| `nominal` | `usize` | `RateController`: `concurrency`; `ThroughputController`: `limit` | Normal effective capacity; must be ≤ `maximum` |
+| `DefaultOverclockPolicy::builder(maximum)` | `usize` | **required** | Largest effective capacity; must be ≤ the controller's number, the ceiling ([table](#the-builder-number-is-the-ceiling)) |
+| `nominal` | `usize` | the controller's number, which leaves no room to overclock | Normal effective capacity |
 | `enter_after`, `exit_after`, `cooldown` | `Duration` | `Undecided` — **required at `build()`** ([open item](../../utilities/adaptive-capacity-policy.md#open-items)) | Dwell before entering, before exiting, and after exiting |
 | `safety` | `Fn() -> Safety` | none (`Safety::Absent`: no veto) | Downstream pressure; `Stale` forces nominal |
 | `AdaptiveCapacityPolicy::from_fn(initial, f)` | `S`, `Fn(&S, &AdaptiveSample) -> (S, CapacityProposal)` | — | Custom pure policy |
@@ -406,13 +411,12 @@ pub async fn fetch(limit: &RateController, api: &Api, id: u64) -> Result<Item, E
             Ok(_) => OutcomeClass::Success,
             Err(error) => class_of(error), // feeds the adaptive policy
         });
-    Retry::attempts(3)
-        .delay(Duration::from_millis(200))
+    Retry::with_delay(Duration::from_millis(200))
         .classify(|error| match error {
             Error::Task(error) => class_of(error), // decides retryability
-            // QueueFull, a timeout, ...: worth another attempt. Cancelled and Closed
-            // never reach this closure: they end the retry first (INV-5).
-            _ => OutcomeClass::TransientFailure,
+            // QueueFull, a timeout, ...: not retried, as by default. Cancelled and
+            // Closed never reach this closure: they end the retry first (INV-5).
+            _ => OutcomeClass::CallerError,
         })
         .run(|| get.call(id))
         .await
