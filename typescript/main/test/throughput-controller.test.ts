@@ -80,7 +80,8 @@ describe("strategies", () => {
 
   // TC-004: there is no default strategy
   it("requires a strategy", () => {
-    expect(() => setup({ strategy: undefined })).toThrow(
+    const incomplete = { limit: 1, per: seconds(1) };
+    expect(() => createThroughputController(incomplete as never)).toThrow(
       /strategy is required/,
     );
   });
@@ -95,8 +96,9 @@ describe("strategies", () => {
     };
     const costs = new Map<number, number>();
     for (let id = 0; id < 400; id++) {
-      costs.set(id, 1 + random(4));
-      void run(item(id), { cost: costs.get(id) });
+      const cost = 1 + random(4);
+      costs.set(id, cost);
+      void run(item(id), { cost });
       if (random(3) === 0) await clock.advance(random(400));
     }
     await clock.advance(1_000_000);
