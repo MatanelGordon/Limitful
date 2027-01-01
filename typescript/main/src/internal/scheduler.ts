@@ -1,13 +1,13 @@
 import type { Clock } from "../clock.js";
 import type {
   CloseOptions,
-  ControllerEvent,
   ControllerSnapshot,
   ControllerState,
   StartDeadline,
   StartEstimate,
 } from "../controller.js";
 import type { Duration } from "../duration.js";
+import type { ClaimDecision } from "../synchronization/types.js";
 import {
   type CancellationReason,
   type CloseError,
@@ -16,20 +16,20 @@ import {
 } from "../errors.js";
 import {
   deferResult,
-  fail,
-  type LimitfulPromise,
-  type LimitfulResult,
   LimitfulException,
+  type LimitfulPromise,
   succeed,
-  toLimitfulPromise,
 } from "../result.js";
 import { type ClaimSource, requestClaim, returnClaim } from "./claims.js";
+import { readCloseMode, waitUnlessAborted } from "./closing.js";
 import { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
 import type { Gate } from "./gate.js";
 import { bandOf, Job, type JobOutcome, type JobRequest } from "./job.js";
 import { Lane, type LaneOptions } from "./lane.js";
 import type { RoomSource } from "./mapper.js";
+import { cancelled, threw, timedOut } from "./outcomes.js";
+import { type CallIdentity, type JobEventBody, Reporter } from "./reporter.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
 
 /** Every eighth start goes to the oldest job, so no priority starves. */
@@ -46,39 +46,11 @@ export type SchedulerOptions = Readonly<{
   events: EventHub<Readonly<{ type: string }>>;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
-  /** Called inside the state change, so the controller can emit its own events in order. */
-  onStarted?: ((job: Job) => void) | undefined;
-  onReleased?: ((job: Job) => void) | undefined;
+  /** Emits `slot-acquired` and `slot-released`. */
+  reportSlots?: boolean;
   /** Starts committed before control returns to the event loop. Defaults to no limit. */
   dispatchBatch?: number;
 }>;
-
-type Totals = {
-  -readonly [Name in keyof ControllerSnapshot["totals"]]: number;
-};
-
-/** What events say about the call they belong to. */
-export type CallIdentity = Readonly<{
-  id: string;
-  name?: string | undefined;
-  group?: string | undefined;
-}>;
-
-/** An event without the fields the scheduler fills in. */
-type EventBody = WithoutKeys<ControllerEvent, "controllerId" | "occurredAt">;
-
-/** Controllers add events of their own, which the scheduler passes through. */
-type JobEventBody =
-  | WithoutKeys<
-      Extract<ControllerEvent, Readonly<{ jobId: string }>>,
-      "controllerId" | "occurredAt" | "jobId" | "taskName" | "group"
-    >
-  | Readonly<{ type: "slot-acquired" | "slot-released"; inFlight: number }>;
-
-/** `Omit` that keeps a union apart. */
-type WithoutKeys<Union, Keys extends PropertyKey> = Union extends unknown
-  ? Omit<Union, Keys>
-  : never;
 
 /**
  * The bounded queue and state machine behind every controller.
@@ -94,15 +66,7 @@ export class Scheduler {
   readonly #options: SchedulerOptions;
   readonly #effects = new Effects();
   readonly #running = new Set<Job>();
-  readonly #totals: Totals = {
-    accepted: 0,
-    started: 0,
-    succeeded: 0,
-    failed: 0,
-    rejected: 0,
-    cancelled: 0,
-    timedOut: 0,
-  };
+  readonly #reporter: Reporter;
   readonly #closed = deferResult<void, never>();
   readonly #stopListening: (() => void) | undefined;
   #state: ControllerState = "running";
@@ -117,12 +81,17 @@ export class Scheduler {
 
   constructor(options: SchedulerOptions) {
     this.#options = options;
+    this.#reporter = new Reporter(
+      options.controllerId,
+      () => options.clock.now(),
+      options.events,
+      this.#effects,
+    );
     this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
     this.timers = new TimeQueue(options.clock, () => this.wake());
-    this.#stopListening = options.claims?.scope.onCapacity(() => {
-      this.#unblockLanes();
-      this.wake();
-    });
+    this.#stopListening = options.claims?.scope.onCapacity(() =>
+      this.#change(() => this.#unblockLanes()),
+    );
   }
 
   get accepting(): boolean {
@@ -151,14 +120,7 @@ export class Scheduler {
 
   /** Re-examines the queue after something outside the scheduler changed. */
   wake(): void {
-    this.#pump();
-    this.#effects.flush();
-  }
-
-  /** Runs `effect` after the current state change, in order with its events. */
-  afterCommit(effect: () => void): void {
-    this.#effects.push(effect);
-    this.#effects.flush();
+    this.#effects.change(() => this.#pump());
   }
 
   /** Gives a call its place in line. It is not known to the queue until `submit`. */
@@ -167,20 +129,22 @@ export class Scheduler {
   }
 
   submit(job: Job): void {
-    const lane = this.#laneOf(job);
+    this.#effects.change(() => {
+      // A slot may be free already, with queued jobs about to take it.
+      if (this.#drainScheduled) this.#pump();
+      this.#admit(job, this.#laneOf(job));
+    });
+  }
+
+  #admit(job: Job, lane: Lane): void {
     const refusal = this.#refusal(job, lane);
     if (refusal !== undefined) {
       this.#settle(job, { ok: false, error: refusal });
-      this.#effects.flush();
       return;
     }
-
     this.#listenForAbort(job);
-    if (
-      this.#options.claims === undefined &&
-      this.#canStart(lane, job.cost)
-    ) {
-      this.#totals.accepted++;
+    if (this.#options.claims === undefined && this.#canStart(lane, job.cost)) {
+      this.#reporter.countAccepted();
       this.#options.gate.reserve(lane.index, job.cost, job.submittedAt);
       this.#launch(job);
     } else if (lane.hasRoom) {
@@ -191,22 +155,24 @@ export class Scheduler {
       lane.waiting.append(job);
       this.#armPendingTimer(job, lane.options.preAdmissionTimeout);
     }
-    this.#effects.flush();
   }
 
   /** Counts and announces a call that ended before it became a job. */
   report(call: CallIdentity, error: LimitfulError): void {
-    this.#count(call, 0, { ok: false, error });
-    this.#effects.flush();
+    this.#effects.change(() =>
+      this.#reporter.finished(call, 0, { ok: false, error }),
+    );
+  }
+
+  /** Emits an event about a call, in order with the other events. */
+  announce(call: CallIdentity, body: () => JobEventBody): void {
+    this.#effects.change(() => this.#reporter.emitFor(call, body));
   }
 
   /** Stops waiting for a job. Running work keeps its place until it really ends. */
   cancel(job: Job, reason: CancellationReason, abortReason?: unknown): void {
-    if (!job.settled) {
-      this.#cancel(job, reason, abortReason);
-      this.#pump();
-    }
-    this.#effects.flush();
+    if (job.settled) return;
+    this.#change(() => this.#cancel(job, reason, abortReason));
   }
 
   /** Why a call with this deadline cannot be accepted, if that is certain. */
@@ -240,7 +206,10 @@ export class Scheduler {
 
   estimateStart(
     laneIndex: number,
-    call: Readonly<{ priority?: number | undefined; cost?: number | undefined }>,
+    call: Readonly<{
+      priority?: number | undefined;
+      cost?: number | undefined;
+    }>,
   ): StartEstimate {
     const lane = this.#lane(laneIndex);
     const cost = call.cost ?? 1;
@@ -268,38 +237,30 @@ export class Scheduler {
       inFlight: this.#running.size,
       queued,
       waitingForQueue,
-      totals: Object.freeze({ ...this.#totals }),
+      totals: this.#reporter.totals(),
       synchronization: this.#options.claims?.scope.snapshot() ?? {
         type: "none",
       },
     };
   }
 
-  /** Emits an event in commit order. `body` is only built if someone listens. */
-  emit(body: () => EventBody): void {
-    if (!this.#options.events.active) return;
-    const event = {
-      ...body(),
-      controllerId: this.#options.controllerId,
-      occurredAt: this.now,
-    } as ControllerEvent;
-    this.#effects.push(() => this.#options.events.emit(event));
+  close(options: CloseOptions = {}): LimitfulPromise<void, CloseError> {
+    const mode = readCloseMode(options);
+    this.#change(() => {
+      if (this.#state === "running") this.#beginClose(mode);
+      else if (this.#state === "draining" && mode === "cancel-pending") {
+        this.#escalate();
+      }
+    });
+    return waitUnlessAborted(this.#closed.promise, options.signal);
   }
 
-  close(options: CloseOptions = {}): LimitfulPromise<void, CloseError> {
-    const mode = options.mode ?? "drain";
-    if (mode !== "drain" && mode !== "cancel-pending") {
-      throw new TypeError(
-        `close mode must be "drain" or "cancel-pending". Received ${String(mode)}.`,
-      );
-    }
-    if (this.#state === "running") this.#beginClose(mode);
-    else if (this.#state === "draining" && mode === "cancel-pending") {
-      this.#escalate();
-    }
-    this.#pump();
-    this.#effects.flush();
-    return waitUnlessAborted(this.#closed.promise, options.signal);
+  /** Applies a state change, then starts whatever it made possible. */
+  #change(apply: () => void): void {
+    this.#effects.change(() => {
+      apply();
+      this.#pump();
+    });
   }
 
   #refusal(job: Job, lane: Lane): LimitfulError | undefined {
@@ -309,7 +270,7 @@ export class Scheduler {
       return libraryError({ type: "controller-closed", jobId });
     }
     if (request.signal?.aborted) {
-      return cancelled(job, "pre-admission", "caller");
+      return cancelled(jobId, "pre-admission", "caller");
     }
     if (request.key !== undefined && lane.keys.has(request.key.unique)) {
       const { display: key } = request.key;
@@ -333,9 +294,10 @@ export class Scheduler {
     return (
       this.accepting &&
       !this.#pumping &&
-      !this.#drainScheduled &&
       lane.queued === 0 &&
       lane.waiting.length === 0 &&
+      // Jobs of other lanes may be about to take the capacity that just freed.
+      (!this.#drainScheduled || this.lanes.every((it) => it.queued === 0)) &&
       lane.blockedUntil <= now &&
       this.#options.gate.eligibleAt(lane.index, cost, now) <= now
     );
@@ -362,7 +324,7 @@ export class Scheduler {
 
   #enqueue(job: Job, lane: Lane): void {
     job.stage = "queued";
-    this.#totals.accepted++;
+    this.#reporter.countAccepted();
     lane.queued++;
     lane.append(job);
     if (job.request.key !== undefined) lane.keys.add(job.request.key.unique);
@@ -445,18 +407,18 @@ export class Scheduler {
     job.startedAt = now;
     this.#running.add(job);
     lane.inFlight++;
-    this.#totals.started++;
+    this.#reporter.countStarted();
     const timeout = lane.options.executionTimeout;
     if (timeout !== undefined) {
       job.timer = this.timers.add(now + timeout, () =>
-        this.#stopExecuting(job, timedOut(job, "execution")),
+        this.#stopExecuting(job, timedOut(job.id, "execution")),
       );
     }
     this.#emitJob(job, () => ({
       type: "job-started",
       queuedForMs: now - job.submittedAt,
     }));
-    this.#options.onStarted?.(job);
+    if (this.#options.reportSlots) this.#reportSlot(job, "slot-acquired");
     this.#effects.push(() => this.#invoke(job));
     job.request.onStart?.();
   }
@@ -490,14 +452,15 @@ export class Scheduler {
   /** The task has really ended, so its capacity is free again. */
   #finish(job: Job, outcome: JobOutcome): void {
     const lane = this.#laneOf(job);
-    this.#settle(job, outcome);
-    this.#running.delete(job);
-    lane.inFlight--;
-    this.#options.gate.release(lane.index, job.cost);
-    if (this.#options.claims?.heldWhileRunning) this.#returnClaim(job);
-    this.#options.onReleased?.(job);
-    this.#scheduleDrain();
-    this.#effects.flush();
+    this.#effects.change(() => {
+      this.#settle(job, outcome);
+      this.#running.delete(job);
+      lane.inFlight--;
+      this.#options.gate.release(lane.index, job.cost);
+      if (this.#options.claims?.heldWhileRunning) this.#returnClaim(job);
+      if (this.#options.reportSlots) this.#reportSlot(job, "slot-released");
+      this.#scheduleDrain();
+    });
   }
 
   /** Gives the caller its outcome, exactly once, and lets go of its signal and timer. */
@@ -511,7 +474,7 @@ export class Scheduler {
       job.onAbort = undefined;
     }
     const { startedAt } = job;
-    this.#count(
+    this.#reporter.finished(
       this.#identify(job),
       startedAt === undefined ? 0 : this.now - startedAt,
       outcome,
@@ -519,39 +482,14 @@ export class Scheduler {
     job.request.onSettle(outcome);
   }
 
-  #count(call: CallIdentity, durationMs: number, outcome: JobOutcome): void {
-    const error = outcome.ok ? undefined : outcome.error;
-    const reason = error === undefined ? undefined : rejectionReason(error);
-    if (reason !== undefined) {
-      this.#totals.rejected++;
-      this.emitFor(call, () => ({ type: "job-rejected", reason }));
-      return;
-    }
-    const kind =
-      error === undefined
-        ? "succeeded"
-        : error.type === "cancelled"
-          ? "cancelled"
-          : error.type === "timed-out"
-            ? "timed-out"
-            : "failed";
-    this.#totals[kind === "timed-out" ? "timedOut" : kind]++;
-    this.emitFor(call, () => ({
-      type: "job-finished",
-      outcome: kind,
-      durationMs,
-      ...(error === undefined ? {} : { error }),
-    }));
-  }
-
   #cancel(job: Job, reason: CancellationReason, abortReason?: unknown): void {
     if (job.stage === "executing") {
-      const error = cancelled(job, "executing", reason);
+      const error = cancelled(job.id, "executing", reason);
       this.#stopExecuting(job, error, abortReason);
       return;
     }
     const stage = job.stage === "waiting" ? "pre-admission" : "queued";
-    this.#abandon(job, cancelled(job, stage, reason));
+    this.#abandon(job, cancelled(job.id, stage, reason));
   }
 
   /** Releases the caller and asks the task to stop. The task keeps its slot until it does. */
@@ -592,7 +530,7 @@ export class Scheduler {
     if (!Number.isFinite(at)) return;
     const stage = job.stage === "waiting" ? "pre-admission" : "queue-wait";
     job.timer = this.timers.add(at, () =>
-      this.#abandon(job, timedOut(job, stage)),
+      this.#abandon(job, timedOut(job.id, stage)),
     );
   }
 
@@ -638,30 +576,33 @@ export class Scheduler {
     // A cancelled job still waits for its answer: a grant has to be given back.
     void requestClaim(claims, request, signal, (operation, error) =>
       this.#reportClaimFailure(operation, error),
-    ).then((decision) => {
-      this.#claiming.delete(job);
-      if (decision.type === "denied") {
-        this.#options.gate.rollback(lane.index, job.cost);
-        lane.blockedUntil =
-          decision.retry.type === "after"
-            ? this.now + decision.retry.delay
-            : Infinity;
-        if (!job.settled) {
-          job.stage = "queued";
-          lane.restore(job);
-        }
-      } else {
-        job.claim = decision.claim;
-        if (job.settled) {
-          this.#options.gate.rollback(lane.index, job.cost);
-          this.#returnClaim(job);
-        } else {
-          this.#leaveQueue(job, lane);
-          this.#launch(job);
-        }
+    ).then((decision) =>
+      this.#change(() => this.#settleClaim(job, lane, decision)),
+    );
+  }
+
+  #settleClaim(job: Job, lane: Lane, decision: ClaimDecision): void {
+    this.#claiming.delete(job);
+    if (decision.type === "denied") {
+      this.#options.gate.rollback(lane.index, job.cost);
+      lane.blockedUntil =
+        decision.retry.type === "after"
+          ? this.now + decision.retry.delay
+          : Infinity;
+      if (!job.settled) {
+        job.stage = "queued";
+        lane.restore(job);
       }
-      this.wake();
-    });
+    } else {
+      job.claim = decision.claim;
+      if (job.settled) {
+        this.#options.gate.rollback(lane.index, job.cost);
+        this.#returnClaim(job);
+      } else {
+        this.#leaveQueue(job, lane);
+        this.#launch(job);
+      }
+    }
   }
 
   #returnClaim(job: Job): void {
@@ -684,8 +625,13 @@ export class Scheduler {
   }
 
   #reportClaimFailure(operation: "claim" | "release", error: unknown): void {
-    this.emit(() => ({ type: "synchronization-failed", operation, error }));
-    this.#effects.flush();
+    this.#effects.change(() =>
+      this.#reporter.emit(() => ({
+        type: "synchronization-failed",
+        operation,
+        error,
+      })),
+    );
   }
 
   #beginClose(mode: "drain" | "cancel-pending"): void {
@@ -720,7 +666,9 @@ export class Scheduler {
 
   #cancelQueued(): void {
     for (const lane of this.lanes) {
-      for (const job of [...lane.jobs()]) this.#cancel(job, "shutdown");
+      // Cancelling unlinks a job, so the list cannot be walked while it shrinks.
+      const queued = Array.from(lane.jobs());
+      for (const job of queued) this.#cancel(job, "shutdown");
     }
     for (const job of this.#claiming) {
       if (!job.settled) this.#cancel(job, "shutdown");
@@ -753,7 +701,7 @@ export class Scheduler {
   #enter(to: ControllerState): void {
     const from = this.#state;
     this.#state = to;
-    this.emit(() => ({ type: "controller-state-changed", from, to }));
+    this.#reporter.emit(() => ({ type: "controller-state-changed", from, to }));
   }
 
   #scheduleDrain(): void {
@@ -765,27 +713,13 @@ export class Scheduler {
     });
   }
 
-  /** Emits an event from outside a state change. */
-  announce(call: CallIdentity, body: () => JobEventBody): void {
-    this.emitFor(call, body);
-    this.#effects.flush();
-  }
-
-  /** Emits an event about one call, in commit order. */
-  emitFor(call: CallIdentity, body: () => JobEventBody): void {
-    this.emit(
-      () =>
-        ({
-          ...body(),
-          jobId: call.id,
-          ...(call.name === undefined ? {} : { taskName: call.name }),
-          ...(call.group === undefined ? {} : { group: call.group }),
-        }) as EventBody,
-    );
-  }
-
   #emitJob(job: Job, body: () => JobEventBody): void {
-    this.emitFor(this.#identify(job), body);
+    this.#reporter.emitFor(this.#identify(job), body);
+  }
+
+  #reportSlot(job: Job, type: "slot-acquired" | "slot-released"): void {
+    const inFlight = this.#running.size;
+    this.#emitJob(job, () => ({ type, inFlight }));
   }
 
   #identify(job: Job): CallIdentity {
@@ -809,55 +743,3 @@ const goesFirst = (job: Job, other: Job, fair: boolean): boolean =>
   fair || job.band === other.band
     ? job.sequence < other.sequence
     : job.band > other.band;
-
-const threw = (job: Job, cause: unknown): JobOutcome => ({
-  ok: false,
-  error: libraryError({ type: "task-threw", jobId: job.id, cause }),
-});
-
-const timedOut = (
-  job: Job,
-  stage: "pre-admission" | "queue-wait" | "execution",
-): LimitfulError => libraryError({ type: "timed-out", stage, jobId: job.id });
-
-const cancelled = (
-  job: Job,
-  stage: "pre-admission" | "queued" | "executing",
-  reason: CancellationReason,
-): LimitfulError =>
-  libraryError({ type: "cancelled", stage, reason, jobId: job.id });
-
-/** The errors that mean a call was never accepted. */
-function rejectionReason(error: Readonly<{ type: string }>) {
-  switch (error.type) {
-    case "queue-full":
-    case "waiting-room-full":
-    case "deadline-unreachable":
-    case "already-queued":
-    case "invalid-call-options":
-    case "controller-closed":
-      return error.type;
-    default:
-      return undefined;
-  }
-}
-
-/** Resolves with `closed`, or earlier with an error if the caller stops waiting. */
-export function waitUnlessAborted(
-  closed: Promise<LimitfulResult<void, never>>,
-  signal: AbortSignal | undefined,
-): LimitfulPromise<void, CloseError> {
-  if (signal === undefined) return toLimitfulPromise(closed.then((it) => it));
-  return toLimitfulPromise(
-    new Promise<LimitfulResult<void, CloseError>>((resolve) => {
-      const stop = (): void =>
-        resolve(fail(libraryError({ type: "close-cancelled" })));
-      if (signal.aborted) return stop();
-      signal.addEventListener("abort", stop, { once: true });
-      void closed.then((result) => {
-        signal.removeEventListener("abort", stop);
-        resolve(result);
-      });
-    }),
-  );
-}

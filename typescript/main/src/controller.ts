@@ -182,7 +182,7 @@ export type CloseOptions = Readonly<{
 
 export type ControllerState = "running" | "draining" | "cancelling" | "closed";
 
-/** Counts since creation. Every submitted call ends in exactly one outcome. */
+/** Counts of jobs since creation. Every job ends in exactly one outcome. */
 export type JobTotals = Readonly<{
   /** Calls that started or entered the queue. */
   accepted: number;

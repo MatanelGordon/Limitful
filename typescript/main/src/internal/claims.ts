@@ -55,7 +55,9 @@ export async function returnClaim(
 
 /** Providers are user code: they may throw or reject although their type forbids it. */
 async function attempt<T>(
-  call: () => PromiseLike<{ ok: true; value: T } | { ok: false; error: object }>,
+  call: () => PromiseLike<
+    { ok: true; value: T } | { ok: false; error: object }
+  >,
 ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
   try {
     return await call();

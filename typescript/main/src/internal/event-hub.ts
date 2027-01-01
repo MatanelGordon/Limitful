@@ -22,7 +22,9 @@ export class EventHub<Event> {
 
   emit(event: Event): void {
     Object.freeze(event);
-    for (const listener of [...this.#listeners.values()]) {
+    // Only listeners that were subscribed when the event is delivered receive it.
+    const listeners = Array.from(this.#listeners.values());
+    for (const listener of listeners) {
       try {
         listener(event);
       } catch (error) {

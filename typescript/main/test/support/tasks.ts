@@ -35,7 +35,7 @@ export class ManualTask<Value = string> {
 
   /** Ends every call that is running now. */
   succeedAll(): void {
-    for (const id of [...this.#calls.keys()]) this.succeed(id);
+    for (const id of this.#calls.keys()) this.succeed(id);
   }
 
   #take(id: number) {

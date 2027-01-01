@@ -31,7 +31,7 @@ export type TaskFailed<E extends object> = Readonly<{
 /** The caller's signal stopped waiting for `close()`. The resource keeps closing. */
 export type CloseError = Readonly<{ type: "close-cancelled" }>;
 
-const libraryErrors = new WeakSet<object>();
+const libraryErrors = new WeakSet();
 
 /** Freezes an error and remembers that Limitful, not user code, created it. */
 export function libraryError<const E extends Readonly<{ type: string }>>(

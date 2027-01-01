@@ -1,6 +1,7 @@
 import type { CallOptions } from "../controller.js";
 import { type LimitfulError, libraryError } from "../errors.js";
 import type { Job, JobOutcome, JobRequest } from "./job.js";
+import { cancelled, timedOut } from "./outcomes.js";
 import type { Scheduler } from "./scheduler.js";
 import type { TimeEntry } from "./time-queue.js";
 
@@ -65,7 +66,8 @@ export class Coalescer {
       return libraryError({ type: "controller-closed", jobId: id });
     }
     if (options.signal?.aborted) return cancelledBy(id, undefined);
-    return shared === undefined && scheduler.isDeadlineUnreachable(lane, options)
+    return shared === undefined &&
+      scheduler.isDeadlineUnreachable(lane, options)
       ? libraryError({ type: "deadline-unreachable", jobId: id })
       : undefined;
   }
@@ -82,7 +84,7 @@ export class Coalescer {
         },
         onSettle: (outcome) => {
           this.#forget(call.key, shared);
-          for (const caller of [...callers]) {
+          for (const caller of callers) {
             this.#detach(shared, caller, scheduler);
             caller.settle(outcome);
           }
@@ -110,8 +112,7 @@ export class Coalescer {
       const onAbort = (): void =>
         this.#leave(shared, caller, call, signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
-      caller.stopListening = () =>
-        signal.removeEventListener("abort", onAbort);
+      caller.stopListening = () => signal.removeEventListener("abort", onAbort);
     }
     if (startDeadline !== undefined && shared.job.stage !== "executing") {
       caller.deadline = scheduler.timers.add(
@@ -138,7 +139,7 @@ export class Coalescer {
       shared.job.stage === "waiting" ? "pre-admission" : "queue-wait";
     caller.settle({
       ok: false,
-      error: libraryError({ type: "timed-out", stage, jobId: caller.id }),
+      error: timedOut(caller.id, stage),
     });
     this.#cancelIfAlone(shared, call, undefined);
   }
@@ -167,5 +168,5 @@ function cancelledBy(jobId: string, job: Job | undefined): LimitfulError {
       : job.stage === "executing"
         ? "executing"
         : "queued";
-  return libraryError({ type: "cancelled", stage, reason: "caller", jobId });
+  return cancelled(jobId, stage, "caller");
 }

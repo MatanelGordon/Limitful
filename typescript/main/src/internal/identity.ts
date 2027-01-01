@@ -11,5 +11,4 @@ export function createIdSource(prefix: string): () => string {
   return () => `${base}-${++count}`;
 }
 
-export const createId = (prefix: string): string =>
-  `${prefix}-${randomPart()}`;
+export const createId = (prefix: string): string => `${prefix}-${randomPart()}`;

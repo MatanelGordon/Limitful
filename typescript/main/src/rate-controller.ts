@@ -12,7 +12,10 @@ import {
   readOwnerOptions,
   readQueueOptions,
 } from "./internal/options.js";
-import { requireInteger } from "./internal/validate.js";
+import {
+  requireInteger,
+  requireNoSynchronization,
+} from "./internal/validate.js";
 
 export type RateControllerOptions = CommonControllerOptions &
   Readonly<{
@@ -57,6 +60,7 @@ export function createRateController(
   options: RateControllerOptions,
 ): RateController {
   const concurrency = requireInteger("concurrency", options.concurrency);
+  requireNoSynchronization(options.synchronization);
   const lane = readQueueOptions(options);
   const { controller, scheduler } = createScheduledController<
     RateControllerEvent,

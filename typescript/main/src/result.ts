@@ -2,8 +2,7 @@ import type { LimitfulError } from "./errors.js";
 
 /** A value or a typed error, as plain data. Tasks given to `wrapResult` return this. */
 export type Result<T, E extends object> =
-  | Readonly<{ ok: true; value: T }>
-  | Readonly<{ ok: false; error: E }>;
+  Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; error: E }>;
 
 /** What a Limitful operation settles to: a {@link Result} that can also be unwrapped. */
 export type LimitfulResult<T, E extends object = LimitfulError> = Result<T, E> &
@@ -25,9 +24,7 @@ export type LimitfulPromise<T, E extends object = LimitfulError> = Promise<
   }>;
 
 /** Thrown only by `orThrow()`. The typed error is in `error`. */
-export class LimitfulException<
-  E extends object = LimitfulError,
-> extends Error {
+export class LimitfulException<E extends object = LimitfulError> extends Error {
   readonly error: E;
 
   constructor(error: E) {

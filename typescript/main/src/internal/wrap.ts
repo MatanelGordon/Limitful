@@ -8,13 +8,19 @@ import type {
   TaskContext,
   WrapOptions,
 } from "../controller.js";
-import { type LimitfulError, libraryError, type TaskFailed } from "../errors.js";
+import {
+  type LimitfulError,
+  libraryError,
+  type TaskFailed,
+} from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
 import { invalidCallOptions } from "./call-options.js";
 import { Coalescer } from "./coalescer.js";
 import type { JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
-import type { CallIdentity, Scheduler } from "./scheduler.js";
+import { cancelled } from "./outcomes.js";
+import type { CallIdentity } from "./reporter.js";
+import type { Scheduler } from "./scheduler.js";
 import { requireFunction } from "./validate.js";
 
 /** The queue one call goes to. */
@@ -26,15 +32,22 @@ export type Destination = Readonly<{
   maxCost: number | undefined;
 }>;
 
+type Refusal = Readonly<{ ok: false; error: LimitfulError }>;
+
+/** Where one call belongs. It is found once per call and opened when the call is submitted. */
+export type Route = Readonly<{
+  ok: true;
+  open: () => Destination | Refusal;
+  /** The queue's room, or undefined if submitting is the way to find out. */
+  room: () => RoomSource | undefined;
+}>;
+
 /** What a wrapped function needs from its controller. */
 export type Host = Readonly<{
   createJobId: () => string;
   accepting: () => boolean;
-  /** Finds the queue for an input, or explains why there is none. */
-  route: (
-    input: object,
-    jobId: string,
-  ) => Destination | Readonly<{ ok: false; error: LimitfulError }>;
+  /** Finds where an input belongs, or explains why it belongs nowhere. */
+  route: (input: object, jobId: string) => Route | Refusal;
   /** Counts and announces a call that never reached a queue. */
   report: (call: CallIdentity, error: LimitfulError) => void;
 }>;
@@ -46,6 +59,7 @@ type Call = Readonly<{
   id: string;
   options: CallOptions;
   settle: Settle;
+  route?: Route | Refusal | undefined;
   onLeftQueue?: () => void;
 }>;
 
@@ -105,7 +119,9 @@ function control<
     if (!host.accepting()) {
       return refuse(libraryError({ type: "controller-closed", jobId: id }));
     }
-    const destination = host.route(input, id);
+    const route = call.route ?? host.route(input, id);
+    if (!route.ok) return refuse(route.error);
+    const destination = route.open();
     if (!destination.ok) return refuse(destination.error);
     const { lane, maxCost, scheduler } = destination;
     const problem = invalidCallOptions(call.options, { maxCost });
@@ -145,7 +161,10 @@ function control<
       return scheduler.submit(scheduler.createJob(request));
     }
 
-    if (call.options.priority !== undefined || call.options.cost !== undefined) {
+    if (
+      call.options.priority !== undefined ||
+      call.options.cost !== undefined
+    ) {
       return invalid(
         "priority and cost cannot be set on a call that may share a job with other callers.",
       );
@@ -172,54 +191,65 @@ function control<
 
   const controlled = (
     input: Readonly<Input>,
-    callOptions: Options = {} as Options,
+    callOptions?: Options,
   ): LimitfulPromise<Value, Failure> => {
     const { promise, settle } = pending<Value, Failure>();
-    const id = jobIdOf(callOptions, host);
-    submit({ input, id, options: callOptions, settle });
+    const call = readCallOptions(callOptions);
+    submit({ input, id: jobIdOf(call, host), options: call, settle });
     return promise;
   };
 
   const map = (
     items: Iterable<Readonly<Input>>,
-    mapOptions: MapOptions<Options> = {} as MapOptions<Options>,
+    mapOptions?: MapOptions<Options>,
   ): LimitfulPromise<Value, Failure>[] => {
-    const { cost, priority, signal } = mapOptions as CallOptions;
-    const callOptions: CallOptions = {
-      ...(cost === undefined ? {} : { cost }),
-      ...(priority === undefined ? {} : { priority }),
-      ...(signal === undefined ? {} : { signal }),
-    };
+    const shared = readCallOptions(mapOptions as CallOptions | undefined);
+    if (shared.id !== undefined || shared.startDeadline !== undefined) {
+      throw new TypeError(
+        "map does not accept id or startDeadline: they belong to a single call.",
+      );
+    }
     const entries = Array.from(items, (input) => ({
       input,
       id: host.createJobId(),
+      route: undefined as Route | Refusal | undefined,
       ...pending<Value, Failure>(),
     }));
     submitGradually(
       entries,
       {
         accepting: host.accepting,
-        roomFor: (entry) => roomAt(host.route(entry.input, entry.id)),
+        roomFor: (entry) => {
+          entry.route ??= host.route(entry.input, entry.id);
+          return entry.route.ok ? entry.route.room() : undefined;
+        },
         submit: (entry, onLeftQueue) =>
-          submit({ ...entry, options: callOptions, onLeftQueue }),
-        abandon: ({ id, settle }, reason) => {
-          const error = libraryError({
-            type: "cancelled",
-            stage: "pre-admission",
-            reason,
-            jobId: id,
-          });
-          host.report({ id, name }, error);
-          settle({ ok: false, error });
+          submit({ ...entry, options: shared, onLeftQueue }),
+        abandon: (entry, reason) => {
+          const error = cancelled(entry.id, "pre-admission", reason);
+          host.report({ id: entry.id, name }, error);
+          entry.settle({ ok: false, error });
         },
       },
-      signal,
+      shared.signal,
     );
     return entries.map((entry) => entry.promise);
   };
 
   return Object.freeze(Object.assign(controlled, { map }));
 }
+
+/** Reads every option once, so that later changes to the object have no effect. */
+const readCallOptions = (options: CallOptions = {}): CallOptions => {
+  const { cost, id, priority, signal, startDeadline } = options;
+  return {
+    ...(cost === undefined ? {} : { cost }),
+    ...(id === undefined ? {} : { id }),
+    ...(priority === undefined ? {} : { priority }),
+    ...(signal === undefined ? {} : { signal }),
+    ...(startDeadline === undefined ? {} : { startDeadline }),
+  };
+};
 
 /** The caller's id, or a new one if it is missing or unusable. */
 const jobIdOf = (options: CallOptions, host: Host): string =>
@@ -250,11 +280,6 @@ function pending<Value, Failure extends object>(): {
       ),
   };
 }
-
-const roomAt = (
-  destination: ReturnType<Host["route"]>,
-): RoomSource | undefined =>
-  destination.ok ? destination.scheduler.roomIn(destination.lane) : undefined;
 
 function readResult(returned: unknown): JobOutcome {
   if (typeof returned === "object" && returned !== null && "ok" in returned) {

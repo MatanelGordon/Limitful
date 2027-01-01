@@ -1,0 +1,94 @@
+// Compile-time checks. `npm run typecheck` runs them; nothing here is executed.
+import {
+  type CallOptions,
+  type Controller,
+  createRateController,
+  type LimitfulError,
+  type LimitfulPromise,
+  type LimitfulResult,
+  milliseconds,
+  type Result,
+  startWithin,
+  type TaskContext,
+  type TaskFailed,
+} from "../../src/index.js";
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+const expectType = <_T extends true>(): void => {};
+
+type User = Readonly<{ name: string }>;
+type Missing = Readonly<{ type: "not-found"; id: string }>;
+declare const findUser: (
+  input: Readonly<{ userId: string }>,
+) => Promise<Result<User, Missing>>;
+
+const controller = createRateController({ concurrency: 1 });
+
+// Input and output are inferred from the task.
+const load = controller.wrap(
+  async ({ userId }: { userId: string }, { signal }: TaskContext) =>
+    ({ name: userId, aborted: signal.aborted }) as const,
+);
+const pending = load({ userId: "1" });
+expectType<
+  Equal<
+    typeof pending,
+    LimitfulPromise<{ readonly name: string; readonly aborted: boolean }>
+  >
+>();
+
+// A result task keeps its own error apart.
+const find = controller.wrapResult(findUser);
+const found = await find({ userId: "1" });
+expectType<
+  Equal<typeof found, LimitfulResult<User, LimitfulError | TaskFailed<Missing>>>
+>();
+if (!found.ok && found.error.type === "task-failed") {
+  expectType<Equal<typeof found.error.cause, Missing>>();
+}
+
+// orThrow returns the bare value.
+const user = await find({ userId: "1" }).orThrow();
+expectType<Equal<typeof user, User>>();
+
+// map takes the same input and returns the same promises.
+const many = load.map([{ userId: "1" }]);
+expectType<Equal<(typeof many)[number], typeof pending>>();
+
+// Call options.
+void load(
+  { userId: "1" },
+  { id: "a", priority: 1, startDeadline: startWithin(milliseconds(1)) },
+);
+
+// @ts-expect-error A rate controller has no cost.
+void load({ userId: "1" }, { cost: 2 });
+// @ts-expect-error Nor does its map.
+void load.map([{ userId: "1" }], { cost: 2 });
+// @ts-expect-error An id belongs to one call.
+void load.map([{ userId: "1" }], { id: "a" });
+// @ts-expect-error Input must match the task.
+void load({ user: "1" });
+// @ts-expect-error Input is one object, not a primitive.
+controller.wrap((id: string) => id);
+// @ts-expect-error wrapResult needs a task that returns a Result.
+controller.wrapResult(async (_: { userId: string }) => 5);
+// @ts-expect-error A plain number is not a duration.
+createRateController({ concurrency: 1, queueWaitTimeout: 500 });
+// @ts-expect-error Waiting needs an explicit bound.
+createRateController({ concurrency: 1, overflow: { type: "wait" } });
+// @ts-expect-error The limit is required.
+createRateController({});
+const both = { deduplicateBy: () => "a", shareJobBy: () => "a" };
+// @ts-expect-error A duplicate is either rejected or shared.
+controller.wrap(async (_: { userId: string }) => 5, both);
+
+// Any controller can be used through the shared interface.
+const _general: Controller<
+  unknown,
+  Readonly<{ type: string }>,
+  Omit<CallOptions, "cost">
+> = controller;

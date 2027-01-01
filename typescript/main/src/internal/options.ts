@@ -9,6 +9,7 @@ import {
   optionalDuration,
   requireFunction,
   requireInteger,
+  requireMethod,
 } from "./validate.js";
 
 export const DEFAULT_MAX_QUEUED = 1_024;
@@ -76,8 +77,8 @@ export type Owner = Readonly<{
 
 export function readOwnerOptions(options: OwnerOptions): Owner {
   const { clock = systemClock, onListenerError, onWarning } = options;
-  requireFunction("clock.now", clock.now);
-  requireFunction("clock.setTimer", clock.setTimer);
+  requireMethod("clock", clock, "now");
+  requireMethod("clock", clock, "setTimer");
   if (onListenerError !== undefined) {
     requireFunction("onListenerError", onListenerError);
   }

@@ -26,7 +26,7 @@ export class Lane {
   /** Queued jobs, including the ones a scope is deciding on. */
   queued = 0;
   inFlight = 0;
-  readonly #bands: (JobList | undefined)[] = new Array(BANDS).fill(undefined);
+  readonly #bands: (JobList | undefined)[] = Array.from({ length: BANDS });
 
   constructor(options: LaneOptions, index: number) {
     this.options = options;
