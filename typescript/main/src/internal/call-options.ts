@@ -1,4 +1,4 @@
-import type { CallOptions } from "../controller.js";
+import type { CallOptions, StartDeadline } from "../controller.js";
 
 /**
  * Explains what is wrong with a call's options, or returns undefined. Options
@@ -18,7 +18,7 @@ export function invalidCallOptions(
   if (
     startDeadline !== undefined &&
     !(
-      startDeadline.type === "within" &&
+      (startDeadline as StartDeadline | null)?.type === "within" &&
       Number.isFinite(startDeadline.duration) &&
       startDeadline.duration >= 0
     )

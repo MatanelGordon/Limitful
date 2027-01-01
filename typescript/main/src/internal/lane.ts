@@ -22,7 +22,7 @@ export class Lane {
   /** Callbacks that want to submit as soon as the queue has room. */
   readonly roomListeners = new Set<() => void>();
   /** A synchronization scope denied this lane until this time. */
-  blockedUntil = 0;
+  blockedUntil = -Infinity;
   /** Queued jobs, including the ones a scope is deciding on. */
   queued = 0;
   inFlight = 0;
@@ -65,6 +65,11 @@ export class Lane {
     return oldest;
   }
 
+  /** The first job of every band. */
+  heads(): (Job | undefined)[] {
+    return this.#bands.map((band) => band?.first);
+  }
+
   *jobs(): IterableIterator<Job> {
     for (let band = BANDS - 1; band >= 0; band--) {
       yield* this.#bands[band] ?? [];
@@ -78,13 +83,6 @@ export class Lane {
       for (const job of jobs) highest = Math.max(highest, job.cost);
     }
     return highest;
-  }
-
-  /** Costs that start before a new job in `band`. */
-  *costsAhead(band: number): IterableIterator<number> {
-    for (let index = BANDS - 1; index >= band; index--) {
-      for (const job of this.#bands[index] ?? []) yield job.cost;
-    }
   }
 
   #band(index: number): JobList {

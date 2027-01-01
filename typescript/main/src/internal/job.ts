@@ -27,6 +27,8 @@ export type JobRequest = Readonly<{
   signal?: AbortSignal | undefined;
   /** True once nobody waits for this job, even if no abort listener has run yet. */
   isAborted?: (() => boolean) | undefined;
+  /** When nobody will wait for this job any longer, if that is known. */
+  expiresAt?: (() => number) | undefined;
   /** Rejects this job while another queued job has the same key. */
   key?: Readonly<{ unique: string; display: string }> | undefined;
   run: (context: TaskContext) => Awaitable<unknown>;
@@ -63,6 +65,7 @@ export class Job {
   settled = false;
   startedAt: number | undefined;
   timer: TimeEntry | undefined;
+  reservedAt = 0;
   claim: GrantedClaim | undefined;
   claimAttempts = 0;
   onAbort: (() => void) | undefined;
@@ -86,6 +89,14 @@ export class Job {
   get isAborted(): boolean {
     const { isAborted, signal } = this.request;
     return isAborted?.() ?? signal?.aborted ?? false;
+  }
+
+  /** When this job leaves the queue if it has not started, or Infinity. */
+  get expiresAt(): number {
+    return Math.min(
+      this.timer?.at ?? Infinity,
+      this.request.expiresAt?.() ?? Infinity,
+    );
   }
 
   /** When the caller's start deadline passes, or Infinity. */

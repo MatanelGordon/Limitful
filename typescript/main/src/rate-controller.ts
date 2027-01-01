@@ -84,7 +84,7 @@ export function createRateController(
 function createConcurrencyGate(concurrency: number): Gate {
   let inFlight = 0;
   return {
-    eligibleAt: () => (inFlight < concurrency ? 0 : Infinity),
+    eligibleAt: () => (inFlight < concurrency ? -Infinity : Infinity),
     reserve: () => {
       inFlight++;
     },

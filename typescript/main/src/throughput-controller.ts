@@ -30,13 +30,17 @@ import type { ThroughputRule, ThroughputStrategy } from "./throughput-rule.js";
 export type ThroughputControllerOptions = CommonControllerOptions &
   ThroughputRule;
 
-/** A complete new rule. Settings it leaves out are turned off, not kept. */
+/**
+ * A complete new rule. Settings it leaves out are turned off, not kept.
+ * `initialTokens` has no effect, and neither has the `initialCredits` of a quota
+ * that replaces another: stored credits carry over, up to the new capacity.
+ */
 export type ThroughputUpdate = ThroughputRule &
   Readonly<{
     /** Refuses the update if the configuration has changed since this generation. */
-    expectedGeneration?: number;
+    expectedGeneration?: number | undefined;
     /** A new queue bound. Left out, the bound stays as it is. */
-    maxQueued?: number;
+    maxQueued?: number | undefined;
   }>;
 
 export type UpdateError =
@@ -297,18 +301,13 @@ class ThroughputGate implements Gate {
     this.spentCredits += cost;
   }
 
-  rollback(_lane: number, cost: number): void {
-    this.meter.refund(cost);
+  rollback(_lane: number, cost: number, reservedAt: number): void {
+    this.meter.refund(cost, reservedAt);
   }
 
   release(): void {}
 
-  project(
-    _lane: number,
-    costs: Iterable<number>,
-    now: number,
-    giveUpAt: number,
-  ): number {
-    return this.meter.project(costs, now, giveUpAt);
+  trial(now: number): ThroughputMeter {
+    return this.meter.clone(now);
   }
 }

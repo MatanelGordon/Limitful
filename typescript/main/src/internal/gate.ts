@@ -1,3 +1,5 @@
+import type { GateTrial } from "./start-order.js";
+
 /**
  * The limit a scheduler enforces. Every method is synchronous and called only
  * by the scheduler.
@@ -14,18 +16,10 @@ export interface Gate {
   eligibleAt(lane: number, cost: number, now: number): number;
   reserve(lane: number, cost: number, now: number): void;
   confirm(lane: number, cost: number): void;
-  rollback(lane: number, cost: number): void;
+  /** Undoes a `reserve` made at `reservedAt`. */
+  rollback(lane: number, cost: number, reservedAt: number): void;
   /** The task's promise has settled. */
   release(lane: number, cost: number): void;
-  /**
-   * When the last of these costs would start, if they start in order and
-   * nothing else happens. Undefined if that cannot be computed. May stop early
-   * and return any time at or after `giveUpAt` once that is certain.
-   */
-  project?(
-    lane: number,
-    costs: Iterable<number>,
-    now: number,
-    giveUpAt: number,
-  ): number | undefined;
+  /** A copy of the current state to try starts on. Left out if starts do not depend on time. */
+  trial?(now: number): GateTrial;
 }

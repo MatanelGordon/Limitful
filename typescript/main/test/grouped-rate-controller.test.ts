@@ -4,6 +4,7 @@ import {
   type GroupDefinition,
   type GroupedRateControllerOptions,
   milliseconds,
+  startWithin,
 } from "../src/index.js";
 import { ManualTask, recordEvents } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
@@ -107,6 +108,43 @@ describe("limits", () => {
     task.succeed(1);
     await settle();
     expect(task.started).toEqual([1, 2, 4, 3]);
+  });
+
+  // JO-011 across groups: the fair turn must not get lost to the other group
+  it("does not starve a low priority behind a busy group", async () => {
+    const { clock, controller } = setup({
+      groups: { premium: { concurrency: 1 }, free: { concurrency: 1 } },
+    });
+    const started: number[] = [];
+    const run = controller.wrap(
+      ({ id }: Request) =>
+        new Promise<void>((resolve) => {
+          started.push(id);
+          clock.setTimer(resolve, 10);
+        }),
+    );
+    void run(free(0));
+    await clock.advance(5);
+    void run(premium(0));
+    void run(free(-1), { priority: -5 });
+    for (let id = 1; id <= 60; id++) {
+      void run(free(id), { priority: 5 });
+      void run(premium(100 + id), { priority: 5 });
+    }
+    await clock.advance(200);
+    expect(started).toContain(-1);
+  });
+
+  it("starts at once in a free group right after a job of it ended", async () => {
+    const { controller, run, task } = setup();
+    void run(free(1));
+    void run(free(2));
+    const ending = run(premium(3));
+    task.succeed(3);
+    await ending;
+    expect(controller.canStartNow({ group: "premium" })).toBe(true);
+    void run(premium(4), { startDeadline: startWithin(milliseconds(0)) });
+    expect(task.started).toEqual([1, 3, 4]);
   });
 
   it("gives every group its own queue", async () => {

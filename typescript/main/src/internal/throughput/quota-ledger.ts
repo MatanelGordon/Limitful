@@ -45,6 +45,28 @@ export class QuotaLedger {
     this.#balance -= cost;
   }
 
+  /** Gives back what a start at `spentAt` took, unless a reset has done so already. */
+  refund(cost: number, spentAt: number): void {
+    if (this.#quota.type !== "reset" || spentAt >= this.#appliedAt) {
+      this.add(cost);
+    }
+  }
+
+  /** A ledger for a new quota with the same balance. An unchanged interval keeps its rhythm. */
+  continueAs(quota: Quota, now: number): QuotaLedger {
+    const balance = this.balance(now);
+    const old = this.#quota;
+    const keepsInterval =
+      quota.type !== "manual" &&
+      old.type === quota.type &&
+      old.every === quota.every;
+    return new QuotaLedger(
+      quota,
+      keepsInterval ? this.#appliedAt : now,
+      balance,
+    );
+  }
+
   add(credits: number): void {
     this.#balance = Math.min(this.capacity, this.#balance + credits);
   }

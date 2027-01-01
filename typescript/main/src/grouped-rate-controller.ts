@@ -235,7 +235,7 @@ function createGroupGate(
   return {
     eligibleAt: (lane) =>
       total < globalConcurrency && (inFlight[lane] ?? 0) < (limits[lane] ?? 0)
-        ? 0
+        ? -Infinity
         : Infinity,
     reserve: (lane) => add(lane, 1),
     confirm: () => {},

@@ -12,7 +12,7 @@ export type ThroughputStrategy =
       /** The largest burst, in credits. */
       capacity: number;
       /** Tokens available at creation. Defaults to `capacity`. */
-      initialTokens?: number;
+      initialTokens?: number | undefined;
     }>;
 
 /** A stored allowance checked in addition to the strategy. The stricter one wins. */
@@ -40,7 +40,7 @@ export type ThroughputRule = Readonly<{
   limit: number;
   per: Duration;
   strategy: ThroughputStrategy;
-  minimumStartSpacing?: Duration;
-  smooth?: boolean;
-  quota?: Quota;
+  minimumStartSpacing?: Duration | undefined;
+  smooth?: boolean | undefined;
+  quota?: Quota | undefined;
 }>;

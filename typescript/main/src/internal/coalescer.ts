@@ -26,7 +26,9 @@ export type SharedCall = Readonly<{
   scheduler: Scheduler;
   /** Builds the job, if this call turns out to be the first with its key. */
   request: (
-    hooks: Required<Pick<JobRequest, "isAborted" | "onStart" | "onSettle">>,
+    hooks: Required<
+      Pick<JobRequest, "isAborted" | "expiresAt" | "onStart" | "onSettle">
+    >,
   ) => JobRequest;
   /** Called once this call occupies no queue position. */
   onLeftQueue?: (() => void) | undefined;
@@ -43,6 +45,7 @@ export class Coalescer {
 
   call(call: SharedCall): void {
     const { scheduler } = call;
+    scheduler.refresh();
     const shared = this.#jobs.get(call.key);
     const refusal = this.#refusal(call, shared);
     if (refusal !== undefined) {
@@ -82,6 +85,7 @@ export class Coalescer {
     const job = scheduler.createJob(
       call.request({
         isAborted: () => everyCallerAborted(callers),
+        expiresAt: () => lastDeadlineOf(callers),
         onStart: () => {
           call.onLeftQueue?.();
           for (const caller of callers) {
@@ -178,6 +182,15 @@ export class Coalescer {
 function everyCallerAborted(callers: ReadonlySet<Caller>): boolean {
   for (const { signal } of callers) if (!signal?.aborted) return false;
   return true;
+}
+
+/** The job goes on until its last caller leaves. */
+function lastDeadlineOf(callers: ReadonlySet<Caller>): number {
+  let last = -Infinity;
+  for (const { deadline } of callers) {
+    last = Math.max(last, deadline?.at ?? Infinity);
+  }
+  return last;
 }
 
 function cancelledBy(jobId: string, job: Job | undefined): LimitfulError {

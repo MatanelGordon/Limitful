@@ -189,6 +189,17 @@ describe("shared jobs", () => {
     });
   });
 
+  it("take a slot that is free but not yet offered to the queue", async () => {
+    const { run, share, task } = setup({ concurrency: 2 });
+    const ending = [run(item(1)), run(item(2))];
+    void run(item(3));
+    task.succeed(1);
+    task.succeed(2);
+    await Promise.all(ending);
+    void share()(item(4), { startDeadline: startWithin(milliseconds(0)) });
+    expect(task.started).toEqual([1, 2, 3, 4]);
+  });
+
   it("count an expired deadline as a timeout", async () => {
     const { clock, controller, run, share } = setup();
     void run(item(1));
@@ -254,7 +265,7 @@ describe("unusable input", () => {
   // JO-005
   it("refuses an unusable start deadline", async () => {
     const { run } = setup();
-    for (const startDeadline of [5, { type: "at" }, { type: "within" }]) {
+    for (const startDeadline of [null, 5, { type: "at" }, { type: "within" }]) {
       expect(await run(item(1), { startDeadline } as never)).toMatchObject({
         error: { type: "invalid-call-options" },
       });

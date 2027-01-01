@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  type Clock,
   createThroughputController,
   milliseconds,
   seconds,
@@ -187,19 +188,22 @@ describe("cost", () => {
   // TC-014, TC-015: a job that never starts spends nothing
   it("spends nothing for cancelled and expired jobs", async () => {
     const { clock, controller, run, starts } = setup({
-      limit: 1,
+      limit: 2,
       queueWaitTimeout: milliseconds(10),
     });
     const abort = new AbortController();
     void run(item(0));
-    const cancelled = run(item(1), { signal: abort.signal });
-    const expired = run(item(2));
+    const cancelled = run(item(1), { cost: 2, signal: abort.signal });
+    const expired = run(item(2), { cost: 2 });
     abort.abort();
     await clock.advance(10);
     expect((await cancelled).ok || (await expired).ok).toBe(false);
-    await clock.advance(1_000);
+    // The second credit of this window is still there.
     expect(controller.canStartNow()).toBe(true);
-    expect(controller.snapshot().spentCredits).toBe(1);
+    expect(controller.snapshot()).toMatchObject({
+      spentCredits: 1,
+      availableCredits: 1,
+    });
     expect(starts).toEqual([[0, 0]]);
   });
 
@@ -361,17 +365,24 @@ describe("scheduling", () => {
     expect(clock.pendingTimers).toBe(0);
   });
 
-  it("starts a large backlog in batches and lets other work in between", async () => {
-    const { clock, controller, times } = setup({
+  it("lets other work in between the batches of a large backlog", async () => {
+    const { clock, controller } = setup({
       limit: 1_000,
       quota: { type: "manual", capacity: 1_000, initialCredits: 0 },
     });
-    const run = controller.wrap((_: Item) => times().push(0));
+    const started = (): number => controller.snapshot().totals.started;
+    const run = controller.wrap((_: Item) => 1);
     for (let id = 0; id < 600; id++) void run(item(id));
+    const seen: number[] = [];
+    clock.setTimer(() => seen.push(started()), 0);
     void controller.adjustQuota({ type: "set", credits: 1_000 });
-    expect(controller.snapshot().totals.started).toBe(256);
+    await settle();
+    // A new call does not jump ahead of the pause either.
+    void run(item(600));
+    expect(started()).toBe(256);
     await clock.advance(0);
-    expect(controller.snapshot().totals.started).toBe(600);
+    expect(seen[0]).toBe(256);
+    expect(started()).toBe(601);
   });
 
   // TC-020: user code may call back in
@@ -404,11 +415,10 @@ describe("scheduling", () => {
   it("cancels queued jobs without spending their credits", async () => {
     const { clock, controller, run } = setup();
     const calls = [1, 2, 3, 4].map((id) => run(item(id)));
+    await settle();
     await controller.close({ mode: "cancel-pending" }).orThrow();
     const results = await Promise.all(calls);
-    expect(
-      results.filter((it) => !it.ok && it.error.type === "cancelled").length,
-    ).toBeGreaterThanOrEqual(2);
+    expect(results.map((it) => it.ok)).toEqual([true, true, false, false]);
     expect(controller.snapshot().spentCredits).toBe(2);
     expect(clock.pendingTimers).toBe(0);
   });
@@ -492,6 +502,62 @@ describe("estimates and deadlines", () => {
   });
 });
 
+describe("estimates count what is ahead", () => {
+  it("leaves out jobs that expire first", async () => {
+    const { clock, controller, run, starts } = setup({ limit: 1 });
+    void run(item(0));
+    void run(item(1), { startDeadline: startWithin(milliseconds(1_500)) });
+    void run(item(2), { priority: 5 });
+    expect(controller.estimateStart()).toMatchObject({ startsIn: 2_000 });
+    const call = run(item(3), {
+      startDeadline: startWithin(milliseconds(2_500)),
+    });
+    await clock.advance(5_000);
+    expect((await call).ok).toBe(true);
+    expect(starts).toEqual([
+      [0, 0],
+      [2, 1_000],
+      [3, 2_000],
+    ]);
+  });
+
+  it("includes the fair turn of an older job", async () => {
+    const { clock, controller, run, starts } = setup({ limit: 1 });
+    void run(item(0));
+    void run(item(1), { priority: -5 });
+    for (let id = 2; id < 9; id++) void run(item(id));
+    const estimate = controller.estimateStart();
+    void run(item(9));
+    await clock.advance(20_000);
+    const startedAt = starts.find(([id]) => id === 9)?.[1];
+    expect(estimate).toMatchObject({ type: "at", startsIn: startedAt });
+  });
+
+  it("is unknown without a place in the queue", () => {
+    const full = setup({ limit: 1, maxQueued: 1 });
+    full.submit(2);
+    expect(full.controller.estimateStart()).toEqual({ type: "unknown" });
+    const waiting = setup({
+      limit: 1,
+      maxQueued: 1,
+      overflow: { type: "wait", maxWaiting: 3 },
+    });
+    waiting.submit(3);
+    expect(waiting.controller.estimateStart()).toEqual({ type: "unknown" });
+  });
+
+  // JO-018, D-115: only time can make a deadline provably unreachable
+  it("does not refuse a deadline that a quota change could meet", async () => {
+    const { clock, controller, run } = setup({
+      quota: { type: "manual", capacity: 5, initialCredits: 0 },
+    });
+    const call = run(item(1), { startDeadline: startWithin(seconds(10)) });
+    await clock.advance(1_000);
+    await controller.adjustQuota({ type: "add", credits: 1 }).orThrow();
+    expect((await call).ok).toBe(true);
+  });
+});
+
 describe("update", () => {
   // TC-017 is Blocked in the matrix. This pins our choice: no retroactive credit.
   it("raises the limit without a burst", async () => {
@@ -507,7 +573,8 @@ describe("update", () => {
       availableCredits: 0,
     });
     await clock.advance(1_000);
-    expect(times()).toEqual([0, 0, 1_400, 1_400, 1_400, 1_400]);
+    // The old credits return on time. Only the added ones start from the change.
+    expect(times()).toEqual([0, 0, 1_000, 1_000, 1_400, 1_400]);
   });
 
   // TC-018 is Blocked in the matrix. This pins our choice: clamp, never revoke or evict.
@@ -595,10 +662,133 @@ describe("update", () => {
   });
 });
 
+describe("repeated updates", () => {
+  const rules: [string, ThroughputStrategy][] = [
+    ["sliding-window", SLIDING],
+    ["fixed-window", FIXED],
+    ["token-bucket", { type: "token-bucket", capacity: 2 }],
+  ];
+
+  it.each(rules)("never hold up a %s", async (_, strategy) => {
+    const { clock, controller, submit, times } = setup({ strategy });
+    submit(8);
+    for (let turn = 0; turn < 12; turn++) {
+      await clock.advance(300);
+      await controller
+        .update({ limit: 2 + (turn % 2), per: seconds(1), strategy })
+        .orThrow();
+    }
+    await clock.advance(400);
+    expect(times().length).toBeGreaterThanOrEqual(7);
+  });
+
+  it("keep the rhythm of a quota", async () => {
+    const quota = {
+      type: "reset",
+      capacity: 1,
+      credits: 1,
+      every: seconds(1),
+    } as const;
+    const rule = { limit: 100, per: seconds(1), strategy: SLIDING, quota };
+    const { clock, controller, submit, times } = setup(rule);
+    submit(4);
+    for (let turn = 0; turn < 10; turn++) {
+      await clock.advance(300);
+      await controller.update(rule).orThrow();
+    }
+    expect(times()).toEqual([0, 1_000, 2_000, 3_000]);
+  });
+});
+
+describe("limits under irregular load", () => {
+  let seed = 11;
+  const random = (below: number): number => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return seed % below;
+  };
+
+  // Each rule with the most credits it may spend in [from, to)
+  it.each<
+    [
+      string,
+      Partial<ThroughputControllerOptions>,
+      (from: number, to: number) => number,
+    ]
+  >([
+    [
+      "a fixed window",
+      { strategy: FIXED },
+      (from, to) =>
+        7 * (Math.floor((to - 1) / 1_000) - Math.floor(from / 1_000) + 1),
+    ],
+    [
+      "a token bucket",
+      { strategy: { type: "token-bucket", capacity: 9 } },
+      (from, to) => 9 + (7 * (to - from)) / 1_000 + 0.01,
+    ],
+    [
+      "smooth pacing",
+      { smooth: true },
+      (from, to) => 4 + (7 * (to - from)) / 1_000 + 0.01,
+    ],
+    [
+      "a refilling quota",
+      {
+        quota: {
+          type: "refill",
+          capacity: 5,
+          initialCredits: 0,
+          credits: 2,
+          every: milliseconds(500),
+        },
+      },
+      (from, to) => 5 + 2 * (Math.floor(to / 500) - Math.floor(from / 500) + 1),
+    ],
+  ])("holds for %s", async (_, options, allowed) => {
+    const clock = new VirtualClock(0);
+    // Every reading is a little later than the one before, as in real life.
+    const drifting: Clock = {
+      now: () => {
+        clock.skip(0.001);
+        return clock.now();
+      },
+      setTimer: (callback, delay) => clock.setTimer(callback, delay),
+    };
+    const { controller } = setup({
+      limit: 7,
+      maxQueued: 10_000,
+      ...options,
+      clock: drifting,
+    });
+    const spends: [number, number][] = [];
+    controller.subscribe((event) => {
+      if (event.type === "credits-spent") {
+        spends.push([event.occurredAt, event.cost]);
+      }
+    });
+    const run = controller.wrap((_input: Item) => 1);
+    for (let id = 0; id < 200; id++) {
+      void run(item(id), { cost: 1 + random(4) });
+      if (random(3) === 0) await clock.advance(random(400));
+    }
+    await clock.advance(1_000_000);
+    expect(spends).toHaveLength(200);
+    for (const [from] of spends) {
+      for (const length of [100, 1_000, 2_500]) {
+        const spent = spends
+          .filter(([at]) => at >= from && at < from + length)
+          .reduce((sum, [, cost]) => sum + cost, 0);
+        expect(spent).toBeLessThanOrEqual(allowed(from, from + length));
+      }
+    }
+  });
+});
+
 describe("configuration and events", () => {
   it.each<[string, Partial<ThroughputControllerOptions>]>([
     ["limit", { limit: 0 }],
     ["per", { per: seconds(0) }],
+    ["per", { per: milliseconds(0.0001) }],
     ["strategy.capacity", { strategy: { type: "token-bucket", capacity: 0 } }],
     [
       "strategy.initialTokens",

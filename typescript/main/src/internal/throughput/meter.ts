@@ -25,15 +25,12 @@ export class ThroughputMeter {
   constructor(rule: ThroughputRule, now: number, carried?: Carried) {
     this.rule = rule;
     this.#limit = rule.limit;
-    this.#strategy = createStrategyMeter(
-      rule,
-      now,
-      carried?.strategy.usage(now),
-    );
+    this.#strategy = createStrategyMeter(rule, now, carried?.strategy);
     this.#quota =
       rule.quota === undefined
         ? undefined
-        : new QuotaLedger(rule.quota, now, carried?.quota?.balance(now));
+        : (carried?.quota?.continueAs(rule.quota, now) ??
+          new QuotaLedger(rule.quota, now));
     if (carried !== undefined) {
       this.#lastStart = carried.lastStart;
       this.#pacedUntil = carried.pacedUntil;
@@ -74,9 +71,9 @@ export class ThroughputMeter {
   }
 
   /** Takes back the credits of a start that did not happen. Pacing is not undone. */
-  refund(cost: number): void {
-    this.#strategy.refund(cost);
-    this.#quota?.add(cost);
+  refund(cost: number, spentAt: number): void {
+    this.#strategy.refund(cost, spentAt);
+    this.#quota?.refund(cost, spentAt);
   }
 
   /** Whole credits a job could spend now under the strategy. */
@@ -87,18 +84,6 @@ export class ThroughputMeter {
   setLimit(limit: number, now: number): void {
     this.#limit = limit;
     this.#strategy.setLimit(limit, now);
-  }
-
-  /** When the last of `costs` starts, if they start in order. Stops at `giveUpAt`. */
-  project(costs: Iterable<number>, now: number, giveUpAt: number): number {
-    const trial = this.#clone(now);
-    let at = now;
-    for (const cost of costs) {
-      at = Math.max(at, trial.eligibleAt(cost, at));
-      if (at === Infinity || at >= giveUpAt) return at;
-      trial.spend(cost, at);
-    }
-    return at;
   }
 
   /**
@@ -114,7 +99,8 @@ export class ThroughputMeter {
     });
   }
 
-  #clone(now: number): ThroughputMeter {
+  /** An independent copy, to try starts on. */
+  clone(now: number): ThroughputMeter {
     const copy = new ThroughputMeter(this.rule, now);
     copy.#limit = this.#limit;
     copy.#strategy = this.#strategy.clone();

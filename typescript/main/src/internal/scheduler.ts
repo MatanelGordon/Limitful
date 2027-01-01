@@ -66,8 +66,8 @@ export type SchedulerOptions = Readonly<{
  *
  * State changes are synchronous and finish before any outside code runs. Tasks
  * and event listeners run afterwards, as effects in commit order. They may call
- * back into the scheduler. So may the key selectors of `map` items, which are
- * the one kind of outside code that runs during a change.
+ * back into the scheduler. So may the group and key selectors of `map` items,
+ * which are the one kind of outside code that runs during a change.
  */
 export class Scheduler {
   readonly lanes: readonly Lane[];
@@ -84,6 +84,10 @@ export class Scheduler {
   #state: ControllerState = "running";
   #pumping = false;
   #drainScheduled = false;
+  /** Something ended since queued jobs were last looked at. */
+  #isStale = false;
+  /** Waits for other work on the event loop before starting more. */
+  #yielding = false;
   /** Jobs a synchronization scope is deciding on, also if their caller has left. */
   readonly #claiming = new Set<Job>();
   readonly #stopClaims = new AbortController();
@@ -159,6 +163,11 @@ export class Scheduler {
     return this.#lane(laneIndex).highestPendingCost();
   }
 
+  /** Lets queued jobs take capacity that has just been freed. */
+  refresh(): void {
+    if (this.#isStale) this.wake();
+  }
+
   /** Gives a call its place in line. It is not known to the queue until `submit`. */
   createJob(request: JobRequest): Job {
     return new Job(request, ++lastSequence, this.now);
@@ -167,7 +176,7 @@ export class Scheduler {
   submit(job: Job): void {
     this.#effects.change(() => {
       // A slot may be free already, with queued jobs about to take it.
-      if (this.#drainScheduled) this.#pump();
+      this.refresh();
       if (job.settled) return;
       this.#admit(job, this.#laneOf(job));
     });
@@ -182,7 +191,7 @@ export class Scheduler {
     this.#listenForAbort(job);
     if (this.#options.claims === undefined && this.#canStart(lane, job.cost)) {
       this.#reporter.countAccepted();
-      this.#options.gate.reserve(lane.index, job.cost, job.submittedAt);
+      this.#reserve(job, lane, this.now);
       this.#launch(job);
     } else if (lane.hasRoom) {
       this.#enqueue(job, lane);
@@ -240,13 +249,12 @@ export class Scheduler {
     const now = this.now;
     const deadlineAt = now + call.startDeadline.duration;
     if (deadlineAt <= now) return true;
-    const startAt = this.#projectStart(
-      lane,
-      bandOf(call.priority),
-      cost,
-      deadlineAt,
+    const band = bandOf(call.priority);
+    const startAt = this.#projectStart(lane, band, cost, deadlineAt);
+    // Infinity means that something other than time decides, such as `adjustQuota`.
+    return (
+      startAt !== undefined && Number.isFinite(startAt) && startAt >= deadlineAt
     );
-    return startAt !== undefined && startAt >= deadlineAt;
   }
 
   canStartNow(laneIndex: number, cost = 1): boolean {
@@ -345,10 +353,12 @@ export class Scheduler {
       !this.#pumping &&
       lane.queued === 0 &&
       lane.waiting.length === 0 &&
-      // Jobs of other lanes may be about to take the capacity that just freed.
-      (!this.#drainScheduled || this.lanes.every((it) => it.queued === 0)) &&
+      !this.#yielding &&
       lane.blockedUntil <= now &&
-      this.#options.gate.eligibleAt(lane.index, cost, now) <= now
+      this.#options.gate.eligibleAt(lane.index, cost, now) <= now &&
+      // Jobs of other lanes may be about to take the capacity that just freed.
+      (!this.#isStale ||
+        this.#order.next(this.lanes, this.#options.gate, now).job === undefined)
     );
   }
 
@@ -359,16 +369,13 @@ export class Scheduler {
     giveUpAt = Infinity,
   ): number | undefined {
     if (this.#options.claims !== undefined) return undefined;
-    const costs = function* (): Generator<number> {
-      yield* lane.costsAhead(band);
-      yield cost;
-    };
-    return this.#options.gate.project?.(
-      lane.index,
-      costs(),
-      this.now,
-      giveUpAt,
-    );
+    // A call without a place in the queue has no place to count from.
+    if (!lane.hasRoom || lane.waiting.length > 0) return undefined;
+    const now = this.now;
+    const trial = this.#options.gate.trial?.(now);
+    return trial === undefined
+      ? undefined
+      : this.#order.rehearse(lane, { band, cost }, trial, now, giveUpAt);
   }
 
   #enqueue(job: Job, lane: Lane): void {
@@ -384,6 +391,7 @@ export class Scheduler {
   #pump(): void {
     if (this.#pumping) return;
     this.#pumping = true;
+    this.#isStale = false;
     let wakeAt: number;
     try {
       wakeAt = this.#startEligible();
@@ -402,6 +410,7 @@ export class Scheduler {
       // A late timer must not let an expired job start.
       this.timers.runDue();
       this.#admitWaiting();
+      if (this.#yielding) return Infinity;
       const now = this.now;
       const next = this.#order.next(this.lanes, this.#options.gate, now);
       if (next.job === undefined) return next.wakeAt;
@@ -409,22 +418,39 @@ export class Scheduler {
         this.#cancel(next.job, "caller");
         continue;
       }
-      if (budget-- <= 0) return now;
+      if (budget-- <= 0) {
+        // Its own clock timer: an entry in `timers` would be due at the next pump.
+        this.#yielding = true;
+        this.#options.clock.setTimer(() => {
+          this.#yielding = false;
+          this.wake();
+        }, 0);
+        return Infinity;
+      }
       this.#start(next.job, now);
     }
   }
 
   #start(job: Job, now: number): void {
     const lane = this.#laneOf(job);
-    this.#order.countStart();
+    this.#order.countStart(job, this.lanes);
     job.list?.remove(job);
     if (this.#options.claims !== undefined) {
       this.#claim(job, lane);
       return;
     }
-    this.#options.gate.reserve(lane.index, job.cost, now);
+    this.#reserve(job, lane, now);
     this.#leaveQueue(job, lane);
     this.#launch(job);
+  }
+
+  #reserve(job: Job, lane: Lane, now: number): void {
+    job.reservedAt = now;
+    this.#options.gate.reserve(lane.index, job.cost, now);
+  }
+
+  #rollBack(job: Job, lane: Lane): void {
+    this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
   }
 
   /** Keeps one timer entry for the earliest time a queued job could start. */
@@ -612,7 +638,7 @@ export class Scheduler {
   #claim(job: Job, lane: Lane): void {
     const claims = this.#options.claims as ClaimSource;
     job.stage = "claiming";
-    this.#options.gate.reserve(lane.index, job.cost, this.now);
+    this.#reserve(job, lane, this.now);
     this.#claiming.add(job);
     const attempt = ++job.claimAttempts;
     const request = claims.describe(
@@ -631,7 +657,7 @@ export class Scheduler {
   #settleClaim(job: Job, lane: Lane, decision: ClaimDecision): void {
     this.#claiming.delete(job);
     if (decision.type === "denied") {
-      this.#options.gate.rollback(lane.index, job.cost);
+      this.#rollBack(job, lane);
       lane.blockedUntil =
         decision.retry.type === "after"
           ? this.now + decision.retry.delay
@@ -643,7 +669,7 @@ export class Scheduler {
     } else {
       job.claim = decision.claim;
       if (job.settled) {
-        this.#options.gate.rollback(lane.index, job.cost);
+        this.#rollBack(job, lane);
         this.#returnClaim(job);
       } else {
         this.#leaveQueue(job, lane);
@@ -668,7 +694,7 @@ export class Scheduler {
   }
 
   #unblockLanes(): void {
-    for (const lane of this.lanes) lane.blockedUntil = 0;
+    for (const lane of this.lanes) lane.blockedUntil = -Infinity;
   }
 
   #reportClaimFailure(operation: "claim" | "release", error: unknown): void {
@@ -749,6 +775,7 @@ export class Scheduler {
   }
 
   #scheduleDrain(): void {
+    this.#isStale = true;
     if (this.#drainScheduled) return;
     this.#drainScheduled = true;
     queueMicrotask(() => {

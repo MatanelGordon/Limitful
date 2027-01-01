@@ -1,3 +1,4 @@
+import type { Duration } from "../../duration.js";
 import type {
   Quota,
   ThroughputRule,
@@ -26,7 +27,7 @@ export function readThroughputRule(
   }
   return Object.freeze({
     limit: requireInteger(`${path}limit`, options.limit),
-    per: requireDuration(`${path}per`, options.per),
+    per: requirePeriod(`${path}per`, options.per),
     strategy: readStrategy(options.strategy, `${path}strategy`),
     ...(spacing === undefined ? {} : { minimumStartSpacing: spacing }),
     ...(smooth === undefined ? {} : { smooth }),
@@ -34,6 +35,17 @@ export function readThroughputRule(
       ? {}
       : { quota: readQuota(options.quota, `${path}quota`) }),
   });
+}
+
+/** Shorter periods cannot be told apart by timers, or added to a clock reading. */
+function requirePeriod(name: string, value: unknown): Duration {
+  const period = requireDuration(name, value);
+  if (period < 1) {
+    throw new RangeError(
+      `${name} must be at least 1 millisecond. Received ${period}.`,
+    );
+  }
+  return period;
 }
 
 function readStrategy(
@@ -85,14 +97,14 @@ function readQuota(quota: Quota, path: string): Quota {
         capacity,
         initialCredits: upToCapacity("initialCredits", quota.initialCredits, 0),
         credits: upToCapacity("credits", quota.credits, 1),
-        every: requireDuration(`${path}.every`, quota.every),
+        every: requirePeriod(`${path}.every`, quota.every),
       });
     case "reset":
       return Object.freeze({
         type: "reset",
         capacity,
         credits: upToCapacity("credits", quota.credits, 1),
-        every: requireDuration(`${path}.every`, quota.every),
+        every: requirePeriod(`${path}.every`, quota.every),
       });
     default:
       throw new TypeError(
