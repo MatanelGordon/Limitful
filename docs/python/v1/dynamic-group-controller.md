@@ -289,9 +289,16 @@ asyncio.run(main())
 | `idle_time_to_live` | `float \| timedelta` | **required**; no "never" value | Idle time before a group may be evicted |
 | `max_active_groups` | `int` | **required**, finite | Cap on live children |
 | `global_concurrency` | `int \| None` | `None` — strongly recommended; whether it becomes mandatory is an [open item](../../utilities/dynamic-group-controller-draft.md#open-items) | Ceiling across all children |
-| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `clock` | `Clock \| None` | loop clock | Owner lifecycle timing and the children's default clock |
 | `name` | `str \| None` | generated | Labels events |
+
+`wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
+`run(fn, *args, group, **job_options)`. `deduplicate_by` and `share_job_by`
+are exclusive ([call coalescing](./controller.md#call-coalescing)).
+`share_job_by` keys are per wrapper, not per group. Put the group in the key
+(`lambda tenant, sku: (tenant, sku)`), or one tenant can receive another
+tenant's result.
 
 There is no `default_group` and no `UnmatchedGroupError` here: those belong to
 the static [GroupedRateController](./grouped-rate-controller.md). Every name

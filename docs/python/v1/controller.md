@@ -431,10 +431,15 @@ with the key does not submit another job: it attaches to that one.
 | Outcome | Every attached caller gets the same one: the value, the job's exception, or the library outcome (a queue-wait timeout, a shutdown) |
 | Caching | None. Once the outcome is delivered, the next call with the key starts a new job |
 | One caller is cancelled | Only that caller leaves, with its own `asyncio.CancelledError`, at once |
-| Every caller is cancelled | The shared job is cancelled as any caller would cancel it (D-248): removed if queued, its task cancelled if running. The next call with the key starts a new job |
+| Every caller is cancelled | The shared job is cancelled as any caller would cancel it (D-248): removed if queued, its task cancelled if running. The next call with the key starts a new job, even while the old one is still unwinding |
 | With `deduplicate_by` | `ValueError`: a wrapper has one duplicate policy |
 | Keys | Per wrapper, not per group: on a grouped controller, put the group in the key when results differ by group |
 | Job options | A wrapped call takes none, so the per-caller `deadline` and `id` of [D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation) have no spelling in Python v1 |
+
+Every attached caller receives the same object, not a copy: return an immutable
+value, or treat it as read-only. When every caller has left, the old job may
+still be unwinding while a new call with the key starts a new job, so two
+executions can briefly overlap.
 
 ```python
 import asyncio
@@ -795,7 +800,8 @@ asyncio.run(main())
   `ValueError`. It counts from the first `aclose` call. When it ends, jobs
   still queued fail with `JobCancelledError(stage="queued")`, jobs still
   running are cancelled, and their callers get
-  `JobCancelledError(stage="executing")`.
+  `JobCancelledError(stage="executing")` at once, while `aclose` keeps waiting
+  for the jobs to end.
 - `aclose` returns when every job has really ended. A job that suppresses
   `CancelledError` keeps it waiting, and so does a `slot()` block, which runs in
   your task and cannot be cancelled by the controller.
@@ -899,7 +905,7 @@ nothing
 
 | Resource | `drain` (`async with` exit, `aclose()`) | `aclose(mode="cancel-pending")` | Running work | Callers waiting to enter a full queue (`Wait`) | Submissions after close began |
 | --- | --- | --- | --- | --- | --- |
-| `RateController`, `ThroughputController`, `GroupedRateController`, `DynamicGroupController` | Runs everything queued, then waits for running jobs; with a `graceful_shutdown_period`, what is left when it ends is cancelled | Queued jobs raise `JobCancelledError(stage="queued")`; running jobs get the period, then are cancelled; with none, at once | Cancelled by shutdown as the two columns say; its callers get `JobCancelledError(stage="executing")` (D-248). `slot()` blocks are only waited for | `Undecided` ([open item](../../subsystems/queue-and-admission.md#open-items)) | `ControllerClosedError` |
+| `RateController`, `ThroughputController`, `GroupedRateController`, `DynamicGroupController` | Runs everything queued, then waits for running jobs; with a `graceful_shutdown_period`, what is left when it ends is cancelled | Queued jobs raise `JobCancelledError(stage="queued")`; running jobs get the period, then are cancelled; with none, at once | Cancelled by shutdown as the two columns say; its callers get `JobCancelledError(stage="executing")` at once, while `aclose` keeps waiting for the jobs to end (D-248). `slot()` blocks are only waited for | `Undecided` ([open item](../../subsystems/queue-and-admission.md#open-items)) | `ControllerClosedError` |
 | `AsyncAccumulator`, `WeightedAsyncAccumulator` | Flushes the partial batch, waits for running batches | Queued items raise `JobCancelledError(stage="queued")`; running batches are **cancelled** and their callers get `JobCancelledError(stage="executing")` (D-187); pending compensation is awaited | Cancelled by `cancel-pending` only | `Undecided` (same open item) | `ControllerClosedError` |
 | `DeferredRetryQueue` | Pending retries still run, with their backoff | Each pending job ends with `RetryFinished(outcome=Err(JobCancelledError(...)))` | An attempt already running finishes | Not applicable: `submit` rejects when full | `ControllerClosedError` |
 | `Probe`, `ProbeScheduler` | Cancels the in-flight read and stops scheduling (nothing is queued); a caller waiting in `refresh()` gets `JobCancelledError(stage="executing")` | Same as drain | The in-flight read is cancelled | Not applicable | `refresh()` raises `ControllerClosedError` |
