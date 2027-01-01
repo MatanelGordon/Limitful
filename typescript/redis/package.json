@@ -1,0 +1,83 @@
+{
+  "name": "@limitful/redis",
+  "version": "0.0.0",
+  "description": "Share Limitful limits between processes through Redis",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MatanelGordon/Limitful.git",
+    "directory": "typescript/redis"
+  },
+  "homepage": "https://github.com/MatanelGordon/Limitful#readme",
+  "bugs": {
+    "url": "https://github.com/MatanelGordon/Limitful/issues"
+  },
+  "keywords": [
+    "rate-limiting",
+    "load-leveling",
+    "concurrency",
+    "redis",
+    "distributed"
+  ],
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node-redis": {
+      "types": "./dist/node-redis.d.ts",
+      "default": "./dist/node-redis.js"
+    },
+    "./ioredis": {
+      "types": "./dist/ioredis.d.ts",
+      "default": "./dist/ioredis.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "npm run clean:dist && tsc --project tsconfig.json",
+    "test": "vitest run --no-coverage",
+    "test:coverage": "vitest run --coverage",
+    "lint": "oxlint --type-aware --config ../.oxlintrc.json --deny-warnings --no-error-on-unmatched-pattern src test",
+    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.test.json",
+    "format:check": "prettier --check --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"*.{json,ts,mts}\"",
+    "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"*.{json,ts,mts}\"",
+    "check:package": "publint --strict && attw --pack . --profile esm-only",
+    "clean": "node ../scripts/clean.mjs dist coverage",
+    "clean:dist": "node ../scripts/clean.mjs dist",
+    "ci": "npm run lint && npm run format:check && npm run typecheck && npm run test:coverage && npm run build && npm run check:package"
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "ioredis": ">=5",
+    "limitful": ">=0.0.0 <1.0.0",
+    "redis": ">=5"
+  },
+  "peerDependenciesMeta": {
+    "ioredis": {
+      "optional": true
+    },
+    "redis": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "ioredis": "6.2.0",
+    "limitful": "*",
+    "redis": "6.4.0"
+  }
+}

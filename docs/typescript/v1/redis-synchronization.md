@@ -3,29 +3,20 @@
 > [TypeScript v1](./README.md) follows
 > [Redis synchronization](../../subsystems/redis-synchronization.md).
 
-`@limitful/redis` implements the structural
-[`SynchronizationProvider`](./synchronization-provider.md) contract. It accepts
-an application-owned Redis adapter and exports creator functions; users never
-call `new RedisSynchronization()`.
+`@limitful/redis` implements the
+[`SynchronizationProvider`](./synchronization-provider.md) contract on a Redis
+client that your application owns. Every resource comes from a creator function.
 
 ## Easy: one synchronized controller
 
-The easy creator owns its healthcheck internally.
-
 ```ts
-import {
-  createRedisAdapter,
-  createRedisSynchronization,
-} from "@limitful/redis";
-
-const adapter = createRedisAdapter({
-  send: (command, options) => redisClient.sendCommand(command, options),
-});
+import { createRateController } from "limitful";
+import { createRedisSynchronization } from "@limitful/redis";
+import { createNodeRedisAdapter } from "@limitful/redis/node-redis";
 
 const synchronization = createRedisSynchronization({
-  adapter,
+  adapter: createNodeRedisAdapter(redisClient),
   keyPrefix: "billing:limitful",
-  instanceId: crypto.randomUUID(),
 });
 
 const controller = createRateController({
@@ -42,43 +33,27 @@ await synchronization.close().orThrow();
 ```
 
 This is accurate mode: every start obtains an atomic Redis claim while Redis is
-healthy.
+healthy. The synchronizer owns a healthcheck of its own. Nothing is sent before
+the first claim.
 
-### Easy throughput variant
-
-```ts
-const controller = createThroughputController({
-  limit: 1_000,
-  per: seconds(1),
-  strategy: { type: "sliding-window" },
-  maxQueued: 10_000,
-  synchronization: synchronization.scope("search-api"),
-});
-```
-
-The atomic reservation uses Redis time. Local monotonic clocks are not compared
-between machines.
+A throughput controller takes the same kind of scope. Reservations use Redis
+time, so the clocks of the machines are never compared.
 
 ## Moderate: share one healthcheck
 
-Applications with several providers or explicit lifecycle ownership create the
-healthcheck separately:
+Create the healthcheck separately to use several synchronizers in one process:
 
 ```ts
 const healthcheck = createRedisHealthcheck({
   adapter,
   keyPrefix: "billing:limitful",
-  instanceId: processIncarnationId,
+  instanceId: hostname(),
   heartbeatEvery: seconds(10),
   staleAfter: seconds(45),
   backendTimeout: milliseconds(500),
 });
 
-const accurate = createRedisSynchronization({
-  adapter,
-  healthcheck,
-});
-
+const accurate = createRedisSynchronization({ healthcheck });
 const loose = createLooseRedisSynchronization({
   healthcheck,
   resampleEvery: minutes(1),
@@ -86,161 +61,121 @@ const loose = createLooseRedisSynchronization({
 
 const payments = createRateController({
   concurrency: 80,
-  maxQueued: 2_000,
   synchronization: accurate.scope("payments"),
 });
-
 const analytics = createThroughputController({
   limit: 20_000,
   per: minutes(1),
   strategy: { type: "token-bucket", capacity: 2_000 },
-  maxQueued: 20_000,
   synchronization: loose.scope("analytics"),
 });
-
-const controllers = await Promise.all([
-  payments.close({ mode: "drain" }),
-  analytics.close({ mode: "cancel-pending" }),
-]);
-
-const providers = await Promise.all([accurate.close(), loose.close()]);
-const health = await healthcheck.close();
-for (const result of [...controllers, ...providers, health]) {
-  if (!result.ok) report(result.error);
-}
 ```
 
-Injected healthchecks are borrowed, so synchronizer shutdown does not close
-them. The application closes the shared healthcheck last.
+An injected healthcheck is borrowed: closing a synchronizer does not close it.
+Close the controllers, then the synchronizers, then the healthcheck. An accurate
+synchronizer may take an `adapter` of its own, to send claims over another
+connection than the heartbeats.
 
-## Advanced: groups, outage policy, and events
+## Advanced: groups, outage policy and events
 
 ```ts
 const synchronization = createRedisSynchronization({
-  adapter,
   healthcheck,
   backendTimeout: milliseconds(350),
-  outage: {
-    membership: "frozen",
-    startupLocalShare: 2,
-  },
-  scripts: {
-    load: "eager",
-    retryUnknownWithSameReservationId: true,
-  },
-});
-
-const controller = createDynamicGroupController<ApiRequest, ApiKey>({
-  groupBy: (input) => input.apiKey,
-  configureGroup: (apiKey) => ({
-    limit: quotaFor(apiKey),
-    per: seconds(1),
-    strategy: { type: "token-bucket", capacity: burstFor(apiKey) },
-    maxQueued: 500,
-    synchronization: synchronization.scope(`api-key:${opaqueScopeId(apiKey)}`),
-  }),
-  idleTimeToLive: minutes(10),
-  maxActiveGroups: 20_000,
-  globalConcurrency: 500,
+  recheckEvery: milliseconds(50),
+  outage: { membership: "frozen", startupLocalShare: 2 },
 });
 
 const unsubscribe = synchronization.subscribe((event) => {
   switch (event.type) {
     case "degraded":
-      alerts.redisCoordinationDegraded(event);
-      return;
+      return alerts.redisCoordinationDegraded(event);
     case "recovered":
-      audit.reconciliation(event);
-      return;
+      return audit.reconciliation(event);
     case "peer-evicted":
-      metrics.increment("limitful.peer.evicted");
-      return;
-    default:
-      return assertNever(event);
+      return metrics.increment("limitful.peer.evicted");
   }
 });
 ```
 
-Dynamic raw keys should be transformed into an opaque stable scope segment so
-Redis keys and telemetry do not reveal API keys. This transform is application
-policy; Limitful does not hash arbitrary request objects.
+Scope names become part of Redis keys. Transform a raw tenant or API key into an
+opaque, stable name first. Limitful does not hash it for you.
 
-## Public resources
+## Adapter
 
-```ts
-export interface RedisHealthcheck {
-  snapshot(): RedisHealthSnapshot;
-  subscribe(listener: (event: RedisHealthEvent) => void): () => void;
-  close(): LimitfulPromise<void, RedisCloseError>;
-}
-
-export interface RedisSynchronization extends SynchronizationProvider {
-  readonly mode: "accurate";
-}
-
-export interface LooseRedisSynchronization extends SynchronizationProvider {
-  readonly mode: "loose";
-}
-
-export declare const createRedisHealthcheck: (
-  options: RedisHealthcheckOptions,
-) => RedisHealthcheck;
-
-export declare const createRedisSynchronization: (
-  options: RedisSynchronizationOptions,
-) => RedisSynchronization;
-
-export declare const createLooseRedisSynchronization: (
-  options: LooseRedisSynchronizationOptions,
-) => LooseRedisSynchronization;
-```
-
-All constructors are private/unexported. Resources are class-shaped only where
-lifecycle state benefits from it.
-
-## Adapter boundary
-
-The adapter supports abortable command/script execution and Redis server time.
-It does not expose a controller-specific API and Limitful does not own the
-client connection.
+Every Redis operation is one Lua script, so an adapter has one method:
 
 ```ts
 export interface RedisAdapter {
   execute(
-    operation: RedisOperation,
+    operation: RedisOperation, // script, keys, args
     options: Readonly<{ signal: AbortSignal }>,
   ): Promise<RedisReply>;
 }
 ```
 
-Package-provided adapter helpers for popular clients may live in optional export
-paths. The semantic provider contract remains independent of `node-redis`,
-`ioredis`, Bun, Deno, and edge-client command shapes.
+| Client                       | Adapter                                                           |
+| ---------------------------- | ----------------------------------------------------------------- |
+| `redis`, client or pool      | `createNodeRedisAdapter` from `@limitful/redis/node-redis`        |
+| `redis`, cluster             | `createNodeRedisClusterAdapter` from `@limitful/redis/node-redis` |
+| `ioredis`, client or cluster | `createIoredisAdapter` from `@limitful/redis/ioredis`             |
+| Anything else                | `createRedisAdapter({ send })` from `@limitful/redis`             |
 
-## Redis representation and idempotency
+They describe the client structurally, so the package depends on neither.
+`createRedisAdapter` sends `EVALSHA` and falls back to `EVAL` when Redis does not
+know the script. Redis 5 or later is required, because the scripts read the
+server time and then write.
 
-- Membership and heartbeats use stable instance-incarnation IDs and Redis time.
-- Concurrency claims are identity members, never authoritative `INCR`/`DECR`
-  counters.
-- Grouped concurrency checks group and global membership atomically in one
-  script.
-- Throughput reservations atomically read server time, advance strategy state,
-  check the configuration epoch, and record a reservation ID.
-- Retrying an unknown operation reuses its reservation ID and cannot spend or
-  release twice.
-- Claims and reservations have explicit retention/lease rules so a dead process
-  cannot leak capacity forever.
+## Redis representation
 
-Redis Cluster keys used by one atomic script share a deliberate hash tag derived
-from the configured prefix and scope. The library never relies on accidental
-same-slot placement.
+| Key                                   | Type       | Content                                             |
+| ------------------------------------- | ---------- | --------------------------------------------------- |
+| `P:members`                           | Sorted set | Live processes by the time of their last heartbeat  |
+| `P:claims:S`                          | Sorted set | Claims of scope `S` by the end of their lease       |
+| `P:{P:S}:group:G` and `P:{P:S}:groups` | Sorted set | Claims of group `G`, and of all groups of the scope |
+| `P:{P:S}:rate` and `P:{P:S}:rate:log` | Hash, sorted set | Throughput state, and its reservations by time |
+
+`P` is the key prefix. Keys that one script uses together share the hash tag
+`{P:S}`. The others have none and spread over a cluster naturally.
+
+- A claim is the member `instance|reservation|controller`. Counting is by
+  cardinality, never `INCR` or `DECR`.
+- A claim is a lease of `staleAfter` that its owner extends with every heartbeat.
+  A dead process therefore frees its claims although nobody knows its keys.
+- Repeating an operation has no further effect, because its identity is already
+  a member. A reservation is remembered for as long as it counts, and for at
+  least 10 seconds.
+- One throughput rule governs a scope at a time. A newer epoch replaces it at
+  once. Any other rule replaces it when no live process uses it any more, for
+  example after a deployment.
+- A concurrency denial names a wait of `recheckEvery`, because a script-only
+  adapter cannot be told when another process releases a claim.
+- Every key expires once no process needs it.
 
 ## Outage behavior
 
-Redis calls time out after 500 ms by default. A timeout moves the provider to
-degraded mode and controllers continue on finite local shares. Frozen membership
-never grows a share while blind. Recovery reconciles uncertain reservation IDs,
-expired peers, claims, and epochs before accurate operation resumes.
+A call that fails or exceeds `backendTimeout` moves every synchronizer of the
+healthcheck to degraded mode. Each process continues on its limit divided by the
+last known number of processes, and counts what it already runs. The share never
+grows before Redis is back.
 
-No local queue, task function, or task input is stored in Redis. This adapter is
-coordination, not a distributed job queue.
+Redis is then tried once per second. The first heartbeat that succeeds starts the
+recovery: new claims wait while the process removes finished claims, records
+running ones and reports starts that still count. Only then does the full limit
+apply again.
+
+No queue, task or input is stored in Redis, and no caller-supplied job ID either.
+
+## Defaults
+
+| Option                     | Default                       |
+| -------------------------- | ----------------------------- |
+| `keyPrefix`                | `"limitful"`                  |
+| `instanceId`               | A random ID. A given one gets a random part per start |
+| `heartbeatEvery`           | 10 seconds                    |
+| `staleAfter`               | 45 seconds. More than twice `heartbeatEvery` |
+| `backendTimeout`           | 500 ms                        |
+| `recheckEvery`             | 100 ms                        |
+| `resampleEvery`            | 1 minute                      |
+| `outage.membership`        | `"frozen"`, the only policy   |
+| `outage.startupLocalShare` | The controller's own limit    |
