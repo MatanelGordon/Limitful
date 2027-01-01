@@ -709,9 +709,27 @@ stays simple. Retry is on by default with the ordinary defaults of
 [D-250](#d-250-what-retry-treats-as-an-ordinary-failure). Exponential delay is
 not the default; a caller may choose it.
 
-**Open.** Behavior while a source stays down (a proposed opt-in slow-down),
-event names, timeouts per attempt and per refresh, `freshFor` default, and
-browser and Node lifecycle details. Binding docs: not yet edited.
+**Open.** Settled by [D-264](#d-264-typescript-probe-behavior-timeouts-freshness-and-events).
+
+### D-264 TypeScript Probe behavior, timeouts, freshness and events
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30) · **Completes:** [D-263](#d-263-typescript-probe-has-retry-built-in)
+
+**Decision.**
+
+- **Source stays down:** after a round fails every attempt, each later round
+  makes one attempt until a read succeeds. `maxEvery` is an opt-in slow-down.
+- **Timeouts:** `timeout` bounds a whole refresh round; `attemptTimeout`
+  optionally bounds each try.
+- **Freshness:** `freshFor` defaults to 3 x `every`.
+- **Events:** `initialized` (the first value arrives, once), `updated` (each
+  later value), `attempt-failed`, `refresh-failed`, `stale`, `closed`.
+- **Browser:** refreshing pauses in hidden tabs and re-reads when back online.
+- **Node:** timers do not keep the process alive; `close()` stops everything.
+
+**Consequences.** Other bindings are not changed by this record; the shared Probe
+page still says freshness is slightly longer than the interval. Binding docs:
+not yet edited.
 
 ## Accumulators
 
