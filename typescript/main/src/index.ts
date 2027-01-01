@@ -81,6 +81,22 @@ export type {
   TaskFailed,
 } from "./errors.js";
 export type {
+  Probe,
+  ProbeAttemptContext,
+  ProbeContext,
+  ProbeCurrent,
+  ProbeError,
+  ProbeEvent,
+  ProbeOptions,
+  ProbeReadError,
+  ProbeSample,
+  ProbeScheduler,
+  ProbeSchedulerOptions,
+  ProbeSnapshot,
+  ProbeUpdateError,
+} from "./probe.js";
+export { createProbe, createProbeScheduler } from "./probe.js";
+export type {
   RateController,
   RateControllerEvent,
   RateControllerOptions,
