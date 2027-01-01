@@ -1,0 +1,531 @@
+//! The bounded queue, the gates and the lifecycle that every controller shares.
+//!
+//! One lock guards an engine's state. User code (work, listeners, samplers,
+//! wakers) never runs while it is held: a commit collects its effects and runs
+//! them after unlocking.
+
+mod ceiling;
+mod gate;
+mod queue;
+mod schedule;
+mod ticket;
+mod timer;
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::Waker,
+    time::Duration,
+};
+
+use asyncband::completion::{Completer, Completion};
+use tokio::{sync::Notify, time::Instant};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) use ceiling::Ceiling;
+pub(crate) use gate::{Gate, Readiness};
+pub(crate) use ticket::{Step, Ticket};
+
+use crate::{
+    Clock, ControllerEvent, ControllerState, Error, JobId, JobOptions, JobOutcome, Overflow,
+    RejectReason, Shutdown, error::Refusal, events::Hub,
+};
+use queue::Queue;
+use timer::Timer;
+
+/// What a builder decided, fixed for the engine's life.
+pub(crate) struct Settings {
+    pub(crate) name: Arc<str>,
+    pub(crate) group: Option<Arc<str>>,
+    pub(crate) max_queued: usize,
+    pub(crate) overflow: Overflow,
+    pub(crate) pre_admission_timeout: Option<Duration>,
+    pub(crate) queue_wait_timeout: Option<Duration>,
+    pub(crate) execution_timeout: Option<Duration>,
+    pub(crate) graceful_shutdown_period: Option<Duration>,
+}
+
+/// One submission.
+pub(crate) struct Request {
+    pub(crate) options: JobOptions,
+    pub(crate) task_name: Option<Arc<str>>,
+    /// A queued job with the same name and key makes this one a duplicate.
+    pub(crate) dedupe: Option<String>,
+}
+
+/// A caller-supplied function that lowers the effective concurrency.
+pub(crate) struct Sampler {
+    pub(crate) sample: SampleFn,
+    pub(crate) every: Duration,
+    pub(crate) max_delta: usize,
+}
+
+pub(crate) type SampleFn = Box<dyn Fn(&SampleContext) -> Option<usize> + Send + Sync>;
+
+/// What a `concurrency_sampler` sees at each sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SampleContext {
+    /// The ceiling given to the builder.
+    pub concurrency: usize,
+    /// Jobs allowed in flight now.
+    pub effective_concurrency: usize,
+    /// Jobs running now.
+    pub in_flight: usize,
+    /// Jobs in the queue now.
+    pub queued: usize,
+    /// Jobs that finished running since the previous sample.
+    pub completed_since_last_sample: u64,
+}
+
+pub(crate) struct Engine {
+    me: Weak<Engine>,
+    settings: Settings,
+    clock: Arc<dyn Clock>,
+    hub: Arc<Hub<ControllerEvent>>,
+    ceiling: Option<Arc<Ceiling>>,
+    sampler: Option<Sampler>,
+    wake: Arc<Notify>,
+    closed: Completion<()>,
+    state: Mutex<State>,
+}
+
+struct State {
+    /// The latest time seen: it never goes back, whichever thread read the clock.
+    now: Instant,
+    phase: ControllerState,
+    gate: Gate,
+    jobs: BTreeMap<u64, Job>,
+    queue: Queue,
+    /// Callers waiting outside a full queue, in arrival order.
+    waiting: VecDeque<u64>,
+    in_flight: usize,
+    /// When each job's current stage times out.
+    expiries: BTreeSet<(Instant, u64)>,
+    /// Names and keys of jobs that have not started, for deduplication.
+    keys: HashSet<DedupeKey>,
+    /// When time alone lets the queue's head start.
+    eligible_at: Option<Instant>,
+    /// The job registered with the shared ceiling.
+    registered: Option<u64>,
+    /// When shutdown stops waiting for running work.
+    abort_at: Option<Instant>,
+    sampling: Sampling,
+    timer: Timer,
+    rejected: u64,
+    closer: Option<Completer<()>>,
+}
+
+type DedupeKey = (Option<Arc<str>>, String);
+
+#[derive(Default)]
+struct Sampling {
+    started: bool,
+    next: Option<Instant>,
+    completed: u64,
+    panics: u64,
+}
+
+struct Job {
+    ticket: Arc<Ticket>,
+    place: Place,
+    priority: i32,
+    cost: u32,
+    submitted: Instant,
+    /// The start deadline.
+    start_by: Option<Instant>,
+    /// When the current stage times out, mirrored in `State::expiries`.
+    expiry: Option<Instant>,
+    cancellation: Option<CancellationToken>,
+    dedupe: Option<DedupeKey>,
+}
+
+enum Place {
+    Waiting,
+    Queued,
+    Running {
+        since: Instant,
+        /// Set once the engine told the work to stop.
+        aborted: Option<JobOutcome>,
+    },
+}
+
+/// What to do once the lock is released.
+#[derive(Default)]
+struct Effects {
+    wakers: Vec<Waker>,
+    wake_ceiling: bool,
+    closed: Option<Completer<()>>,
+}
+
+/// Counters and sizes, read together.
+pub(crate) struct Reading {
+    pub(crate) state: ControllerState,
+    pub(crate) in_flight: usize,
+    pub(crate) queued: usize,
+    pub(crate) waiting: usize,
+    pub(crate) rejected: u64,
+    pub(crate) sampler_panics: u64,
+}
+
+/// A process-wide submission number, so jobs of different engines can be ordered.
+fn next_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Engine {
+    pub(crate) fn new(
+        settings: Settings,
+        gate: Gate,
+        clock: Arc<dyn Clock>,
+        hub: Arc<Hub<ControllerEvent>>,
+        ceiling: Option<Arc<Ceiling>>,
+        sampler: Option<Sampler>,
+    ) -> Arc<Self> {
+        let (closer, closed) = asyncband::completion::new();
+        let now = clock.now();
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            settings,
+            clock,
+            hub,
+            ceiling,
+            sampler,
+            wake: Arc::new(Notify::new()),
+            closed,
+            state: Mutex::new(State {
+                now,
+                phase: ControllerState::Created,
+                gate,
+                jobs: BTreeMap::new(),
+                queue: Queue::default(),
+                waiting: VecDeque::new(),
+                in_flight: 0,
+                expiries: BTreeSet::new(),
+                keys: HashSet::new(),
+                eligible_at: None,
+                registered: None,
+                abort_at: None,
+                sampling: Sampling::default(),
+                timer: Timer::default(),
+                rejected: 0,
+                closer: Some(closer),
+            }),
+        })
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub(crate) fn hub(&self) -> &Arc<Hub<ControllerEvent>> {
+        &self.hub
+    }
+
+    /// Accepts a job or says why not. The outcome is announced either way.
+    pub(crate) fn submit(&self, request: Request) -> Result<Arc<Ticket>, Refusal> {
+        self.first_sample();
+        self.commit(|engine, state, effects| engine.admit(state, effects, request))
+    }
+
+    /// The caller left, or dropped work the engine had told it to stop.
+    /// Call it after the work is dropped. Returns the job's outcome.
+    pub(crate) fn leave(&self, ticket: &Ticket) -> Refusal {
+        self.commit(|engine, state, effects| engine.abandon(state, effects, ticket))
+    }
+
+    /// The work ended by itself.
+    pub(crate) fn finish(&self, ticket: &Ticket, outcome: JobOutcome) {
+        self.commit(|engine, state, effects| {
+            engine.complete(state, effects, ticket.seq, outcome);
+        });
+    }
+
+    pub(crate) fn close(&self, mode: Shutdown) {
+        self.commit(|engine, state, effects| engine.shut_down(state, effects, mode));
+    }
+
+    pub(crate) async fn closed(&self) {
+        // The completer lives in `self`, so it cannot be abandoned while we wait.
+        let _ = self.closed.wait().await;
+    }
+
+    /// Starts what the shared ceiling now has room for.
+    fn resume(&self) {
+        self.commit(Self::pump);
+    }
+
+    /// Runs everything that is due and returns when to come back.
+    fn tick(&self) -> Option<Instant> {
+        self.sample_if_due();
+        self.commit(|engine, state, effects| {
+            engine.advance(state, effects);
+            let next = state.next_due();
+            state.timer.set(next);
+            next
+        })
+    }
+
+    fn timer_ended(&self, generation: u64) {
+        self.lock().timer.ended(generation);
+    }
+
+    /// Whether a job with these options would start at once. Changes nothing.
+    pub(crate) fn can_start_now(&self, options: &JobOptions) -> bool {
+        let now = self.clock.now();
+        let state = self.lock();
+        let Ok(cost) = state.gate.cost(options) else {
+            return false;
+        };
+        let open = matches!(
+            state.phase,
+            ControllerState::Created | ControllerState::Running
+        );
+        open && state.queue.is_empty()
+            && state.waiting.is_empty()
+            && state
+                .gate
+                .readiness(cost, state.in_flight, now.max(state.now))
+                == Readiness::Ready
+            && self
+                .ceiling
+                .as_ref()
+                .is_none_or(|ceiling| ceiling.has_room(u64::MAX))
+    }
+
+    pub(crate) fn read(&self) -> Reading {
+        let state = self.lock();
+        Reading {
+            state: state.phase,
+            in_flight: state.in_flight,
+            queued: state.queue.len(),
+            waiting: state.waiting.len(),
+            rejected: state.rejected,
+            sampler_panics: state.sampling.panics,
+        }
+    }
+
+    pub(crate) fn with_gate<R>(&self, read: impl FnOnce(&Gate) -> R) -> R {
+        read(&self.lock().gate)
+    }
+
+    /// Runs the sampler once before the first job, so its value applies from the
+    /// start. This is not a change, so no event announces it.
+    fn first_sample(&self) {
+        let Some(sampler) = &self.sampler else { return };
+        let context = {
+            let mut state = self.lock();
+            if std::mem::replace(&mut state.sampling.started, true) {
+                return;
+            }
+            state.sample_context()
+        };
+        let sampled = self.call_sampler(sampler, context);
+        let now = self.clock.now();
+        let mut state = self.lock();
+        state.sampling.next = now.checked_add(sampler.every);
+        let Gate::Slots { limit, effective } = &mut state.gate;
+        if let Some(sampled) = sampled {
+            *effective = sampled.clamp(1, *limit);
+        }
+    }
+
+    fn sample_if_due(&self) {
+        let Some(sampler) = &self.sampler else { return };
+        let now = self.clock.now();
+        let context = {
+            let mut state = self.lock();
+            if state.sampling.next.is_none_or(|next| next > now) {
+                return;
+            }
+            state.sampling.next = now.checked_add(sampler.every);
+            state.sample_context()
+        };
+        let sampled = self.call_sampler(sampler, context);
+        self.commit(|engine, state, effects| {
+            engine.apply_sample(state, effects, sampled, sampler.max_delta);
+        });
+    }
+
+    /// A panicking sampler holds the current value and is counted.
+    fn call_sampler(&self, sampler: &Sampler, context: SampleContext) -> Option<usize> {
+        let sampled = catch_unwind(AssertUnwindSafe(|| (sampler.sample)(&context)));
+        sampled.unwrap_or_else(|_| {
+            self.lock().sampling.panics += 1;
+            None
+        })
+    }
+
+    /// Changes the state under the lock, then runs the effects without it.
+    fn commit<R>(&self, change: impl FnOnce(&Self, &mut State, &mut Effects) -> R) -> R {
+        let now = self.clock.now();
+        let mut effects = Effects::default();
+        let result = {
+            let mut state = self.lock();
+            state.now = state.now.max(now);
+            let result = change(self, &mut state, &mut effects);
+            self.close_if_done(&mut state, &mut effects);
+            let due = state.next_due();
+            state.timer.arm(due, &self.me, &self.wake);
+            result
+        };
+        for waker in effects.wakers {
+            waker.wake();
+        }
+        if let Some(closer) = effects.closed {
+            let _ = closer.complete(());
+        }
+        if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
+            ceiling.wake();
+        }
+        self.hub.deliver();
+        result
+    }
+
+    /// Queues an event, stamped with the controller and the time of the commit.
+    fn announce(&self, state: &State, event: impl FnOnce(Arc<str>, Instant) -> ControllerEvent) {
+        self.hub
+            .push(|| event(Arc::clone(&self.settings.name), state.now));
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // The timer task holds no strong reference: let it notice and end.
+        self.wake.notify_one();
+    }
+}
+
+impl State {
+    fn sample_context(&mut self) -> SampleContext {
+        let Gate::Slots { limit, effective } = self.gate;
+        SampleContext {
+            concurrency: limit,
+            effective_concurrency: effective,
+            in_flight: self.in_flight,
+            queued: self.queue.len(),
+            completed_since_last_sample: std::mem::take(&mut self.sampling.completed),
+        }
+    }
+
+    /// The next moment at which time alone changes something.
+    fn next_due(&self) -> Option<Instant> {
+        if self.phase == ControllerState::Closed {
+            return None;
+        }
+        [
+            self.expiries.first().map(|&(at, _)| at),
+            self.eligible_at,
+            self.abort_at,
+            self.sampling.next,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+
+impl Gate {
+    /// The job's cost, or why it can never run here.
+    fn cost(&self, options: &JobOptions) -> Result<u32, Refusal> {
+        match (self, options.cost) {
+            (Self::Slots { .. }, Some(_)) => Err(Error::InvalidJobOptions {
+                reason: "`cost` is not supported by a rate limit; remove it".into(),
+            }),
+            (_, cost) => Ok(cost.unwrap_or(1)),
+        }
+    }
+}
+
+/// A job the engine accepted, held by the future that runs it.
+///
+/// Dropping it reports the job, so declare it after the work: the work is then
+/// gone before its slot is released.
+pub(crate) struct Admitted {
+    engine: Arc<Engine>,
+    ticket: Option<Arc<Ticket>>,
+    /// Set while the work is being polled, so that an unwinding drop is a panic.
+    pub(crate) polling: bool,
+}
+
+impl Admitted {
+    pub(crate) fn ticket(&self) -> Option<&Ticket> {
+        self.ticket.as_deref()
+    }
+
+    pub(crate) fn finish(&mut self, outcome: JobOutcome) {
+        if let Some(ticket) = self.ticket.take() {
+            self.engine.finish(&ticket, outcome);
+        }
+    }
+
+    pub(crate) fn leave(&mut self) -> Option<Refusal> {
+        self.ticket.take().map(|ticket| self.engine.leave(&ticket))
+    }
+
+    /// The engine already removed the job.
+    pub(crate) fn release(&mut self) {
+        self.ticket = None;
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if self.polling {
+            self.finish(JobOutcome::Panicked);
+        } else {
+            self.leave();
+        }
+    }
+}
+
+/// Something that accepts jobs: an engine, or a group that picks one.
+pub(crate) trait Admission: Send + Sync {
+    fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal>;
+}
+
+impl Admission for Engine {
+    fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal> {
+        let ticket = self.submit(request)?;
+        Ok(Admitted {
+            engine: self,
+            ticket: Some(ticket),
+            polling: false,
+        })
+    }
+}
+
+impl Engine {
+    /// Announces a refusal and returns it.
+    fn refuse(
+        &self,
+        state: &mut State,
+        job_id: JobId,
+        task_name: Option<Arc<str>>,
+        refusal: Refusal,
+    ) -> Refusal {
+        if let Some(reason) = RejectReason::of(&refusal) {
+            state.rejected += 1;
+            self.announce(state, |controller_id, occurred_at| {
+                ControllerEvent::JobRejected {
+                    controller_id,
+                    occurred_at,
+                    task_name,
+                    group: self.settings.group.clone(),
+                    job_id,
+                    reason,
+                }
+            });
+        }
+        refusal
+    }
+}

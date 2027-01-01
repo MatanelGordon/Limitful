@@ -1,0 +1,273 @@
+//! RC: what `RateController` promises about concurrency.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::{sync::Arc, time::Duration};
+
+use common::{Log, Meter, hold, ok, record};
+use futures::{future::join_all, poll};
+use limitful::{
+    CapacityReason, ConfigError, ControllerEvent, Error, JobOutcome, ManualClock, RateController,
+    Shutdown,
+};
+use tokio::sync::Barrier;
+
+const SECOND: Duration = Duration::from_secs(1);
+
+// RC-001: with more than N jobs submitted at once, at most N run
+#[tokio::test(start_paused = true)]
+async fn at_most_n_jobs_run_at_once() {
+    let limit = RateController::builder(3).build().unwrap();
+    let (meter, together) = (Meter::default(), Arc::new(Barrier::new(3)));
+    let jobs = (0..9).map(|_| {
+        limit.run(meter.measure(async {
+            together.wait().await;
+            Ok::<_, std::convert::Infallible>(())
+        }))
+    });
+    // The barrier opens only if three jobs really run together.
+    let results = tokio::time::timeout(SECOND, join_all(jobs)).await.unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(meter.peak(), 3);
+}
+
+// RC-002, RC-010: 1,000 simultaneous jobs all complete, with no spacing and no time passing
+#[tokio::test(start_paused = true)]
+async fn a_thousand_jobs_complete_without_a_rate_cap() {
+    let limit = RateController::builder(7).build().unwrap();
+    let meter = Meter::default();
+    let started = tokio::time::Instant::now();
+    let jobs = (0..1000).map(|_| {
+        limit.run(meter.measure(async {
+            tokio::task::yield_now().await;
+            Ok::<_, std::convert::Infallible>(())
+        }))
+    });
+    assert!(join_all(jobs).await.iter().all(Result::is_ok));
+    assert!(meter.peak() <= 7);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+// RC-003: a sampled value above N is clamped
+#[tokio::test(start_paused = true)]
+async fn a_sample_above_the_ceiling_is_clamped() {
+    let limit = RateController::builder(2)
+        .concurrency_sampler(|_| Some(100))
+        .build()
+        .unwrap();
+    let meter = Meter::default();
+    let jobs = (0..8).map(|_| {
+        limit.run(meter.measure(async {
+            tokio::time::sleep(SECOND * 3).await;
+            ok().await
+        }))
+    });
+    join_all(jobs).await;
+    assert_eq!(meter.peak(), 2);
+    assert_eq!(limit.snapshot().effective_concurrency, 2);
+}
+
+// RC-004: a sampled value below N lowers parallelism, from the first job on
+#[tokio::test(start_paused = true)]
+async fn a_sample_below_the_ceiling_lowers_parallelism() {
+    let limit = RateController::builder(8)
+        .concurrency_sampler(|_| Some(2))
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let meter = Meter::default();
+    join_all((0..10).map(|_| limit.run(meter.measure(yield_ok())))).await;
+    assert_eq!(meter.peak(), 2);
+    let changed = |event: &ControllerEvent| {
+        matches!(event, ControllerEvent::EffectiveConcurrencyChanged { .. })
+    };
+    assert!(
+        !events.all().iter().any(changed),
+        "the first value is not a change"
+    );
+}
+
+async fn yield_ok() -> Result<(), std::convert::Infallible> {
+    tokio::task::yield_now().await;
+    Ok(())
+}
+
+// RC-003, RC-004: later samples move the value by at most the configured delta
+#[tokio::test]
+async fn samples_move_the_value_in_bounded_steps() {
+    let clock = ManualClock::new();
+    let wanted = Arc::new(std::sync::atomic::AtomicUsize::new(8));
+    let source = Arc::clone(&wanted);
+    let limit = RateController::builder(8)
+        .concurrency_sampler(
+            move |_| match source.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                usize::MAX => panic!("sampler"),
+                wanted => Some(wanted),
+            },
+        )
+        .max_scaling_delta(3)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let changes = Log::default();
+    let sink = changes.clone();
+    limit
+        .subscribe(move |event| {
+            if let ControllerEvent::EffectiveConcurrencyChanged {
+                from, to, reason, ..
+            } = event
+            {
+                assert_eq!(*reason, CapacityReason::Sampled);
+                sink.push((*from, *to));
+            }
+        })
+        .detach();
+    limit.run(ok()).await.unwrap();
+
+    let mut seen = Vec::new();
+    for value in [1, 1, 1, 0, usize::MAX, 8] {
+        wanted.store(value, std::sync::atomic::Ordering::SeqCst);
+        clock.advance(SECOND).await;
+        seen.push(limit.snapshot().effective_concurrency);
+    }
+    assert_eq!(seen, [5, 2, 1, 1, 1, 4]);
+    assert_eq!(changes.all(), [(8, 5), (5, 2), (2, 1), (1, 4)]);
+    assert_eq!(limit.snapshot().sampler_panics, 1);
+}
+
+// RC-005, RC-013: a finished job hands its slot to the next; N = 1 serializes
+#[tokio::test]
+async fn a_finished_job_admits_the_next() {
+    let limit = RateController::builder(1).build().unwrap();
+    let first = hold(&limit).await;
+    let mut second = std::pin::pin!(limit.run(ok()));
+    assert!(poll!(second.as_mut()).is_pending());
+    assert_eq!(
+        (limit.snapshot().in_flight, limit.snapshot().queued),
+        (1, 1)
+    );
+    first.finish(()).await;
+    second.await.unwrap();
+    assert_eq!(
+        (limit.snapshot().in_flight, limit.snapshot().queued),
+        (0, 0)
+    );
+}
+
+// RC-006, RC-007, RC-008, RC-009: a failure reaches its own caller once, is
+// announced, runs once, and leaves siblings alone
+#[tokio::test]
+async fn a_failure_is_isolated_and_never_retried() {
+    let limit = RateController::builder(1).build().unwrap();
+    let events = record(&limit);
+    let runs = Meter::default();
+    let failing = limit.run(runs.measure(async { Err::<(), _>("boom") }));
+    let sibling = limit.run(async { Ok::<_, &str>(7) });
+    let (failed, fine) = tokio::join!(failing, sibling);
+    assert_eq!(failed, Err(Error::Task("boom")));
+    assert_eq!(fine, Ok(7));
+    let outcomes: Vec<_> = events
+        .outcomes()
+        .into_iter()
+        .map(|(_, each)| each)
+        .collect();
+    assert_eq!(outcomes, [JobOutcome::Failed, JobOutcome::Succeeded]);
+}
+
+// RC-007: a panic unwinds to its own caller and releases the slot
+#[tokio::test]
+async fn a_panic_releases_the_slot() {
+    let limit = RateController::builder(1).build().unwrap();
+    let events = record(&limit);
+    let job = limit.spawn(boom());
+    let panicked = tokio::spawn(job).await.unwrap_err();
+    assert_eq!(*panicked.into_panic().downcast::<&str>().unwrap(), "boom");
+    assert_eq!(events.outcomes()[0].1, JobOutcome::Panicked);
+    limit.run(ok()).await.unwrap();
+}
+
+// RC-011: the snapshot matches what can be observed
+#[tokio::test]
+async fn a_snapshot_matches_the_state() {
+    let limit = RateController::builder(1).max_queued(2).build().unwrap();
+    let held = hold(&limit).await;
+    let queued = limit.spawn(ok());
+    let held_snapshot = limit.snapshot();
+    assert_eq!(held_snapshot.in_flight, 1);
+    assert_eq!(held_snapshot.queued, 1);
+    held.finish(()).await;
+    queued.await.unwrap();
+    assert_eq!(held_snapshot.queued, 1, "a snapshot is a value"); // OB-005
+}
+
+// RC-012: wrapping keeps the input and output types
+#[tokio::test]
+async fn a_wrapped_function_keeps_its_contract() {
+    let limit = RateController::builder(1).build().unwrap();
+    let parse = limit.wrap(|text: &'static str| async move { text.parse::<u8>() });
+    assert_eq!(parse.call("42").await, Ok(42));
+    assert!(matches!(parse.call("x").await, Err(Error::Task(_))));
+}
+
+// RC-014: submitting after shutdown begins is refused
+#[tokio::test]
+async fn a_closed_controller_refuses_work() {
+    let limit = RateController::builder(1).build().unwrap();
+    limit.close(Shutdown::Drain);
+    assert_eq!(limit.run(ok()).await, Err(Error::Closed));
+}
+
+// RC-015: bad configuration fails at build and names the option
+#[test]
+fn bad_configuration_names_the_option() {
+    let option = |result: Result<RateController, ConfigError>| match result {
+        Err(ConfigError::Invalid { option, reason }) => {
+            assert!(!reason.is_empty());
+            option
+        }
+        other => panic!("expected an error, got {other:?}"),
+    };
+    let build = || RateController::builder(4);
+    let zero = Duration::ZERO;
+    assert_eq!(option(RateController::builder(0).build()), "concurrency");
+    assert_eq!(
+        option(build().queue_wait_timeout(zero).build()),
+        "queue_wait_timeout"
+    );
+    assert_eq!(
+        option(build().execution_timeout(zero).build()),
+        "execution_timeout"
+    );
+    assert_eq!(
+        option(build().graceful_shutdown_period(zero).build()),
+        "graceful_shutdown_period"
+    );
+    assert_eq!(
+        option(build().pre_admission_timeout(SECOND).build()),
+        "pre_admission_timeout"
+    );
+    assert_eq!(
+        option(build().sample_interval(SECOND).build()),
+        "sample_interval"
+    );
+    assert_eq!(
+        option(build().max_scaling_delta(2).build()),
+        "max_scaling_delta"
+    );
+    assert_eq!(
+        option(
+            build()
+                .concurrency_sampler(|_| None)
+                .max_scaling_delta(0)
+                .build()
+        ),
+        "max_scaling_delta"
+    );
+}
+
+#[allow(clippy::unused_async)]
+async fn boom() -> Result<(), &'static str> {
+    panic!("boom")
+}

@@ -1,0 +1,141 @@
+//! Gates and recorders shared by the behavior tests. Nothing here sleeps.
+#![allow(
+    dead_code,
+    unreachable_pub,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
+
+use std::{
+    convert::Infallible,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use limitful::{ControllerEvent, JobHandle, JobOutcome, RateController};
+use tokio::sync::oneshot;
+
+pub const MS: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// A job held open until the test releases it.
+pub struct Held<T = ()> {
+    pub job: JobHandle<T, Infallible>,
+    release: Option<oneshot::Sender<T>>,
+}
+
+impl<T: Send + 'static> Held<T> {
+    pub fn release(&mut self, value: T) {
+        let _ = self.release.take().expect("released once").send(value);
+    }
+
+    pub async fn finish(mut self, value: T) -> T {
+        self.release(value);
+        self.job.await.expect("the held job succeeds")
+    }
+}
+
+/// Starts a job and returns once it is running.
+pub async fn hold(limit: &RateController) -> Held {
+    let (started, running) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let job = limit.spawn(async move {
+        let _ = started.send(());
+        let _ = held.await;
+        Ok(())
+    });
+    running.await.expect("the job starts");
+    Held {
+        job,
+        release: Some(release),
+    }
+}
+
+/// Counts how many jobs are inside the work function at once.
+#[derive(Clone, Default)]
+pub struct Meter(Arc<(AtomicUsize, AtomicUsize)>);
+
+impl Meter {
+    pub async fn measure<T>(&self, work: impl Future<Output = T>) -> T {
+        struct Leave<'a>(&'a AtomicUsize);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let now = self.0.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let _leave = Leave(&self.0.0);
+        self.0.1.fetch_max(now, Ordering::SeqCst);
+        work.await
+    }
+
+    pub fn current(&self) -> usize {
+        self.0.0.load(Ordering::SeqCst)
+    }
+
+    pub fn peak(&self) -> usize {
+        self.0.1.load(Ordering::SeqCst)
+    }
+}
+
+/// A list tests append to from anywhere.
+#[derive(Debug)]
+pub struct Log<T>(Arc<Mutex<Vec<T>>>);
+
+impl<T> Clone for Log<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for Log<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T: Clone> Log<T> {
+    pub fn push(&self, value: T) {
+        self.0.lock().unwrap().push(value);
+    }
+
+    pub fn all(&self) -> Vec<T> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Every event of a controller, in order.
+pub fn record(limit: &RateController) -> Log<ControllerEvent> {
+    let log = Log::default();
+    let sink = log.clone();
+    limit
+        .subscribe(move |event| sink.push(event.clone()))
+        .detach();
+    log
+}
+
+impl Log<ControllerEvent> {
+    /// The outcome of each finished job, by id.
+    pub fn outcomes(&self) -> Vec<(String, JobOutcome)> {
+        let finished = |event| match event {
+            ControllerEvent::JobFinished {
+                job_id, outcome, ..
+            } => Some((job_id.to_string(), outcome)),
+            _ => None,
+        };
+        self.all().into_iter().filter_map(finished).collect()
+    }
+}
+
+pub async fn ok() -> Result<(), Infallible> {
+    Ok(())
+}
+
+/// Work that fails the test if it is ever polled.
+#[allow(clippy::unused_async)]
+pub async fn must_not_run() -> Result<(), ()> {
+    panic!("this job must never run")
+}

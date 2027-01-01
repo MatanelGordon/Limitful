@@ -15,7 +15,7 @@ readme = "README.md"
 default = []
 
 [dependencies]
-asyncband = { workspace = true, features = ["semaphore", "shutdown"] }
+asyncband = { workspace = true, features = ["completion"] }
 pin-project-lite.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util.workspace = true

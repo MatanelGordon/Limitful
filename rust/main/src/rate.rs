@@ -1,0 +1,289 @@
+//! At most `N` jobs in flight.
+
+use std::{fmt, sync::Arc, time::Duration};
+
+use crate::{
+    Clock, ConfigError, Controller, ControllerEvent, ControllerState, JobOptions, SampleContext,
+    Shutdown, StartEstimate, Subscription, TokioClock,
+    builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
+    controller::{admission_methods, sealed::Sealed},
+    engine::{Admission, Engine, Gate, Sampler},
+    events::{Hub, Listener},
+};
+
+/// Keeps at most `N` jobs in flight and the rest in a bounded queue.
+///
+/// Clones are handles to the same controller and share its slots and queue.
+///
+/// ```
+/// use limitful::RateController;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let limit = RateController::builder(8).max_queued(100).build()?;
+/// let name = String::from("ada");
+/// // The work may borrow, and it starts only once a slot is free.
+/// let length = limit.run(async { Ok::<_, std::io::Error>(name.len()) }).await?;
+/// assert_eq!(length, 3);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct RateController {
+    engine: Arc<Engine>,
+}
+
+impl RateController {
+    /// Starts a controller that allows `concurrency` jobs in flight.
+    ///
+    /// That number is a ceiling nothing exceeds. Zero is refused by
+    /// [`build`](RateBuilder::build).
+    pub fn builder(concurrency: usize) -> RateBuilder {
+        RateBuilder {
+            concurrency,
+            queue: QueueOptions::new(DEFAULT_MAX_QUEUED),
+            sampler: None,
+            sample_interval: None,
+            max_scaling_delta: None,
+            clock: Arc::new(TokioClock),
+            name: None,
+            listener: None,
+        }
+    }
+
+    admission_methods!();
+
+    /// Attaches a listener until the returned [`Subscription`] is dropped.
+    ///
+    /// Listeners run one at a time, in commit order, with no lock held.
+    pub fn subscribe(
+        &self,
+        listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,
+    ) -> Subscription {
+        self.engine.hub().subscribe(listener)
+    }
+
+    /// The controller's state now, as a value that never changes.
+    #[must_use]
+    pub fn snapshot(&self) -> RateSnapshot {
+        let reading = self.engine.read();
+        let (concurrency, effective_concurrency) = self
+            .engine
+            .with_gate(|Gate::Slots { limit, effective }| (*limit, *effective));
+        RateSnapshot {
+            state: reading.state,
+            concurrency,
+            effective_concurrency,
+            in_flight: reading.in_flight,
+            queued: reading.queued,
+            waiting_for_queue: reading.waiting,
+            totals: Totals {
+                rejected: reading.rejected,
+            },
+            listener_panics: self.engine.hub().panics(),
+            sampler_panics: reading.sampler_panics,
+        }
+    }
+
+    /// Begins shutdown and returns at once. From now on every submission gets
+    /// [`Error::Closed`](crate::Error::Closed).
+    ///
+    /// A later `CancelPending` escalates a drain. Any other repeat does nothing.
+    pub fn close(&self, mode: Shutdown) {
+        self.engine.close(mode);
+    }
+
+    /// Resolves once shutdown has finished. It does not start one.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it stops the wait, not the shutdown.
+    pub async fn closed(&self) {
+        self.engine.closed().await;
+    }
+}
+
+impl Sealed for RateController {
+    #[allow(private_interfaces)]
+    fn admission(&self) -> Arc<dyn Admission> {
+        Arc::clone(&self.engine) as Arc<dyn Admission>
+    }
+
+    fn starts_now(&self, options: &JobOptions) -> bool {
+        self.engine.can_start_now(options)
+    }
+
+    /// A slot frees when your work ends, which nobody can compute.
+    fn estimate(&self, options: &JobOptions) -> Option<StartEstimate> {
+        self.starts_now(options)
+            .then(|| StartEstimate::computed(Duration::ZERO))
+    }
+}
+
+impl Controller for RateController {}
+
+impl fmt::Debug for RateController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RateController")
+            .field(&self.snapshot())
+            .finish()
+    }
+}
+
+/// Configures a [`RateController`].
+#[must_use = "a builder does nothing until `build`"]
+pub struct RateBuilder {
+    concurrency: usize,
+    queue: QueueOptions,
+    sampler: Option<crate::engine::SampleFn>,
+    sample_interval: Option<Duration>,
+    max_scaling_delta: Option<usize>,
+    clock: Arc<dyn Clock>,
+    name: Option<Arc<str>>,
+    listener: Option<Listener<ControllerEvent>>,
+}
+
+impl RateBuilder {
+    /// How many jobs may wait. The default is 1,024. Zero means a job starts at
+    /// once or overflows.
+    pub fn max_queued(mut self, max_queued: usize) -> Self {
+        self.queue.max_queued = max_queued;
+        self
+    }
+
+    queue_methods!();
+
+    /// Lowers the number of jobs in flight while the controller runs.
+    ///
+    /// It is called before the first job and then once per
+    /// [`sample_interval`](Self::sample_interval). The value is clamped to
+    /// `1..=concurrency`; `None` keeps the current one. It runs on the timer, so
+    /// it must be quick and do no I/O. A panic keeps the current value and is
+    /// counted in the snapshot.
+    pub fn concurrency_sampler(
+        mut self,
+        sampler: impl Fn(&SampleContext) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
+        self.sampler = Some(Box::new(sampler));
+        self
+    }
+
+    /// How often the sampler runs. The default is one second.
+    pub fn sample_interval(mut self, interval: Duration) -> Self {
+        self.sample_interval = Some(interval);
+        self
+    }
+
+    /// The largest change one sample may make. The default is one.
+    pub fn max_scaling_delta(mut self, delta: usize) -> Self {
+        self.max_scaling_delta = Some(delta);
+        self
+    }
+
+    /// Reads time from `clock` instead of tokio's.
+    pub fn clock(mut self, clock: impl Clock) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Names the controller in events. Generated when not set.
+    pub fn name(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Attaches a listener that sees every event from the first one.
+    pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
+        self.listener = Some(Arc::new(listener));
+        self
+    }
+
+    /// Checks the options and creates the controller. Nothing runs yet.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] names the first option that cannot be used.
+    pub fn build(self) -> Result<RateController, ConfigError> {
+        if self.concurrency == 0 {
+            return Err(ConfigError::invalid("concurrency", "must be at least 1"));
+        }
+        self.queue.check()?;
+        positive("sample_interval", self.sample_interval)?;
+        if self.max_scaling_delta == Some(0) {
+            return Err(ConfigError::invalid(
+                "max_scaling_delta",
+                "must be at least 1",
+            ));
+        }
+        if self.sampler.is_none() {
+            let unused = self
+                .sample_interval
+                .map(|_| "sample_interval")
+                .or(self.max_scaling_delta.map(|_| "max_scaling_delta"));
+            if let Some(option) = unused {
+                return Err(ConfigError::invalid(
+                    option,
+                    "has no effect without `concurrency_sampler`",
+                ));
+            }
+        }
+        let sampler = self.sampler.map(|sample| Sampler {
+            sample,
+            every: self.sample_interval.unwrap_or(Duration::from_secs(1)),
+            max_delta: self.max_scaling_delta.unwrap_or(1),
+        });
+        let gate = Gate::Slots {
+            limit: self.concurrency,
+            effective: self.concurrency,
+        };
+        let settings = self
+            .queue
+            .settings(name_or_generated(self.name, "rate"), None);
+        let hub = Hub::new(self.listener);
+        Ok(RateController {
+            engine: Engine::new(settings, gate, self.clock, hub, None, sampler),
+        })
+    }
+}
+
+impl fmt::Debug for RateBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RateBuilder")
+            .field("concurrency", &self.concurrency)
+            .field("queue", &self.queue)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Counts since the controller was created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Totals {
+    /// Jobs refused at admission.
+    pub rejected: u64,
+}
+
+/// A [`RateController`]'s state at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RateSnapshot {
+    /// The lifecycle state.
+    pub state: ControllerState,
+    /// The ceiling given to the builder.
+    pub concurrency: usize,
+    /// Jobs allowed in flight now, at or below the ceiling.
+    pub effective_concurrency: usize,
+    /// Jobs running.
+    pub in_flight: usize,
+    /// Jobs in the queue.
+    pub queued: usize,
+    /// Callers waiting for room in the queue.
+    pub waiting_for_queue: usize,
+    /// Counts since creation.
+    pub totals: Totals,
+    /// Listener calls that panicked.
+    pub listener_panics: u64,
+    /// Sampler calls that panicked.
+    pub sampler_panics: u64,
+}

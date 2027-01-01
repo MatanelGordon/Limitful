@@ -12,8 +12,6 @@ use std::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::events::CancelCause;
-
 /// What a full queue does with a new job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow {
@@ -166,7 +164,7 @@ impl JobOptions {
     }
 
     /// Credits the job spends on a
-    /// [`ThroughputController`](crate::ThroughputController). Counts as `1` when
+    /// `ThroughputController`. Counts as `1` when
     /// not set. A `RateController` refuses any explicit cost.
     #[must_use]
     pub fn cost(mut self, cost: u32) -> Self {
@@ -223,6 +221,3 @@ impl StartEstimate {
         self.starts_in
     }
 }
-
-/// Why running or queued work is being cancelled.
-pub(crate) type Cause = CancelCause;
