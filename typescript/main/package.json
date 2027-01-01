@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/MatanelGordon/Limitful.git",
+    "url": "git+https://github.com/MatanelGordon/Limitful.git",
     "directory": "typescript/main"
   },
   "homepage": "https://github.com/MatanelGordon/Limitful#readme",
@@ -21,30 +21,34 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     }
   },
   "files": [
     "dist/",
-    "package.json"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "tsc --project tsconfig.json",
+    "build": "npm run clean:dist && tsc --project tsconfig.json",
     "test": "vitest run --no-coverage",
-    "lint": "tsc --noEmit",
-    "typecheck": "tsc --noEmit",
-    "format:check": "prettier --check \"src/**/*.ts\"",
-    "format": "prettier --write \"src/**/*.ts\"",
-    "clean": "rm -rf dist",
-    "ci": "tsc --noEmit && vitest run --no-coverage && prettier --check \"src/**/*.ts\""
+    "test:coverage": "vitest run --coverage",
+    "lint": "oxlint --config ../.oxlintrc.json --deny-warnings --no-error-on-unmatched-pattern src test",
+    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.test.json",
+    "format:check": "prettier --check --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"*.{json,ts,mts}\"",
+    "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"*.{json,ts,mts}\"",
+    "check:package": "publint --strict && attw --pack . --profile esm-only",
+    "clean": "npm run clean:dist && rm -rf coverage",
+    "clean:dist": "rm -rf dist",
+    "ci": "npm run lint && npm run format:check && npm run typecheck && npm run test:coverage && npm run build && npm run check:package"
   },
-  "devDependencies": {
-    "prettier": "3.9.10",
-    "typescript": "7.0.2",
-    "vitest": "5.0.3"
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
   }
 }
