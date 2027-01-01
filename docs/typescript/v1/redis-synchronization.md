@@ -1,5 +1,6 @@
 # Redis synchronization
 
+> **Not in the package yet.** This page describes the design.
 > [TypeScript v1](./README.md) follows
 > [Redis synchronization](../../subsystems/redis-synchronization.md).
 

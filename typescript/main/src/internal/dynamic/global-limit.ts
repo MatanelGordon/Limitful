@@ -1,0 +1,228 @@
+import type { Gate } from "../gate.js";
+import { Heap, type HeapEntry } from "../heap.js";
+import type { Lane } from "../lane.js";
+import type { Scheduler } from "../scheduler.js";
+
+/** Every eighth slot goes to the group with the oldest job, so none starves. */
+const FAIR_TURN_INTERVAL = 8;
+
+/** A group in line for a slot, ranked by one of its queued jobs. */
+type Candidate = HeapEntry & {
+  readonly member: Member;
+  band: number;
+  sequence: number;
+};
+
+/**
+ * One concurrency limit across the schedulers of many groups.
+ *
+ * A queued job that its own group would let start puts the group in line. Each
+ * free slot then goes to one group at a time: the one whose first job has the
+ * highest priority, and among those the one that has waited longest. Neither a
+ * start nor a submission looks at groups that are not in line.
+ */
+export class GlobalLimit {
+  readonly concurrency: number;
+  readonly #byPriority = new Heap<Candidate>((a, b) =>
+    a.band === b.band ? a.sequence < b.sequence : a.band > b.band,
+  );
+  readonly #byAge = new Heap<Candidate>((a, b) => a.sequence < b.sequence);
+  #running = 0;
+  /** The group that may take a slot now. */
+  #turn: Member | undefined;
+  #turnsSinceFair = 0;
+  #scheduled = false;
+
+  constructor(concurrency: number) {
+    this.concurrency = concurrency;
+  }
+
+  /** Whether a new job may start without overtaking a queued one. */
+  get isOpen(): boolean {
+    return this.#hasSlot && this.#byAge.size === 0;
+  }
+
+  get #hasSlot(): boolean {
+    return this.#running < this.concurrency;
+  }
+
+  /** Adds a group. `policy` is its own limit. */
+  join(policy: Gate): Member {
+    return new Member(this, policy);
+  }
+
+  isTurnOf(member: Member): boolean {
+    return this.#turn === member && this.#hasSlot;
+  }
+
+  /** Puts a group in line, or updates its place. */
+  enter(member: Member): void {
+    if (!this.#rank(member)) return;
+    if (this.#hasSlot) this.#schedule();
+  }
+
+  leave(member: Member): void {
+    this.#byPriority.remove(member.highest);
+    this.#byAge.remove(member.oldest);
+  }
+
+  take(member: Member): void {
+    this.#running++;
+    if (this.#turn !== member) return;
+    this.#turn = undefined;
+    this.#turnsSinceFair = (this.#turnsSinceFair + 1) % FAIR_TURN_INTERVAL;
+  }
+
+  giveBack(member: Member): void {
+    this.#running--;
+    // Its own queue may want the slot, and must not lose it to a newer call.
+    this.#rank(member);
+    if (this.#byAge.size > 0) this.#schedule();
+  }
+
+  /** Ranks a group by its queued jobs as they are now. False if it has none that could start. */
+  #rank(member: Member): boolean {
+    const { lane } = member;
+    const highest = lane.highest();
+    const oldest = lane.oldest();
+    if (highest === undefined || oldest === undefined) {
+      this.leave(member);
+      return false;
+    }
+    place(this.#byPriority, member.highest, highest);
+    place(this.#byAge, member.oldest, oldest);
+    return true;
+  }
+
+  /** The next group in line. Jobs may have left since it was ranked. */
+  #next(): Member | undefined {
+    const line =
+      this.#turnsSinceFair + 1 >= FAIR_TURN_INTERVAL
+        ? this.#byAge
+        : this.#byPriority;
+    for (;;) {
+      const first = line.first;
+      if (first === undefined) return undefined;
+      const { band, sequence } = first;
+      if (
+        this.#rank(first.member) &&
+        first.band === band &&
+        first.sequence === sequence
+      ) {
+        return first.member;
+      }
+    }
+  }
+
+  /** In a microtask, so that all groups that became ready together are in line. */
+  #schedule(): void {
+    if (this.#scheduled) return;
+    this.#scheduled = true;
+    queueMicrotask(() => {
+      try {
+        this.#handOut();
+      } finally {
+        this.#scheduled = false;
+        // Only a clock that threw leaves work behind.
+        if (this.#hasSlot && this.#byAge.size > 0) this.#schedule();
+      }
+    });
+  }
+
+  #handOut(): void {
+    while (this.#hasSlot) {
+      const member = this.#next();
+      if (member === undefined) return;
+      // It enters again if it wants more than this one slot.
+      this.leave(member);
+      this.#turn = member;
+      try {
+        member.wake();
+      } finally {
+        this.#turn = undefined;
+      }
+    }
+  }
+}
+
+/** The gate of one group: its own limit, and then the global one. */
+export class Member implements Gate {
+  readonly highest: Candidate;
+  readonly oldest: Candidate;
+  readonly #limit: GlobalLimit;
+  readonly #policy: Gate;
+  #scheduler: Scheduler | undefined;
+
+  constructor(limit: GlobalLimit, policy: Gate) {
+    this.#limit = limit;
+    this.#policy = policy;
+    this.highest = { member: this, index: -1, band: 0, sequence: 0 };
+    this.oldest = { member: this, index: -1, band: 0, sequence: 0 };
+  }
+
+  get lane(): Lane {
+    return this.#scheduler?.lanes[0] as Lane;
+  }
+
+  /** Called once, before the scheduler gets its first job. */
+  attach(scheduler: Scheduler): void {
+    this.#scheduler = scheduler;
+  }
+
+  wake(): void {
+    this.#scheduler?.wake();
+  }
+
+  leave(): void {
+    this.#limit.leave(this);
+  }
+
+  /** With jobs queued, the scheduler only asks about one of them. Otherwise it asks about a new one. */
+  eligibleAt(lane: number, cost: number, now: number): number {
+    const at = this.#policy.eligibleAt(lane, cost, now);
+    if (this.lane.queued === 0) {
+      return at > now || this.#limit.isOpen ? at : Infinity;
+    }
+    if (at > now || this.lane.blockedUntil(cost) > now) {
+      this.#limit.leave(this);
+      return at;
+    }
+    if (this.#limit.isTurnOf(this)) return at;
+    this.#limit.enter(this);
+    return Infinity;
+  }
+
+  reserve(lane: number, cost: number, now: number): void {
+    this.#policy.reserve(lane, cost, now);
+    this.#limit.take(this);
+  }
+
+  confirm(lane: number, cost: number): void {
+    this.#policy.confirm(lane, cost);
+  }
+
+  rollback(lane: number, cost: number, reservedAt: number): void {
+    this.#policy.rollback(lane, cost, reservedAt);
+    this.#limit.giveBack(this);
+  }
+
+  release(lane: number, cost: number): void {
+    this.#policy.release(lane, cost);
+    this.#limit.giveBack(this);
+  }
+}
+
+/** Puts a candidate where `job` ranks it, unless it is there already. */
+function place(
+  heap: Heap<Candidate>,
+  candidate: Candidate,
+  job: Readonly<{ band: number; sequence: number }>,
+): void {
+  if (candidate.index >= 0) {
+    if (candidate.sequence === job.sequence) return;
+    heap.remove(candidate);
+  }
+  candidate.band = job.band;
+  candidate.sequence = job.sequence;
+  heap.add(candidate);
+}

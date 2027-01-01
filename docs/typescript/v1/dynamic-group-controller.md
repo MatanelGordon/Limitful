@@ -1,5 +1,6 @@
 # DynamicGroupController
 
+> **Not in the package yet.** This page describes the design.
 > [TypeScript v1](./README.md) follows
 > [DynamicGroupController](../../utilities/dynamic-group-controller-draft.md).
 
@@ -35,6 +36,10 @@ const handle = controller.wrap(processTenantRequest);
 const result = await handle({ tenantId: "tenant-42", payload });
 if (!result.ok) report(result.error);
 ```
+
+Every group states its own `maxQueued`. There is no default, because the bound
+counts once per active group
+([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
 
 `idleTimeToLive` and `maxActiveGroups` are required because group keys are often
 attacker-controlled. `globalConcurrency` is strongly recommended: without it,
@@ -126,6 +131,7 @@ policy into a cache outside the controller.
 export type DynamicRateGroup = CommonControllerOptions &
   Readonly<{
     limit: number;
+    maxQueued: number;
     per?: null;
     adaptive?: AdaptiveCapacityPolicy;
   }>;
@@ -133,6 +139,7 @@ export type DynamicRateGroup = CommonControllerOptions &
 export type DynamicThroughputGroup = CommonControllerOptions &
   Readonly<{
     limit: number;
+    maxQueued: number;
     per: Duration;
     strategy: ThroughputStrategy;
     minimumStartSpacing?: Duration;
@@ -160,8 +167,8 @@ configuration still throws synchronously at creation.
 - `per` omitted or `null`: `limit` means maximum in-flight work.
 - `per: Duration`: `limit` means credits per period and `strategy` is required.
 
-Both variants accept all common controller configuration. Throughput-only fields
-cannot appear on a rate child.
+Both variants require `maxQueued` and accept all common controller configuration.
+Throughput-only fields cannot appear on a rate child.
 
 ## Group lifecycle
 

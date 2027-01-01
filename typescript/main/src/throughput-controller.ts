@@ -1,4 +1,9 @@
 import type {
+  AdaptiveCapacityPolicy,
+  AdaptiveEvent,
+  AdaptiveSnapshot,
+} from "./adaptive-capacity.js";
+import type {
   CommonControllerOptions,
   Controller,
   ControllerEvent,
@@ -15,10 +20,9 @@ import {
 } from "./internal/options.js";
 import { maxCostOf, ThroughputMeter } from "./internal/throughput/meter.js";
 import { readThroughputRule } from "./internal/throughput/read-rule.js";
-import {
-  requireInteger,
-  requireNoSynchronization,
-} from "./internal/validate.js";
+import { SpendRate } from "./internal/throughput/spend-rate.js";
+import { readScope } from "./internal/synchronization/read-scope.js";
+import { refuseSharedAdaptive, requireInteger } from "./internal/validate.js";
 import {
   fail,
   type LimitfulPromise,
@@ -28,7 +32,11 @@ import {
 import type { ThroughputRule, ThroughputStrategy } from "./throughput-rule.js";
 
 export type ThroughputControllerOptions = CommonControllerOptions &
-  ThroughputRule;
+  ThroughputRule &
+  Readonly<{
+    /** Moves the limit with the load, never above `limit`. Without it, the limit is fixed. */
+    adaptive?: AdaptiveCapacityPolicy | undefined;
+  }>;
 
 /**
  * A complete new rule. Settings it leaves out are turned off, not kept.
@@ -59,6 +67,8 @@ export type QuotaAdjustment = Readonly<{
 export type QuotaAdjustmentError =
   | Readonly<{ type: "controller-closed" }>
   | Readonly<{ type: "no-quota" }>
+  /** The balance belongs to a synchronization scope, which cannot adjust it yet. */
+  | Readonly<{ type: "quota-is-shared" }>
   | Readonly<{ type: "invalid-adjustment"; reason: string }>
   /** A subtraction larger than the balance changes nothing. */
   | Readonly<{ type: "insufficient-credits"; balance: number }>;
@@ -66,11 +76,19 @@ export type QuotaAdjustmentError =
 export type ThroughputSnapshot = ControllerSnapshot &
   Readonly<{
     limit: number;
+    /** The limit in force now. It differs from `limit` only with an adaptive policy. */
+    effectiveLimit: number;
+    /** Only with an adaptive policy. */
+    adaptive?: AdaptiveSnapshot;
     per: Duration;
     strategy: ThroughputStrategy;
     /** Rises by one with every accepted `update()`. Starts at 1. */
     generation: number;
-    /** Credits the strategy would allow right now, before pacing and quota. */
+    /**
+     * Credits the strategy would allow right now, before pacing and quota. With
+     * `synchronization`, other controllers may have spent some of them, and the
+     * same is true of `quota` and `nextStartIn`.
+     */
     availableCredits: number;
     /** Credits spent since creation. */
     spentCredits: number;
@@ -112,7 +130,8 @@ export type ThroughputOnlyEvent =
       previousGeneration: number;
     }>;
 
-export type ThroughputEvent = ControllerEvent | ThroughputOnlyEvent;
+export type ThroughputEvent =
+  ControllerEvent | ThroughputOnlyEvent | AdaptiveEvent;
 
 /** Limits how much work starts over time. */
 export interface ThroughputController extends Controller<
@@ -132,7 +151,10 @@ export interface ThroughputController extends Controller<
 }
 
 /** Starts committed before other work on the event loop gets a turn. */
-const DISPATCH_BATCH = 256;
+export const DISPATCH_BATCH = 256;
+
+/** The share of a limit that counts as all of it. Late timers hide the rest. */
+const NEARLY_ALL = 0.95;
 
 /**
  * Creates a controller that starts at most `limit` credits of work per `per`
@@ -144,23 +166,59 @@ const DISPATCH_BATCH = 256;
 export function createThroughputController(
   options: ThroughputControllerOptions,
 ): ThroughputController {
-  requireNoSynchronization(options.synchronization);
-  const rule = readThroughputRule(options);
+  refuseSharedAdaptive(options);
+  const scope = readScope("ThroughputController", options.synchronization);
+  const readRule = (from: ThroughputRule): ThroughputRule => {
+    const next = readThroughputRule(from);
+    return scope === undefined ? next : requireShareable(next);
+  };
+  /** The scope paces the starts of all controllers. Doing it here as well would only add gaps. */
+  const localRule = (from: ThroughputRule): ThroughputRule =>
+    scope === undefined ? from : withoutPacing(from);
+  let rule = readRule(options);
   const lane = readQueueOptions(options);
   const owner = readOwnerOptions(options);
   const { clock } = owner;
-  const gate = new ThroughputGate(new ThroughputMeter(rule, clock.now()));
+  const gate = new ThroughputGate(
+    new ThroughputMeter(localRule(rule), clock.now()),
+  );
   let generation = 1;
-  const { controller, scheduler } = createScheduledController<ThroughputEvent>({
-    idPrefix: "throughput",
-    owner,
-    warnings: queueWarnings(lane),
-    lanes: [lane],
-    gate,
-    maxCost: () => gate.meter.maxCost,
-    announces: "credits",
-    dispatchBatch: DISPATCH_BATCH,
-  });
+  const spendRate = new SpendRate();
+  const { adaptation, controller, scheduler } =
+    createScheduledController<ThroughputEvent>({
+      idPrefix: "throughput",
+      owner,
+      warnings: queueWarnings(lane),
+      lanes: [lane],
+      gate,
+      claims: scope && {
+        scope,
+        heldWhileRunning: false,
+        describe: (identity, { cost }) => ({
+          type: "throughput",
+          identity,
+          cost,
+          rule,
+          epoch: generation,
+        }),
+      },
+      maxCost: () => gate.meter.maxCost,
+      announces: "credits",
+      dispatchBatch: DISPATCH_BATCH,
+      adaptive: options.adaptive && {
+        policy: options.adaptive,
+        ceiling: rule.limit,
+        setCapacity: (capacity, now) => gate.meter.setLimit(capacity, now),
+        onResume: (now) => spendRate.restart(gate.spentCredits, now),
+        used: (now) =>
+          spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
+        holdsBack: (cost, used, now) =>
+          gate.meter.isLimiting(cost, now) ||
+          // A large batch of starts may still be under way.
+          (gate.meter.eligibleAt(cost, now) <= now &&
+            used >= gate.meter.limit * NEARLY_ALL),
+      },
+    });
 
   // A drain may need either method to be able to finish.
   const isClosed = (): boolean => scheduler.snapshot().state === "closed";
@@ -174,7 +232,7 @@ export function createThroughputController(
     let nextRule: ThroughputRule;
     let maxQueued: number | undefined;
     try {
-      nextRule = readThroughputRule(next);
+      nextRule = readRule(next);
       maxQueued =
         next.maxQueued === undefined
           ? undefined
@@ -189,7 +247,13 @@ export function createThroughputController(
     scheduler.reconfigure(
       () => {
         generation++;
-        gate.meter = gate.meter.replaceRule(nextRule, clock.now());
+        rule = nextRule;
+        adaptation?.setCeiling(rule.limit);
+        gate.meter = gate.meter.replaceRule(
+          localRule(rule),
+          clock.now(),
+          adaptation?.effective,
+        );
         if (maxQueued !== undefined) scheduler.setMaxQueued(0, maxQueued);
       },
       () => ({ type: "configuration-updated", generation, previousGeneration }),
@@ -204,6 +268,7 @@ export function createThroughputController(
     if (isClosed()) return { type: "controller-closed" };
     const { quota } = gate.meter;
     if (quota === undefined) return { type: "no-quota" };
+    if (scope !== undefined) return { type: "quota-is-shared" };
     const reason = invalidAdjustment(type, credits);
     if (reason !== undefined) return { type: "invalid-adjustment", reason };
     const previousBalance = quota.balance(clock.now());
@@ -238,6 +303,8 @@ export function createThroughputController(
       return Object.freeze({
         ...scheduler.snapshot(),
         limit,
+        effectiveLimit: meter.limit,
+        ...(adaptation && { adaptive: adaptation.snapshot() }),
         per,
         strategy,
         generation,
@@ -257,6 +324,22 @@ export function createThroughputController(
     },
   });
 }
+
+/** Refuses a quota that nothing could ever fill up again. */
+function requireShareable(rule: ThroughputRule): ThroughputRule {
+  if (rule.quota?.type === "manual") {
+    throw new TypeError(
+      'quota.type "manual" cannot be used with synchronization, because adjustQuota() does not reach the shared balance yet. Use "refill" or "reset".',
+    );
+  }
+  return rule;
+}
+
+const withoutPacing = ({
+  minimumStartSpacing: _spacing,
+  smooth: _smooth,
+  ...rule
+}: ThroughputRule): ThroughputRule => rule;
 
 const settle = <E extends Readonly<{ type: string }>>(
   error: E | undefined,
@@ -281,7 +364,7 @@ function invalidAdjustment(
 }
 
 /** Spends credits at the start of a job and never gives them back when it ends. */
-class ThroughputGate implements Gate {
+export class ThroughputGate implements Gate {
   meter: ThroughputMeter;
   spentCredits = 0;
 
@@ -307,7 +390,10 @@ class ThroughputGate implements Gate {
 
   release(): void {}
 
-  trial(now: number): ThroughputMeter {
-    return this.meter.clone(now);
+  trial(now: number, atCeiling = false): ThroughputMeter {
+    const copy = this.meter.clone(now);
+    const { limit } = copy.rule;
+    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now);
+    return copy;
   }
 }

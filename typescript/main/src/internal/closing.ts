@@ -25,14 +25,22 @@ export function waitUnlessAborted(
   closed: Promise<LimitfulResult<void, never>>,
   signal: AbortSignal | undefined,
 ): LimitfulPromise<void, CloseError> {
-  if (signal === undefined) return toLimitfulPromise(closed.then((it) => it));
+  return stopWaitingOnAbort(closed, signal, { type: "close-cancelled" });
+}
+
+/** Resolves with `done`, or with `stopped` if the signal aborts first. */
+export function stopWaitingOnAbort<E extends Readonly<{ type: string }>>(
+  done: Promise<LimitfulResult<void, never>>,
+  signal: AbortSignal | undefined,
+  stopped: E,
+): LimitfulPromise<void, E> {
+  if (signal === undefined) return toLimitfulPromise(done.then((it) => it));
   return toLimitfulPromise(
-    new Promise<LimitfulResult<void, CloseError>>((resolve) => {
-      const stop = (): void =>
-        resolve(fail(libraryError({ type: "close-cancelled" })));
+    new Promise<LimitfulResult<void, E>>((resolve) => {
+      const stop = (): void => resolve(fail(libraryError(stopped)));
       if (signal.aborted) return stop();
       signal.addEventListener("abort", stop, { once: true });
-      void closed.then((result) => {
+      void done.then((result) => {
         signal.removeEventListener("abort", stop);
         resolve(result);
       });

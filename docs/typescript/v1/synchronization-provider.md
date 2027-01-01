@@ -1,5 +1,6 @@
 # SynchronizationProvider
 
+> **Not in the package yet.** This page describes the design.
 > [TypeScript v1](./README.md) follows
 > [SynchronizationProvider](../../utilities/synchronization-provider.md).
 

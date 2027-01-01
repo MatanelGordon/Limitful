@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { milliseconds, type ThroughputStrategy } from "../src/index.js";
 import { ThroughputMeter } from "../src/internal/throughput/meter.js";
+import { SpendRate } from "../src/internal/throughput/spend-rate.js";
 
 const meterOf = (strategy: ThroughputStrategy, limit = 2) =>
   new ThroughputMeter({ limit, per: milliseconds(1_000), strategy }, 0);
@@ -63,4 +64,17 @@ it("spends a whole bucket at one instant, whatever the clock reads", () => {
   }
   expect(meter.eligibleAt(1, now)).toBeGreaterThan(now + 166);
   expect(meter.available(now)).toBe(0);
+});
+
+describe("measuring the spend rate", () => {
+  it("counts the last period, and averages over a longer gap", () => {
+    const rate = new SpendRate();
+    rate.restart(100, 0);
+    expect(rate.measure(104, 1_000, 500)).toBe(4);
+    expect(rate.measure(110, 1_000, 1_000)).toBe(10);
+    // Since 500, six credits. Since 1000, none.
+    expect(rate.measure(110, 1_000, 1_500)).toBe(6);
+    expect(rate.measure(130, 1_000, 5_500)).toBe(5);
+    expect(rate.measure(130, 1_000, 60_000)).toBe(0);
+  });
 });

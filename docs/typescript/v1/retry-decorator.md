@@ -1,193 +1,240 @@
-# RetryDecorator
+# Retries
 
-> [TypeScript v1](./README.md) follows
-> [RetryDecorator](../../utilities/retry-decorator.md).
-
-The simple TypeScript surface is the higher-order function `withRetry`. It wraps
-an ordinary function; it is not a class and is unrelated to TypeScript's
-experimental `@decorator` syntax.
-
-## Simple user: awaited retry
+`withRetry` repeats a function's failed calls.
 
 ```ts
-const resilientFetch = withRetry(fetchProfile, {
-  attempts: 3,
-  delay: milliseconds(100),
-});
+const loadUser = withRetry(fetchUser);
 
-const result = await resilientFetch(
-  { userId: "user-42" },
-  { signal: request.signal },
-);
-if (!result.ok) report(result.error);
+const result = await loadUser({ userId: "42" }, { signal: request.signal });
+if (result.ok) render(result.value);
+else report(result.error);
 ```
 
-`attempts` includes the first execution. Three attempts means at most one
-initial call and two retries. The returned [LimitfulPromise](./controller.md#results-and-promises)
-settles once with the final result. To throw only after retry policy finishes,
-use `await resilientFetch(input).orThrow()`. Unwrapping never starts an attempt.
+It makes up to **three attempts** in total and waits **100 ms** before each
+retry. The promise settles once, with the final result.
 
-## Advanced user: classification and backoff
+The language-neutral rules are in
+[RetryDecorator](../../utilities/retry-decorator.md).
+
+## With a controller
+
+Wrap the function with the controller first, and with the retry second:
+
+```ts
+const controller = createRateController({ concurrency: 8 });
+
+const loadUser = withRetry(controller.wrap(fetchUser));
+```
+
+Every attempt goes through the queue. Nothing holds a slot between attempts.
+
+The other order is allowed too:
+
+```ts
+const controller = createRateController({ concurrency: 8 });
+
+const loadUser = controller.wrapResult(withRetry(fetchUser));
+```
+
+It holds **one slot** for all attempts and the waits between them. Choose it only
+if the whole sequence must count as one running job. A throughput limit then
+counts only the first attempt.
+
+## Choose the attempts and the waits
+
+```ts
+const loadUser = withRetry(fetchUser, {
+  attempts: 5,
+  backoff: exponentialBackoffPolicy({
+    base: milliseconds(100),
+    max: seconds(5),
+    jitter: true,
+  }),
+});
+```
+
+- `attempts` includes the first call. One means no retry.
+- Use either `delay`, a fixed wait, or `backoff`. Both together throw.
+- `exponentialBackoffPolicy` doubles the wait each time, up to `max`. Set
+  `factor` for another growth.
+- There is **no jitter** unless you ask for it. With `jitter: true`, each wait is
+  a random part of the computed one. That keeps clients that failed together from
+  retrying together.
+
+## What is retried
+
+Without `classify`, a failure of the **task** is retried: a throw, a rejection, or
+an error that a `wrapResult` task returned. That includes a `TypeError`, because
+`fetch` reports network failures that way.
+
+Without a controller, a function reports failure by throwing, or by returning the
+result of a controlled function. Any other object it returns is its value, also
+`{ ok: false }`. Use `controller.wrapResult` for a function that returns those.
+
+Decisions of **Limitful** are not retried:
+
+- a full queue and other refusals, because retrying adds load to an overload
+- a wait or an execution that took too long, because the work may have happened
+- the `retry-exhausted` of a nested retry
+
+Give `classify` to decide yourself:
 
 ```ts
 type FetchFailure =
   | Readonly<{ type: "http"; status: number; retryAfterMs?: number }>
-  | Readonly<{ type: "network"; cause: unknown }>
-  | Readonly<{ type: "cancelled" }>;
+  | Readonly<{ type: "network"; cause: unknown }>;
 
-declare function fetchProfile(input: { userId: string }): Promise<Result<Profile, FetchFailure>>;
+async function fetchProfile({
+  userId,
+}: Readonly<{ userId: string }>): Promise<Result<User, FetchFailure>> {
+  const response = await fetch(`/users/${userId}`);
+  return response.ok
+    ? { ok: true, value: (await response.json()) as User }
+    : { ok: false, error: { type: "http", status: response.status } };
+}
 
-const resilientFetch = withRetry(controller.wrapResult(fetchProfile), {
-  attempts: 5,
+const controller = createRateController({ concurrency: 8 });
+
+const loadProfile = withRetry(controller.wrapResult(fetchProfile), {
   classify: (error) => {
-    if (error.type === "http" && error.status === 429) {
-      return { type: "throttled" };
-    }
-    if (error.type === "http" && error.status >= 400 && error.status < 500) {
-      return { type: "caller-error" };
-    }
-    return { type: "transient-failure" };
+    if (error.type === "queue-full") return { type: "overloaded" };
+    if (error.type === "task-threw") return { type: "transient-failure" };
+    if (error.type !== "task-failed") return { type: "ignore" };
+    const failure = error.cause;
+    if (failure.type === "network") return { type: "transient-failure" };
+    return failure.status === 429
+      ? { type: "throttled" }
+      : { type: "caller-error" };
   },
-  backoff: (context) =>
-    context.error.type === "http" && context.error.retryAfterMs !== undefined
-      ? milliseconds(context.error.retryAfterMs)
+  backoff: ({ attempt, error, random }) =>
+    error.type === "task-failed" &&
+    error.cause.type === "http" &&
+    error.cause.retryAfterMs !== undefined
+      ? milliseconds(error.cause.retryAfterMs)
       : exponentialBackoff({
-          attempt: context.attempt,
+          attempt,
           base: milliseconds(100),
           max: seconds(5),
-          jitter: context.random,
+          jitter: random,
         }),
-  retryPriority: { type: "probabilistic", probability: 0.25 },
-  random,
-  clock,
-  onEvent: (event) => metrics.observe(event),
 });
 ```
 
-The classifier is caller policy. Limitful never guesses capacity meaning from an
-HTTP-shaped object, an exception class, or an error message.
+`throttled`, `overloaded` and `transient-failure` are retried. `caller-error`,
+`ignore`, `cancelled` and `success` are not.
 
-## Proposed shape
+`classify` can turn on retries for refusals and timeouts. It cannot do so for a
+cancelled call, a closed controller or invalid call options. Those always end the
+retry, also when they come from another controller inside the task.
 
-```ts
-export type OutcomeClass =
-  | Readonly<{ type: "success" }>
-  | Readonly<{ type: "throttled" }>
-  | Readonly<{ type: "overloaded" }>
-  | Readonly<{ type: "transient-failure" }>
-  | Readonly<{ type: "caller-error" }>
-  | Readonly<{ type: "ignore" }>
-  | Readonly<{ type: "cancelled" }>;
+## Errors
 
-export type RetryOptions<
-  Input extends object,
-  Failure extends object,
-> = Readonly<{
-  attempts: number;
-  delay?: Duration;
-  classify?: (
-    failure: Failure,
-    context: RetryContext<Input, Failure>,
-  ) => OutcomeClass;
-  backoff?: (context: RetryContext<Input, Failure>) => Duration;
-  retryPriority?: RetryPriority;
-  random?: RandomSource;
-  clock?: Clock;
-  onEvent?: (event: RetryEvent<Failure>) => void;
-}>;
+| Error | When |
+| --- | --- |
+| The failure itself | The first attempt failed and may not be retried |
+| `retry-exhausted` | Otherwise. `errors` holds the error of every attempt |
+| `cancelled` | The signal aborted, also during a wait. The `stage` is `executing` if an attempt ran before that wait |
+| `deadline-unreachable`, `timed-out` | No attempt could start before the `startDeadline` |
+| `retry-policy-threw` | `classify`, `backoff`, `random` or the clock threw or returned something unusable |
 
-type TaskThrewError = Extract<LimitfulError, { type: "task-threw" }>;
-type CancelledError = Extract<LimitfulError, { type: "cancelled" }>;
+The `reason` of `retry-exhausted` is `no-attempts-left`, or `not-retryable` if a
+later failure was not worth repeating.
 
-type Retried<Input extends object, Value, Failure extends object> =
-  ControlledFunction<Input, Value,
-    Failure | RetryExhaustedError<Failure> | CancelledError>;
+## Options
 
-export declare function withRetry<Input extends object, Value, Failure extends object>(
-  task: ControlledFunction<Input, Value, Failure>,
-  options: RetryOptions<Input, Failure>,
-): Retried<Input, Value, Failure>;
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `attempts` | 3 | The most attempts, including the first |
+| `delay` | 100 ms | A fixed wait before each retry |
+| `backoff` | none | Computes each wait instead |
+| `classify` | see [above](#what-is-retried) | Says what a failure means |
+| `retryPriority` | `{ type: "none" }` | Where a retry goes in the controller's queue |
+| `onEvent` | none | Receives `attempt-failed` after every failed attempt. The errors that always end the retry are not announced |
+| `onListenerError` | none | Receives errors thrown by `onEvent` |
+| `random` | `Math.random` | The random source |
+| `clock` | the system clock | The time source, for tests. It is not taken from the controller |
 
-export declare function withRetry<Input extends object, Value>(
-  task: Task<Input, Value>,
-  options: RetryOptions<Input, TaskThrewError>,
-): Retried<Input, Value, TaskThrewError>;
-```
+`retryPriority` is `none`, `full` (ahead of queued work, at priority 5) or
+`{ type: "probabilistic", probability }`. It needs a function that a controller
+has wrapped, without `shareJobBy`. Otherwise `withRetry` throws.
 
-The returned function preserves the input and call options. A successful
-attempt fulfills the `LimitfulPromise` with its value in a `LimitfulResult`.
-A non-retryable failure passes through. Exhaustion returns one typed
-aggregate containing every attempt failure.
+## Call options
 
-Plain thrown or rejected work becomes `TaskThrewError`. For a controlled
-task reporting domain failures, use `controller.wrapResult` to preserve
-both domain and controller errors. Invalid configuration throws when
-`withRetry` creates the wrapper, before any call can be submitted.
+A retried function takes the [call options](./controller.md#call-options) of the
+function it wraps. Without a controller there is no queue, so only `id` and
+`signal` are accepted.
 
-```ts
-type RetryExhaustedError<Failure extends object> = Readonly<{
-  type: "retry-exhausted";
-  attempts: number;
-  errors: readonly Failure[];
-}>;
-```
+A `startDeadline` counts until the first attempt starts. Later attempts do not
+have to meet it. If every attempt so far was refused and the next one would come
+after the deadline, the call ends at once with `deadline-unreachable`.
 
-Cancellation is terminal before classification. It stops a backoff immediately
-and can never be overridden by `classify`.
-
-## Correct composition with controllers
-
-```ts
-const controlledCall = controller.wrap(callVendor);
-const resilientCall = withRetry(controlledCall, retryOptions);
-```
-
-Each attempt enters the controller independently. A failed attempt releases its
-slot before the retry delay, so backoff owns no capacity.
-
-```ts
-// Usually wrong: one controller slot encloses every attempt and delay.
-const slotHoldingCall = controller.wrapResult(
-  withRetry(callVendor, retryOptions),
-);
-```
-
-`wrapResult` propagates the final retry result. This order also holds one
-slot during backoff.
+`map` works as it does for [any wrapped function](./controller.md#call-a-function-for-many-items).
+Without a controller, nothing limits it and all items start at once.
 
 ## Deferred retries are a resource
 
-Fire-and-forget retry needs a bounded delayed queue and a close lifecycle, so it
-is not hidden behind a boolean option on `withRetry`:
+`createDeferredRetryQueue` runs jobs in the background. Use it when the caller
+does not wait for the result.
 
 ```ts
 const retries = createDeferredRetryQueue(processWebhook, {
   attempts: 8,
-  maxQueued: 10_000,
-  backoff: exponentialBackoffPolicy({
-    base: seconds(1),
-    max: minutes(5),
-  }),
+  backoff: exponentialBackoffPolicy({ base: seconds(1), max: minutes(5) }),
+  onFinished: ({ jobId, input, result }) => {
+    if (!result.ok) saveFailedWebhook(jobId, input, result.error);
+  },
 });
 
 const accepted = await retries.submit({ webhook });
 if (!accepted.ok) report(accepted.error);
 
-const unsubscribe = retries.subscribe((event) => {
-  if (event.type === "retry-finished") audit(event.outcome);
-});
-
-await retries.close({ mode: "drain" }).orThrow();
-unsubscribe();
+await retries.close().orThrow();
 ```
 
-`submit` returns a `LimitfulPromise` for acceptance only. Terminal success
-or failure arrives through events. The queue lives in memory. For delivery
-across restarts, use a durable job system and apply `withRetry` in its worker.
+`submit()` reports only whether the queue **accepted** the job. The first attempt
+starts at once. The result comes in three ways:
 
-## Timer behavior
+- `onFinished` receives every accepted job once, when it has ended for good.
+- The accepted job has a `done` promise. It never rejects, and you can await it at
+  any time, so you cannot miss a result.
+- Subscribers receive a `retry-finished` event.
 
-Awaited retry uses one abortable timeout for the current call's backoff. The
-deferred queue uses one timer for its earliest due retry, not one interval or
-sleeping worker per entry. Timer lateness delays the attempt; it never compresses
-the remaining backoff schedule into a burst.
+```ts
+const retries = createDeferredRetryQueue(processWebhook);
+
+const job = await retries.submit({ webhook }, { id: "hook-7" }).orThrow();
+console.log(job.status);
+
+const result = await job.done;
+if (!result.ok) report(result.error);
+```
+
+`status` is always current: `running`, `waiting` (between two attempts),
+`succeeded`, `failed` or `cancelled`.
+
+**Jobs live in memory.** Unfinished jobs are lost when the process stops. The
+queue also keeps no failed jobs. Save those that you need in `onFinished`. For
+delivery across restarts, use a durable job system and call `withRetry` in its
+worker.
+
+The queue takes the options of `withRetry`, except `onEvent`, and these:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `maxQueued` | 1024 | The most unfinished jobs, including running ones |
+| `onFinished` | none | See above |
+| `gracefulShutdownPeriod` | none | How long running attempts may go on after `close()` |
+
+- A full queue refuses a job at once with `queue-full`. It does not wait, and it
+  never drops an older job.
+- `submit()` accepts only `id` and `signal`. The signal cancels the job.
+- The queue does not limit how many attempts run at once. Pass it a function that
+  a controller has wrapped.
+- `subscribe()` also delivers `attempt-failed`. `snapshot()` counts running and
+  waiting jobs and the totals.
+- `close()` drains by default: it finishes every job, including its retries.
+  `cancel-pending` cancels them. When a `gracefulShutdownPeriod` ends, everything
+  left is cancelled.
+- `close()` waits until running functions have ended. With a controlled function,
+  a cancelled task belongs to the controller. Close the controller too, to wait
+  for that task.

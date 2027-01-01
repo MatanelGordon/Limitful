@@ -20,6 +20,9 @@ export interface Gate {
   rollback(lane: number, cost: number, reservedAt: number): void;
   /** The task's promise has settled. */
   release(lane: number, cost: number): void;
-  /** A copy of the current state to try starts on. Left out if starts do not depend on time. */
-  trial?(now: number): GateTrial;
+  /**
+   * A copy of the current state to try starts on. Left out if starts do not
+   * depend on time. `atCeiling` uses the highest limit adaptation may ever set.
+   */
+  trial?(now: number, atCeiling?: boolean): GateTrial;
 }

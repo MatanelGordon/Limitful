@@ -23,6 +23,14 @@ const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const run = (command, args, cwd) =>
   execFileSync(command, args, { cwd, stdio: "inherit", timeout: 300_000 });
 
+// `npm` is a .cmd file on Windows, which cannot be started directly. `npm run`
+// says where its own JavaScript is.
+const npm = (args, cwd) => {
+  const cli = process.env.npm_execpath;
+  if (cli === undefined) run("npm", args, cwd);
+  else run(process.execPath, [cli, ...args], cwd);
+};
+
 const publishablePackages = () =>
   readdirSync(workspace, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && entry.name !== "node_modules")
@@ -40,14 +48,16 @@ const markedBlocks = (readmePath) => {
   return lines.flatMap((line, index) => {
     if (line.trim() !== MARKER) return [];
     const where = `${readmePath}:${index + 1}`;
-    if (lines[index + 1]?.trim() !== "```ts") {
+    // Prettier puts an empty line after the marker.
+    const fence = lines[index + 1]?.trim() === "" ? index + 2 : index + 1;
+    if (lines[fence]?.trim() !== "```ts") {
       throw new Error(`${where}: ${MARKER} must be directly above a \`\`\`ts`);
     }
     const end = lines.findIndex(
-      (candidate, at) => at > index + 1 && candidate.trim() === "```",
+      (candidate, at) => at > fence && candidate.trim() === "```",
     );
     if (end === -1) throw new Error(`${where}: unterminated code block`);
-    return [`${lines.slice(index + 2, end).join("\n")}\n`];
+    return [`${lines.slice(fence + 1, end).join("\n")}\n`];
   });
 };
 
@@ -65,8 +75,7 @@ const sourcesFor = ({ directory, manifest }) => {
 
 const pack = ({ directory }, destination) => {
   mkdirSync(destination);
-  run(
-    "npm",
+  npm(
     ["pack", "--ignore-scripts", "--pack-destination", destination],
     directory,
   );
@@ -107,8 +116,7 @@ const smoke = (temporary) => {
   writeJson("tsconfig.json", consumerTsconfig);
 
   const { devDependencies } = readJson(join(workspace, "package.json"));
-  run(
-    "npm",
+  npm(
     [
       "install",
       "--no-audit",

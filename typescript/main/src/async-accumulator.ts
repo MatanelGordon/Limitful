@@ -3,6 +3,7 @@ import type {
   Awaitable,
   CallOptions,
   CloseOptions,
+  ConcurrencyCallOptions,
   ConfigurationWarning,
   Controller,
   ControllerState,
@@ -137,7 +138,7 @@ export type AsyncAccumulatorOptions<
 
 /** A rate or throughput controller. */
 export type BatchController = Pick<
-  Controller<unknown, Readonly<{ type: string }>, never>,
+  Controller<unknown, Readonly<{ type: string }>, ConcurrencyCallOptions>,
   "wrap"
 >;
 
@@ -181,7 +182,13 @@ export type AccumulatorError =
       weight: number;
       maxBatchWeight: number;
     }>
-  | Readonly<{ type: "invalid-weight"; jobId: string; reason: string }>;
+  /** The weight function threw, or returned something other than a whole number of at least 1. */
+  | Readonly<{
+      type: "invalid-weight";
+      jobId: string;
+      reason: string;
+      cause?: unknown;
+    }>;
 
 /** What closed a batch. `backlog` means that it was waiting for a free batch slot. */
 export type BatchTrigger =

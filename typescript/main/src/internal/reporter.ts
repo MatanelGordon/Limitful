@@ -1,4 +1,6 @@
+import type { AdaptiveEvent } from "../adaptive-capacity.js";
 import type { ControllerEvent, JobTotals } from "../controller.js";
+import type { GroupLifecycleEvent } from "../dynamic-group-controller.js";
 import type { SlotEvent } from "../rate-controller.js";
 import type { ThroughputOnlyEvent } from "../throughput-controller.js";
 import type { Effects } from "./effects.js";
@@ -19,7 +21,7 @@ type WithoutKeys<Union, Keys extends PropertyKey> = Union extends unknown
 
 /** An event without the fields the reporter fills in. */
 export type EventBody = WithoutKeys<
-  ControllerEvent | ThroughputOnlyEvent,
+  ControllerEvent | ThroughputOnlyEvent | GroupLifecycleEvent | AdaptiveEvent,
   "controllerId" | "occurredAt"
 >;
 
@@ -137,6 +139,7 @@ function rejectionReason(error: Readonly<{ type: string }>) {
     case "controller-closed":
     case "unmatched-group":
     case "group-resolution-failed":
+    case "group-capacity-reached":
       return error.type;
     default:
       return undefined;
