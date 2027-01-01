@@ -2,6 +2,7 @@ import type { Clock } from "./clock.js";
 import type { Duration } from "./duration.js";
 import type {
   CloseError,
+  GroupCapacityError,
   GroupRoutingError,
   LimitfulError,
   TaskFailed,
@@ -230,7 +231,11 @@ export type ControllerEvent =
         outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
         /** Time since the task started, or 0 if it never did. */
         durationMs: number;
-        error?: LimitfulError | GroupRoutingError | TaskFailed<object>;
+        error?:
+          | LimitfulError
+          | GroupRoutingError
+          | GroupCapacityError
+          | TaskFailed<object>;
       }>)
   | (JobEnvelope &
       Readonly<{
@@ -242,7 +247,8 @@ export type ControllerEvent =
           | "already-queued"
           | "invalid-call-options"
           | "controller-closed"
-          | GroupRoutingError["type"];
+          | GroupRoutingError["type"]
+          | GroupCapacityError["type"];
       }>)
   | (JobEnvelope &
       Readonly<{

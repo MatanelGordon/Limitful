@@ -81,7 +81,7 @@ export function createRateController(
 }
 
 /** Counts running tasks. Time never makes a start possible here, only a release does. */
-function createConcurrencyGate(concurrency: number): Gate {
+export function createConcurrencyGate(concurrency: number): Gate {
   let inFlight = 0;
   return {
     eligibleAt: () => (inFlight < concurrency ? -Infinity : Infinity),

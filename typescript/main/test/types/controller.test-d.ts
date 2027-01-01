@@ -3,14 +3,17 @@ import {
   type CallOptions,
   type Controller,
   createDeferredRetryQueue,
+  createDynamicGroupController,
   createGroupedRateController,
   createRateController,
   createThroughputController,
+  type GroupCapacityError,
   type GroupRoutingError,
   type LimitfulError,
   type LimitfulPromise,
   type LimitfulResult,
   milliseconds,
+  minutes,
   type Result,
   type RetryError,
   startWithin,
@@ -155,6 +158,63 @@ expectType<
     LimitfulResult<number, LimitfulError | GroupRoutingError>
   >
 >();
+
+// A dynamic group is a rate or a throughput group, decided by `per`.
+type TenantId = string & { readonly brand: "tenant" };
+const limits = { idleTimeToLive: minutes(1), maxActiveGroups: 10 };
+const dynamic = createDynamicGroupController({
+  ...limits,
+  groupBy: (input: { readonly tenant: TenantId }) => input.tenant,
+  configureGroup: (tenant) =>
+    tenant.length > 3
+      ? { limit: 1, per: null, maxQueued: 1 }
+      : {
+          limit: 1,
+          per: milliseconds(1),
+          strategy: { type: "fixed-window" },
+          maxQueued: 1,
+        },
+});
+const tenantCall = dynamic.wrap(async (_: { tenant: TenantId; n: 1 }) => 1);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof tenantCall>>,
+    LimitfulResult<
+      number,
+      LimitfulError | GroupRoutingError | GroupCapacityError
+    >
+  >
+>();
+// @ts-expect-error The input has no tenant.
+void dynamic.wrap(async (_: { n: 1 }) => 1);
+// @ts-expect-error A query has to name its group.
+dynamic.canStartNow();
+// @ts-expect-error A plain string is not a tenant.
+dynamic.canStartNow({ group: "a" });
+const byKey = { groupBy: (input: { readonly key: string }) => input.key };
+// @ts-expect-error The bounds on groups are required.
+createDynamicGroupController({
+  ...byKey,
+  configureGroup: () => ({ limit: 1, maxQueued: 1 }),
+});
+createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  // @ts-expect-error DGC-035: every group states its own queue bound.
+  configureGroup: () => ({ limit: 1 }),
+});
+createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  // @ts-expect-error DGC-031: a throughput group needs a strategy.
+  configureGroup: () => ({ limit: 1, per: minutes(1), maxQueued: 1 }),
+});
+createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  // @ts-expect-error DGC-033: a rate group has no throughput options.
+  configureGroup: () => ({ limit: 1, maxQueued: 1, smooth: true }),
+});
 
 // Retrying adds its own errors and keeps the input and the call options.
 const retried = withRetry(find, {
