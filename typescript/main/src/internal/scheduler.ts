@@ -104,7 +104,7 @@ export class Scheduler {
     );
     this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
     this.timers = new TimeQueue(options.clock, () => this.wake());
-    this.#stopListening = options.claims?.scope.onCapacity(() =>
+    this.#stopListening = options.claims?.scope.onChange(() =>
       this.#change(() => this.#unblockLanes()),
     );
   }
