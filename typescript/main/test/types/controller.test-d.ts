@@ -3,6 +3,7 @@ import {
   type CallOptions,
   type Controller,
   createRateController,
+  createThroughputController,
   type LimitfulError,
   type LimitfulPromise,
   type LimitfulResult,
@@ -92,3 +93,30 @@ const _general: Controller<
   Readonly<{ type: string }>,
   Omit<CallOptions, "cost">
 > = controller;
+
+// A throughput controller accepts a cost, and its strategy options cannot be mixed.
+const throughput = createThroughputController({
+  limit: 1,
+  per: milliseconds(1),
+  strategy: { type: "sliding-window" },
+});
+void throughput.wrap(async (_: { a: 1 }) => 1)({ a: 1 }, { cost: 2 });
+createThroughputController({
+  limit: 1,
+  per: milliseconds(1),
+  // @ts-expect-error Only a token bucket has a capacity.
+  strategy: { type: "sliding-window", capacity: 5 },
+});
+// @ts-expect-error The strategy is required.
+createThroughputController({ limit: 1, per: milliseconds(1) });
+// A wrapped function composes through wrapResult without a second result layer.
+const composed = throughput.wrapResult(load);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof composed>>,
+    LimitfulResult<
+      { readonly name: string; readonly aborted: boolean },
+      LimitfulError | TaskFailed<LimitfulError>
+    >
+  >
+>();

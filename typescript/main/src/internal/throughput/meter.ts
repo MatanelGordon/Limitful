@@ -1,0 +1,133 @@
+import type { ThroughputRule } from "../../throughput-rule.js";
+import { QuotaLedger } from "./quota-ledger.js";
+import { createStrategyMeter, type StrategyMeter } from "./strategy-meter.js";
+
+/** What a meter hands over when its rule is replaced. */
+type Carried = Readonly<{
+  strategy: StrategyMeter;
+  quota: QuotaLedger | undefined;
+  lastStart: number;
+  pacedUntil: number;
+}>;
+
+/**
+ * Everything that decides when a job may start under a {@link ThroughputRule}:
+ * the strategy, smooth pacing, minimum spacing and the quota. The strictest wins.
+ */
+export class ThroughputMeter {
+  readonly rule: ThroughputRule;
+  #limit: number;
+  #strategy: StrategyMeter;
+  #quota: QuotaLedger | undefined;
+  #lastStart = -Infinity;
+  #pacedUntil = -Infinity;
+
+  constructor(rule: ThroughputRule, now: number, carried?: Carried) {
+    this.rule = rule;
+    this.#limit = rule.limit;
+    this.#strategy = createStrategyMeter(
+      rule,
+      now,
+      carried?.strategy.usage(now),
+    );
+    this.#quota =
+      rule.quota === undefined
+        ? undefined
+        : new QuotaLedger(rule.quota, now, carried?.quota?.balance(now));
+    if (carried !== undefined) {
+      this.#lastStart = carried.lastStart;
+      this.#pacedUntil = carried.pacedUntil;
+    }
+  }
+
+  /** The most one job may cost. A higher cost could never start. */
+  get maxCost(): number {
+    return maxCostOf(this.rule);
+  }
+
+  /** The limit in force, which adaptation may hold below the rule's own. */
+  get limit(): number {
+    return this.#limit;
+  }
+
+  get quota(): QuotaLedger | undefined {
+    return this.#quota;
+  }
+
+  eligibleAt(cost: number, now: number): number {
+    return Math.max(
+      this.#strategy.eligibleAt(cost, now),
+      this.#quota?.eligibleAt(cost, now) ?? -Infinity,
+      this.#pacedUntil,
+      this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
+    );
+  }
+
+  spend(cost: number, now: number): void {
+    this.#strategy.spend(cost, now);
+    this.#quota?.spend(cost, now);
+    this.#lastStart = now;
+    if (this.rule.smooth) {
+      // Counting from the real start means a late timer is never caught up.
+      this.#pacedUntil = now + (cost * this.rule.per) / this.#limit;
+    }
+  }
+
+  /** Takes back the credits of a start that did not happen. Pacing is not undone. */
+  refund(cost: number): void {
+    this.#strategy.refund(cost);
+    this.#quota?.add(cost);
+  }
+
+  /** Whole credits a job could spend now under the strategy. */
+  available(now: number): number {
+    return Math.floor(this.#strategy.usage(now).available + 1e-9);
+  }
+
+  setLimit(limit: number, now: number): void {
+    this.#limit = limit;
+    this.#strategy.setLimit(limit, now);
+  }
+
+  /** When the last of `costs` starts, if they start in order. Stops at `giveUpAt`. */
+  project(costs: Iterable<number>, now: number, giveUpAt: number): number {
+    const trial = this.#clone(now);
+    let at = now;
+    for (const cost of costs) {
+      at = Math.max(at, trial.eligibleAt(cost, at));
+      if (at === Infinity || at >= giveUpAt) return at;
+      trial.spend(cost, at);
+    }
+    return at;
+  }
+
+  /**
+   * A meter for a new rule. Starts already made keep counting, and a higher
+   * limit creates no credit for time that has passed.
+   */
+  replaceRule(rule: ThroughputRule, now: number): ThroughputMeter {
+    return new ThroughputMeter(rule, now, {
+      strategy: this.#strategy,
+      quota: this.#quota,
+      lastStart: this.#lastStart,
+      pacedUntil: this.#pacedUntil,
+    });
+  }
+
+  #clone(now: number): ThroughputMeter {
+    const copy = new ThroughputMeter(this.rule, now);
+    copy.#limit = this.#limit;
+    copy.#strategy = this.#strategy.clone();
+    copy.#quota = this.#quota?.clone();
+    copy.#lastStart = this.#lastStart;
+    copy.#pacedUntil = this.#pacedUntil;
+    return copy;
+  }
+}
+
+/** The most one job may cost under a rule. */
+export const maxCostOf = ({ limit, quota, strategy }: ThroughputRule): number =>
+  Math.min(
+    strategy.type === "token-bucket" ? strategy.capacity : limit,
+    quota?.capacity ?? Infinity,
+  );

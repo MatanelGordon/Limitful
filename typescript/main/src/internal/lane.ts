@@ -15,7 +15,7 @@ export type LaneOptions = Readonly<{
 }>;
 
 export class Lane {
-  readonly options: LaneOptions;
+  options: LaneOptions;
   readonly index: number;
   readonly waiting = new JobList();
   readonly keys = new Set<string>();
@@ -69,6 +69,15 @@ export class Lane {
     for (let band = BANDS - 1; band >= 0; band--) {
       yield* this.#bands[band] ?? [];
     }
+  }
+
+  /** The highest cost of a job that has not started, or 0. */
+  highestPendingCost(): number {
+    let highest = 0;
+    for (const jobs of [this.jobs(), this.waiting]) {
+      for (const job of jobs) highest = Math.max(highest, job.cost);
+    }
+    return highest;
   }
 
   /** Costs that start before a new job in `band`. */

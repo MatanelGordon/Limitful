@@ -63,6 +63,18 @@ export type {
   SynchronizationSnapshot,
 } from "./synchronization/types.js";
 export type {
+  QuotaAdjustment,
+  QuotaAdjustmentError,
+  ThroughputController,
+  ThroughputControllerOptions,
+  ThroughputEvent,
+  ThroughputOnlyEvent,
+  ThroughputSnapshot,
+  ThroughputUpdate,
+  UpdateError,
+} from "./throughput-controller.js";
+export { createThroughputController } from "./throughput-controller.js";
+export type {
   Quota,
   ThroughputRule,
   ThroughputStrategy,

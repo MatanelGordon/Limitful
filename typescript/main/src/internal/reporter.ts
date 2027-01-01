@@ -1,4 +1,6 @@
 import type { ControllerEvent, JobTotals } from "../controller.js";
+import type { SlotEvent } from "../rate-controller.js";
+import type { ThroughputOnlyEvent } from "../throughput-controller.js";
 import type { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
 import type { JobOutcome } from "./job.js";
@@ -17,17 +19,17 @@ type WithoutKeys<Union, Keys extends PropertyKey> = Union extends unknown
 
 /** An event without the fields the reporter fills in. */
 export type EventBody = WithoutKeys<
-  ControllerEvent,
+  ControllerEvent | ThroughputOnlyEvent,
   "controllerId" | "occurredAt"
 >;
 
-/** Controllers add events of their own, which the reporter passes through. */
-export type JobEventBody =
-  | WithoutKeys<
-      Extract<ControllerEvent, Readonly<{ jobId: string }>>,
-      "controllerId" | "occurredAt" | "jobId" | "taskName" | "group"
-    >
-  | Readonly<{ type: "slot-acquired" | "slot-released"; inFlight: number }>;
+export type JobEventBody = WithoutKeys<
+  Extract<
+    ControllerEvent | SlotEvent | ThroughputOnlyEvent,
+    Readonly<{ jobId: string }>
+  >,
+  "controllerId" | "occurredAt" | "jobId" | "taskName" | "group"
+>;
 
 /** Counts outcomes and turns state changes into events, in commit order. */
 export class Reporter {

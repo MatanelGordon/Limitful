@@ -29,7 +29,12 @@ import { bandOf, Job, type JobOutcome, type JobRequest } from "./job.js";
 import { Lane, type LaneOptions } from "./lane.js";
 import type { RoomSource } from "./mapper.js";
 import { cancelled, threw, timedOut } from "./outcomes.js";
-import { type CallIdentity, type JobEventBody, Reporter } from "./reporter.js";
+import {
+  type CallIdentity,
+  type EventBody,
+  type JobEventBody,
+  Reporter,
+} from "./reporter.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
 
 /** Every eighth start goes to the oldest job, so no priority starves. */
@@ -46,8 +51,8 @@ export type SchedulerOptions = Readonly<{
   events: EventHub<Readonly<{ type: string }>>;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
-  /** Emits `slot-acquired` and `slot-released`. */
-  reportSlots?: boolean;
+  /** What each start and end is announced as, next to the common events. */
+  announces?: "slots" | "credits" | undefined;
   /** Starts committed before control returns to the event loop. Defaults to no limit. */
   dispatchBatch?: number;
 }>;
@@ -121,6 +126,25 @@ export class Scheduler {
   /** Re-examines the queue after something outside the scheduler changed. */
   wake(): void {
     this.#effects.change(() => this.#pump());
+  }
+
+  /** Changes something the scheduler depends on, such as its gate, and announces it. */
+  reconfigure(apply: () => void, event: () => EventBody): void {
+    this.#change(() => {
+      apply();
+      this.#reporter.emit(event);
+    });
+  }
+
+  /** Changes the queue bound. Jobs already queued stay, even beyond a lower bound. */
+  setMaxQueued(laneIndex: number, maxQueued: number): void {
+    const lane = this.#lane(laneIndex);
+    lane.options = { ...lane.options, maxQueued };
+  }
+
+  /** The highest cost of a job in this lane that has not started, or 0. */
+  highestPendingCost(laneIndex: number): number {
+    return this.#lane(laneIndex).highestPendingCost();
   }
 
   /** Gives a call its place in line. It is not known to the queue until `submit`. */
@@ -391,11 +415,15 @@ export class Scheduler {
   #wakeAt(at: number): void {
     if (this.#wakeUp?.at === at) return;
     this.timers.remove(this.#wakeUp);
-    this.#wakeUp = Number.isFinite(at)
-      ? this.timers.add(at, () => {
-          this.#wakeUp = undefined;
-        })
-      : undefined;
+    this.#wakeUp = undefined;
+    if (!Number.isFinite(at)) return;
+    this.#wakeUp = this.timers.add(at, () => {
+      this.#wakeUp = undefined;
+    });
+    const waitMs = at - this.now;
+    if (waitMs > 0 && this.#options.announces === "credits") {
+      this.#reporter.emit(() => ({ type: "eligibility-delayed", waitMs }));
+    }
   }
 
   /** Commits the start. The task itself runs as an effect. */
@@ -418,7 +446,11 @@ export class Scheduler {
       type: "job-started",
       queuedForMs: now - job.submittedAt,
     }));
-    if (this.#options.reportSlots) this.#reportSlot(job, "slot-acquired");
+    if (this.#options.announces === "slots") {
+      this.#reportSlot(job, "slot-acquired");
+    } else if (this.#options.announces === "credits") {
+      this.#emitJob(job, () => ({ type: "credits-spent", cost: job.cost }));
+    }
     this.#effects.push(() => this.#invoke(job));
     job.request.onStart?.();
   }
@@ -458,7 +490,9 @@ export class Scheduler {
       lane.inFlight--;
       this.#options.gate.release(lane.index, job.cost);
       if (this.#options.claims?.heldWhileRunning) this.#returnClaim(job);
-      if (this.#options.reportSlots) this.#reportSlot(job, "slot-released");
+      if (this.#options.announces === "slots") {
+        this.#reportSlot(job, "slot-released");
+      }
       this.#scheduleDrain();
     });
   }

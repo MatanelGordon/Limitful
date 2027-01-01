@@ -71,7 +71,7 @@ export function createRateController(
     warnings: queueWarnings(lane),
     lanes: [lane],
     gate: createConcurrencyGate(concurrency),
-    reportSlots: true,
+    announces: "slots",
   });
   return Object.freeze({
     ...controller,

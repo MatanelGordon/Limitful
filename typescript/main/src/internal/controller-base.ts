@@ -1,5 +1,6 @@
 import type {
   AdmissionOptions,
+  CallOptions,
   ConcurrencyCallOptions,
   ConfigurationWarning,
   Controller,
@@ -30,15 +31,14 @@ export type ScheduledControllerOptions = Readonly<{
   claims?: ClaimSource | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
   maxCost?: (() => number) | undefined;
-  /** Emits `slot-acquired` and `slot-released`. */
-  reportSlots?: boolean;
+  announces?: "slots" | "credits";
   dispatchBatch?: number;
 }>;
 
 /** Builds the scheduler of a single-queue controller and the methods around it. */
 export function createScheduledController<
   Event extends Readonly<{ type: string }>,
-  Options extends ConcurrencyCallOptions,
+  Options extends ConcurrencyCallOptions = CallOptions,
 >(
   options: ScheduledControllerOptions,
 ): { controller: SharedMethods<Event, Options>; scheduler: Scheduler } {
@@ -53,7 +53,7 @@ export function createScheduledController<
     lanes: options.lanes,
     claims: options.claims,
     events: events as EventHub<Readonly<{ type: string }>>,
-    reportSlots: options.reportSlots ?? false,
+    announces: options.announces,
     ...(options.dispatchBatch === undefined
       ? {}
       : { dispatchBatch: options.dispatchBatch }),
