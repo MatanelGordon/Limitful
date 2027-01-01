@@ -75,13 +75,15 @@ createAsyncAccumulator(lookUp, {
     strategy: { type: "fixed-window" },
   }),
 });
+const grouped = createGroupedRateController({
+  groupBy: (input: Readonly<{ tier: string }>) =>
+    input.tier === "a" ? "a" : "b",
+  groups: { a: { concurrency: 1 }, b: { concurrency: 1 } },
+});
 createAsyncAccumulator(lookUp, {
   ...bounds,
   // @ts-expect-error A grouped controller cannot tell the group of a batch.
-  controller: createGroupedRateController<{ tier: string }, "a">({
-    groupBy: () => "a",
-    groups: { a: { concurrency: 1 } },
-  }),
+  controller: grouped,
 });
 
 // The batch function may already be retried or controlled.

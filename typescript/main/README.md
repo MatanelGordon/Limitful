@@ -97,8 +97,8 @@ import { createGroupedRateController } from "limitful";
 
 type Job = { plan: string; id: number };
 
-const controller = createGroupedRateController<Job, "free" | "paid">({
-  groupBy: (job) => (job.plan === "paid" ? "paid" : "free"),
+const controller = createGroupedRateController({
+  groupBy: (job: Job) => (job.plan === "paid" ? "paid" : "free"),
   groups: { free: { concurrency: 1 }, paid: { concurrency: 10 } },
   globalConcurrency: 10,
 });
