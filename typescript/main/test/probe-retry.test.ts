@@ -136,6 +136,7 @@ describe("retry", () => {
     await settle();
     await fail();
     expect(events).toMatchObject([
+      { type: "attempt-failed", attempt: 1, nextDelay: undefined },
       { type: "refresh-failed", error: { type: "retry-policy-threw", cause } },
     ]);
     await clock.advance(SECOND);

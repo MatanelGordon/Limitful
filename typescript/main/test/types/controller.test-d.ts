@@ -242,6 +242,42 @@ expectType<
     LimitfulResult<number, RetryError<TaskThrewError>>
   >
 >();
+// A function that returns a Limitful result is taken apart, also an async one.
+const viaPromise = withRetry((input: { userId: string }) => find(input));
+const viaAsync = withRetry(
+  async (input: { userId: string }) => {
+    const result = await find(input);
+    return result;
+  },
+  {
+    classify: (error) => {
+      expectType<
+        Equal<
+          typeof error,
+          TaskFailed<Missing> | LimitfulError | TaskThrewError
+        >
+      >();
+      return { type: "ignore" };
+    },
+  },
+);
+type FindRetryError = RetryError<
+  TaskFailed<Missing> | LimitfulError | TaskThrewError
+>;
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof viaPromise>>,
+    LimitfulResult<User, FindRetryError>
+  >
+>();
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof viaAsync>>,
+    LimitfulResult<User, FindRetryError>
+  >
+>();
+// @ts-expect-error It has no queue of its own.
+void viaAsync({ userId: "1" }, { priority: 1 });
 // @ts-expect-error Without a controller there is no queue.
 void plain({ url: "" }, { priority: 1 });
 // A retried function can be wrapped again, in either order.
@@ -307,3 +343,20 @@ createRateController({
 createDefaultOverclockPolicy({ nominal: 20, maximum: 30 });
 // @ts-expect-error a reason comes from a fixed set
 export const freeReason: CapacityProposal = { type: "keep", reason: "user 42" };
+// It takes a Limitful result apart as well.
+const deferredFind = createDeferredRetryQueue(
+  async (input: { userId: string }) => {
+    const result = await find(input);
+    return result;
+  },
+  {
+    onFinished: ({ result }) => {
+      if (result.ok) expectType<Equal<typeof result.value, User>>();
+      else expectType<Equal<typeof result.error, FindRetryError>>();
+    },
+  },
+);
+const deferredJob = await deferredFind.submit({ userId: "1" }).orThrow();
+expectType<
+  Equal<Awaited<typeof deferredJob.done>, LimitfulResult<User, FindRetryError>>
+>();

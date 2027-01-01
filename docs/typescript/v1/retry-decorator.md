@@ -67,6 +67,10 @@ Without `classify`, a failure of the **task** is retried: a throw, a rejection, 
 an error that a `wrapResult` task returned. That includes a `TypeError`, because
 `fetch` reports network failures that way.
 
+Without a controller, a function reports failure by throwing, or by returning the
+result of a controlled function. Any other object it returns is its value, also
+`{ ok: false }`. Use `controller.wrapResult` for a function that returns those.
+
 Decisions of **Limitful** are not retried:
 
 - a full queue and other refusals, because retrying adds load to an overload
@@ -121,7 +125,7 @@ const loadProfile = withRetry(controller.wrapResult(fetchProfile), {
 
 `classify` can turn on retries for refusals and timeouts. It cannot do so for a
 cancelled call, a closed controller or invalid call options. Those always end the
-retry.
+retry, also when they come from another controller inside the task.
 
 ## Errors
 
@@ -129,8 +133,9 @@ retry.
 | --- | --- |
 | The failure itself | The first attempt failed and may not be retried |
 | `retry-exhausted` | Otherwise. `errors` holds the error of every attempt |
-| `cancelled` | The signal aborted, also during a wait |
-| `retry-policy-threw` | `classify` or `backoff` threw or returned something unusable |
+| `cancelled` | The signal aborted, also during a wait. The `stage` is `executing` if an attempt ran before that wait |
+| `deadline-unreachable`, `timed-out` | No attempt could start before the `startDeadline` |
+| `retry-policy-threw` | `classify`, `backoff`, `random` or the clock threw or returned something unusable |
 
 The `reason` of `retry-exhausted` is `no-attempts-left`, or `not-retryable` if a
 later failure was not worth repeating.
@@ -144,10 +149,10 @@ later failure was not worth repeating.
 | `backoff` | none | Computes each wait instead |
 | `classify` | see [above](#what-is-retried) | Says what a failure means |
 | `retryPriority` | `{ type: "none" }` | Where a retry goes in the controller's queue |
-| `onEvent` | none | Receives `attempt-failed` after every failed attempt |
+| `onEvent` | none | Receives `attempt-failed` after every failed attempt. The errors that always end the retry are not announced |
 | `onListenerError` | none | Receives errors thrown by `onEvent` |
 | `random` | `Math.random` | The random source |
-| `clock` | the system clock | The time source, for tests |
+| `clock` | the system clock | The time source, for tests. It is not taken from the controller |
 
 `retryPriority` is `none`, `full` (ahead of queued work, at priority 5) or
 `{ type: "probabilistic", probability }`. It needs a function that a controller
@@ -160,7 +165,8 @@ function it wraps. Without a controller there is no queue, so only `id` and
 `signal` are accepted.
 
 A `startDeadline` counts until the first attempt starts. Later attempts do not
-have to meet it.
+have to meet it. If every attempt so far was refused and the next one would come
+after the deadline, the call ends at once with `deadline-unreachable`.
 
 `map` works as it does for [any wrapped function](./controller.md#call-a-function-for-many-items).
 Without a controller, nothing limits it and all items start at once.
@@ -229,3 +235,6 @@ The queue takes the options of `withRetry`, except `onEvent`, and these:
 - `close()` drains by default: it finishes every job, including its retries.
   `cancel-pending` cancels them. When a `gracefulShutdownPeriod` ends, everything
   left is cancelled.
+- `close()` waits until running functions have ended. With a controlled function,
+  a cancelled task belongs to the controller. Close the controller too, to wait
+  for that task.

@@ -28,7 +28,7 @@ import {
   createStarter,
   requireQueueFor,
 } from "./internal/retry/starter.js";
-import { TimeQueue } from "./internal/time-queue.js";
+import { type TimeEntry, TimeQueue } from "./internal/time-queue.js";
 import {
   optionalDuration,
   requireFunction,
@@ -44,6 +44,7 @@ import {
   toLimitfulPromise,
 } from "./result.js";
 import type {
+  LimitfulTask,
   RetryCallOptions,
   RetryError,
   RetryEvent,
@@ -147,7 +148,12 @@ export interface DeferredRetryQueue<
   subscribe(
     listener: (event: DeferredRetryEvent<Input, Value, Failure>) => void,
   ): () => void;
-  /** `drain` finishes every job, including its retries. `cancel-pending` cancels them. */
+  /**
+   * `drain` finishes every job, including its retries. `cancel-pending` cancels them.
+   *
+   * It waits until running functions have ended. A cancelled task of a controlled
+   * function belongs to the controller: close that too, to wait for the task.
+   */
   close(options?: CloseOptions): LimitfulPromise<void, CloseError>;
 }
 
@@ -156,6 +162,8 @@ type Entry = {
   attempts: number;
   reason: CancellationReason;
   readonly abort: AbortController;
+  /** Ends the wait between two attempts with an error. */
+  failWait: ((cause: unknown) => void) | undefined;
 };
 
 /**
@@ -173,6 +181,14 @@ export function createDeferredRetryQueue<
   task: ControlledFunction<Input, Value, Failure, never>,
   options?: DeferredRetryQueueOptions<Input, Value, Failure>,
 ): DeferredRetryQueue<Input, Value, Failure>;
+export function createDeferredRetryQueue<
+  Input extends object,
+  Value,
+  Failure extends object,
+>(
+  task: LimitfulTask<Input, Value, Failure>,
+  options?: DeferredRetryQueueOptions<Input, Value, Failure | TaskThrewError>,
+): DeferredRetryQueue<Input, Value, Failure | TaskThrewError>;
 export function createDeferredRetryQueue<Input extends object, Value>(
   task: Task<Input, Value>,
   options?: DeferredRetryQueueOptions<Input, Awaited<Value>, TaskThrewError>,
@@ -206,8 +222,15 @@ export function createDeferredRetryQueue(
   );
   if (onFinished !== undefined) finished.subscribe(onFinished);
   const createJobId = createIdSource("job");
-  const timers = new TimeQueue(clock, () => timers.runDue());
   const entries = new Set<Entry>();
+  const timers = new TimeQueue(clock, () => {
+    try {
+      timers.runDue();
+    } catch (cause) {
+      // The clock threw. Without it, nothing says when a waiting job is due.
+      for (const entry of entries) entry.failWait?.(cause);
+    }
+  });
   const closed = deferResult<void, never>();
   const totals = {
     accepted: 0,
@@ -220,10 +243,12 @@ export function createDeferredRetryQueue(
   let state: ControllerState = "running";
   /** Attempts that have not really ended, also if their job was cancelled. */
   let active = 0;
+  /** True while listeners hear about a job that has left the queue. */
+  let reporting = false;
 
   const finishClosing = (): void => {
     if (state === "running" || state === "closed") return;
-    if (entries.size > 0 || active > 0) return;
+    if (entries.size > 0 || active > 0 || reporting) return;
     timers.clear();
     state = "closed";
     closed.settle(succeed(undefined));
@@ -242,13 +267,17 @@ export function createDeferredRetryQueue(
     }
   };
 
-  const run = async (
+  const run = (
     entry: Entry,
     id: string,
     input: object,
   ): Promise<AttemptResult> => {
     const { signal } = entry.abort;
-    const result = await runAttempts({
+    // A job that was running when the queue began to cancel gets no retry.
+    const refuseRetry = (): void => {
+      if (state === "cancelling") cancel(entry, "shutdown");
+    };
+    return runAttempts({
       callId: id,
       input,
       options: { signal },
@@ -261,32 +290,55 @@ export function createDeferredRetryQueue(
         totals.attempts++;
         return track(starter.start(input, call));
       },
+      beforeRetry: refuseRetry,
       sleep: (delay) => {
         entry.status = "waiting";
-        // A job that was running when the queue began to cancel gets no retry.
-        if (state === "cancelling") cancel(entry, "shutdown");
-        return new Promise((resolve) => {
-          const due = timers.add(clock.now() + delay, () => {
-            signal.removeEventListener("abort", stop);
-            resolve();
-          });
-          const stop = (): void => {
+        // A listener of the failed attempt may have closed the queue.
+        refuseRetry();
+        return new Promise((resolve, reject) => {
+          let due: TimeEntry | undefined;
+          const end = (settle: () => void = resolve): void => {
             timers.remove(due);
-            resolve();
+            signal.removeEventListener("abort", onAbort);
+            entry.failWait = undefined;
+            settle();
           };
-          if (signal.aborted) stop();
-          else signal.addEventListener("abort", stop, { once: true });
+          const onAbort = (): void => end();
+          due = timers.add(clock.now() + delay, () => end());
+          entry.failWait = (cause) => end(() => reject(cause));
+          if (signal.aborted) end();
+          else signal.addEventListener("abort", onAbort, { once: true });
         });
       },
       onEvent: (event) => events.emit(event),
     });
+  };
+
+  /** Takes an ended job out of the queue, then tells everyone. */
+  const finish = (
+    entry: Entry,
+    id: string,
+    input: object,
+    result: AttemptResult,
+  ): void => {
+    entries.delete(entry);
     entry.status = result.ok
       ? "succeeded"
       : isLibraryError(result.error) && result.error.type === "cancelled"
         ? "cancelled"
         : "failed";
     totals[entry.status]++;
-    return result;
+    const outcome = Object.freeze({
+      jobId: id,
+      input,
+      attempts: entry.attempts,
+      result,
+    });
+    reporting = true;
+    finished.emit(outcome);
+    events.emit({ type: "retry-finished", outcome });
+    reporting = false;
+    finishClosing();
   };
 
   const cancel = (entry: Entry, reason: CancellationReason): void => {
@@ -328,6 +380,7 @@ export function createDeferredRetryQueue(
       attempts: 0,
       reason: "caller",
       abort: new AbortController(),
+      failWait: undefined,
     };
     entries.add(entry);
     const onAbort = (): void => cancel(entry, "caller");
@@ -337,16 +390,7 @@ export function createDeferredRetryQueue(
     const done = toLimitfulPromise(run(entry, id, input));
     void done.then((result) => {
       call.signal?.removeEventListener("abort", onAbort);
-      const outcome = Object.freeze({
-        jobId: id,
-        input,
-        attempts: entry.attempts,
-        result,
-      });
-      finished.emit(outcome);
-      events.emit({ type: "retry-finished", outcome });
-      entries.delete(entry);
-      finishClosing();
+      finish(entry, id, input, result);
     });
     return settledResult(
       succeed(
