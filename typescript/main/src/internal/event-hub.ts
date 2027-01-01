@@ -29,15 +29,16 @@ export class EventHub<Event> {
         // `void` in the listener type also admits async functions.
         const returned: unknown = listener(event);
         if (returned instanceof Promise) {
-          returned.catch((error: unknown) => this.#report(error));
+          returned.catch((error: unknown) => this.report(error));
         }
       } catch (error) {
-        this.#report(error);
+        this.report(error);
       }
     }
   }
 
-  #report(error: unknown): void {
+  /** Passes a failure of user code to the caller's hook. */
+  report(error: unknown): void {
     try {
       this.#onListenerError?.(error);
     } catch {
