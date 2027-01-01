@@ -1,0 +1,463 @@
+//! What a utility reports while it works, and how listeners receive it.
+
+use std::{
+    collections::VecDeque,
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::time::Instant;
+
+use crate::{CancelStage, JobId, TimeoutStage, error::Refusal};
+
+/// Where a utility is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ControllerState {
+    /// Built, and not used yet. Nothing runs in the background.
+    Created,
+    /// Accepting work.
+    Running,
+    /// Refusing new work and finishing everything already accepted.
+    Draining,
+    /// Refusing new work; everything queued was cancelled.
+    Cancelling,
+    /// Nothing is left to run.
+    Closed,
+}
+
+/// Why a job was refused at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RejectReason {
+    /// The queue is full.
+    QueueFull,
+    /// The queue and its waiting room are full.
+    WaitingRoomFull,
+    /// The start deadline cannot be met.
+    DeadlineUnreachable,
+    /// A job with the same deduplication key is queued.
+    AlreadyQueued,
+    /// The job's options are invalid or unsupported.
+    InvalidJobOptions,
+    /// The utility is shutting down or closed.
+    Closed,
+    /// The group configuration refuses the key.
+    UnmatchedGroup,
+    /// Every group slot is taken.
+    GroupCapacityReached,
+    /// The configuration returned for the group is invalid.
+    InvalidGroupConfiguration,
+}
+
+impl RejectReason {
+    /// The reason behind a refusal, or `None` for an outcome that is not one.
+    pub(crate) fn of(refusal: &Refusal) -> Option<Self> {
+        use crate::Error;
+        Some(match refusal {
+            Error::QueueFull => Self::QueueFull,
+            Error::WaitingRoomFull => Self::WaitingRoomFull,
+            Error::DeadlineUnreachable => Self::DeadlineUnreachable,
+            Error::AlreadyQueued { .. } => Self::AlreadyQueued,
+            Error::InvalidJobOptions { .. } => Self::InvalidJobOptions,
+            Error::Closed => Self::Closed,
+            Error::UnmatchedGroup { .. } => Self::UnmatchedGroup,
+            Error::GroupCapacityReached { .. } => Self::GroupCapacityReached,
+            Error::InvalidGroupConfiguration { .. } => Self::InvalidGroupConfiguration,
+            Error::TimedOut { .. }
+            | Error::Cancelled { .. }
+            | Error::ContractViolation { .. }
+            | Error::BatchFailed { .. }
+            | Error::RetryExhausted { .. }
+            | Error::Task(_) => return None,
+        })
+    }
+}
+
+/// Who cancelled a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancelCause {
+    /// The caller: a token, a handle, or a dropped future.
+    Caller,
+    /// The utility shutting down.
+    Shutdown,
+}
+
+/// How a job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JobOutcome {
+    /// The work returned `Ok`.
+    Succeeded,
+    /// The work returned `Err`.
+    Failed,
+    /// The work panicked.
+    Panicked,
+    /// The job was cancelled.
+    Cancelled {
+        /// Where the job was.
+        stage: CancelStage,
+        /// Who cancelled it.
+        cause: CancelCause,
+    },
+    /// A stage timeout expired.
+    TimedOut {
+        /// The stage that expired.
+        stage: TimeoutStage,
+    },
+}
+
+/// What moved a controller's effective concurrency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CapacityReason {
+    /// The `concurrency_sampler` returned another value.
+    Sampled,
+}
+
+macro_rules! controller_events {
+    ($($(#[$doc:meta])* $variant:ident { $($(#[$field_doc:meta])* $field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+        /// One transition of a controller, as an owned value.
+        #[derive(Clone, Debug)]
+        #[non_exhaustive]
+        pub enum ControllerEvent {
+            $(
+                $(#[$doc])*
+                $variant {
+                    /// The controller's name.
+                    controller_id: Arc<str>,
+                    /// When it happened, by the controller's clock.
+                    occurred_at: Instant,
+                    $($(#[$field_doc])* $field: $ty,)*
+                }
+            ),*
+        }
+    };
+}
+
+controller_events! {
+    /// A job had to wait in the queue. A job admitted at once emits only `JobStarted`.
+    JobQueued {
+        /// The wrapper's name.
+        task_name: Option<Arc<str>>,
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
+        /// The job.
+        job_id: JobId,
+        /// Jobs in the queue, this one included.
+        queue_depth: usize,
+    },
+    /// A job was admitted, and its work may run.
+    JobStarted {
+        /// The wrapper's name.
+        task_name: Option<Arc<str>>,
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
+        /// The job.
+        job_id: JobId,
+        /// Time from submission to start.
+        queued_for: Duration,
+    },
+    /// An accepted job reached its one terminal outcome.
+    JobFinished {
+        /// The wrapper's name.
+        task_name: Option<Arc<str>>,
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
+        /// The job.
+        job_id: JobId,
+        /// How it ended.
+        outcome: JobOutcome,
+        /// Time spent running; zero if it never started.
+        duration: Duration,
+    },
+    /// Admission refused a job. Nothing ran.
+    JobRejected {
+        /// The wrapper's name.
+        task_name: Option<Arc<str>>,
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
+        /// The job.
+        job_id: JobId,
+        /// Why.
+        reason: RejectReason,
+    },
+    /// A call attached to a job that another call had already started.
+    CallCoalesced {
+        /// The wrapper's name.
+        task_name: Option<Arc<str>>,
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
+        /// The shared job.
+        job_id: JobId,
+        /// The attaching caller's own id.
+        caller_id: JobId,
+    },
+    /// A starting job spent its cost.
+    CreditsSpent {
+        /// Credits spent.
+        cost: u32,
+        /// The quota balance left, if a quota is configured.
+        remaining: Option<u32>,
+    },
+    /// The next queued job must wait for time to pass.
+    EligibilityDelayed {
+        /// The earliest moment it can start.
+        until: Instant,
+    },
+    /// `adjust_quota` changed the quota balance.
+    QuotaAdjusted {
+        /// The new balance.
+        balance: u32,
+    },
+    /// `update` replaced the configuration.
+    ConfigurationUpdated {
+        /// The generation that was replaced.
+        from_generation: u64,
+        /// The generation now in force.
+        to_generation: u64,
+    },
+    /// The number of jobs allowed in flight moved, at or below the ceiling.
+    EffectiveConcurrencyChanged {
+        /// The previous value.
+        from: usize,
+        /// The new value.
+        to: usize,
+        /// What moved it.
+        reason: CapacityReason,
+    },
+    /// The controller moved to another lifecycle state.
+    ControllerStateChanged {
+        /// The previous state.
+        from: ControllerState,
+        /// The new state.
+        to: ControllerState,
+    },
+    /// A periodic reading, taken whenever the sampler runs.
+    Sample {
+        /// Jobs in the queue.
+        queued: usize,
+        /// Jobs running.
+        in_flight: usize,
+    },
+}
+
+/// Keeps a listener attached. Dropping it detaches the listener.
+#[must_use = "dropping a Subscription detaches its listener at once"]
+pub struct Subscription(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Subscription {
+    /// A subscription that runs `on_drop` when it is dropped, for adapters that
+    /// attach something of their own.
+    pub fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Some(Box::new(on_drop)))
+    }
+
+    /// Keeps the listener attached for the utility's lifetime.
+    pub fn detach(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.0.take() {
+            on_drop();
+        }
+    }
+}
+
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscription").finish_non_exhaustive()
+    }
+}
+
+pub(crate) type Listener<V> = Arc<dyn Fn(&V) + Send + Sync>;
+
+/// Delivers one utility's events in commit order, one listener call at a time.
+///
+/// Events are queued while the change that caused them is being committed, and
+/// delivered once every lock is released. Whoever finds the hub idle delivers;
+/// a thread that finds it busy leaves its events to the one already delivering.
+pub(crate) struct Hub<V> {
+    listening: AtomicUsize,
+    panics: AtomicU64,
+    state: Mutex<HubState<V>>,
+}
+
+struct HubState<V> {
+    next_id: u64,
+    listeners: Vec<(u64, Listener<V>)>,
+    pending: VecDeque<V>,
+    delivering: bool,
+}
+
+impl<V: Send + 'static> Hub<V> {
+    pub(crate) fn new(first: Option<Listener<V>>) -> Arc<Self> {
+        let listeners: Vec<_> = first.into_iter().map(|listener| (0, listener)).collect();
+        Arc::new(Self {
+            listening: AtomicUsize::new(listeners.len()),
+            panics: AtomicU64::new(0),
+            state: Mutex::new(HubState {
+                next_id: 1,
+                listeners,
+                pending: VecDeque::new(),
+                delivering: false,
+            }),
+        })
+    }
+
+    pub(crate) fn subscribe(
+        self: &Arc<Self>,
+        listener: impl Fn(&V) + Send + Sync + 'static,
+    ) -> Subscription {
+        let id = {
+            let mut state = self.lock();
+            let id = state.next_id;
+            state.next_id += 1;
+            state.listeners.push((id, Arc::new(listener)));
+            self.listening
+                .store(state.listeners.len(), Ordering::Release);
+            id
+        };
+        let hub = Arc::downgrade(self);
+        Subscription::new(move || {
+            if let Some(hub) = hub.upgrade() {
+                hub.unsubscribe(id);
+            }
+        })
+    }
+
+    fn unsubscribe(&self, id: u64) {
+        // The listener is dropped after the lock: it is the caller's code.
+        let _removed = {
+            let mut state = self.lock();
+            let at = state.listeners.iter().position(|(each, _)| *each == id);
+            let removed = at.map(|at| state.listeners.remove(at));
+            self.listening
+                .store(state.listeners.len(), Ordering::Release);
+            removed
+        };
+    }
+
+    /// Queues an event. Nothing is built when nobody listens.
+    pub(crate) fn push(&self, event: impl FnOnce() -> V) {
+        if self.listening.load(Ordering::Acquire) > 0 {
+            let event = event();
+            self.lock().pending.push_back(event);
+        }
+    }
+
+    /// Calls the listeners for everything queued. Call it with no lock held.
+    pub(crate) fn deliver(&self) {
+        {
+            let mut state = self.lock();
+            if state.delivering || state.pending.is_empty() {
+                return;
+            }
+            state.delivering = true;
+        }
+        loop {
+            let (event, listeners) = {
+                let mut state = self.lock();
+                let Some(event) = state.pending.pop_front() else {
+                    state.delivering = false;
+                    return;
+                };
+                let listeners: Vec<_> = state
+                    .listeners
+                    .iter()
+                    .map(|(_, listener)| Arc::clone(listener))
+                    .collect();
+                (event, listeners)
+            };
+            for listener in listeners {
+                if catch_unwind(AssertUnwindSafe(|| listener(&event))).is_err() {
+                    self.panics.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Listener calls that panicked.
+    pub(crate) fn panics(&self) -> u64 {
+        self.panics.load(Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState<V>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorder() -> (Arc<Mutex<Vec<u32>>>, impl Fn(&u32) + Send + Sync + 'static) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        (seen, move |event: &u32| sink.lock().unwrap().push(*event))
+    }
+
+    // OB-002: with no listener, nothing is built and nothing fails
+    #[test]
+    fn nothing_is_built_without_a_listener() {
+        let hub = Hub::<u32>::new(None);
+        hub.push(|| unreachable!("no listener"));
+        hub.deliver();
+    }
+
+    #[test]
+    fn a_dropped_subscription_detaches_and_a_detached_one_stays() {
+        let hub = Hub::new(None);
+        let (dropped, listener) = recorder();
+        drop(hub.subscribe(listener));
+        let (kept, listener) = recorder();
+        hub.subscribe(listener).detach();
+        hub.push(|| 1);
+        hub.deliver();
+        assert!(dropped.lock().unwrap().is_empty());
+        assert_eq!(*kept.lock().unwrap(), [1]);
+    }
+
+    // OB-003: a panicking listener is counted and the others still run
+    #[test]
+    fn a_panicking_listener_is_isolated() {
+        #[allow(clippy::trivially_copy_pass_by_ref)]
+        fn explode(_: &u32) {
+            panic!("listener");
+        }
+        let hub = Hub::new(Some(Arc::new(explode) as Listener<u32>));
+        let (seen, listener) = recorder();
+        hub.subscribe(listener).detach();
+        hub.push(|| 1);
+        hub.push(|| 2);
+        hub.deliver();
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+        assert_eq!(hub.panics(), 2);
+    }
+
+    #[test]
+    fn events_a_listener_causes_are_delivered_after_it_returns() {
+        let hub = Hub::new(None);
+        let (seen, record) = recorder();
+        let inner = Arc::downgrade(&hub);
+        hub.subscribe(move |event: &u32| {
+            if *event == 1 {
+                let hub = inner.upgrade().unwrap();
+                hub.push(|| 2);
+                hub.deliver();
+            }
+            record(event);
+        })
+        .detach();
+        hub.push(|| 1);
+        hub.deliver();
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+    }
+}

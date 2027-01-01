@@ -28,6 +28,7 @@ expect_used = "warn"
 panic = "warn"
 todo = "warn"
 module_name_repetitions = "allow"
+similar_names = "allow"
 
 [workspace.lints.rust]
 missing_docs = "warn"
