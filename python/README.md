@@ -53,14 +53,11 @@ uv --directory python run ruff format --check .
 uv --directory python run ruff check .
 ```
 
-Type-check. The last two commands cover `scripts/`, which `pyproject.toml` does
-not list:
+Type-check the package, its tests and `scripts/`:
 
 ```sh
 uv --directory python run mypy
 uv --directory python run pyright
-uv --directory python run mypy scripts
-uv --directory python run pyright scripts
 ```
 
 Test, without and with coverage. The coverage run fails under 80%:

@@ -68,6 +68,7 @@ from ._options import (
     current_job,
 )
 from ._outcomes import Err, Ok, capture
+from ._protocols import Controller
 from ._time import Clock
 
 try:
@@ -85,6 +86,7 @@ __all__ = [
     "Clock",
     "CompensationFailed",
     "ContractViolationError",
+    "Controller",
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",

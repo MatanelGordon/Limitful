@@ -30,12 +30,12 @@ markers = [
 [tool.mypy]
 strict = true
 python_version = "3.11"
-files = ["main/src", "main/tests"]
+files = ["main/src", "main/tests", "scripts"]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 
 [tool.pyright]
-include = ["main/src", "main/tests"]
+include = ["main/src", "main/tests", "scripts"]
 strict = ["main/src"]
 typeCheckingMode = "standard"
 pythonVersion = "3.11"

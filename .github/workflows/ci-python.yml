@@ -63,14 +63,6 @@ jobs:
         shell: bash
         run: uv --directory python run --no-sync pyright
 
-      # pyproject.toml lists only the package and its tests.
-      - name: Type-check the scripts
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv --directory python run --no-sync mypy scripts
-          uv --directory python run --no-sync pyright scripts
-
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
