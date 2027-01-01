@@ -2,10 +2,8 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["test/**/*.test.ts"],
+    include: ["test/**/*.{test,spec}.ts"],
     maxWorkers: 2,
-    // Remove once every package has tests.
-    passWithNoTests: true,
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],

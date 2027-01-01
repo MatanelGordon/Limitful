@@ -1,0 +1,334 @@
+import type {
+  CallOptions,
+  ConcurrencyCallOptions,
+  ControlledFunction,
+  MapOptions,
+  ResultTask,
+  Task,
+  TaskContext,
+  WrapOptions,
+} from "../controller.js";
+import { libraryError, type TaskFailed } from "../errors.js";
+import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
+import {
+  invalidCallOptions,
+  isSignal,
+  jobIdOf,
+  readCallOptions,
+  refuseSingleCallOptions,
+} from "./call-options.js";
+import { markControlled } from "./controlled.js";
+import { Coalescer } from "./coalescer.js";
+import type { CallError, JobOutcome } from "./job.js";
+import { type RoomSource, submitGradually } from "./mapper.js";
+import { cancelled } from "./outcomes.js";
+import type { CallIdentity } from "./reporter.js";
+import type { Scheduler } from "./scheduler.js";
+import { requireFunction } from "./validate.js";
+
+/** The queue one call goes to. */
+export type Destination = Readonly<{
+  ok: true;
+  scheduler: Scheduler;
+  lane: number;
+  /** The most credits one call may cost, or undefined where cost does not apply. */
+  maxCost: number | undefined;
+}>;
+
+export type Refusal = Readonly<{ ok: false; error: CallError }>;
+
+/** Where one call belongs. It is found once per call and opened when the call is submitted. */
+export type Route = Readonly<{
+  ok: true;
+  open: () => Destination | Refusal;
+  /** The queue's room, or undefined if submitting is the way to find out. */
+  room: () => RoomSource | undefined;
+}>;
+
+/** What a wrapped function needs from its controller. */
+export type Host = Readonly<{
+  createJobId: () => string;
+  accepting: () => boolean;
+  /** Calls `listener` as soon as the controller starts to close. Returns an unsubscribe function. */
+  onClosing: (listener: () => void) => () => void;
+  /** Finds where an input belongs, or explains why it belongs nowhere. */
+  route: (input: object, jobId: string) => Route | Refusal;
+  /** Counts and announces a call that never reached a queue. */
+  report: (call: CallIdentity, error: CallError) => void;
+}>;
+
+type Settle = (outcome: JobOutcome) => void;
+
+type Call = Readonly<{
+  input: object;
+  id: string;
+  options: CallOptions;
+  settle: Settle;
+  route?: Route | Refusal | undefined;
+  onLeftQueue?: () => void;
+}>;
+
+/** Controls a task whose return value is the value. */
+export const wrapTask = <
+  Input extends object,
+  Value,
+  Failure extends object,
+  Options extends ConcurrencyCallOptions,
+>(
+  host: Host,
+  task: Task<Input, Value>,
+  options: WrapOptions<Input> | undefined,
+): ControlledFunction<Input, Awaited<Value>, Failure, Options> =>
+  control(host, task, (value) => ({ ok: true, value }), options);
+
+/** Controls a task that returns a `Result`. */
+export const wrapResultTask = <
+  Input extends object,
+  Value,
+  E extends object,
+  Failure extends object,
+  Options extends ConcurrencyCallOptions,
+>(
+  host: Host,
+  task: ResultTask<Input, Value, E>,
+  options: WrapOptions<Input> | undefined,
+): ControlledFunction<Input, Value, TaskFailed<E> | Failure, Options> =>
+  control(host, task, readResult, options);
+
+function control<
+  Input extends object,
+  Value,
+  Failure extends object,
+  Options extends ConcurrencyCallOptions,
+>(
+  host: Host,
+  task: (input: Readonly<Input>, context: TaskContext) => unknown,
+  interpret: (value: unknown) => JobOutcome,
+  options: WrapOptions<Input> = {},
+): ControlledFunction<Input, Value, Failure, Options> {
+  requireFunction("The wrapped task", task);
+  const { name } = options;
+  const keyOf = readDuplicatePolicy(options);
+  const coalescers = new WeakMap<Scheduler, Coalescer>();
+
+  const submit = (call: Call): void => {
+    const { id, input } = call;
+    const refuse = (error: CallError): void => {
+      host.report({ id, name }, error);
+      call.onLeftQueue?.();
+      call.settle({ ok: false, error });
+    };
+    const invalid = (reason: string): void =>
+      refuse(libraryError({ type: "invalid-call-options", jobId: id, reason }));
+
+    if (!host.accepting()) {
+      return refuse(libraryError({ type: "controller-closed", jobId: id }));
+    }
+    const route = call.route ?? host.route(input, id);
+    if (!route.ok) return refuse(route.error);
+    const destination = route.open();
+    if (!destination.ok) return refuse(destination.error);
+    const { lane, maxCost, scheduler } = destination;
+    const problem = invalidCallOptions(call.options, { maxCost });
+    if (problem !== undefined) return invalid(problem);
+
+    const base = {
+      id,
+      lane,
+      name,
+      run: (context: TaskContext) => task(input as Readonly<Input>, context),
+      interpret,
+    };
+    const settle: Settle = (outcome) => {
+      call.onLeftQueue?.();
+      call.settle(outcome);
+    };
+    if (keyOf === undefined) {
+      const request = {
+        ...base,
+        ...metadata(call.options),
+        onStart: call.onLeftQueue,
+        onSettle: settle,
+      };
+      return scheduler.submit(scheduler.createJob(request));
+    }
+
+    const key = keyOf.read(input as Readonly<Input>);
+    if (!key.ok) return invalid(key.reason);
+    if (keyOf.mode === "reject") {
+      const request = {
+        ...base,
+        ...metadata(call.options),
+        key: { unique: `${keyOf.scope}:${key.value}`, display: key.value },
+        onStart: call.onLeftQueue,
+        onSettle: settle,
+      };
+      return scheduler.submit(scheduler.createJob(request));
+    }
+
+    if (
+      call.options.priority !== undefined ||
+      call.options.cost !== undefined
+    ) {
+      return invalid(
+        "priority and cost cannot be set on a call that may share a job with other callers.",
+      );
+    }
+    let coalescer = coalescers.get(scheduler);
+    if (coalescer === undefined) {
+      coalescer = new Coalescer();
+      coalescers.set(scheduler, coalescer);
+    }
+    coalescer.call({
+      key: `${lane}:${key.value}`,
+      id,
+      name,
+      group: scheduler.lanes[lane]?.options.group,
+      lane,
+      options: call.options,
+      scheduler,
+      request: (hooks) => ({ ...base, ...hooks }),
+      onLeftQueue: call.onLeftQueue,
+      settle,
+    });
+  };
+
+  const controlled = (
+    input: Readonly<Input>,
+    callOptions?: Options,
+  ): LimitfulPromise<Value, Failure> => {
+    const { promise, settle } = pending<Value, Failure>();
+    const call = readCallOptions(callOptions);
+    submit({
+      input,
+      id: jobIdOf(call, host.createJobId),
+      options: call,
+      settle,
+    });
+    return promise;
+  };
+
+  const map = (
+    items: Iterable<Readonly<Input>>,
+    mapOptions?: MapOptions<Options>,
+  ): LimitfulPromise<Value, Failure>[] => {
+    const shared = readCallOptions(mapOptions);
+    refuseSingleCallOptions(shared);
+    const entries = Array.from(items, (input) => ({
+      input,
+      id: host.createJobId(),
+      route: undefined as Route | Refusal | undefined,
+      ...pending<Value, Failure>(),
+    }));
+    if (!host.accepting()) {
+      for (const entry of entries) submit({ ...entry, options: shared });
+      return entries.map((entry) => entry.promise);
+    }
+    submitGradually(
+      entries,
+      {
+        onClosing: host.onClosing,
+        roomFor: (entry) => {
+          entry.route ??= host.route(entry.input, entry.id);
+          return entry.route.ok ? entry.route.room() : undefined;
+        },
+        submit: (entry, onLeftQueue) =>
+          submit({ ...entry, options: shared, onLeftQueue }),
+        abandon: (entry, reason) => {
+          const error = cancelled(entry.id, "pre-admission", reason);
+          host.report({ id: entry.id, name }, error);
+          entry.settle({ ok: false, error });
+        },
+      },
+      // Each item reports an unusable signal itself.
+      isSignal(shared.signal) ? shared.signal : undefined,
+    );
+    return entries.map((entry) => entry.promise);
+  };
+
+  return markControlled(Object.freeze(Object.assign(controlled, { map })), {
+    acceptsPriority: keyOf?.mode !== "share",
+  });
+}
+
+const metadata = ({ cost, priority, signal, startDeadline }: CallOptions) => ({
+  cost,
+  priority,
+  signal,
+  startDeadline,
+});
+
+function pending<Value, Failure extends object>(): {
+  promise: LimitfulPromise<Value, Failure>;
+  settle: Settle;
+} {
+  const { promise, settle } = deferResult<Value, Failure>();
+  // The scheduler is untyped inside. `control` is the one place that knows both sides.
+  return {
+    promise,
+    settle: (outcome) =>
+      settle(
+        outcome.ok
+          ? succeed(outcome.value as Value)
+          : fail(outcome.error as unknown as Failure),
+      ),
+  };
+}
+
+function readResult(returned: unknown): JobOutcome {
+  if (typeof returned === "object" && returned !== null && "ok" in returned) {
+    if (returned.ok === true && "value" in returned) {
+      return { ok: true, value: returned.value };
+    }
+    if (returned.ok === false && "error" in returned) {
+      const cause = returned.error as object;
+      return { ok: false, error: libraryError({ type: "task-failed", cause }) };
+    }
+  }
+  throw new TypeError(
+    "A task given to wrapResult must return { ok: true, value } or { ok: false, error }.",
+  );
+}
+
+type KeyReading =
+  | Readonly<{ ok: true; value: string }>
+  | Readonly<{ ok: false; reason: string }>;
+
+let lastScope = 0;
+
+/** Returns undefined when matching calls are independent, which is the default. */
+function readDuplicatePolicy<Input extends object>(
+  options: WrapOptions<Input>,
+):
+  | Readonly<{
+      mode: "reject" | "share";
+      /** Keeps equal keys of different wrapped functions apart. */
+      scope: number;
+      read: (input: Readonly<Input>) => KeyReading;
+    }>
+  | undefined {
+  const { deduplicateBy, shareJobBy } = options;
+  if (deduplicateBy !== undefined && shareJobBy !== undefined) {
+    throw new TypeError(
+      "Use either deduplicateBy or shareJobBy. A duplicate call cannot be both rejected and shared.",
+    );
+  }
+  const select = deduplicateBy ?? shareJobBy;
+  if (select === undefined) return undefined;
+  const option = deduplicateBy === undefined ? "shareJobBy" : "deduplicateBy";
+  requireFunction(option, select);
+  return {
+    mode: deduplicateBy === undefined ? "share" : "reject",
+    scope: ++lastScope,
+    read: (input) => {
+      try {
+        const value: unknown = select(input);
+        return typeof value === "string"
+          ? { ok: true, value }
+          : { ok: false, reason: `${option} must return a string.` };
+      } catch (error) {
+        return { ok: false, reason: `${option} threw: ${String(error)}` };
+      }
+    },
+  };
+}

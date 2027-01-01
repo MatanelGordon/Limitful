@@ -1,0 +1,330 @@
+import type { RandomSource } from "./backoff.js";
+import type { Clock } from "./clock.js";
+import type {
+  CallOptions,
+  ConcurrencyCallOptions,
+  ControlledFunction,
+  MapOptions,
+  Task,
+  TaskContext,
+} from "./controller.js";
+import type { Duration } from "./duration.js";
+import { type LimitfulError, libraryError } from "./errors.js";
+import {
+  invalidCallOptions,
+  isSignal,
+  jobIdOf,
+  readCallOptions,
+  refuseSingleCallOptions,
+} from "./internal/call-options.js";
+import { markControlled } from "./internal/controlled.js";
+import { EventHub } from "./internal/event-hub.js";
+import { createIdSource } from "./internal/identity.js";
+import { runAttempts } from "./internal/retry/engine.js";
+import { readRetryOptions, type RetryPolicy } from "./internal/retry/policy.js";
+import {
+  type AttemptResult,
+  createStarter,
+  requireQueueFor,
+  type Starter,
+} from "./internal/retry/starter.js";
+import { requireFunction } from "./internal/validate.js";
+import {
+  fail,
+  type LimitfulPromise,
+  settledResult,
+  toLimitfulPromise,
+} from "./result.js";
+
+/** What a failure means. Only the caller can know this, so Limitful never guesses it. */
+export type OutcomeClass =
+  | Readonly<{ type: "success" }>
+  | Readonly<{ type: "throttled" }>
+  | Readonly<{ type: "overloaded" }>
+  | Readonly<{ type: "transient-failure" }>
+  | Readonly<{ type: "caller-error" }>
+  | Readonly<{ type: "ignore" }>
+  | Readonly<{ type: "cancelled" }>;
+
+/** What a retry policy knows about the attempt that just failed. */
+export type RetryContext<
+  Input extends object,
+  Failure extends object,
+> = Readonly<{
+  input: Readonly<Input>;
+  error: Failure;
+  /** The errors of every attempt so far, `error` last. */
+  errors: readonly Failure[];
+  /** The attempt that failed, starting at 1. */
+  attempt: number;
+  /** Time since the call was made. */
+  elapsedMs: number;
+  random: RandomSource;
+}>;
+
+/** Where a retry goes in the controller's queue. Every eighth start still goes to the oldest job. */
+export type RetryPriority =
+  /** Behind the work that is already queued. */
+  | Readonly<{ type: "none" }>
+  /** Ahead of it, at the highest priority. */
+  | Readonly<{ type: "full" }>
+  /** Ahead of it with this probability. */
+  | Readonly<{ type: "probabilistic"; probability: number }>;
+
+export type RetryEvent<Failure extends object> = Readonly<{
+  type: "attempt-failed";
+  callId: string;
+  attempt: number;
+  error: Failure;
+  elapsedMs: number;
+  /** The wait before the next attempt. Undefined if there is none. */
+  nextDelay: Duration | undefined;
+}>;
+
+export type RetryOptions<
+  Input extends object,
+  Failure extends object,
+> = Readonly<{
+  /** The most attempts, including the first. Defaults to 3. */
+  attempts?: number | undefined;
+  /** A fixed wait before each retry. Defaults to 100 ms. */
+  delay?: Duration | undefined;
+  /** Computes each wait instead, for example with `exponentialBackoffPolicy`. */
+  backoff?: ((context: RetryContext<Input, Failure>) => Duration) | undefined;
+  /**
+   * Says what a failure means. `throttled`, `overloaded` and
+   * `transient-failure` are retried. Without it, every failure of the task is
+   * retried, and refusals and timeouts of a controller are not. Cancellation and
+   * a closed controller are never retried.
+   */
+  classify?:
+    | ((
+        failure: Failure,
+        context: RetryContext<Input, Failure>,
+      ) => OutcomeClass)
+    | undefined;
+  /** Defaults to `none`. Only a function wrapped by a controller has a queue. */
+  retryPriority?: RetryPriority | undefined;
+  random?: RandomSource | undefined;
+  clock?: Clock | undefined;
+  /** Receives every failed attempt. */
+  onEvent?: ((event: RetryEvent<Failure>) => void) | undefined;
+  /** Receives errors thrown by `onEvent`. They never affect a call. */
+  onListenerError?: ((error: unknown) => void) | undefined;
+}>;
+
+/** Retrying ended after more than one attempt, or with no attempts left. */
+export type RetryExhaustedError<Failure extends object> = Readonly<{
+  type: "retry-exhausted";
+  /** `not-retryable` means that the last failure was not worth repeating. */
+  reason: "no-attempts-left" | "not-retryable";
+  /** How many attempts were made. */
+  attempts: number;
+  /** The error of every attempt, in order. */
+  errors: readonly Failure[];
+}>;
+
+/** `classify` or `backoff` threw or returned something unusable. */
+export type RetryPolicyError<Failure extends object> = Readonly<{
+  type: "retry-policy-threw";
+  jobId: string;
+  cause: unknown;
+  errors: readonly Failure[];
+}>;
+
+/** Every way in which a retried call can fail. */
+export type RetryError<Failure extends object> =
+  | Failure
+  | RetryExhaustedError<Failure>
+  | RetryPolicyError<Failure>
+  | Extract<LimitfulError, { type: "cancelled" | "invalid-call-options" }>;
+
+export type TaskThrewError = Extract<LimitfulError, { type: "task-threw" }>;
+
+/** Call options of a retried function that no controller wraps. */
+export type RetryCallOptions = Pick<CallOptions, "id" | "signal">;
+
+/** A function that returns what a controlled function returned to it. */
+type LimitfulTask<Input extends object, Value, Failure extends object> = (
+  input: Readonly<Input>,
+  context: TaskContext,
+) => LimitfulPromise<Value, Failure>;
+
+/**
+ * Repeats a function's failed calls: up to 3 attempts, 100 ms apart, unless the
+ * options say otherwise.
+ *
+ * Wrap a controlled function to let every attempt go through its queue. Nothing
+ * is held while waiting for the next attempt. The other way round, as in
+ * `controller.wrapResult(withRetry(task))`, one slot is held for all attempts
+ * and the waits between them.
+ *
+ * A function that is not controlled reports failure by throwing. Its `map`
+ * starts every item at once.
+ */
+export function withRetry<
+  Input extends object,
+  Value,
+  Failure extends object,
+  Options extends ConcurrencyCallOptions,
+>(
+  task: ControlledFunction<Input, Value, Failure, Options>,
+  options?: RetryOptions<Input, Failure>,
+): ControlledFunction<Input, Value, RetryError<Failure>, Options>;
+export function withRetry<Input extends object, Value, Failure extends object>(
+  task: LimitfulTask<Input, Value, Failure>,
+  options?: RetryOptions<Input, Failure | TaskThrewError>,
+): ControlledFunction<
+  Input,
+  Value,
+  RetryError<Failure | TaskThrewError>,
+  RetryCallOptions
+>;
+export function withRetry<Input extends object, Value>(
+  task: Task<Input, Value>,
+  options?: RetryOptions<Input, TaskThrewError>,
+): ControlledFunction<
+  Input,
+  Awaited<Value>,
+  RetryError<TaskThrewError>,
+  RetryCallOptions
+>;
+export function withRetry(
+  task: (input: never, second: never) => unknown,
+  options: RetryOptions<never, never> = {},
+): object {
+  requireFunction("The retried task", task);
+  const policy = readRetryOptions(options);
+  const starter = createStarter(task);
+  requireQueueFor(options.retryPriority, starter);
+  const onEvent = safeListener(
+    options.onEvent as ((event: RetryEvent<object>) => void) | undefined,
+    options.onListenerError,
+  );
+  const createCallId = createIdSource("call");
+
+  const run = (
+    input: object,
+    call: CallOptions,
+    callId: string,
+    start: (
+      call: CallOptions & { id: string },
+      attempt: number,
+    ) => Promise<AttemptResult>,
+  ): LimitfulPromise<unknown, object> =>
+    toLimitfulPromise(
+      runAttempts({
+        callId,
+        input,
+        options: call,
+        policy,
+        start,
+        cancelsItself: starter.controlled !== undefined,
+        sleep: (delay, signal) => sleep(policy.clock, delay, signal),
+        onEvent,
+      }),
+    );
+
+  const call = (
+    input: object,
+    callOptions?: CallOptions,
+  ): LimitfulPromise<unknown, object> => {
+    const read = readCallOptions(callOptions);
+    const id = jobIdOf(read, createCallId);
+    const reason = invalidRetryCall(read, starter);
+    return reason === undefined
+      ? run(input, read, id, (attempt) => starter.start(input, attempt))
+      : settledResult(
+          fail(
+            libraryError({ type: "invalid-call-options", jobId: id, reason }),
+          ),
+        );
+  };
+
+  const map = (
+    items: Iterable<object>,
+    mapOptions?: MapOptions,
+  ): LimitfulPromise<unknown, object>[] => {
+    const inputs = Array.from(items);
+    const shared = readCallOptions(mapOptions);
+    refuseSingleCallOptions(shared);
+    if (starter.controlled === undefined) {
+      return inputs.map((input) => call(input, shared));
+    }
+    // Items of a controlled `map` wait for queue room, so their retries do too.
+    const controlled = task as unknown as ControlledFunction<
+      object,
+      unknown,
+      object
+    >;
+    const signal = isSignal(shared.signal) ? shared.signal : undefined;
+    const first = controlled.map(inputs, shared);
+    return inputs.map((input, index) =>
+      run(
+        input,
+        { ...shared, signal },
+        createCallId(),
+        ({ priority }, attempt) =>
+          attempt === 1
+            ? (first[index] as Promise<AttemptResult>)
+            : (controlled.map([input], {
+                ...shared,
+                priority,
+              })[0] as Promise<AttemptResult>),
+      ),
+    );
+  };
+
+  return markControlled(Object.freeze(Object.assign(call, { map })), {
+    acceptsPriority: starter.controlled?.acceptsPriority ?? false,
+  });
+}
+
+/** An uncontrolled function has no queue, so options about one would be ignored. */
+function invalidRetryCall(
+  options: CallOptions,
+  { controlled }: Starter,
+): string | undefined {
+  // The controller checks everything itself, with the cost it allows.
+  if (controlled !== undefined) {
+    return options.signal === undefined || isSignal(options.signal)
+      ? undefined
+      : invalidCallOptions({ signal: options.signal }, { maxCost: undefined });
+  }
+  for (const name of ["priority", "cost", "startDeadline"] as const) {
+    if (options[name] !== undefined) {
+      return `${name} needs a queue. Wrap the function with a controller before withRetry.`;
+    }
+  }
+  return invalidCallOptions(options, { maxCost: undefined });
+}
+
+/** Keeps a throwing listener away from the call it observes. */
+function safeListener<Event>(
+  listener: ((event: Event) => void) | undefined,
+  onListenerError: ((error: unknown) => void) | undefined,
+): (event: Event) => void {
+  if (listener === undefined) return () => {};
+  const hub = new EventHub<Event>(onListenerError);
+  hub.subscribe(listener);
+  return (event) => hub.emit(event);
+}
+
+function sleep(
+  clock: RetryPolicy["clock"],
+  delay: Duration,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = clock.setTimer(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, delay);
+    const stop = (): void => {
+      timer.cancel();
+      resolve();
+    };
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+  });
+}

@@ -1,0 +1,99 @@
+import type {
+  CommonControllerOptions,
+  ConcurrencyCallOptions,
+  Controller,
+  ControllerEvent,
+  ControllerSnapshot,
+} from "./controller.js";
+import { createScheduledController } from "./internal/controller-base.js";
+import type { Gate } from "./internal/gate.js";
+import {
+  queueWarnings,
+  readOwnerOptions,
+  readQueueOptions,
+} from "./internal/options.js";
+import {
+  requireInteger,
+  requireNoSynchronization,
+} from "./internal/validate.js";
+
+export type RateControllerOptions = CommonControllerOptions &
+  Readonly<{
+    /** The most tasks that may run at the same time. */
+    concurrency: number;
+  }>;
+
+export type RateControllerSnapshot = ControllerSnapshot &
+  Readonly<{ concurrency: number }>;
+
+/** Events of a {@link RateController}. */
+export type RateControllerEvent = ControllerEvent | SlotEvent;
+
+/** Slots follow the physical task, not the outcome its caller already has. */
+export type SlotEvent = Readonly<{
+  type: "slot-acquired" | "slot-released";
+  controllerId: string;
+  occurredAt: number;
+  jobId: string;
+  taskName?: string;
+  group?: string;
+  inFlight: number;
+}>;
+
+/** Limits how many tasks run at the same time. */
+export interface RateController extends Controller<
+  RateControllerSnapshot,
+  RateControllerEvent,
+  ConcurrencyCallOptions
+> {
+  readonly kind: "rate-controller";
+}
+
+/**
+ * Creates a controller that runs at most `concurrency` tasks at once and queues
+ * the rest.
+ *
+ * It limits running work, not calls per second. For that, use a throughput
+ * controller.
+ */
+export function createRateController(
+  options: RateControllerOptions,
+): RateController {
+  const concurrency = requireInteger("concurrency", options.concurrency);
+  requireNoSynchronization(options.synchronization);
+  const lane = readQueueOptions(options);
+  const { controller, scheduler } = createScheduledController<
+    RateControllerEvent,
+    ConcurrencyCallOptions
+  >({
+    idPrefix: "rate",
+    owner: readOwnerOptions(options),
+    warnings: queueWarnings(lane),
+    lanes: [lane],
+    gate: createConcurrencyGate(concurrency),
+    announces: "slots",
+  });
+  return Object.freeze({
+    ...controller,
+    kind: "rate-controller",
+    snapshot: () => Object.freeze({ ...scheduler.snapshot(), concurrency }),
+  });
+}
+
+/** Counts running tasks. Time never makes a start possible here, only a release does. */
+function createConcurrencyGate(concurrency: number): Gate {
+  let inFlight = 0;
+  return {
+    eligibleAt: () => (inFlight < concurrency ? -Infinity : Infinity),
+    reserve: () => {
+      inFlight++;
+    },
+    confirm: () => {},
+    rollback: () => {
+      inFlight--;
+    },
+    release: () => {
+      inFlight--;
+    },
+  };
+}
