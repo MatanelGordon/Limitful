@@ -112,10 +112,11 @@ impl Engine {
             || self.sampler.is_some()
             || self.settings.pre_admission_timeout.is_some()
             || self.settings.queue_wait_timeout.is_some()
-            || self.settings.execution_timeout.is_some();
+            || self.settings.execution_timeout.is_some()
+            || self.settings.graceful_shutdown_period.is_some();
         if timed && !has_runtime {
             return Err(Error::InvalidJobOptions {
-                reason: "throughput limits, deadlines and timeouts need a tokio runtime; submit from inside one"
+                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime; submit from inside one"
                     .into(),
             });
         }
