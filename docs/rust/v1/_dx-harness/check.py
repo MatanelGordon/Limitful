@@ -1,11 +1,26 @@
-"""Extract standalone Rust examples. Count Cargo artifacts, not absence of errors."""
+"""Extract standalone Rust examples. Count Cargo artifacts, not absence of errors.
+
+Without arguments every page is checked against the stubs. With `--real` the v1 pages are
+checked against the crates in `rust/`, from the `real/` package.
+"""
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from typing import Iterable, Iterator
+
+# Pages about what ships after v1, and the historical reviews: only the stubs can carry them.
+STUB_ONLY = frozenset({
+    "adaptive-capacity-policy.md", "probe.md", "synchronization-provider.md",
+    "redis-synchronization.md", "dx-review.md", "research.md",
+})
+FRAGMENT = "<!-- dx: fragment -->"
+# An example of an API that ships after v1, on a page that is otherwise v1.
+AFTER_V1 = "<!-- dx: after-v1 -->"
 
 
 @dataclass(frozen=True)
@@ -15,6 +30,7 @@ class Block:
     heading: str
     source: str
     fragment: bool
+    after_v1: bool = False
 
     @property
     def target(self) -> str:
@@ -48,9 +64,9 @@ def extract(page: str, text: str) -> Iterator[Block]:
         if re.match(r"rust(?:,|\s|$)", opening[2].strip()):
             if i == len(lines):
                 raise ValueError(f"{page}:{start+1}: unclosed Rust fence")
-            skip = start > 0 and lines[start-1].strip() == "<!-- dx: fragment -->"
+            marker = lines[start-1].strip() if start > 0 else ""
             yield Block(page, start+1, " / ".join(headings.values()),
-                        "".join(lines[start+1:i]), skip)
+                        "".join(lines[start+1:i]), marker == FRAGMENT, marker == AFTER_V1)
         i += 1
 
 
@@ -62,8 +78,8 @@ def generate(blocks: Iterable[Block]) -> None:
         binary = re.search(r"(?m)^(?:pub )?(?:async )?fn main\s*\(", block.source)
         path = Path("examples" if binary else "tests") / f"{block.target}.rs"
         path.parent.mkdir(exist_ok=True)
-        if not path.exists() or path.read_text() != block.source:
-            path.write_text(block.source)
+        if not path.exists() or path.read_text(encoding="utf-8") != block.source:
+            path.write_text(block.source, encoding="utf-8", newline="\n")
         paths.add(path)
     for directory in ("examples", "tests"):
         for stale in Path(directory).glob("dx_*.rs"):
@@ -74,7 +90,9 @@ def generate(blocks: Iterable[Block]) -> None:
 def check(blocks: dict[str, Block]) -> tuple[set[str], bool]:
     passed: set[str] = set()
     failed: set[str] = set()
-    cmd = ["cargo", "check", "--quiet", "--all-targets", "--keep-going", "--message-format=json"]
+    # CARGO may name a wrapper, for example one that runs a single Cargo at a time.
+    cargo_command = shlex.split(os.environ.get("CARGO", "cargo"))
+    cmd = [*cargo_command, "check", "--quiet", "--all-targets", "--keep-going", "--message-format=json"]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as cargo:
         assert cargo.stdout is not None
         for line in cargo.stdout:
@@ -112,13 +130,21 @@ def unformatted(blocks: dict[str, Block]) -> set[str]:
     return bad
 
 
-def main() -> int:
+def main(arguments: list[str]) -> int:
     checked = skipped = passed = 0
     try:
-        pages = sorted(Path("..").glob("*.md"))
-        blocks = [b for page in pages for b in extract(page.name, page.read_text())]
-        targets = {b.target: b for b in blocks if not b.fragment}
-        skipped = sum(b.fragment for b in blocks)
+        real = arguments == ["--real"]
+        if arguments and not real:
+            raise ValueError("usage: check.py [--real]")
+        docs = Path("..")
+        if real:
+            os.chdir("real")
+            docs = Path("../..")
+        pages = sorted(p for p in docs.glob("*.md") if not (real and p.name in STUB_ONLY))
+        blocks = [b for page in pages for b in extract(page.name, page.read_text(encoding="utf-8"))]
+        left_out = {id(b) for b in blocks if b.fragment or (real and b.after_v1)}
+        targets = {b.target: b for b in blocks if id(b) not in left_out}
+        skipped = len(left_out)
         checked = len(blocks) - skipped
         if not checked or len(targets) != checked:
             raise ValueError("no standalone examples or duplicate Cargo target names")
@@ -135,4 +161,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
