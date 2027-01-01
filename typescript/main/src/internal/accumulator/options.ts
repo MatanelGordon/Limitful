@@ -1,0 +1,158 @@
+import type {
+  AsyncAccumulatorOptions,
+  BatchController,
+  CompensationContext,
+  Correlation,
+  OverMaxPolicy,
+} from "../../async-accumulator.js";
+import type { Awaitable, ConfigurationWarning } from "../../controller.js";
+import type { Duration } from "../../duration.js";
+import type { LaneOptions } from "../lane.js";
+import {
+  type Owner,
+  queueWarnings,
+  readOwnerOptions,
+  readQueueOptions,
+} from "../options.js";
+import {
+  optionalDuration,
+  requireDuration,
+  requireFunction,
+  requireInteger,
+  requireMethod,
+} from "../validate.js";
+
+export type AccumulatorSettings = Readonly<{
+  queue: Omit<LaneOptions, "group">;
+  maxBatchSize: number;
+  maxBatchWeight: number;
+  /** Undefined if every item weighs 1. */
+  weight: ((input: object) => number) | undefined;
+  overMax: OverMaxPolicy["type"];
+  accumulationInterval: Duration;
+  maxConcurrentBatches: number;
+  itemExecutionTimeout: Duration | undefined;
+  batchExecutionTimeout: Duration | undefined;
+  correlation: Correlation<object, unknown, object>;
+  compensate:
+    | ((
+        context: CompensationContext<object, unknown, object>,
+      ) => Awaitable<void>)
+    | undefined;
+  controller: BatchController | undefined;
+}>;
+
+export function readAccumulatorOptions<
+  Input extends object,
+  Value,
+  Failure extends object,
+>(
+  given: AsyncAccumulatorOptions<Input, Value, Failure>,
+): {
+  settings: AccumulatorSettings;
+  owner: Owner;
+  warnings: readonly ConfigurationWarning[];
+} {
+  // The caller's types already match each other. Inside, they are only passed on.
+  const options = given as unknown as AsyncAccumulatorOptions<
+    object,
+    unknown,
+    object
+  >;
+  const { compensate, controller } = options;
+  if (compensate !== undefined) requireFunction("compensate", compensate);
+  if (controller !== undefined) requireMethod("controller", controller, "wrap");
+  const queue = readQueueOptions(options);
+  return {
+    settings: {
+      queue,
+      ...readBounds(options),
+      accumulationInterval: requireDuration(
+        "accumulationInterval",
+        options.accumulationInterval,
+      ),
+      maxConcurrentBatches: requireInteger(
+        "maxConcurrentBatches",
+        options.maxConcurrentBatches ?? 1,
+      ),
+      itemExecutionTimeout: optionalDuration(
+        "itemExecutionTimeout",
+        options.itemExecutionTimeout,
+      ),
+      batchExecutionTimeout: optionalDuration(
+        "batchExecutionTimeout",
+        options.batchExecutionTimeout,
+      ),
+      correlation: readCorrelation(options.correlation),
+      compensate,
+      controller,
+    },
+    owner: readOwnerOptions(options),
+    warnings: queueWarnings(queue),
+  };
+}
+
+function readBounds(
+  options: AsyncAccumulatorOptions<object, unknown, object>,
+): Pick<
+  AccumulatorSettings,
+  "maxBatchSize" | "maxBatchWeight" | "weight" | "overMax"
+> {
+  const { maxBatchSize, maxBatchWeight, overMax, weight } = options;
+  if (weight === undefined) {
+    if (maxBatchWeight !== undefined || overMax !== undefined) {
+      throw new TypeError("maxBatchWeight and overMax need a weight function.");
+    }
+    return {
+      maxBatchSize: requireInteger("maxBatchSize", maxBatchSize),
+      maxBatchWeight: Infinity,
+      weight,
+      overMax: "reject",
+    };
+  }
+  requireFunction("weight", weight);
+  const policy = overMax?.type ?? "reject";
+  if (policy !== "reject" && policy !== "run-alone") {
+    throw new TypeError(
+      `overMax.type must be "reject" or "run-alone". Received ${String(policy)}.`,
+    );
+  }
+  return {
+    maxBatchSize:
+      maxBatchSize === undefined
+        ? Infinity
+        : requireInteger("maxBatchSize", maxBatchSize),
+    maxBatchWeight: requireInteger("maxBatchWeight", maxBatchWeight),
+    weight,
+    overMax: policy,
+  };
+}
+
+function readCorrelation(
+  correlation: Correlation<object, unknown, object> = { type: "positional" },
+): Correlation<object, unknown, object> {
+  switch (correlation.type) {
+    case "positional": {
+      const { mismatch = "fail-batch" } = correlation;
+      if (mismatch !== "fail-batch" && mismatch !== "fail-missing") {
+        throw new TypeError(
+          `correlation.mismatch must be "fail-batch" or "fail-missing". Received ${String(mismatch)}.`,
+        );
+      }
+      return { type: "positional", mismatch };
+    }
+    case "keyed": {
+      const { errorKey, inputKey, outputKey } = correlation;
+      requireFunction("correlation.inputKey", inputKey);
+      requireFunction("correlation.outputKey", outputKey);
+      if (errorKey !== undefined) {
+        requireFunction("correlation.errorKey", errorKey);
+      }
+      return { type: "keyed", inputKey, outputKey, errorKey };
+    }
+    default:
+      throw new TypeError(
+        `correlation.type must be "positional" or "keyed". Received ${String((correlation as { type: unknown }).type)}.`,
+      );
+  }
+}
