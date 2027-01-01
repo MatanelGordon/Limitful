@@ -390,11 +390,13 @@ no single place that owns shutdown order; `LoopThread` adds exactly those.
   use one bridge at once; the first use is serialized.
 - **The caller's thread is the only thing that blocks.** `call` waits for the
   coroutine on the loop thread; other threads keep submitting.
-- **A sync timeout cancels only the wait.** `call(..., timeout=5.0)` raises the
+- **A sync timeout cancels the call.** `call(..., timeout=5.0)` raises the
   builtin `TimeoutError` after five seconds and cancels the coroutine on the
-  loop: a job still queued is removed and never runs (INV-7), a job already
-  running finishes in its controller (D-182). A `TimedOutError` from Limitful
-  is also a `TimeoutError`, so catch it first when you need to tell them apart.
+  loop: a job still queued is removed and never runs (INV-7), and a job already
+  running has its task cancelled ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+  A write may already have reached its server, so reconcile it. A
+  `TimedOutError` from Limitful is also a `TimeoutError`, so catch it first
+  when you need to tell them apart.
 - **Errors arrive unchanged.** Whatever `await fn(*args)` raises is raised
   from `call` (or set on the `submit` future), with its traceback.
 - **Close drains in your order.** `close()` exits the lifespan on the loop, so
@@ -467,8 +469,9 @@ asserts it, it never waits.
 
 ## What the bridge changes, and what it does not
 
-- Behavior is the async behavior: same queue, same errors, same D-182 rule. A
-  sync caller that gives up (a timeout) cancels its wait; started work finishes.
+- Behavior is the async behavior: same queue, same errors, same cancellation
+  rule. A sync caller that gives up (a timeout) cancels its call, queued or
+  running (D-248).
 - Controllers are not thread-safe; always reach them through the bridge, which
   runs everything on its loop thread.
 - Blocking work inside a job still blocks the loop thread. Use

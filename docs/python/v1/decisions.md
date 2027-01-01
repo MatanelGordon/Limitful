@@ -1,74 +1,86 @@
 # Python decisions (PY-nnn)
 
-These are the Python binding's **proposed** decisions. Each one records a
-choice that "could be done several ways": every option is shown as code, the
-options are compared, and one is picked. None of them is an accepted project
-decision; accepted language-neutral decisions live in
-[docs/decisions.md](../../decisions.md) and win any conflict.
+These are the Python binding's decision records. Each one records a choice
+that "could be done several ways": every option is shown as code, the options
+are compared, and one is picked. A record here is not a project decision by
+itself: accepted language-neutral decisions live in
+[docs/decisions.md](../../decisions.md) and win any conflict. Where a later
+D-record settled or changed a question, the record says so at its top, and its
+options and reasoning are kept as they were written.
 
-## Owner decisions needed
+## Owner decisions
 
-Five questions need the project owner before implementation. Each record named
-here states the same options and recommendation in its first lines. A sixth,
-the `max_queued` default, was decided on 2026-12-22 by
-[D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child);
-its row stays below, marked decided, so the history is not lost.
+The questions this guide once left to the project owner are all decided. Each
+row keeps the options and the recommendation as they stood, and the last
+column says what now holds.
 
-| ID | The question, in plain words | Options | Recommendation | Would supersede |
-| --- | --- | --- | --- | --- |
-| [PY-001](#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) | A caller stops waiting (a timeout, a failing `TaskGroup` sibling, a server cancelling its handler) after its job has **started**. Does the job keep running? | **A** the job runs in a task the controller owns and finishes; the caller is released at once. **B** the job runs inline in the caller's task and is interrupted. **C** a per-controller switch. **D** inline by default, plus `run_detached` with A's semantics | **A** (the round-2 reviewer leans **D**) | A supersedes nothing (keeps [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) and QA-021). B and D would supersede D-182 for Python's default. C conflicts with INV-13 |
-| [PY-007](#py-007-how-are-expected-outcomes-represented) | Does `await controller.run(...)` return the value and raise on failure, or return an `Ok`/`Err` value? | **A** raise by default; `capture(...)` returns `Ok \| Err` on request. **B** `Ok \| Err` by default, as D-185 says. **C** two method families, `run` raises and `try_run` returns. **D** exceptions only | **A** (the round-2 reviewer agrees; consider trio's `Value`/`Error` names) | A would supersede [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)'s "Result by default" for Python (ER-001, ER-002, ER-004 met through `capture`). B supersedes nothing |
-| **Decided:** `max_queued` default ([PY-006](#py-006-how-is-a-utility-constructed-and-configured)) | How many jobs may wait when the caller does not say? Every queue is bounded (INV-3), but no portable default existed | **A** keep `max_queued` required in every binding until a number is chosen. **B** one portable number for all bindings. **C** a rule derived from the limit (for example a multiple of `concurrency`) | Was **A** now, then **B** or **C** for every language. **Decided: B** ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)): 1024 on every queue owner and 32 for a dynamic group's child, so Python makes the keyword optional with those defaults | Closed the open item "Default `maxQueued` value" ([rate-controller open items](../../utilities/rate-controller.md#open-items), [queue-and-admission open items](../../subsystems/queue-and-admission.md#open-items)) |
-| Retry delay default ([PY-010](#py-010-what-is-the-retry-surface-and-how-does-it-compose)) | How long does a retry wait between attempts when the caller does not say? The portable default ([S-002](../../decisions.md#s-002-100-ms-as-the-default-retry-delay)) is `Undecided` | **A** require exactly one of `delay=` or `backoff=` in every binding until a default is chosen. **B** one portable fixed delay (S-002 proposes 100 ms). **C** a portable default backoff (for example exponential with jitter) | **A** now (Rust and Go already require it); then **B** or **C** decided once for every language, at which point Python makes both keywords optional | New: closes the retry-delay open item ([retry-decorator open items](../../utilities/retry-decorator.md#open-items)) |
-| [PY-017](#py-017-is-parallelworkers-exposed) | Should Python ship `ParallelWorkers`, which Rust and Go keep and TypeScript omits? | **A** omit it, as TypeScript does, and teach `TaskGroup`, executors, and the `ScaledWorkers` recipe. **B** ship it as an asyncio service under the contract name. **C** executor-backed workers. **D** ship the asyncio service under an honest name such as `TaskWorkers`, so the `PW-*` cases apply | **A**, narrowly; the round-2 reviewer leans **D**, and both are defensible | A supersedes nothing (D-216's reasoning, applied to Python). B, C, and D supersede nothing either; they extend the Rust/Go parity to Python |
-| [PY-027](#py-027-should-a-controller-refuse-a-retrying-function) | `controller.wrap(limitful.retry(...)(fn))` holds one slot through every retry and backoff. Should Python refuse that order at runtime? | **A** accept it, documented as the usually-wrong order with its one legitimate use (the neutral design). **B** raise `TypeError` from `wrap`, `run`, `map`, and an accumulator's `controller=` when given a `limitful.retry` function. **C** refuse by default, with an explicit opt-in for the legitimate case | **A** (the round-2 reviewer proposed **B**) | A supersedes nothing. B and C would supersede, for Python, the neutral composition guidance ([architecture § Retry inside the limiter](../../architecture.md#retry-inside-the-limiter--rarely-what-you-want), design-principles § Composability: order is the caller's decision) and would differ from Rust and Go (INV-13) |
+| ID | The question, in plain words | Options | Recommendation at the time | Would supersede | Decided |
+| --- | --- | --- | --- | --- | --- |
+| [PY-001](#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) | A caller stops waiting (a timeout, a failing `TaskGroup` sibling, a server cancelling its handler) after its job has **started**. Does the job keep running? | **A** the job runs in a task the controller owns and finishes; the caller is released at once. **B** the job runs inline in the caller's task and is interrupted. **C** a per-controller switch. **D** inline by default, plus `run_detached` with A's semantics | **A** (the round-2 reviewer leans **D**) | A supersedes nothing (keeps [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) and QA-021). B and D would supersede D-182 for Python's default. C conflicts with INV-13 | [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped). **Not option A as recommended:** the job still runs in a controller-owned task, but its caller's cancellation now cancels it. D-248 supersedes D-182 in part |
+| [PY-007](#py-007-how-are-expected-outcomes-represented) | Does `await controller.run(...)` return the value and raise on failure, or return an `Ok`/`Err` value? | **A** raise by default; `capture(...)` returns `Ok \| Err` on request. **B** `Ok \| Err` by default, as D-185 says. **C** two method families, `run` raises and `try_run` returns. **D** exceptions only | **A** (the round-2 reviewer agrees; consider trio's `Value`/`Error` names) | A would supersede [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)'s "Result by default" for Python (ER-001, ER-002, ER-004 met through `capture`). B supersedes nothing | [D-247](../../decisions.md#d-247-python-raises-by-default-and-offers-an-ok-or-err-form): **A**, raise by default, with `capture()`. Amends D-185 for Python |
+| **Decided:** `max_queued` default ([PY-006](#py-006-how-is-a-utility-constructed-and-configured)) | How many jobs may wait when the caller does not say? Every queue is bounded (INV-3), but no portable default existed | **A** keep `max_queued` required in every binding until a number is chosen. **B** one portable number for all bindings. **C** a rule derived from the limit (for example a multiple of `concurrency`) | Was **A** now, then **B** or **C** for every language. **Decided: B** ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)): 1024 on every queue owner and 32 for a dynamic group's child, so Python makes the keyword optional with those defaults | Closed the open item "Default `maxQueued` value" ([rate-controller open items](../../utilities/rate-controller.md#open-items), [queue-and-admission open items](../../subsystems/queue-and-admission.md#open-items)) | [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child): **B**, 1024; amended by [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound): a dynamic group's child has no default and states its bound |
+| Retry delay default ([PY-010](#py-010-what-is-the-retry-surface-and-how-does-it-compose)) | How long does a retry wait between attempts when the caller does not say? The portable default ([S-002](../../decisions.md#s-002-100-ms-as-the-default-retry-delay)) is `Undecided` | **A** require exactly one of `delay=` or `backoff=` in every binding until a default is chosen. **B** one portable fixed delay (S-002 proposes 100 ms). **C** a portable default backoff (for example exponential with jitter) | **A** now (Rust and Go already require it); then **B** or **C** decided once for every language, at which point Python makes both keywords optional | New: closes the retry-delay open item ([retry-decorator open items](../../utilities/retry-decorator.md#open-items)) | [D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay): **B**, 3 attempts and a fixed 100 ms delay; [D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure) says what is retried |
+| [PY-017](#py-017-is-parallelworkers-exposed) | Should Python ship `ParallelWorkers`, which Rust and Go keep and TypeScript omits? | **A** omit it, as TypeScript does, and teach `TaskGroup`, executors, and the `ScaledWorkers` recipe. **B** ship it as an asyncio service under the contract name. **C** executor-backed workers. **D** ship the asyncio service under an honest name such as `TaskWorkers`, so the `PW-*` cases apply | **A**, narrowly; the round-2 reviewer leans **D**, and both are defensible | A supersedes nothing (D-216's reasoning, applied to Python). B, C, and D supersede nothing either; they extend the Rust/Go parity to Python | [D-260](../../decisions.md#d-260-python-v1-does-not-ship-parallelworkers): **A**, omitted |
+| [PY-027](#py-027-should-a-controller-refuse-a-retrying-function) | `controller.wrap(limitful.retry(...)(fn))` holds one slot through every retry and backoff. Should Python refuse that order at runtime? | **A** accept it, documented as the usually-wrong order with its one legitimate use (the neutral design). **B** raise `TypeError` from `wrap`, `run`, `map`, and an accumulator's `controller=` when given a `limitful.retry` function. **C** refuse by default, with an explicit opt-in for the legitimate case | **A** (the round-2 reviewer proposed **B**) | A supersedes nothing. B and C would supersede, for Python, the neutral composition guidance ([architecture § Retry inside the limiter](../../architecture.md#retry-inside-the-limiter--rarely-what-you-want), design-principles § Composability: order is the caller's decision) and would differ from Rust and Go (INV-13) | [D-261](../../decisions.md#d-261-a-controller-accepts-a-retrying-function-in-every-binding): **A**, accepted, in every binding |
 
 ## Index
 
 | ID | Question | Pick |
 | --- | --- | --- |
-| [PY-001](#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) | Where does a job run; what does caller cancellation stop? | A controller-owned task; D-182 kept. **Needs owner decision** |
+| [PY-001](#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) | Where does a job run; what does caller cancellation stop? | A controller-owned task; the caller's cancellation cancels the job (D-248 overrules the pick's "keeps running") |
 | [PY-002](#py-002-what-is-the-primary-entry-point) | Primary entry point | `run` first; `wrap` at a composition root; `slot()` and `map()` secondary |
 | [PY-003](#py-003-one-controller-resource-or-a-controller-plus-a-shared-limiter) | One resource or controller plus limiter | One controller wraps one or many functions |
 | [PY-004](#py-004-how-do-application-arguments-reach-the-job) | Application input shape | The function's own arguments; no object-input rule |
 | [PY-005](#py-005-how-are-per-job-options-attached) | Per-job options | Keyword-only arguments typed as the `JobOptions` `TypedDict` |
 | [PY-006](#py-006-how-is-a-utility-constructed-and-configured) | Construction | Keyword arguments, frozen value objects, validation in `__init__` |
-| [PY-007](#py-007-how-are-expected-outcomes-represented) | Outcome representation | Raise by default; `capture()` returns `Ok \| Err`. **Needs owner decision** |
+| [PY-007](#py-007-how-are-expected-outcomes-represented) | Outcome representation | Raise by default; `capture()` returns `Ok \| Err` (D-247) |
 | [PY-008](#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins) | Exception names | `Error` suffix; builtin bases where meaning matches; `JobCancelledError` |
 | [PY-009](#py-009-how-are-exhausted-attempts-aggregated) | Aggregated attempts | `RetryExhaustedError` is an `ExceptionGroup` |
-| [PY-010](#py-010-what-is-the-retry-surface-and-how-does-it-compose) | Retry surface | `retry(...)` returns a `RetryPolicy` decorator; stacked above `wrap` |
+| [PY-010](#py-010-what-is-the-retry-surface-and-how-does-it-compose) | Retry surface | `retry(...)` returns a `RetryPolicy` decorator; stacked above `wrap`; every argument has a default (D-249, D-250) |
 | [PY-011](#py-011-how-is-the-deferred-retry-path-exposed) | Deferred retry | `DeferredRetryQueue` resource |
 | [PY-012](#py-012-how-do-cancellation-and-deadlines-map-to-asyncio) | Cancellation and deadlines | Task cancellation; no `cancellation` field; `deadline` and stage timeouts stay distinct |
-| [PY-013](#py-013-how-are-lifecycle-and-shutdown-expressed) | Lifecycle | `async with` plus `aclose(mode=...)` |
+| [PY-013](#py-013-how-are-lifecycle-and-shutdown-expressed) | Lifecycle | `async with` plus `aclose(mode=...)`; `graceful_shutdown_period` on controllers (D-248) |
 | [PY-014](#py-014-which-async-runtime-and-which-python-version) | Runtime and version | asyncio-native, zero dependencies, Python 3.11+ |
 | [PY-015](#py-015-what-does-sync-code-do-on-day-one) | Sync users | Async-only core; ships `limitful.sync.LoopThread` as the bridge for Flask, Django, Celery, scripts |
 | [PY-016](#py-016-how-are-events-delivered) | Events | Synchronous callbacks returning a `Subscription` |
-| [PY-017](#py-017-is-parallelworkers-exposed) | ParallelWorkers | Omitted (Rust and Go keep it); `TaskGroup`, executors, and a `ScaledWorkers` recipe instead. **Needs owner decision** |
+| [PY-017](#py-017-is-parallelworkers-exposed) | ParallelWorkers | Omitted (D-260); `TaskGroup`, executors, and a `ScaledWorkers` recipe instead |
 | [PY-018](#py-018-what-shape-do-the-accumulators-take) | Accumulators | DataLoader-shaped resource; values-or-exceptions results |
 | [PY-019](#py-019-what-shape-does-probe-take) | Probe | Async context manager; `current()` returns `None` before the first value |
 | [PY-020](#py-020-how-do-grouped-controllers-route-work) | Group routing | `group_by` on `wrap`, `group=` on `run` |
-| [PY-021](#py-021-how-is-a-dynamic-groups-policy-configured) | Dynamic group policy | One `GroupConfig` built by `GroupConfig.rate(...)` or `GroupConfig.throughput(...)` (changed in round 2) |
+| [PY-021](#py-021-how-is-a-dynamic-groups-policy-configured) | Dynamic group policy | One `GroupConfig` built by `GroupConfig.rate(...)` or `GroupConfig.throughput(...)` (changed in round 2), each with a required `max_queued` (D-246) |
 | [PY-022](#py-022-is-there-a-fan-out-helper) | Fan-out | `controller.map(...)`, input order, lazy feeding |
 | [PY-023](#py-023-how-are-integrations-packaged) | Packaging | One distribution with extras; web glue as recipes |
 | [PY-024](#py-024-how-do-time-and-tests-plug-in) | Time and tests | `Clock` Protocol plus `limitful.testing.ManualClock` |
 | [PY-025](#py-025-how-are-injection-points-and-values-typed) | Typing | Protocols and callables; frozen slotted dataclasses; `py.typed` |
 | [PY-026](#py-026-which-effect-ts-ideas-translate-to-python) | Effect-TS mapping | Translate scopes, schedules-as-callables, test clock; reject effect values |
-| [PY-027](#py-027-should-a-controller-refuse-a-retrying-function) | Refuse a retrying function inside a controller? | No: accept it as the documented usually-wrong order, as every binding does. **Needs owner decision** |
+| [PY-027](#py-027-should-a-controller-refuse-a-retrying-function) | Refuse a retrying function inside a controller? | No: accept it as the documented usually-wrong order, as every binding does (D-261) |
 
 ---
 
 ## PY-001 Where does a submitted job run, and what does caller cancellation stop?
 
-> **Owner decision needed.** Options: **A** the job runs in a task the
+> **Decided by [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)
+> (2026-12-23). The owner did not take the recommended option A: D-248
+> supersedes it.** What holds now: the job still runs in a task the controller
+> owns, but when its caller is cancelled the controller cancels that task at
+> once, with no grace period. The caller gets `asyncio.CancelledError` at once,
+> without waiting for the job to unwind; the slot stays held until the task
+> really ends; and the job is reported `JobFinished(outcome="cancelled")`. A
+> queued job is removed at once. At shutdown, running jobs get the
+> controller's `graceful_shutdown_period` first
+> ([PY-013](#py-013-how-are-lifecycle-and-shutdown-expressed)). The rest of
+> this record is kept as it was written.
+>
+> Options considered: **A** the job runs in a task the
 > controller owns and finishes after its caller stops waiting; **B** the job
 > runs inline in the caller's task and is interrupted; **C** a per-controller
 > switch; **D** inline by default plus an explicit `run_detached` with A's
-> semantics (the round-2 reviewer's lean). **Recommendation: A.** A keeps D-182;
+> semantics (the round-2 reviewer's lean). Recommendation then: **A.** A keeps D-182;
 > B and D would supersede
 > [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work)
 > for Python's default; C conflicts with INV-13.
 
-**Status:** Proposed — needs owner decision · **Affects:** [controller.md](./controller.md), every controller page, [observability.md](./observability.md) · **Option A keeps:** D-182, INV-13, test QA-021 · **Option B would supersede:** [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) for Python and diverge from C# [D-226](../../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work)
+**Status:** Decided by D-248, which supersedes the recommended option where it leaves a running job alone · **Affects:** [controller.md](./controller.md), every controller page, [observability.md](./observability.md) · **Option A keeps:** D-182, INV-13, test QA-021 · **Option B would supersede:** [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) for Python and diverge from C# [D-226](../../decisions.md#d-226-c-caller-cancellation-never-reaches-running-work)
 
 ### Context
 
@@ -290,6 +302,9 @@ async def checkout(controller: DetachingController) -> None:
 | Safe for non-idempotent work by default | Yes | No | Depends on configuration | No: safety depends on choosing `run_detached` |
 
 ### Decision
+
+*Superseded in part by D-248 (see the top of this record): the job keeps its
+controller-owned task, but its caller's cancellation cancels that task.*
 
 **Option A** for every submission path (`run`, functions returned by `wrap`,
 `map`). `slot()` ([PY-002](#py-002-what-is-the-primary-entry-point)) is inline
@@ -1101,14 +1116,19 @@ arguments on `run` (`expand=True`), Option B's frozen options value would free
 > `max_queued` is therefore an **optional** keyword on every utility that
 > queues. Until then this record kept it required; that history stays below,
 > marked where it changed. The rest of this record needed no owner decision.
+>
+> **Amended again by [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound):**
+> a dynamic group's child has no default, so `GroupConfig.rate` and
+> `GroupConfig.throughput` require `max_queued`. Every other queue owner keeps
+> 1024.
 
-**Status:** Proposed (amended after D-240: `max_queued` is optional) · **Affects:** every utility page
+**Status:** Proposed (amended after D-240: `max_queued` is optional; after D-246: not for a dynamic group's child) · **Affects:** every utility page
 
 ### Context
 
 Options include required defining values, optional knobs with defaults, values
-the portable spec leaves `Undecided` (for example the retry delay; the default
-`max_queued` was one until D-240), and parameterised choices (overflow,
+the portable spec leaves `Undecided` (for example the retry delay until D-249,
+and the default `max_queued` until D-240), and parameterised choices (overflow,
 throughput strategy, quota).
 
 ### Options
@@ -1216,6 +1236,8 @@ retry queue) and to 32 for a dynamic group's child, whose bound is multiplied
 by the active-group cap
 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
 An unset `execution_timeout` means no execution timeout (the same record).
+*Amended after D-246: a dynamic group's child no longer defaults to 32; it
+must state `max_queued`.*
 
 *Amended after D-240.* This record first made `max_queued` required while the
 portable default was `Undecided`, and noted that making it optional once a
@@ -1233,7 +1255,7 @@ write and easy to reuse. Every queue must be bounded, and a documented finite
 default does that without asking a newcomer to size a queue they cannot size
 yet. Until D-240 chose the number, requiring `max_queued` was the only way to
 be safe without inventing one (see
-[Owner decisions needed](#owner-decisions-needed)).
+[Owner decisions](#owner-decisions)).
 
 ### Consequences
 
@@ -1255,17 +1277,22 @@ valid.
 
 ## PY-007 How are expected outcomes represented?
 
-> **Owner decision needed.** Options: **A** raise by default, with
+> **Decided by [D-247](../../decisions.md#d-247-python-raises-by-default-and-offers-an-ok-or-err-form)
+> (2026-12-23): option A.** What holds now: `await controller.run(...)` returns
+> the value or raises; `capture(awaitable)` returns `Ok | Err` on request, and
+> `Err.error` is always a `LimitfulError`. D-247 amends D-185 for Python.
+>
+> Options considered: **A** raise by default, with
 > `capture(...)` returning `Ok | Err` on request; **B** return `Ok | Err` by
 > default; **C** `run` raises and a second family (`try_run`, ...) returns;
 > **D** exceptions only, no value form. The carrier names (`Ok`/`Err`, or
 > trio's `Value`/`Error`) are a smaller choice inside A.
-> **Recommendation: A.** A would supersede
+> Recommendation then: **A.** A would supersede
 > [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)'s
 > "Result by default" for Python (ER-001, ER-002, ER-004 are met through
 > `capture`); B keeps D-185 as written.
 
-**Status:** Proposed — needs owner decision · **Affects:** every page · **Option B keeps:** D-185, ER-001, ER-002, ER-004 · **Option A would supersede:** [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)'s "Result by default" for Python, and change ER-001, ER-002, and ER-004 for Python
+**Status:** Decided by D-247 (option A) · **Affects:** every page · **Option B keeps:** D-185, ER-001, ER-002, ER-004 · **Option A would supersede:** [D-185](../../decisions.md#d-185-expected-outcomes-use-semantic-library-errors-and-result-values)'s "Result by default" for Python, and change ER-001, ER-002, and ER-004 for Python
 
 ### Context
 
@@ -1453,7 +1480,7 @@ asyncio.run(main())
 
 ### Decision
 
-**Option A, pending the owner.** Limitful's own rejections raise
+**Option A** (decided by D-247). Limitful's own rejections raise
 `LimitfulError` subclasses; a job's own exception propagates unchanged.
 Provenance stays visible even when a job itself calls another Limitful
 utility: every `LimitfulError` carries `source` (the name of the utility that
@@ -1486,7 +1513,7 @@ re-raises what the plain `await` would have raised.
 
 ### Consequences
 
-- Owner approval would record a Python carrier decision for D-185 (as D-238
+- *D-247 is that approval.* It records a Python carrier decision for D-185 (as D-238
   did for TypeScript) and mark ER-001, ER-002, and ER-004 as "via `capture`" for
   Python. ER-003, ER-005, and ER-006 hold as written.
 - Configuration mistakes raise `ValueError` or `TypeError` at construction in
@@ -1861,13 +1888,19 @@ make Python raise the group in that case as well.
 
 ## PY-010 What is the retry surface, and how does it compose?
 
-> **Owner decision needed for one value.** The portable default retry delay is
-> `Undecided` (S-002), so this record requires exactly one of `delay=` or
-> `backoff=` on every policy, as the Rust and Go bindings do. Options and
-> recommendation are in [Owner decisions needed](#owner-decisions-needed); the
-> rest of this record needs no owner decision.
+> **Decided by [D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay)
+> and [D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)
+> (2026-12-23).** What holds now: every argument is optional, and
+> `limitful.retry()` makes 3 attempts in total with a fixed 0.1 s delay and no
+> jitter. Passing both `delay=` and `backoff=` is a `ValueError`. With no
+> `on=` or `classify=`, any `Exception` the function raises is retried, except
+> that `RejectedError`, `TimedOutError`, and a nested `RetryExhaustedError` are
+> retried only when `classify` opts them in. `asyncio.CancelledError`,
+> `JobCancelledError`, `ControllerClosedError`, `InvalidJobOptionsError`, and
+> anything that is not an `Exception` are never retried. This replaces every
+> statement below that `attempts` or a delay is required.
 
-**Status:** Proposed · **Affects:** [retry-decorator.md](./retry-decorator.md), [integrations.md](./integrations.md#stamina-and-tenacity)
+**Status:** Proposed; amended by D-249 and D-250 · **Affects:** [retry-decorator.md](./retry-decorator.md), [integrations.md](./integrations.md#stamina-and-tenacity)
 
 ### Context
 
@@ -2034,7 +2067,11 @@ reason: the default delay, S-002, is `Undecided`; neither or both raises
 `ErrInvalidConfig` do), `on` (exception types eligible for retry, default
 `Exception`, which is D-011's "every ordinary failure"), `classify` (D-141
 vocabulary), `on_event`, `random`, and `clock`. The missing delay default is
-listed in [Owner decisions needed](#owner-decisions-needed).
+listed in [Owner decisions](#owner-decisions).
+
+*Amended by D-249 and D-250:* `attempts` defaults to 3 and the delay to a
+fixed 0.1 s, so neither is required, and the default classification is the one
+at the top of this record.
 
 ### Why
 
@@ -2058,7 +2095,8 @@ still works, so the docs show it as interop rather than forbid it.
   rule holds for `DeferredRetryQueue` jobs. A test pins it: a broad `on=` and
   an always-transient `classify` are never consulted, and exactly one attempt
   runs ([retry-decorator.md](./retry-decorator.md#testing)).
-- `retry(attempts=3)` without a delay does not build. Accepting it would force
+- *Superseded by D-249: it builds, with the 0.1 s delay.* `retry(attempts=3)`
+  without a delay does not build. Accepting it would force
   the implementation to invent the `Undecided` delay: 0 s is a hot loop against
   the dependency that just failed, and any other number is a hidden policy.
 - A controller around a retrying function (`controller.wrap(policy(fn))`,
@@ -2066,8 +2104,8 @@ still works, so the docs show it as interop rather than forbid it.
   is accepted, as the neutral composition guidance says: composition order is
   the caller's decision. It is documented as the usually-wrong order (one slot
   held across every attempt and backoff) with its one legitimate use, a slot
-  that stands for the whole logical operation. Refusing it at runtime is an
-  open owner question ([PY-027](#py-027-should-a-controller-refuse-a-retrying-function)).
+  that stands for the whole logical operation. D-261 decided that no binding
+  refuses it ([PY-027](#py-027-should-a-controller-refuse-a-retrying-function)).
 - Retry scheduling priority (D-016) has no Python attachment in v1: a wrapped
   function takes no per-call options, and whether the three modes collapse into
   `JobOptions.priority` is an open item
@@ -2256,7 +2294,11 @@ The spec defining dead-letter storage, which may add a second terminal event.
 
 ## PY-012 How do cancellation and deadlines map to asyncio?
 
-**Status:** Proposed · **Affects:** [controller.md](./controller.md#cancellation-and-deadlines), every utility page
+> **Amended by D-248:** task cancellation stays the caller's cancellation, and
+> it now reaches a running job, whose task is cancelled, as well as a queued
+> one, which is removed.
+
+**Status:** Proposed; amended by D-248 · **Affects:** [controller.md](./controller.md#cancellation-and-deadlines), every utility page
 
 ### Context
 
@@ -2349,7 +2391,7 @@ async def handle_request(controller: TokenController, shutdown: asyncio.Event) -
 ### Decision
 
 **Option A.** `JobOptions` has no cancellation key. Cancelling the awaiting task
-is the caller's cancellation (D-182 applies, see
+is the caller's cancellation (D-248 applies, in place of D-182; see
 [PY-001](#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
 Fire-and-forget is "spawn the call in your own `TaskGroup`": the same scheduling
 path, the handle simply not awaited by anyone else.
@@ -2379,7 +2421,17 @@ A move to anyio, whose cancel scopes would be the primitive instead (same shape)
 
 ## PY-013 How are lifecycle and shutdown expressed?
 
-**Status:** Proposed (amended after D-241: a later cancel-pending escalates a drain) · **Affects:** every utility page
+> **Amended by [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped):**
+> `RateController`, `ThroughputController`, `GroupedRateController`, and
+> `DynamicGroupController` take `graceful_shutdown_period`, counted from the
+> first `aclose`. A drain without one waits without limit; when a set period
+> ends, queued jobs fail and running jobs are cancelled. Cancel-pending fails
+> queued jobs at once and gives running jobs the period, or cancels them at
+> once when there is none. `aclose` returns when every job has really ended.
+> A `slot()` block cannot be cancelled by the controller, so shutdown waits
+> for it. Accumulators, `DeferredRetryQueue`, and `Probe` have no such option.
+
+**Status:** Proposed (amended after D-241: a later cancel-pending escalates a drain; after D-248: running work is cancelled after a grace period) · **Affects:** every utility page
 
 ### Context
 
@@ -2501,7 +2553,10 @@ which would silently skip shutdown.
 
 ### Consequences
 
-- Cancelling `aclose()` (for example with `asyncio.timeout`) stops *waiting*;
+- *Amended by D-248: cancelling `aclose()` still stops only the wait, but the
+  shutdown goes on and cancels running jobs as above. The rest of this bullet
+  describes the earlier rule.* Cancelling `aclose()` (for example with
+  `asyncio.timeout`) stops *waiting*;
   the controller stays closed and running jobs are not cancelled. Whether a
   shutdown timeout should go further and cancel *running* work (C#
   [D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout))
@@ -2515,7 +2570,8 @@ which would silently skip shutdown.
 - A repeated `aclose()` awaits the shutdown already in progress. A later
   `aclose(mode="cancel-pending")` during a drain escalates it: on a controller,
   every job still queued raises `JobCancelledError(stage="queued")` and is
-  announced as cancelled by shutdown, while running jobs finish (LC-010). On
+  announced as cancelled by shutdown, while running jobs get the rest of the
+  period, or are cancelled at once without one (LC-010, as D-248 changes it). On
   other resources it has the cancel-pending effect in the
   [shutdown matrix](./controller.md#shutdown-by-resource). A drain after
   cancel-pending changes nothing: cancelled jobs are never restored (LC-011).
@@ -2532,7 +2588,9 @@ which would silently skip shutdown.
 
 A cross-language decision that shutdown may stop waiting for running work, or
 cancel it, after a deadline (C# D-227; still open), which could add a deadline
-argument to `aclose`. *Amended after D-241:* this section first expected an
+argument to `aclose`. *D-248 has since decided cancellation after a period, as
+a constructor option rather than an `aclose` argument; shutdown still waits for
+the work to end.* *Amended after D-241:* this section first expected an
 `escalate_after=` argument for any escalation; escalating a drain to
 cancel-pending needed no new argument, so that name is not part of the API.
 
@@ -2648,7 +2706,11 @@ would let the floor rise to 3.12.
 
 ## PY-015 What does sync code do on day one?
 
-**Status:** Proposed (amended in DX round 2: the bridge now ships) · **Affects:** [sync.md](./sync.md), [README.md](./README.md)
+> **Amended by D-248:** a sync timeout is a caller cancel, so it cancels a
+> running job too. "Cancel only the wait" and "the same D-182 rule" below
+> describe the earlier rule; the bridge itself is unchanged.
+
+**Status:** Proposed (amended in DX round 2: the bridge now ships; D-248) · **Affects:** [sync.md](./sync.md), [README.md](./README.md)
 
 ### Context
 
@@ -3031,16 +3093,23 @@ The spec deciding that delivery must be queued rather than synchronous
 
 ## PY-017 Is `ParallelWorkers` exposed?
 
-> **Owner decision needed.** Options: **A** omit it as TypeScript does and
+> **Decided by [D-260](../../decisions.md#d-260-python-v1-does-not-ship-parallelworkers)
+> (2026-12-30): option A.** What holds now: Python v1 exposes no
+> `ParallelWorkers` and no renamed equivalent; the docs show `TaskGroup`,
+> executors, and a tested recipe, and the `PW-*` cases do not apply. Rust has
+> since omitted it too ([D-245](../../decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)),
+> so "Rust and Go keep it" below is true only of Go.
+>
+> Options considered: **A** omit it as TypeScript does and
 > teach `TaskGroup`, executors, and a tested `ScaledWorkers` recipe; **B** ship
 > it under the contract name as an asyncio service; **C** executor-backed
 > workers; **D** ship the asyncio service under an honest name such as
 > `TaskWorkers`, so the `PW-*` cases apply (the round-2 reviewer's lean).
-> **Recommendation: A, narrowly.** A supersedes nothing (it applies D-216's
+> Recommendation then: **A, narrowly.** A supersedes nothing (it applies D-216's
 > reasoning to Python); B, C, and D supersede nothing either, they extend the
 > Rust/Go parity to Python.
 
-**Status:** Proposed — needs owner decision · **Affects:** [parallel-workers.md](./parallel-workers.md)
+**Status:** Decided by D-260 (option A) · **Affects:** [parallel-workers.md](./parallel-workers.md)
 
 ### Context
 
@@ -3285,8 +3354,8 @@ if __name__ == "__main__":
 
 ### Decision
 
-**Option A, pending the owner**, mirroring D-216 and deliberately diverging
-from Rust and Go. Option D is the alternative the owner should weigh.
+**Option A** (decided by D-260), mirroring D-216 and deliberately diverging
+from Rust and Go. Option D was the alternative put to the owner.
 `RateController` owns "bound concurrent calls" (no worker-count sampler: on one
 event loop a worker count below the ceiling is just a lower ceiling, which an
 adaptive policy can express). The page
@@ -3825,7 +3894,11 @@ make a controller-level selector worth adding beside Option A.
 
 ## PY-021 How is a dynamic group's policy configured?
 
-**Status:** Proposed (pick changed in round 2: Option C replaces Option A) · **Affects:** [dynamic-group-controller.md](./dynamic-group-controller.md), [synchronization-provider.md](./synchronization-provider.md), [README.md](./README.md#naming)
+> **Amended by [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound):**
+> `max_queued` is a required keyword on `GroupConfig.rate` and
+> `GroupConfig.throughput`, with no default.
+
+**Status:** Proposed (pick changed in round 2: Option C replaces Option A; amended by D-246) · **Affects:** [dynamic-group-controller.md](./dynamic-group-controller.md), [synchronization-provider.md](./synchronization-provider.md), [README.md](./README.md#naming)
 
 ### Context
 
@@ -3961,18 +4034,19 @@ print(configure("acme").per, configure("batch-7").per)  # None 1.0: D-230's mode
 
 ### Decision
 
-**Option C.** `GroupConfig.rate(limit, *, max_queued=32, ...)` builds a
+**Option C.** `GroupConfig.rate(limit, *, max_queued, ...)` builds a
 concurrency child: `limit` is its in-flight ceiling, `per` is `None`, and it
 rejects `cost` with `InvalidJobOptionsError`, exactly like a `RateController`
-(D-116). `GroupConfig.throughput(limit, per, *, strategy, max_queued=32, ...)`
+(D-116). `GroupConfig.throughput(limit, per, *, strategy, max_queued, ...)`
 builds a throughput child; `per` may be passed positionally or by keyword, and
 `strategy` is required. Both accept `overflow`, the stage timeouts, `adaptive`,
 `classify`, `synchronization`, and `clock`; only `throughput` accepts
 `minimum_start_spacing`, `smooth`, and `quota`. `GroupConfig(...)` has no
-public constructor. `max_queued` is optional on both and defaults to 32 per
-child, because the active-group cap multiplies it
-([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child);
-it was required until that record).
+public constructor. `max_queued` is required on both, because the active-group
+cap multiplies it
+([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
+*Amended after D-246:* from D-240 until that record it defaulted to 32 per
+child.
 
 ### Why
 
@@ -4136,9 +4210,9 @@ cannot overflow the queue by itself. `map` does not reserve queue space: if
 other producers fill the queue, a submission is rejected like any other, raised
 at that item's position (or yielded as `Err(QueueFullError)` with
 `capture=True`); with `Wait` overflow it waits for room instead. Leaving the block
-early stops feeding, removes this call's queued submissions, and lets running
-jobs finish (D-182). The TypeScript review proposed the same `controller.map`
-name.
+early stops feeding, removes this call's queued submissions, and cancels its
+running ones (D-248; *this record first let them finish, under D-182*). The
+TypeScript review proposed the same `controller.map` name.
 
 ### Why
 
@@ -4684,9 +4758,9 @@ So Limitful supplies the policies and resources, not a second language.
   explained, including which order is usually wrong and why
   (design-principles § Composability).
 - The round-2 reviewer's alternative to a combinator algebra, refusing the
-  usually-wrong order at runtime, is recorded separately as [PY-027](#py-027-should-a-controller-refuse-a-retrying-function) and needs an
-  owner decision, because it would change behavior the neutral design leaves
-  to the caller.
+  usually-wrong order at runtime, is recorded separately as [PY-027](#py-027-should-a-controller-refuse-a-retrying-function); D-261
+  decided against it, leaving the order to the caller as the neutral design
+  does.
 
 ### What would change this decision
 
@@ -4696,15 +4770,21 @@ None expected.
 
 ## PY-027 Should a controller refuse a retrying function?
 
-> **Owner decision needed.** Options: **A** accept `controller.wrap(policy(fn))`
+> **Decided by [D-261](../../decisions.md#d-261-a-controller-accepts-a-retrying-function-in-every-binding)
+> (2026-12-30): option A, in every binding.** What holds now: a controller
+> accepts a function made by `limitful.retry`, with no refusal, warning, or
+> opt-in. One slot is held across every attempt and backoff, and a start-rate
+> limit does not see the later attempts.
+>
+> Options considered: **A** accept `controller.wrap(policy(fn))`
 > and its relatives, documented as the usually-wrong order with its one
 > legitimate use, as the neutral design says; **B** raise `TypeError` when a
 > controller is given a `limitful.retry` function; **C** refuse by default
-> with an explicit opt-in. **Recommendation: A.** A supersedes nothing; B and
+> with an explicit opt-in. Recommendation then: **A.** A supersedes nothing; B and
 > C would supersede the neutral composition guidance for Python and differ
 > from Rust and Go.
 
-**Status:** Proposed — needs owner decision · **Affects:** [retry-decorator.md](./retry-decorator.md#composition), [controller.md](./controller.md#composition-rules), the accumulator pages · **Would supersede (B, C):** [architecture.md § Retry inside the limiter](../../architecture.md#retry-inside-the-limiter--rarely-what-you-want) and [design-principles.md § Composability](../../design-principles.md#composability) for Python
+**Status:** Decided by D-261 (option A) · **Affects:** [retry-decorator.md](./retry-decorator.md#composition), [controller.md](./controller.md#composition-rules), the accumulator pages · **Would supersede (B, C):** [architecture.md § Retry inside the limiter](../../architecture.md#retry-inside-the-limiter--rarely-what-you-want) and [design-principles.md § Composability](../../design-principles.md#composability) for Python
 
 ### Context
 
@@ -4849,7 +4929,7 @@ def device_change(device: OptInController) -> Callable[[str], Coroutine[Any, Any
 
 ### Decision
 
-**Option A, pending the owner.** `wrap`, `run`, `map`, and an accumulator's
+**Option A** (decided by D-261). `wrap`, `run`, `map`, and an accumulator's
 `controller=` accept a `limitful.retry` function. The docs teach retry above
 `wrap` first and label the inverse "usually wrong", with the INV-6
 explanation and an example of its one legitimate use.

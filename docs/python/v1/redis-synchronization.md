@@ -335,7 +335,8 @@ def build_healthcheck(redis: Redis) -> RedisHealthcheck | None:
 
 A claim round trip is bounded by `backend_timeout`, so it cannot hold a job
 longer than that. Cancelling a queued job withdraws its pending claim; a granted
-claim is released even if the caller was cancelled. Uncertain claims keep their
+claim is released when the job's task really ends, even if its caller was
+cancelled (D-248). Uncertain claims keep their
 id and are reconciled idempotently after recovery, so nothing is counted twice.
 
 ```python

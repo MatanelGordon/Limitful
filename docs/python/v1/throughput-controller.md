@@ -319,10 +319,11 @@ start is never revoked. A stale `expected_generation` raises `ValueError`.
 | `overflow` | `Reject \| Wait \| UnboundedWait` | `Reject()` | Full-queue behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Stage timeouts |
 | `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `minimum_start_spacing` | `float \| timedelta \| None` | `None` | Minimum time between two starts |
 | `smooth` | `bool` | `False` | Spread starts evenly through the period |
 | `quota` | `ManualQuota(capacity, initial_credits)` \| `RefillQuota(capacity, initial_credits, credits, every)` \| `ResetQuota(capacity, credits, every)` \| `None` | `None` | Stored allowance independent of the pace. `every` is counted from the controller's activation on its `clock`; wall-clock alignment is `Undecided` |
-| `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | May move the effective rate within explicit bounds |
+| `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | Moves the effective rate; `limit` is then the hard ceiling (D-266) |
 | `classify` | `Callable[[Exception], OutcomeClass] \| None` | `None` | Feeds the adaptive policy |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Share the rate across processes |
 | `clock` | `Clock \| None` | loop clock | Time source |
@@ -389,9 +390,12 @@ start is too late ([D-115](../../decisions.md#d-115-deadline-aware-admission-rej
 
 - Cancelling a caller whose job is queued removes it **before** any credit is
   spent; cancellation and launch race through one atomic transition.
-- Once launched, the credit is spent and the job runs to completion in a
-  controller-owned task even if the caller is cancelled
-  ([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+- Once launched, the credit is spent and never refunded. The job runs in a
+  controller-owned task; cancelling its caller cancels that task at once, and
+  the caller hears without waiting for it ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+  [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+- Shutdown treats running jobs as on every controller:
+  `graceful_shutdown_period=` ([controller.md](./controller.md#lifecycle)).
 - `deadline=` is checked at submission (sound rejection) and again at launch.
 
 ```python

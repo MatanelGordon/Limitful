@@ -250,14 +250,17 @@ asyncio.run(main())
 | `Group.execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
 | `default_group` | `str \| None` | `None`: unknown names raise `UnmatchedGroupError` | Fallback group |
 | `global_concurrency` | `int \| None` | `None` (off) | Shared ceiling across groups |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Needs an atomic grouped claim when accurate |
 | `clock` | `Clock \| None` | loop clock | Time source |
 | `name` | `str \| None` | generated | Labels events |
 | Queue scope (one queue per group or a partitioned shared queue) | — | `Undecided` ([open item](../../utilities/grouped-rate-controller.md#open-items)) | Internal |
 | Reserved shares | — | Deferred ([D-132](../../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)) | Not available |
 
-`wrap(fn, *, group_by, name=None, deduplicate_by=None)` and
+`wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
 `run(fn, *args, group, **job_options)`. `cost` is rejected as on `RateController`.
+`deduplicate_by` and `share_job_by` are exclusive
+([call coalescing](./controller.md#call-coalescing)).
 
 ## Errors and outcomes
 
@@ -305,8 +308,10 @@ propagates unchanged, before anything is queued.
 
 Identical to [RateController](./rate-controller.md#cancellation-and-deadlines),
 applied in the job's group: a cancelled queued job leaves its group's queue and
-never runs; a started job finishes in a controller-owned task. Shutdown applies
-to every group at once. Whether one group can be drained alone is an
+never runs; a cancelled caller's running job has its task cancelled and holds
+its slot until it ends ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+Shutdown applies to every group at once, with one `graceful_shutdown_period`
+for the controller ([controller.md](./controller.md#lifecycle)). Whether one group can be drained alone is an
 [open item](../../utilities/grouped-rate-controller.md#open-items).
 
 ```python

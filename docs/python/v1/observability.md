@@ -61,6 +61,7 @@ is `GroupResolutionError` (your `configure_group` raised).
 | `JobStarted` | controllers | `job_id`, `task_name`, `group`, `queued_for` |
 | `JobFinished` | controllers, accumulators | `job_id`, `task_name`, `group`, `outcome` (`succeeded`, `failed`, `cancelled`, `timed-out`), `duration`, `error` |
 | `JobRejected` | controllers, accumulators | `job_id`, `task_name`, `group`, `reason` (`queue-full`, `waiting-room-full`, `deadline-unreachable`, `already-queued`, `controller-closed`, `unmatched-group`, `group-capacity-reached`, `group-resolution-failed`, `overweight`) |
+| `CallCoalesced` | controllers, for a wrapper with `share_job_by` | `job_id` (the shared job), `task_name`, `group` |
 | `StateChanged` | every resource | `previous`, `current` (`running`, `draining`, `cancelling`, `closed`) |
 | `EffectiveLimitChanged` | adaptive controllers | `nominal`, `previous`, `current`, `reason` |
 | `AdaptivePolicyFailed` | adaptive controllers | `error` (your policy raised), `effective` (the limit kept) |
@@ -71,10 +72,13 @@ is `GroupResolutionError` (your `configure_group` raised).
 | `ProbeRefreshed`, `ProbeFailed` | probes | `generation`, `duration`; `error`, `consecutive_failures` |
 | `SynchronizationDegraded`, `SynchronizationRecovered`, `PeerEvicted` | providers | `scope`, `reason`, `live_instances`; `degraded_for`; `instance_id`, `live_instances` (each controller's local share is in its own snapshot) |
 
-A job that started and whose caller was then cancelled ends with
-`JobFinished(outcome="cancelled", error=<the discarded failure or None>)`, so its
-physical result is never silently lost
-([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+A job that started and whose caller was then cancelled has its task cancelled.
+When the task really ends it is reported as
+`JobFinished(outcome="cancelled", error=<a failure it raised instead, or None>)`,
+so it is never silently lost
+([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+[PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+A job that shutdown cancels is reported the same way.
 
 ### Delivery contract
 

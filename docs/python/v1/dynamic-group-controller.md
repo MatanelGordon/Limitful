@@ -70,7 +70,9 @@ is 40,000 calls in flight.
 - Each child owns its own queue, timeouts, and cancellation; the owner adds no
   stage of its own. `global_concurrency` caps the total across children with the
   grouped controller's longest-waiting-first rule.
-- Closing the owner closes every child with the same mode (D-124).
+- Closing the owner closes every child with the same mode (D-124). One
+  `graceful_shutdown_period`, set on the owner, covers them all and counts from
+  the owner's first `aclose` ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
 - No background work before the first call; eviction is lazy plus one timer.
 
 Full contract: [DynamicGroupController](../../utilities/dynamic-group-controller-draft.md)
@@ -287,6 +289,7 @@ asyncio.run(main())
 | `idle_time_to_live` | `float \| timedelta` | **required**; no "never" value | Idle time before a group may be evicted |
 | `max_active_groups` | `int` | **required**, finite | Cap on live children |
 | `global_concurrency` | `int \| None` | `None` — strongly recommended; whether it becomes mandatory is an [open item](../../utilities/dynamic-group-controller-draft.md#open-items) | Ceiling across all children |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `clock` | `Clock \| None` | loop clock | Owner lifecycle timing and the children's default clock |
 | `name` | `str \| None` | generated | Labels events |
 
@@ -305,7 +308,7 @@ to scan the keywords to learn what `limit` means
 | --- | --- | --- |
 | `limit` (positional) | In-flight ceiling | Credits per `per` |
 | `per` (positional or keyword) | Not accepted | **Required**: the period, seconds or `timedelta` |
-| `max_queued` | Optional: `32` per child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Optional: `32` per child (D-240) |
+| `max_queued` | **Required**, no default ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)) | **Required**, no default (D-246) |
 | `strategy` | Not accepted | **Required**: `FixedWindow()`, `SlidingWindow()`, or `TokenBucket(...)` |
 | `minimum_start_spacing`, `smooth`, `quota` | Not accepted | Optional, as on `ThroughputController` |
 | `overflow`, `pre_admission_timeout`, `queue_wait_timeout`, `execution_timeout` | As on `RateController` | As on `ThroughputController` |
@@ -314,8 +317,10 @@ to scan the keywords to learn what `limit` means
 | `clock` | Overrides the owner's `clock` for this child only | Same |
 
 - `GroupConfig(...)` itself is not a public constructor. A throughput-only
-  argument on `GroupConfig.rate`, or `GroupConfig.throughput` without
-  `strategy`, is a type error, and a `TypeError` for an untyped caller.
+  argument on `GroupConfig.rate`, `GroupConfig.throughput` without `strategy`,
+  or either constructor without `max_queued`, is a type error, and a
+  `TypeError` for an untyped caller. A child has no default bound because it is
+  multiplied by `max_active_groups`.
 - The built value exposes `limit`, `per` (`None` for a rate child), and the
   rest as read-only fields, so code that inspects a policy still reads D-230's
   vocabulary.
@@ -382,7 +387,8 @@ asyncio.run(main())
 
 Cancellation, timeouts, and deadlines belong to the child and behave exactly as
 on [RateController](./rate-controller.md#cancellation-and-deadlines) or
-[ThroughputController](./throughput-controller.md#cancellation-and-deadlines).
+[ThroughputController](./throughput-controller.md#cancellation-and-deadlines):
+a cancelled caller's running job is cancelled (D-248).
 Refusals at capacity, a failing `group_by`, and a failing `configure_group` all
 happen at submission, before any child queue is involved.
 
