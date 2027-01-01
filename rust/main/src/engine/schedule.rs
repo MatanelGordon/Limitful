@@ -220,7 +220,7 @@ impl Engine {
             return false;
         };
         let cost = job.cost;
-        match state.gate.readiness(cost, state.in_flight, state.now) {
+        match state.readiness(cost, state.now) {
             Readiness::Ready => {}
             Readiness::At(at) => {
                 state.eligible_at = Some(at);
@@ -508,6 +508,10 @@ impl Engine {
         sampled: Option<usize>,
         max_delta: usize,
     ) {
+        // The controller closed while the sampler ran: nothing is left to report.
+        if state.phase == ControllerState::Closed {
+            return;
+        }
         let (queued, in_flight) = (state.queue.len(), state.in_flight);
         self.announce(state, |controller_id, occurred_at| {
             ControllerEvent::Sample {

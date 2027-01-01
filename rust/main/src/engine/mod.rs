@@ -135,6 +135,8 @@ type DedupeKey = (Option<Arc<str>>, String);
 #[derive(Default)]
 struct Sampling {
     started: bool,
+    /// The first sample is being taken: nothing starts until it is known.
+    pending: bool,
     next: Option<Instant>,
     completed: u64,
     panics: u64,
@@ -351,8 +353,7 @@ impl Engine {
             return None;
         }
         if state.queue.is_empty() && state.waiting.is_empty() {
-            let in_flight = state.in_flight;
-            return match state.gate.readiness(cost, in_flight, now) {
+            return match state.readiness(cost, now) {
                 Readiness::Ready => Some(Duration::ZERO),
                 Readiness::At(at) if state.max_queued > 0 => Some(at - now),
                 Readiness::At(_) | Readiness::Blocked => None,
@@ -399,22 +400,29 @@ impl Engine {
 
     /// Runs the sampler once before the first job, so its value applies from the
     /// start. This is not a change, so no event announces it.
+    ///
+    /// The sampler runs without the lock, so other jobs may be submitted
+    /// meanwhile: they wait in the queue until the value is known.
     fn first_sample(&self) {
         let Some(sampler) = &self.sampler else { return };
         let context = {
             let mut state = self.lock();
-            if std::mem::replace(&mut state.sampling.started, true) {
+            if state.sampling.started || state.phase == ControllerState::Closed {
                 return;
             }
+            state.sampling.started = true;
+            state.sampling.pending = true;
             state.sample_context()
         };
         let sampled = self.call_sampler(sampler, context);
-        let now = self.clock.now();
-        let mut state = self.lock();
-        state.sampling.next = now.checked_add(sampler.every);
-        if let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) {
-            *effective = sampled.clamp(1, *limit);
-        }
+        self.commit(|engine, state, effects| {
+            state.sampling.pending = false;
+            state.sampling.next = state.now.checked_add(sampler.every);
+            if let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) {
+                *effective = sampled.clamp(1, *limit);
+            }
+            engine.pump(state, effects);
+        });
     }
 
     fn sample_if_due(&self) {
@@ -422,7 +430,9 @@ impl Engine {
         let now = self.clock.now();
         let context = {
             let mut state = self.lock();
-            if state.sampling.next.is_none_or(|next| next > now) {
+            // A closed controller is over: its sampler is not called again.
+            let closed = state.phase == ControllerState::Closed;
+            if closed || state.sampling.next.is_none_or(|next| next > now) {
                 return;
             }
             state.sampling.next = now.checked_add(sampler.every);
@@ -500,6 +510,14 @@ impl State {
             queued: self.queue.len(),
             completed_since_last_sample: std::mem::take(&mut self.sampling.completed),
         }
+    }
+
+    /// Whether a job of this cost could start now.
+    fn readiness(&mut self, cost: u32, now: Instant) -> Readiness {
+        if self.sampling.pending {
+            return Readiness::Blocked;
+        }
+        self.gate.readiness(cost, self.in_flight, now)
     }
 
     /// The next moment at which time alone changes something.

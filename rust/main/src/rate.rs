@@ -152,7 +152,9 @@ impl RateBuilder {
     /// Lowers the number of jobs in flight while the controller runs.
     ///
     /// It is called before the first job and then once per
-    /// [`sample_interval`](Self::sample_interval). The value is clamped to
+    /// [`sample_interval`](Self::sample_interval), until the controller has
+    /// closed. Jobs submitted while the first call runs wait in the queue for
+    /// its value. The value is clamped to
     /// `1..=concurrency`; `None` keeps the current one. It runs on the timer, so
     /// it must be quick and do no I/O. A panic keeps the current value and is
     /// counted in the snapshot.
