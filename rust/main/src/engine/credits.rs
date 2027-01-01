@@ -633,7 +633,7 @@ mod tests {
                 let mut spent = 0_u128;
                 for &(at, cost) in &starts[i..] {
                     spent += u128::from(cost) * rule.per.as_nanos();
-                    let refilled = (at - from).as_nanos() * u128::from(rule.limit);
+                    let refilled = at.saturating_sub(from).as_nanos() * u128::from(rule.limit);
                     let allowed = u128::from(capacity) * rule.per.as_nanos() + refilled;
                     assert!(spent <= allowed, "seed {seed}");
                 }

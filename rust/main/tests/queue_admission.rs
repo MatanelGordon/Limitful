@@ -121,7 +121,7 @@ async fn cancelling_outside_the_queue_is_final() {
     assert_eq!(waiting.await, cancelled(CancelStage::PreAdmission));
     assert_eq!(limit.snapshot().waiting_for_queue, 0);
     held.finish(()).await;
-    assert!(ran.all().is_empty());
+    assert_eq!(ran.all().len(), 0);
 }
 
 // QA-008, QA-012, QA-015: a queue wait expires exactly on time, and the job never runs
@@ -140,7 +140,7 @@ async fn an_expired_queue_wait_removes_the_job() {
         ok().await
     }));
     assert!(poll!(queued.as_mut()).is_pending());
-    clock.advance(SECOND - MS).await;
+    clock.advance(SECOND.saturating_sub(MS)).await;
     assert!(poll!(queued.as_mut()).is_pending());
     assert_eq!(limit.snapshot().queued, 1);
     clock.advance(MS).await;
@@ -152,7 +152,7 @@ async fn an_expired_queue_wait_removes_the_job() {
     assert_eq!(queued.await, timed_out(TimeoutStage::QueueWait));
     held.finish(()).await;
     limit.run(ok()).await.unwrap();
-    assert!(ran.all().is_empty());
+    assert_eq!(ran.all().len(), 0);
 }
 
 // QA-009, QA-011: a cancelled queued job never runs; older jobs are untouched

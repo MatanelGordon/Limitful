@@ -113,7 +113,7 @@ async fn an_expired_deadline_never_starts() {
     let options = JobOptions::new().deadline(StartDeadline::within(SECOND));
     let mut late = pin!(limit.run_with(options.clone(), must_not_run()));
     assert!(poll!(late.as_mut()).is_pending());
-    clock.advance(SECOND - MS).await;
+    clock.advance(SECOND.saturating_sub(MS)).await;
     assert!(poll!(late.as_mut()).is_pending());
     clock.advance(MS).await;
     assert_eq!(

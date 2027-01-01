@@ -224,7 +224,7 @@ async fn a_closed_controller_refuses_work() {
 fn bad_configuration_names_the_option() {
     let option = |result: Result<RateController, ConfigError>| match result {
         Err(ConfigError::Invalid { option, reason }) => {
-            assert!(!reason.is_empty());
+            assert_ne!(reason, "");
             option
         }
         other => panic!("expected an error, got {other:?}"),

@@ -192,7 +192,7 @@ async fn only_the_last_caller_cancels_the_job() {
         );
         if let Some(held) = held {
             held.finish(()).await;
-            assert!(runs.all().is_empty());
+            assert_eq!(runs.all().len(), 0);
         }
         gate.add_permits(1);
         assert_eq!(load.call(1).await, Ok(10), "the key is free again");
@@ -209,7 +209,7 @@ async fn a_shared_job_has_no_priority_or_cost() {
         assert!(matches!(refused, Err(Error::InvalidJobOptions { .. })));
     }
     assert_eq!(limit.snapshot().totals.rejected, 2);
-    assert!(runs.all().is_empty());
+    assert_eq!(runs.all().len(), 0);
 }
 
 // D-252: a deadline belongs to its caller, the first one included
@@ -228,7 +228,7 @@ async fn a_missed_deadline_sends_one_caller_away() {
     let mut patient = pin!(load.call_with(1, within(SECOND * 9)));
     assert!(poll!(first.as_mut()).is_pending());
     assert!(poll!(patient.as_mut()).is_pending());
-    clock.advance(SECOND - MS).await;
+    clock.advance(SECOND.saturating_sub(MS)).await;
     assert!(poll!(first.as_mut()).is_pending());
     clock.advance(MS).await;
     let stage = TimeoutStage::QueueWait;

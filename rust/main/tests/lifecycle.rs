@@ -77,7 +77,7 @@ async fn running_work_gets_the_grace_period() {
             .unwrap();
         let held = hold(&limit).await;
         limit.close(Shutdown::CancelPending);
-        clock.advance(SECOND - MS).await;
+        clock.advance(SECOND.saturating_sub(MS)).await;
         assert!(!held.job.is_finished());
         if finishes_in_time {
             held.finish(()).await;
@@ -101,7 +101,7 @@ async fn a_drain_ends_with_its_grace_period() {
     let held = hold(&limit).await;
     let queued = limit.spawn(ok());
     limit.close(Shutdown::Drain);
-    clock.advance(SECOND - MS).await;
+    clock.advance(SECOND.saturating_sub(MS)).await;
     assert_eq!(limit.snapshot().queued, 1);
     clock.advance(MS).await;
     assert_eq!(queued.await, cancelled(CancelStage::Queued));

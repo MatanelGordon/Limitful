@@ -12,7 +12,6 @@ keywords = ["rate-limiting", "concurrency", "queue", "retry", "async"]
 categories = ["asynchronous", "concurrency"]
 
 [workspace.dependencies]
-limitful = { version = "0.0.0", path = "main" }
 asyncband = "0.8.1"
 futures = "0.3"
 pin-project-lite = "0.2"

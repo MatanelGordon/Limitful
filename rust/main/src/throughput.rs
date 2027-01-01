@@ -403,7 +403,6 @@ macro_rules! credit_methods {
         }
     };
 }
-pub(crate) use credit_methods;
 
 /// Limits how many credits' worth of work **starts** per period.
 ///
@@ -471,7 +470,8 @@ impl ThroughputController {
     ///
     /// The change is made in the first poll, so a dropped future that was never
     /// polled changed nothing.
-    #[allow(clippy::unused_async)] // Leaves room for shared limits, which must wait.
+    // `async` leaves room for shared limits, which must wait.
+    #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn update(&self, update: ThroughputUpdate) -> Result<u64, UpdateError> {
         check_rule(update.rule)?;
         if let Some(QuotaChange::To(quota)) = update.quota {
@@ -533,7 +533,8 @@ impl ThroughputController {
     ///
     /// The change is made in the first poll, so a dropped future that was never
     /// polled changed nothing.
-    #[allow(clippy::unused_async)] // Leaves room for shared limits, which must wait.
+    // `async` leaves room for shared limits, which must wait.
+    #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn adjust_quota(
         &self,
         adjustment: QuotaAdjustment,

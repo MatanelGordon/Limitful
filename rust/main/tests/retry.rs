@@ -120,7 +120,7 @@ async fn terminal_outcomes_are_never_repeated() {
         let (result, began) = replay(&policy, vec![Err(terminal.clone())]).await;
         assert_eq!((result, began.len()), (Err(terminal), 1));
     }
-    assert!(asked.all().is_empty());
+    assert_eq!(asked.all().len(), 0);
 }
 
 // RD-022, RD-023 as D-250 decided them: pressure is not repeated unless asked for

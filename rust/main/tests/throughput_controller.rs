@@ -333,7 +333,7 @@ async fn estimates_match_and_hopeless_deadlines_are_refused() {
     assert_eq!(sooner, SECOND);
 
     let by = |limit| StartDeadline::within(limit);
-    let hopeless = cost(2).deadline(by(SECOND * 3 - MS));
+    let hopeless = cost(2).deadline(by((SECOND * 3).saturating_sub(MS)));
     assert_eq!(
         pace.run_with(hopeless, must_not_run()).await,
         Err(Error::DeadlineUnreachable)
