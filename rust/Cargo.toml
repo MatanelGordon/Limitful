@@ -1,26 +1,37 @@
 [workspace]
-resolver = "2"
-members = ["*"]
+resolver = "3"
+members = ["main"]
 exclude = ["target"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
+rust-version = "1.86"
 license = "MIT"
-description = "Rust package scaffold for Limitful"
 repository = "https://github.com/MatanelGordon/Limitful"
-keywords = ["rate-limiting"]
-categories = ["algorithms"]
+keywords = ["rate-limiting", "concurrency", "queue", "retry", "async"]
+categories = ["asynchronous", "concurrency"]
+
+[workspace.dependencies]
+limitful = { version = "0.0.0", path = "main" }
+asyncband = "0.8.1"
+futures = "0.3"
+pin-project-lite = "0.2"
+tokio = "1"
+tokio-util = "0.7"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 correctness = { level = "deny", priority = 1 }
-perf = { level = "warn", priority = -1 }
-style = { level = "warn", priority = -1 }
-suspicious = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+module_name_repetitions = "allow"
 
 [workspace.lints.rust]
+missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 unreachable_pub = "warn"
+unsafe_code = "forbid"
 unused_must_use = "warn"
-missing_docs = "allow"
