@@ -193,6 +193,27 @@ async fn queued_duplicates_are_refused() {
     );
 }
 
+// JO-029 with D-037: a cancelled twin will never run, so it does not block its
+// key, even if its own task has not noticed the cancellation yet
+#[tokio::test]
+async fn a_cancelled_twin_does_not_block_its_key() {
+    let limit = one_slot();
+    let charge = limit
+        .wrap(|n: u32| async move { Ok::<_, ()>(n) })
+        .deduplicate_by(u32::to_string);
+    let held = hold(&limit).await;
+    let ahead = limit.spawn(ok()); // keeps the twin from the head of the queue
+    let first = charge.spawn(7);
+    first.cancel();
+    let second = charge.spawn(7);
+    assert_eq!(limit.snapshot().queued, 2);
+    held.finish(()).await;
+    let stage = CancelStage::Queued;
+    assert_eq!(first.await, Err(Error::Cancelled { stage }));
+    assert_eq!(second.await, Ok(7));
+    ahead.await.unwrap();
+}
+
 // ER-001, ER-004, ER-005: a task failure is a value that keeps its cause
 #[tokio::test]
 async fn a_task_failure_exposes_its_cause() {

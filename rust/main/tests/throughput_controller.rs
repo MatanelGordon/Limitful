@@ -5,13 +5,13 @@ mod common;
 
 use std::{convert::Infallible, future::pending, pin::pin, time::Duration};
 
-use common::{Log, MS, must_not_run, ok, record, runtime};
+use common::{LateClock, Log, MS, must_not_run, ok, record, runtime, was_queued};
 use futures::{future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, ConfigError, ControllerEvent, ControllerState, Error,
-    EstimateBasis, JobOptions, ManualClock, Pacing, Quota, QuotaAdjustment, QuotaAdjustmentError,
-    Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController, ThroughputStrategy,
-    ThroughputUpdate, TimeoutStage, UpdateError,
+    EstimateBasis, JobOptions, ManualClock, Overflow, Pacing, Quota, QuotaAdjustment,
+    QuotaAdjustmentError, Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController,
+    ThroughputStrategy, ThroughputUpdate, TimeoutStage, UpdateError,
 };
 use tokio::time::Instant;
 
@@ -315,6 +315,84 @@ async fn work_that_panics_in_its_destructor_is_reported_as_panicked() {
     assert!(tokio::spawn(job).await.unwrap_err().is_panic());
     assert_eq!(events.outcomes()[0].1, limitful::JobOutcome::Panicked);
     assert_eq!(pace.snapshot().in_flight, 0);
+}
+
+// QA-007 for throughput limits: a caller cancelled outside the queue does not
+// enter it when room appears
+#[tokio::test]
+async fn a_cancelled_waiter_never_enters_the_queue() {
+    let clock = ManualClock::new();
+    let pace = per_second(1, FIXED)
+        .max_queued(2)
+        .overflow(Overflow::Wait { max_waiting: 1 })
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&pace);
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let queued = [pace.spawn(ok()), pace.spawn(ok())];
+    let token = CancellationToken::new();
+    let options = JobOptions::new().id("waiter").cancellation(token.clone());
+    let mut waiter = pin!(pace.run_with(options, must_not_run()));
+    assert!(poll!(waiter.as_mut()).is_pending());
+    assert_eq!(pace.snapshot().waiting_for_queue, 1);
+    token.cancel();
+    clock.advance(SECOND).await; // one queued job starts, which makes room
+    let stage = CancelStage::PreAdmission;
+    assert_eq!(waiter.await, Err(Error::Cancelled { stage }));
+    assert!(!was_queued(&events, "waiter"));
+    clock.advance(SECOND).await;
+    assert!(join_all(queued).await.iter().all(Result::is_ok));
+}
+
+// QA-013 for throughput limits: a caller whose pre-admission timeout has passed
+// does not enter the queue when room appears, even if the timer is late
+#[tokio::test]
+async fn an_expired_waiter_never_enters_the_queue() {
+    let clock = LateClock::new();
+    let pace = ThroughputController::builder(1, SECOND * 3600, FIXED)
+        .max_queued(2)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&pace);
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let mut leaving = Box::pin(pace.run(ok()));
+    let mut staying = pin!(pace.run(ok()));
+    let mut waiter = pin!(pace.run_with(JobOptions::new().id("waiter"), must_not_run()));
+    for job in [leaving.as_mut(), staying.as_mut()] {
+        assert!(poll!(job).is_pending());
+    }
+    assert!(poll!(waiter.as_mut()).is_pending());
+    clock.jump(SECOND * 10); // and the timer, which cannot wake, has not looked
+    drop(leaving); // makes room
+    let stage = TimeoutStage::PreAdmission;
+    let outcome = poll!(waiter.as_mut()); // polled once: a job that got in would wait for ever
+    assert_eq!(
+        outcome,
+        std::task::Poll::Ready(Err(Error::TimedOut { stage }))
+    );
+    assert!(!was_queued(&events, "waiter"));
+}
+
+// JO-029 with D-037 for throughput limits: a cancelled twin does not block its key
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_twin_does_not_block_its_key() {
+    let pace = per_second(1, FIXED).build().unwrap();
+    let charge = pace
+        .wrap(|n: u32| async move { Ok::<_, ()>(n) })
+        .deduplicate_by(u32::to_string);
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let ahead = pace.spawn(ok()); // keeps the twin from the head of the queue
+    let first = charge.spawn(7);
+    first.cancel();
+    let second = charge.spawn(7);
+    let stage = CancelStage::Queued;
+    assert_eq!(first.await, Err(Error::Cancelled { stage }));
+    assert_eq!(second.await, Ok(7));
+    ahead.await.unwrap();
 }
 
 // TC-021: a drain keeps to the limit

@@ -19,9 +19,10 @@ use std::{
 };
 
 use limitful::{
-    ControllerEvent, JobHandle, JobOutcome, RateController, Subscription, ThroughputController,
+    Clock, ControllerEvent, JobHandle, JobOutcome, RateController, Subscription,
+    ThroughputController,
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
 pub const MS: std::time::Duration = std::time::Duration::from_millis(1);
 
@@ -164,6 +165,45 @@ pub fn runtime(paused: bool) -> tokio::runtime::Runtime {
         .start_paused(paused)
         .build()
         .expect("a runtime")
+}
+
+/// A clock that a test moves without waking anybody, so that the engine's timer
+/// is late and only the time of the next submission or completion counts.
+#[derive(Clone)]
+pub struct LateClock(Arc<Mutex<Instant>>);
+
+impl LateClock {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub fn jump(&self, by: std::time::Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+impl Clock for LateClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep_until(&self, _: Instant) -> limitful::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Lets every task that is ready run, the engine's timer among them.
+pub async fn settle() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Whether the job with this id was ever put in the queue.
+pub fn was_queued(events: &Log<ControllerEvent>, id: &str) -> bool {
+    events.all().iter().any(|event| {
+        matches!(event, ControllerEvent::JobQueued { job_id, .. } if job_id.to_string() == id)
+    })
 }
 
 /// Panics when it is dropped, unless its thread is unwinding already.

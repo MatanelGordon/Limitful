@@ -14,7 +14,7 @@ mod timer;
 mod window;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -114,8 +114,9 @@ struct State {
     in_flight: usize,
     /// When each job's current stage times out.
     expiries: BTreeSet<(Instant, u64)>,
-    /// Names and keys of jobs that have not started, for deduplication.
-    keys: HashSet<DedupeKey>,
+    /// Names and keys of jobs that have not started, for deduplication, and
+    /// which job holds each.
+    keys: HashMap<DedupeKey, u64>,
     /// When time alone lets the queue's head start.
     eligible_at: Option<Instant>,
     /// The `eligible_at` that listeners know about.
@@ -233,7 +234,7 @@ impl Engine {
                 waiting: VecDeque::new(),
                 in_flight: 0,
                 expiries: BTreeSet::new(),
-                keys: HashSet::new(),
+                keys: HashMap::new(),
                 eligible_at: None,
                 announced: None,
                 registered: None,
