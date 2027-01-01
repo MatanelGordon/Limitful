@@ -1,4 +1,4 @@
-import type { Clock } from "../../clock.js";
+import { type Clock, systemClock } from "../../clock.js";
 import type { CloseOptions } from "../../controller.js";
 import { TimeQueue } from "../time-queue.js";
 
@@ -18,6 +18,11 @@ type Turn = Readonly<{ start: () => void }>;
  */
 export class ProbeSchedule {
   readonly clock: Clock;
+  /**
+   * Wall time, for noticing that the computer slept while the system clock stood
+   * still. An injected clock is trusted, so it has none.
+   */
+  readonly wallNow: () => number;
   /** Everything here runs in the background: it never keeps a process alive. */
   readonly timers: TimeQueue;
   readonly #members = new Set<Member>();
@@ -31,6 +36,7 @@ export class ProbeSchedule {
 
   constructor(clock: Clock, maxReads: number) {
     this.clock = clock;
+    this.wallNow = clock === systemClock ? () => Date.now() : () => 0;
     this.#maxReads = maxReads;
     this.timers = new TimeQueue(clock, () => this.timers.runDue(), {
       background: true,
@@ -46,6 +52,11 @@ export class ProbeSchedule {
 
   leave(member: Member): void {
     this.#members.delete(member);
+  }
+
+  /** False if a new turn has to wait until a read has ended. */
+  get hasRoom(): boolean {
+    return this.#reads + this.#urgent.size + this.#line.size < this.#maxReads;
   }
 
   /** Calls `start` in a later microtask, once there is room for a read. Returns a function that gives the turn up before that. */

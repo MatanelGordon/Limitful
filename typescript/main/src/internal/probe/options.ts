@@ -34,6 +34,20 @@ export type ProbeConfig = Readonly<{
   onListenerError: ((error: unknown) => void) | undefined;
 }>;
 
+export function requireProbeOptions(options: unknown): void {
+  if (typeof options !== "object" || options === null) {
+    throw new TypeError(
+      `The probe options must be an object with at least \`every\`, such as { every: seconds(5) }. Received ${String(options)}.`,
+    );
+  }
+}
+
+/** The most reads at the same time. Infinity means no limit. */
+export const readMaxReads = (max: number | undefined): number =>
+  max === undefined || max === Infinity
+    ? Infinity
+    : requireInteger("maxConcurrentRefreshes", max);
+
 export function readClock(clock: Clock = systemClock): Clock {
   requireMethod("clock", clock, "now");
   requireMethod("clock", clock, "setTimer");
