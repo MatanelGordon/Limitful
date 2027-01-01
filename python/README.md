@@ -81,8 +81,9 @@ command.
 
 ### Redis tests
 
-Tests marked `redis` need a real server. They are skipped unless
-`LIMITFUL_TEST_REDIS_URL` is set.
+No test is marked `redis` yet. The Redis work adds those tests, together with
+the skip for runs where `LIMITFUL_TEST_REDIS_URL` is not set. This is how to
+run them against a real server:
 
 ```sh
 docker run --rm --detach --name limitful-redis -p 6379:6379 redis:7
@@ -118,6 +119,15 @@ The smoke test checks what a user would install. It:
 The environment holds only the wheel, so an example can import only the standard
 library and `limitful`. Put `<!-- smoke: skip -->` on the line directly before a
 block that must not run.
+
+So that no example goes untested by accident, the script fails on:
+
+- a fence that starts on a list-marker or quote line, in any language. A fence
+  indented under a list item, on its own line, is fine;
+- a block marked `py`, `Python`, `python3`, `python,...` or `{.python}`. Write
+  `python`;
+- a `python` fence inside another block that it could have closed, and an
+  unclosed fence.
 
 | Option | Effect |
 | --- | --- |
