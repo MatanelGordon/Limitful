@@ -1,0 +1,108 @@
+name: TypeScript CI
+
+on:
+  pull_request:
+    paths:
+      - typescript/**
+      - docs/typescript/**
+      - .github/workflows/ci-typescript.yml
+  push:
+    branches:
+      - master
+    paths:
+      - typescript/**
+      - docs/typescript/**
+      - .github/workflows/ci-typescript.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-typescript-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TURBO_TELEMETRY_DISABLED: 1
+
+jobs:
+  checks:
+    name: Checks (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install the npm version used for publishing
+        run: npm install --global npm@12.2.0 # zizmor: ignore[adhoc-packages] same pinned CLI as publish.yml
+
+      - name: Install dependencies
+        run: npm --prefix typescript ci
+
+      - name: Lint
+        run: npm --prefix typescript run lint
+
+      - name: Check formatting
+        run: npm --prefix typescript run format:check
+
+      - name: Typecheck
+        run: npm --prefix typescript run typecheck
+
+      - name: Test with coverage
+        run: npm --prefix typescript run test:coverage
+
+      - name: Build
+        run: npm --prefix typescript run build
+
+      - name: Check packages
+        run: npm --prefix typescript run check:package
+
+      - name: Smoke test the packed packages
+        run: npm --prefix typescript run smoke
+
+      - name: Check the guide declarations and examples
+        run: sh docs/typescript/v1/_dx-harness/check.sh
+
+  tests:
+    name: Tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Vitest 5 needs Node ^22.12 or >=24, so Node 20 (still supported by
+        # the packages) runs only the smoke test of the built packages.
+        include:
+          - node: '20'
+            unit-tests: false
+          - node: '22'
+            unit-tests: true
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm --prefix typescript ci
+
+      - name: Test
+        if: matrix.unit-tests
+        run: npm --prefix typescript run test
+
+      - name: Smoke test the packed packages
+        run: npm --prefix typescript run smoke

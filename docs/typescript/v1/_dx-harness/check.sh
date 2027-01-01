@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 
 guide = Path('..')
-tsc = Path('../../../../typescript/main/node_modules/.bin/tsc')
+# npm workspaces hoist tsc to the workspace root.
+tsc = Path('../../../../typescript/node_modules/.bin/tsc')
 if not tsc.is_file():
     raise SystemExit('Install the workspace dependencies with npm --prefix typescript ci')
 
