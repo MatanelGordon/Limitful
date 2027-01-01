@@ -69,6 +69,18 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
+from ._synchronization import (
+    Capability,
+    ClaimDecision,
+    ClaimIdentity,
+    DeniedClaim,
+    GrantedClaim,
+    ProviderSnapshot,
+    ScopeStatus,
+    SynchronizationClaim,
+    SynchronizationProvider,
+    SynchronizationScope,
+)
 from ._time import Clock
 
 try:
@@ -83,6 +95,9 @@ __all__ = [
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
+    "Capability",
+    "ClaimDecision",
+    "ClaimIdentity",
     "Clock",
     "CompensationFailed",
     "ContractViolationError",
@@ -90,9 +105,11 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
+    "DeniedClaim",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
+    "GrantedClaim",
     "GroupCapacityReached",
     "GroupCapacityReachedError",
     "GroupCreated",
@@ -117,6 +134,7 @@ __all__ = [
     "PeerEvicted",
     "ProbeFailed",
     "ProbeRefreshed",
+    "ProviderSnapshot",
     "QueueFullError",
     "RateJobOptions",
     "RefillQuota",
@@ -126,12 +144,16 @@ __all__ = [
     "RetryEvent",
     "RetryExhaustedError",
     "RetryFinished",
+    "ScopeStatus",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
     "Subscription",
+    "SynchronizationClaim",
     "SynchronizationDegraded",
+    "SynchronizationProvider",
     "SynchronizationRecovered",
+    "SynchronizationScope",
     "TaskFailedError",
     "TimedOutError",
     "TokenBucket",
