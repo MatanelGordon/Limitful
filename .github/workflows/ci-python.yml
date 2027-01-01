@@ -1,0 +1,235 @@
+name: CI (Python)
+
+# Checks the Python package and what a user would install. It never publishes:
+# releases stay in publish.yml.
+
+on:
+  pull_request:
+    paths:
+      - 'python/**'
+      - 'docs/python/**'
+      - '.github/workflows/ci-python.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'python/**'
+      - 'docs/python/**'
+      - '.github/workflows/ci-python.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-python-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-types:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: 0.11.2
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+
+      - name: Install the workspace
+        shell: bash
+        run: uv --directory python sync --locked --all-packages --all-extras --python 3.11
+
+      - name: Check formatting
+        shell: bash
+        run: uv --directory python run --no-sync ruff format --check .
+
+      - name: Lint
+        shell: bash
+        run: uv --directory python run --no-sync ruff check .
+
+      - name: Type-check with mypy
+        shell: bash
+        run: uv --directory python run --no-sync mypy
+
+      - name: Type-check with pyright
+        shell: bash
+        run: uv --directory python run --no-sync pyright
+
+      # pyproject.toml lists only the package and its tests.
+      - name: Type-check the scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv --directory python run --no-sync mypy scripts
+          uv --directory python run --no-sync pyright scripts
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: '3.11' }
+          - { os: ubuntu-latest, python: '3.12' }
+          - { os: ubuntu-latest, python: '3.13' }
+          - { os: ubuntu-latest, python: '3.14' }
+          # asyncio's event loop differs per platform.
+          - { os: windows-latest, python: '3.12' }
+          - { os: macos-latest, python: '3.12' }
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: 0.11.2
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+
+      - name: Install the workspace
+        shell: bash
+        run: uv --directory python sync --locked --all-packages --all-extras --python ${{ matrix.python }}
+
+      - name: Run the tests with the coverage gate
+        shell: bash
+        run: uv --directory python run --no-sync pytest --cov
+
+  redis:
+    name: Redis tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LIMITFUL_TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: 0.11.2
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+
+      - name: Install the workspace
+        shell: bash
+        run: uv --directory python sync --locked --all-packages --all-extras --python 3.12
+
+      # Exit code 5 means pytest selected no test. Remove that branch once the
+      # Redis tests exist, so that losing them fails the job.
+      - name: Run the tests marked redis
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          uv --directory python run --no-sync pytest -m redis || status=$?
+          if [[ "$status" -eq 5 ]]; then
+            echo "::warning title=No Redis tests::pytest found no test marked redis (exit code 5)."
+            exit 0
+          fi
+          exit "$status"
+
+  package:
+    name: Build and smoke-test the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: 0.11.2
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+
+      - name: Build the sdist and wheel
+        shell: bash
+        run: uv --directory python build --package limitful --out-dir dist
+
+      # Installs the built wheel into a fresh environment and runs the README
+      # examples there. Fails while the package README has none.
+      - name: Smoke-test the wheel
+        shell: bash
+        run: uv --directory python run --no-project --python 3.11 python scripts/smoke.py --dist dist --python 3.11
+
+      - name: Upload the tested distributions
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: python-distributions
+          path: |
+            python/dist/*.whl
+            python/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  docs-examples:
+    name: Check the documentation examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: 0.11.2
+          enable-cache: true
+          cache-dependency-glob: docs/python/v1/_dx-harness/requirements.txt
+
+      - name: Type-check and lint the examples in docs/python/v1
+        shell: bash
+        run: docs/python/v1/_dx-harness/check.sh
+
+  # The one check to require in branch protection.
+  ci-python:
+    name: ci-python
+    if: always()
+    needs:
+      - lint-types
+      - test
+      - redis
+      - package
+      - docs-examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
