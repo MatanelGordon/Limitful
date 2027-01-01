@@ -346,7 +346,7 @@ asyncio.run(main())
 | `backoff` | `Callable[[RetryContext], float \| timedelta] \| None` | `None` (the fixed delay) | Context-aware delay: attempt, error, elapsed, seeded `random` |
 | `on` | exception type or tuple | `Exception` | Which failures are eligible at all. It never makes a cancellation eligible |
 | `classify` | `Callable[[Exception, RetryContext], OutcomeClass] \| None` | `None`: the [default](#how-it-behaves) ([D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)) | D-141 vocabulary; `"caller-error"`, `"ignore"`, `"success"` stop |
-| `on_event` | `Callable[[RetryEvent], object] \| None` | `None` | Receives `AttemptFailed` after each failed attempt that will be retried |
+| `on_event` | `Callable[[RetryEvent], object] \| None` | `None` | Receives `AttemptFailed` after each failed attempt (not for the always-terminal errors) and, from a `DeferredRetryQueue`, each job's `RetryFinished` |
 | `random` | `random.Random \| None` | a private `Random()` | Seed it in tests |
 | `clock` | `Clock \| None` | loop clock | Drives the delays |
 | Retry scheduling priority (D-016) | — | `Undecided`; not attachable in v1 ([PY-010](./decisions.md#py-010-what-is-the-retry-surface-and-how-does-it-compose)) | — |
@@ -538,7 +538,7 @@ from limitful import AttemptFailed, RetryEvent
 def log_attempt(event: RetryEvent) -> None:
     if isinstance(event, AttemptFailed):
         print(
-            f"attempt {event.attempt} failed ({event.classified_as}): {event.error!r}; next in {event.next_delay}s"
+            f"attempt {event.attempt} failed ({event.classified_as}): {event.error!r}; next delay: {event.next_delay}"
         )
 
 
@@ -550,7 +550,8 @@ async def sync_ledger(account: str) -> None:
 asyncio.run(sync_ledger("acc-1"))
 ```
 
-`AttemptFailed` carries `attempt`, `error`, `classified_as`, and `next_delay`.
+`AttemptFailed` carries `attempt`, `error`, `classified_as`, and `next_delay`,
+which is `None` when no further attempt follows.
 A retry policy is a value, not a resource, so it has no snapshot; a
 `DeferredRetryQueue` has one (below).
 

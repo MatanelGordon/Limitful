@@ -330,7 +330,7 @@ class AttemptFailed(RetryEvent):
     attempt: int
     error: Exception
     classified_as: OutcomeClass
-    next_delay: float
+    next_delay: float | None
 
 
 @dataclass(frozen=True, slots=True)
