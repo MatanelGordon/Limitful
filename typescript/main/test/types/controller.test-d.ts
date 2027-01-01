@@ -2,6 +2,7 @@
 import {
   type CallOptions,
   type Controller,
+  createDeferredRetryQueue,
   createGroupedRateController,
   createRateController,
   createThroughputController,
@@ -191,3 +192,21 @@ expectType<
     >
   >
 >();
+
+// A deferred queue types its jobs from the function it runs.
+const deferred = createDeferredRetryQueue(
+  async (input: { url: string }) => input.url.length,
+  {
+    onFinished: ({ input, result }) => {
+      expectType<Equal<typeof input, Readonly<{ url: string }>>>();
+      if (result.ok) expectType<Equal<typeof result.value, number>>();
+    },
+  },
+);
+// @ts-expect-error The input has the wrong type.
+void deferred.submit({ url: 1 });
+createDeferredRetryQueue(find, {
+  onFinished: ({ result }) => {
+    if (result.ok) expectType<Equal<typeof result.value, User>>();
+  },
+});

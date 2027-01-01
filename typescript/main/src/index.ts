@@ -31,6 +31,17 @@ export type {
   TaskThrewError,
 } from "./retry.js";
 export { withRetry } from "./retry.js";
+export type {
+  DeferredRetryEvent,
+  DeferredRetryJob,
+  DeferredRetryOutcome,
+  DeferredRetryQueue,
+  DeferredRetryQueueOptions,
+  DeferredRetrySnapshot,
+  DeferredRetryStatus,
+  DeferredRetrySubmitError,
+} from "./deferred-retry-queue.js";
+export { createDeferredRetryQueue } from "./deferred-retry-queue.js";
 export type { Clock, ClockTimer, ClockTimerOptions } from "./clock.js";
 export { systemClock } from "./clock.js";
 export type {
