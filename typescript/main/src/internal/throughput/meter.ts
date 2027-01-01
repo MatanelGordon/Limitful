@@ -85,6 +85,12 @@ export class ThroughputMeter {
     return at > now && at >= this.eligibleAt(cost, now);
   }
 
+  /** The start at `spentAt` happened, so its credits are never taken back. */
+  confirm(cost: number, spentAt: number): void {
+    this.#strategy.confirm?.(cost, spentAt);
+    this.#quota?.confirm(cost, spentAt);
+  }
+
   /** Takes back the credits of a start that did not happen. Pacing is not undone. */
   refund(cost: number, spentAt: number): void {
     this.#strategy.refund(cost, spentAt);

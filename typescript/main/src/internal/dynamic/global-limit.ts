@@ -197,8 +197,8 @@ export class Member implements Gate {
     this.#limit.take(this);
   }
 
-  confirm(lane: number, cost: number): void {
-    this.#policy.confirm(lane, cost);
+  confirm(lane: number, cost: number, reservedAt: number): void {
+    this.#policy.confirm(lane, cost, reservedAt);
   }
 
   rollback(lane: number, cost: number, reservedAt: number): void {

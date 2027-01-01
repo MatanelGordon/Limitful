@@ -106,7 +106,7 @@ export class Adaptation {
         if (!this.#isSampling) this.#resume(now);
         gate.reserve(lane, cost, now);
       },
-      confirm: (lane, cost) => gate.confirm(lane, cost),
+      confirm: (lane, cost, reservedAt) => gate.confirm(lane, cost, reservedAt),
       rollback: (lane, cost, at) => gate.rollback(lane, cost, at),
       release: (lane, cost) => gate.release(lane, cost),
       ...(trial === undefined ? {} : { trial }),
