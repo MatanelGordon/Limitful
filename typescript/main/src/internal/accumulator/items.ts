@@ -23,7 +23,6 @@ export interface Item extends Linked<Item> {
   /** Delivers the outcome to the caller. */
   readonly deliver: (outcome: ItemOutcome) => void;
   readonly epoch: Epoch;
-  onAbort: (() => void) | undefined;
   /** `batched` means committed to a batch whose function has not been called yet. */
   stage: "waiting" | "queued" | "batched" | "executing";
   /** The caller has its outcome. */

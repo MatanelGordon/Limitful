@@ -39,6 +39,7 @@ import { EventHub } from "../event-hub.js";
 import { createIdSource } from "../identity.js";
 import { JobList } from "../job-list.js";
 import type { Owner } from "../options.js";
+import { SharedSignals } from "../shared-signals.js";
 import { type TimeEntry, TimeQueue } from "../time-queue.js";
 import { BatchRunner } from "./batch-runner.js";
 import { FlushBarrier } from "./flush-barrier.js";
@@ -65,6 +66,11 @@ export class Batcher {
   readonly #timers: TimeQueue;
   readonly #reporter: AccumulatorReporter;
   readonly #runner: BatchRunner;
+  readonly #signals = new SharedSignals<Item>((items) =>
+    this.#change(() => {
+      for (const item of items) this.#cancel(item, "caller");
+    }),
+  );
   readonly #flushes = new FlushBarrier();
   readonly #queue = new JobList<Item>();
   /** Callers that wait for queue room. */
@@ -147,7 +153,6 @@ export class Batcher {
         signal: call.signal,
         deliver: settle,
         epoch: this.#flushes.join(),
-        onAbort: undefined,
         stage: "queued",
         settled: false,
         batch: undefined,
@@ -276,11 +281,7 @@ export class Batcher {
   }
 
   #admit(item: Item): void {
-    const { signal } = item;
-    if (signal !== undefined) {
-      item.onAbort = () => this.#change(() => this.#cancel(item, "caller"));
-      signal.addEventListener("abort", item.onAbort, { once: true });
-    }
+    this.#signals.add(item.signal, item);
     if (!this.#hasRoom) {
       item.stage = "waiting";
       this.#waiting.append(item);
@@ -437,10 +438,7 @@ export class Batcher {
     item.settled = true;
     this.#timers.remove(item.timer);
     item.timer = undefined;
-    if (item.onAbort !== undefined) {
-      item.signal?.removeEventListener("abort", item.onAbort);
-      item.onAbort = undefined;
-    }
+    this.#signals.remove(item.signal, item);
     const { batch } = item;
     if (batch !== undefined) {
       batch.pending--;

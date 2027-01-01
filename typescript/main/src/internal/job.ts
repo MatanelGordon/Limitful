@@ -69,7 +69,6 @@ export class Job {
   reservedAt = 0;
   /** What a synchronization scope granted, until it is given back. */
   grant: Grant | undefined;
-  onAbort: (() => void) | undefined;
   previous: Job | undefined;
   next: Job | undefined;
   list: JobList | undefined;
