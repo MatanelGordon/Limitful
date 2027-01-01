@@ -137,7 +137,7 @@ export type AsyncAccumulatorOptions<
 
 /** A rate or throughput controller. */
 export type BatchController = Pick<
-  Controller<unknown, Readonly<{ type: string }>, never, object, LimitfulError>,
+  Controller<unknown, Readonly<{ type: string }>, never>,
   "wrap"
 >;
 
