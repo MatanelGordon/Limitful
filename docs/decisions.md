@@ -684,6 +684,35 @@ and say when each is right.
 The docs also say that start-rate limits do not see the later attempts in this
 order. Binding docs and PY-027's status: not yet edited.
 
+### D-262 TypeScript v1 merges the accumulators and keeps adaptive capacity
+
+**Status:** Accepted · **Source:** Owner decision (2026-12-30)
+
+**Decision.** TypeScript v1 has one creator, `createAsyncAccumulator`, with
+weighting as an option (`weight`, `maxBatchWeight`); there is no
+`createWeightedAsyncAccumulator`. `AdaptiveCapacityPolicy` ships in v1, against
+Claude's and Codex's advice to defer it. The owner's condition for the merge is
+that each language gets what suits it best
+([D-101](#d-101-api-surfaces-are-idiomatic-per-language)).
+
+**Consequences.** All `WAA-*` behavior still applies to the merged creator.
+Other bindings are not changed by this record. Binding docs: not yet edited.
+
+### D-263 TypeScript Probe has retry built in
+
+**Status:** Accepted, with open items · **Source:** Owner decision (2026-12-30)
+
+**Decision.** `Probe` carries the whole retry infrastructure inside it, is event
+driven and highly configurable, and works in browsers and Node, while simple use
+stays simple. Retry is on by default with the ordinary defaults of
+[D-249](#d-249-retry-with-no-arguments-uses-a-fixed-default-delay) and
+[D-250](#d-250-what-retry-treats-as-an-ordinary-failure). Exponential delay is
+not the default; a caller may choose it.
+
+**Open.** Behavior while a source stays down (a proposed opt-in slow-down),
+event names, timeouts per attempt and per refresh, `freshFor` default, and
+browser and Node lifecycle details. Binding docs: not yet edited.
+
 ## Accumulators
 
 ### D-040 AsyncAccumulator invokes one true batch function per batch
