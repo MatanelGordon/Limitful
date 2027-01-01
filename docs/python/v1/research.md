@@ -18,7 +18,7 @@ tenacity 9.2.1, anyio 4.16.0, looptime 0.10, time-machine 3.6.0.
 | An `ExceptionGroup` subclass that also inherits a library base works with both `except LimitfulError` and `except* ConnectionError` | Local script on 3.11 | Holds. MRO is `RetryExhaustedError → ExceptionGroup → BaseExceptionGroup → LimitfulError → Exception` |
 | asyncio primitives bind to the first loop that uses them; a module-level object fails under a second `asyncio.run` | Local script with a contended `Semaphore` | Holds: `RuntimeError: ... is bound to a different event loop` |
 | `asyncio.create_task(coro, context=ctx)` keeps the caller's contextvars when a different task creates the job | Local script on 3.11 | Holds |
-| Cancelling a caller awaiting `asyncio.shield(task)` leaves the task running, and its result can still be collected | Local script | Holds. This is the D-182 shape in stdlib terms |
+| Cancelling a caller awaiting `asyncio.shield(task)` leaves the task running, and its result can still be collected | Local script | Holds. This was the D-182 shape in stdlib terms; D-248 later changed what Python does on caller cancellation |
 | ruff's `N` selection (enabled in `python/main/pyproject.toml`) reports N818 for `class QueueFull(Exception)` | `ruff check --select N` | Holds |
 | stamina `attempts=3` performs three calls in total, including the first | Ran a failing function under `@stamina.retry(on=ValueError, attempts=3)` | Holds: 3 calls. stamina also logs through structlog when it is installed |
 | tenacity `stop_after_attempt(3)` makes three calls and raises `RetryError` wrapping only the last attempt unless `reraise=True` | Local script | Holds |

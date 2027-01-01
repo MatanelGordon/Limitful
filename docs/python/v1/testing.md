@@ -170,6 +170,11 @@ off-by-one-stage bug cannot pass.
 
 ## Assert what caller cancellation does
 
+Cancelling a caller cancels its running job. The caller is released at once; the
+job holds its slot until it has really ended ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+The matrix row `QA-021` still words the older rule, under which the work
+completed; D-248 is newer and this is what Python does.
+
 ```python
 import asyncio
 
@@ -179,15 +184,19 @@ from limitful import JobFinished, RateController
 from limitful.testing import EventRecorder, settle
 
 
-async def test_cancelled_caller_does_not_stop_started_work() -> None:  # QA-021
-    release = asyncio.Event()
-    finished: list[str] = []
+async def test_caller_cancellation_cancels_started_work() -> None:  # QA-021
+    cleanup_done = asyncio.Event()
+    seen: list[str] = []
     events = EventRecorder()
 
     async def capture() -> str:
-        await release.wait()
-        finished.append("captured")
-        return "ok"
+        try:
+            await asyncio.Event().wait()  # still waiting for its answer
+        except asyncio.CancelledError:
+            seen.append("cancelled")
+            await cleanup_done.wait()  # a slow unwind: a rollback, a closing socket
+            raise
+        return "captured"
 
     async with RateController(1, max_queued=1) as controller:
         with controller.subscribe(events):
@@ -196,12 +205,13 @@ async def test_cancelled_caller_does_not_stop_started_work() -> None:  # QA-021
                 await settle()
                 caller.cancel()
                 with pytest.raises(asyncio.CancelledError):
-                    await caller  # the caller is cancelled at once
-                assert controller.snapshot().in_flight == 1  # the work still holds its slot
+                    await caller  # released at once, before the job has unwound
+                await settle()
+                assert controller.snapshot().in_flight == 1  # the slot is still held
             finally:
-                release.set()  # wakes the job; it runs on a later loop turn, not inline
+                cleanup_done.set()  # never leave the job blocked
             await controller.aclose()  # drain while still subscribed, so JobFinished is seen
-    assert finished == ["captured"]  # physical work completed; its result was discarded
+    assert seen == ["cancelled"]  # the job's own task was cancelled
     assert [e.outcome for e in events.of_type(JobFinished)] == ["cancelled"]
 ```
 
@@ -271,4 +281,5 @@ Do not use freezegun or time-machine for this: neither moves `loop.time()`.
 Tests in the Limitful repository carry the shared case ID in a comment above
 the test (`# RC-001`, `# QA-021`) so a change to the
 [test matrix](../../testing.md#test-matrix) finds every binding's test. Python
-does not run the `PW-*` cases ([PY-017](./decisions.md#py-017-is-parallelworkers-exposed)).
+does not run the `PW-*` cases ([D-260](../../decisions.md#d-260-python-v1-does-not-ship-parallelworkers),
+[PY-017](./decisions.md#py-017-is-parallelworkers-exposed)).

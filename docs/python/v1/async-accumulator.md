@@ -376,8 +376,9 @@ that item's failure.
 `aclose(mode="cancel-pending")` is instance-wide cancellation: queued items fail
 with `JobCancelledError(stage="queued")`, running batch tasks are cancelled,
 their callers get `JobCancelledError(stage="executing")`, and pending
-compensation is awaited before `aclose` returns. Unlike a controller's
-cancel-pending, this one **does** cancel running batches (D-187).
+compensation is awaited before `aclose` returns. Like a controller's
+cancel-pending, it stops running work, but always at once: accumulators have no
+`graceful_shutdown_period` (D-187, D-248).
 
 The example below holds the only batch slot with a slow export, so the second
 item really is queued when its caller's timeout fires:
