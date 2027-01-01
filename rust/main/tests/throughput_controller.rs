@@ -504,6 +504,63 @@ async fn estimates_match_and_hopeless_deadlines_are_refused() {
     join_all(queued).await;
 }
 
+// JO-013 for throughput limits: a job whose deadline has passed or whose token
+// has fired cannot start now. The estimate still says when the controller
+// would start the job, also when that is after its deadline
+#[tokio::test(start_paused = true)]
+async fn a_job_that_would_be_refused_cannot_start_now() {
+    let pace = per_second(1, FIXED).build().unwrap();
+    let passed = JobOptions::new().deadline(StartDeadline::at(Instant::now() - SECOND));
+    assert!(pace.can_start_now(&JobOptions::new()));
+    assert!(!pace.can_start_now(&passed));
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(!pace.can_start_now(&JobOptions::new().cancellation(token)));
+
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let tight = JobOptions::new().deadline(StartDeadline::within(MS * 100));
+    assert!(!pace.can_start_now(&tight));
+    let estimate = pace.estimated_start_at(&tight).unwrap();
+    assert_eq!(
+        estimate.starts_in(),
+        SECOND,
+        "after the deadline, and said so"
+    );
+    assert_eq!(
+        pace.run_with(tight, must_not_run()).await,
+        Err(Error::DeadlineUnreachable)
+    );
+}
+
+// JO-020 outside the queue, for throughput limits: the caller's deadline is a
+// queue-wait limit wherever the job waits
+#[tokio::test]
+async fn a_deadline_outside_the_queue_is_a_queue_wait_timeout() {
+    let clock = ManualClock::new();
+    let quota = Quota::Manual {
+        capacity: 1,
+        initial_credits: 1,
+    };
+    let pace = per_second(100, FIXED)
+        .quota(quota)
+        .max_queued(0)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND * 5)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    pace.run(ok()).await.unwrap(); // spends the quota: nobody can say when the next job starts
+    let deadline = JobOptions::new().deadline(StartDeadline::within(SECOND));
+    let late = pace.spawn_with(deadline, must_not_run());
+    let patient = pace.spawn(must_not_run());
+    assert_eq!(pace.snapshot().waiting_for_queue, 2);
+    clock.advance(SECOND).await;
+    let timed_out = |stage| Err(Error::TimedOut { stage });
+    assert_eq!(late.await, timed_out(TimeoutStage::QueueWait));
+    clock.advance(SECOND * 4).await;
+    assert_eq!(patient.await, timed_out(TimeoutStage::PreAdmission));
+}
+
 // A manual quota: no invented estimate, and an adjustment starts what waits
 #[tokio::test]
 async fn a_manual_quota_waits_for_an_adjustment() {

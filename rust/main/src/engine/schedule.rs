@@ -209,6 +209,7 @@ impl Engine {
     fn drop_if_stale(&self, state: &mut State, effects: &mut Effects, seq: u64) -> bool {
         let Some(job) = state.jobs.get(&seq) else {
             state.queue.remove(seq);
+            state.waiting.retain(|&each| each != seq);
             return true;
         };
         if job.is_cancelled() {
@@ -360,6 +361,10 @@ impl Engine {
             return;
         };
         let stage = match job.place {
+            // The caller's own deadline is a queue-wait limit wherever the job waits.
+            Place::Waiting if job.start_by.is_some_and(|at| job.expiry == Some(at)) => {
+                TimeoutStage::QueueWait
+            }
             Place::Waiting => TimeoutStage::PreAdmission,
             Place::Queued => TimeoutStage::QueueWait,
             Place::Running { .. } => TimeoutStage::Execution,
