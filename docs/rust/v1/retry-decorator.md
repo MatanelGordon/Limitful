@@ -928,6 +928,6 @@ is tested the same way, against an ordinary queued job
 | Backoff context | `RetryContext` | — | `RetryContext<'_, E>` | — |
 | Backoff interop | Function | Delegate | Also any `Iterator<Item = Duration>` (backon) | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Aggregate | `RetryExhaustedError { errors }` | aggregate exception | `Error::RetryExhausted { errors }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Cancellation | Signal | Token | Token in `run_with`'s `JobOptions`: interrupts backoff, flows into each attempt. Token in `run_with`'s `JobOptions`, or drop the future: both end a backoff and drop a running attempt | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Cancellation | Signal | Token | Token in `run_with`'s `JobOptions`, or drop the future: both end a backoff and drop a running attempt | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Hook payload | Owned event object | — | Borrowed `RetryEvent<'_, E>`; copy into an owned value to send it | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
 | Deferred | `createDeferredRetryQueue` | — | None: `tokio::spawn` around `Retry::run` | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
