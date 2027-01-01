@@ -87,25 +87,24 @@ an opaque account id first, and limit on that id.
   ([mixed policies](#mixed-policies-internal-tenants-by-concurrency-partners-by-rate)).
   It is the first compile error most people meet on this page.
 - `idle_time_to_live` and `max_active_groups` are named and **required**:
-  `build()` returns `ConfigError::Missing { option }` without them, the same
-  rule as `max_workers` ([RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated)).
-- A child's queue holds **32** jobs unless its policy sets `max_queued`
-  ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
-  That is smaller than a standalone controller's 1,024 because it is
-  multiplied by `max_active_groups`: 5,000 tenants × 32 is at most 160,000
-  queued jobs.
+  `build()` does not compile until both are set, in either order
+  ([D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time)).
+- **Every child policy states its queue bound** with `.max_queued(n)`. There is
+  no default: without it the policy does not convert into `GroupPolicy` and has
+  no `build()` ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
+  The bound is multiplied by `max_active_groups`: 5,000 tenants × 100 queued is
+  up to 500,000 queued jobs.
 - A refused or invalid key is still reported with its text: `JobRejected`
   carries `group: Some(..)` (the key's `Display` form) for `UnmatchedGroup`,
   `GroupCapacityReached`, and `InvalidGroupConfiguration` alike.
 - **A key's policy is validated when its child is created**, on the first
   submission for that key (and again after an eviction), because `build()`
   cannot know runtime keys. An invalid policy — `concurrency` or `limit` of 0,
-  a token bucket without `initial_tokens`, a `synchronization` scope missing a
-  required capability — fails that submission with
+  a `graceful_shutdown_period` of zero — fails that submission with
   `Error::InvalidGroupConfiguration { group, reason }`, creates no child,
   consumes no group slot, and is retried on the key's next submission. To fail
   at startup instead, build each policy up front with
-  `GroupPolicy::rate(..).build()?` and let `configure_group` return clones (the
+  `GroupPolicy::rate(..).max_queued(..).build()?` and let `configure_group` return clones (the
   plan-table recipe below does this).
 - A group is live while anything is queued, running, **or waiting for queue
   room** in its child (`Overflow::Wait`). Only a group with none of those, idle
@@ -201,7 +200,9 @@ synchronization scope on that id. The raw key never becomes a group, so it
 never appears in an event, a log line, or Redis.
 
 ```rust
-use limitful::{ConfigError, DynamicGroupController, Error, GroupPolicy, ThroughputStrategy};
+use limitful::{
+    ConfigError, DynamicGroupController, Error, GroupPolicy, Start, ThroughputStrategy,
+};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -223,7 +224,7 @@ pub fn accounts(
     // Validate every plan at startup; configure_group then only picks a prebuilt policy.
     let mut policies = HashMap::new();
     for (account, plan) in plans {
-        let strategy = ThroughputStrategy::token_bucket(plan.burst).with_initial_tokens(plan.burst); // start full
+        let strategy = ThroughputStrategy::token_bucket(plan.burst, Start::Full);
         let policy =
             GroupPolicy::throughput(plan.requests_per_second, Duration::from_secs(1), strategy)
                 .max_queued(100)
@@ -393,13 +394,13 @@ it had no queued or running work, so nothing is lost.
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `configure_group` | `Fn(&K) -> impl Into<GroupPolicy>` (`builder` argument) | **required** | Per-key policy; runs on each child creation. Validated then: an invalid policy fails that submission with `InvalidGroupConfiguration` and uses no slot |
-| `idle_time_to_live` | `Duration` | **required** (`ConfigError::Missing`) | Idle time before a group may be evicted. Measured from last submission or from becoming empty: `Undecided` ([open item](../../utilities/dynamic-group-controller-draft.md#open-items)) |
-| `max_active_groups` | `usize` | **required** (`ConfigError::Missing`), finite | Live-group cap; reaching it rejects newcomers |
+| `idle_time_to_live` | `Duration` | **required** (`build()` does not compile without it) | Idle time before a group may be evicted. Measured from last submission or from becoming empty: `Undecided` ([open item](../../utilities/dynamic-group-controller-draft.md#open-items)) |
+| `max_active_groups` | `usize` | **required** (`build()` does not compile without it), finite | Live-group cap; reaching it rejects newcomers |
 | `global_concurrency` | `usize` | not set — strongly recommended; whether it becomes mandatory is `Undecided` | Shared ceiling across all children |
-| `GroupPolicy::rate(concurrency)` | `usize` | — | `RateGroup`: `max_queued` (default **32** per child, [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)), `overflow`, stage timeouts (`execution_timeout`: none unless set), `clock`; `adaptive` after v1 and `synchronization` in v1.1. `.build()` → `Result<GroupPolicy, ConfigError>` validates it now; `.into()` defers validation to child creation |
+| `GroupPolicy::rate(concurrency)` | `usize` | — | `RateGroup`: `max_queued` (**required**, [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)), `overflow`, stage timeouts (`execution_timeout`: none unless set), `graceful_shutdown_period` (none unless set, [lifecycle](./controller.md#lifecycle-and-shutdown)), `clock`. `.build()` → `Result<GroupPolicy, ConfigError>` validates it now; `.into()` defers validation to child creation. Both need `max_queued` first |
 | `GroupPolicy::throughput(limit, per, strategy)` | `u32, Duration, ThroughputStrategy` | — | `ThroughputGroup`: the above plus `pacing`, `minimum_start_spacing`, `quota` |
 | Per-group scheduler (ADR-0012) | — | the group's `clock` | The scheduler seam is `Clock::sleep_until`; a group's `clock` overrides the owner's |
-| Per-group priority scheduling (ADR-0012) | — | per job | `JobOptions::priority` on each call; no per-group priority settings until band count and aging are decided ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)) |
+| Per-group priority scheduling (ADR-0012) | — | per job | `JobOptions::priority` on each call ([rule](./controller.md#per-call-options-joboptions)); a group policy has no priority settings |
 | `GroupPolicy::reject()` | — | — | Refuse this key: `Error::UnmatchedGroup` |
 | `clock` | `impl Clock` | `TokioClock` | Owner lifecycle clock and default for children |
 | `name`, `on_event` | — | generated, none | Identity; listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
@@ -494,8 +495,8 @@ pub async fn webhook(
     hooks: &Hooks,
 ) -> Result<(), Error<HookError>> {
     // Retry outside the per-tenant child: each attempt re-enters that tenant's queue.
-    Retry::attempts(5)
-        .backoff(|ctx| Duration::from_millis(200) * 2u32.pow(ctx.attempt.min(6)))
+    Retry::with_backoff(|ctx| Duration::from_millis(200) * 2u32.pow(ctx.attempt.min(6)))
+        .attempts(5)
         .run(|| tenants.run(tenant.to_owned(), hooks.deliver(tenant)))
         .await
 }

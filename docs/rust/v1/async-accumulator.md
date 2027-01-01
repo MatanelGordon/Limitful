@@ -463,9 +463,9 @@ impl Inventory {
 | Option | Type | Default | When omitted | Meaning |
 | --- | --- | --- | --- | --- |
 | batch function | `Fn(Batch<I>) -> Fut + Send + Sync + 'static` (`builder` argument) | **required** | — | `Fut: Future<Output = Result<Vec<Result<T, E>>, E>> + Send + 'static`; `I`, `T: Send + 'static`; `E: Send + Sync + 'static` (no `Clone`) |
-| `max_batch_size` | `usize` | `Undecided` | `build()` returns `ConfigError::Missing`, unless `weigh_by` is set: then unset means weight only | Items per batch |
+| `max_batch_size` | `usize` | none | `build()` does not compile unless this or `weigh_by` is set ([D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time)). With `weigh_by` alone, batches close on weight, not count | Items per batch |
 | `weigh_by` | `(Fn(&I) -> u32, u32, OverMaxPolicy)` | none: batches close on size and time only | Unweighted | Weight function, budget per batch, and over-max policy, given together ([weighted batching](./weighted-async-accumulator.md)) |
-| `accumulation_interval` | `Duration` | `Undecided` | `build()` returns `ConfigError::Missing` | Window after the first item |
+| `accumulation_interval` | `Duration` | none | `build()` does not compile without it | Window after the first item |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound |
 | `max_concurrent_batches` | `usize` | `Undecided` (spec candidate: 1) | One batch at a time — the spec's candidate and the most conservative choice | Batching slots: batches running at once |
 | `overflow` | `Overflow` | `Reject` | `QueueFull` at once | Queue-full behavior |
@@ -475,7 +475,7 @@ impl Inventory {
 | `correlation` | `Correlation` | `positional()` | Positional | `positional_lenient()` fails only the missing tail; `keyed(input_key, output_key)` |
 | `compensate` | `Fn(Compensation<I, T, E>) -> Fut` | none | Nothing is undone | Once per affected batch; requires `I: Clone` |
 | `controller` | `impl Controller` (moved in) | none ([D-180](../../decisions.md#d-180-accumulators-accept-an-optional-controller)) | Batches are gated only by `max_concurrent_batches` | Gates each batch call; never closed by the accumulator |
-| `clock`, `synchronization`, `name` | — | `TokioClock`, none, generated | As elsewhere | As elsewhere |
+| `clock`, `name` | — | `TokioClock`, generated | As elsewhere | As elsewhere |
 | `on_event` | `Fn(&AccumulatorEvent) + Send + Sync + 'static` | none | No listener | Runs synchronously when a batch or item changes state, on the submitting or batching task: keep it cheap and hand slow work to a channel |
 | `flush()` | `async fn(&self)` | — | — | Close the current batch now and await it (D-131) |
 
@@ -549,6 +549,9 @@ pub async fn lookup(
 pub struct GeoError;
 ```
 
+An accumulator has no `graceful_shutdown_period`: `close(CancelPending)` fires
+the batch's token at once, and the library does not drop the batch function.
+
 A batch function that should stop early on `CancelPending` passes
 `batch.cancellation()` into its own code, which decides where stopping is safe:
 
@@ -603,8 +606,7 @@ pub async fn resilient_score(
     scores: &AsyncAccumulator<u64, Score, MlError>,
     id: u64,
 ) -> Result<Score, Error<MlError>> {
-    Retry::attempts(3)
-        .delay(Duration::from_millis(50))
+    Retry::with_delay(Duration::from_millis(50))
         .run(|| scores.submit(id))
         .await
 }
@@ -618,7 +620,7 @@ pub fn scorer(
         let (model, model_api) = (model.clone(), model_api.clone());
         async move {
             let ids = ids.into_vec();
-            let retry = Retry::attempts(3).delay(Duration::from_millis(200));
+            let retry = Retry::with_delay(Duration::from_millis(200));
             // Each attempt takes one model-API permit and gives it back before the backoff (INV-6).
             match retry.run(|| model_api.run(model.score_many(&ids))).await {
                 Ok(scores) => Ok(scores),
@@ -652,6 +654,9 @@ impl Model {
 }
 ```
 
+- Retrying `submit` repeats that item's own failure. A whole-batch failure
+  (`BatchFailed`) is not retried unless `classify` says so
+  ([D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)).
 - A **batching slot** (`max_concurrent_batches`) is the accumulator's own
   pipeline depth. A batch holds it until the batch function returns, retries
   included, because that batch is still running.

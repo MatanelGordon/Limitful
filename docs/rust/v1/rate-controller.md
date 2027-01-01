@@ -46,9 +46,7 @@ async fn main() -> anyhow::Result<()> {
 - `run` executes inline: no worker tasks exist. The portable worker-count
   sampler becomes `concurrency_sampler`, which sets an *effective*
   concurrency at or below `N` ([RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers)).
-  An `adaptive` policy sets the same number, so a controller takes one or the
-  other: configuring both is a `ConfigError::Invalid` at `build()`, never a
-  silent precedence rule. Applying the initial value emits no
+  Applying the initial value emits no
   `EffectiveConcurrencyChanged`; only later changes do.
 
 ## Recipes
@@ -205,41 +203,24 @@ which is why the sampler reads `fresh_value()`: `current()` keeps returning the
 last value while the source is down, and a stale measurement must never steer
 the count.
 
-### One ceiling across every instance
-
-> **v1.1.** Needs the synchronization provider and `limitful-redis` ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)).
-
-```rust
-use limitful::{ConfigError, RateController};
-use limitful_redis::RedisSynchronization;
-
-pub fn vendor_limit(redis: &RedisSynchronization) -> Result<RateController, ConfigError> {
-    RateController::builder(50) // 50 in flight across all instances sharing "vendor-api"
-        .max_queued(1_000)
-        .synchronization(redis.scope("vendor-api"))
-        .build() // fails if the scope lacks the AtomicConcurrencyClaim capability (D-150)
-}
-```
-
-See [redis-synchronization.md](./redis-synchronization.md) to create the
-provider.
+One ceiling shared by every instance of a service arrives in v1.1, with
+[redis-synchronization.md](./redis-synchronization.md).
 
 ## Options and defaults
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `concurrency` | `usize` (`builder` argument) | **required** | The absolute in-flight **ceiling** `N`; `0` is a `ConfigError`. A sampler or adaptive policy can only lower the effective value, never exceed `N` ([ceiling or nominal](./adaptive-capacity-policy.md#ceiling-or-nominal-what-the-builder-number-means)) |
+| `concurrency` | `usize` (`builder` argument) | **required** | The absolute in-flight **ceiling** `N`; `0` is a `ConfigError`. A sampler can only lower the effective value, never exceed `N` |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or reject |
 | `overflow` | `Overflow` | `Overflow::Reject` | `Reject`, `Wait { max_waiting }`, or `UnboundedWait` |
 | `pre_admission_timeout` | `Duration` | not configured | Limit on waiting for queue room |
 | `queue_wait_timeout` | `Duration` | not configured | Limit on time queued; expired jobs are removed |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops the running work and reports `TimedOut { stage: Execution }` |
-| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`. One capacity seam per controller: setting it **and** `adaptive` makes `build()` return `ConfigError::Invalid` |
+| `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
+| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`. |
 | `sample_interval` | `Duration` | 1 s ([D-174](../../decisions.md#d-174-parallelworkers-defaults-sampling-to-one-second)) | How often the sampler runs |
 | `max_scaling_delta` | `usize` | 1 ([D-021](../../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) | Largest change per sample |
-| `adaptive` (after v1) | `AdaptiveCapacityPolicy` | none (off, [D-142](../../decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later)) | Proposes an effective concurrency ≤ `N`; its `maximum` must be ≤ `concurrency`. Not combinable with `concurrency_sampler` (`ConfigError::Invalid`) |
 | `clock` | `impl Clock` | `TokioClock` | Time source for timeouts and sampling |
-| `synchronization` (v1.1) | `SynchronizationScope` | none ([D-207](../../decisions.md#d-207-no-synchronization-by-default)) | Cross-instance ceiling |
 | `name` | `impl Into<Arc<str>>` | generated | Controller identity in events |
 | `on_event` | `Fn(&ControllerEvent)` | none | Listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
 | `JobOptions::cost` | `u32` | unset | Any explicit cost — `0`, `1`, or more — is rejected with `InvalidJobOptions` ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
@@ -332,10 +313,11 @@ impl Exporter {
   provably too deep — for example when `max_queued` jobs are ahead and none
   can finish in time. Otherwise the job queues and an expired deadline
   removes it (`TimedOut { stage: QueueWait }`).
-- The token removes queued work; running work finishes and the caller then
-  gets `Cancelled { stage: Executing }` (D-182). Dropping the future instead
-  stops polling it; effects it already started elsewhere may still complete. Both are on [controller.md](./controller.md#cancellation-and-deadlines),
-  with the open decision in [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182).
+- The token removes queued work. Running work is dropped: it is never polled
+  again, the caller gets `Cancelled { stage: Executing }` at once, and the slot
+  is released. Dropping the `run` future drops the work the same way. Effects
+  it already started elsewhere may still complete
+  ([controller.md](./controller.md#cancellation-and-deadlines)).
 
 ## Composition
 
@@ -345,8 +327,7 @@ use std::time::Duration;
 
 // Retry outside: each attempt takes its own slot; the 200 ms backoff holds none (INV-6).
 pub async fn fetch_rates(limit: &RateController, fx: &Fx) -> Result<Rates, Error<FxError>> {
-    Retry::attempts(3)
-        .delay(Duration::from_millis(200))
+    Retry::with_delay(Duration::from_millis(200)) // 3 attempts in total
         .run(|| limit.run(fx.latest()))
         .await
 }
@@ -428,8 +409,8 @@ pub fn health(limit: &RateController) -> serde_json::Value {
 }
 ```
 
-Rate-specific events: `EffectiveConcurrencyChanged` when the sampler or an
-adaptive policy moves the effective ceiling. Full list:
+Rate-specific events: `EffectiveConcurrencyChanged` when the sampler moves
+the effective ceiling. Full list:
 [observability.md](./observability.md#controller-events).
 
 ## Testing
@@ -526,4 +507,4 @@ none relies on `yield_now()` to order tasks. More in [testing.md](./testing.md).
 | Worker sampler | none | worker-count sampler | `concurrency_sampler` (effective concurrency) | [RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers) |
 | `cost` | excluded from rate call options | `InvalidJobOptionsError` | `InvalidJobOptions` at submission | — |
 | Execution timeout | Caller settled; slot held until settle | Token cancelled | Work future dropped (no further polls); slot freed | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
-| `max_queued` | Defaults to 1,024 | Defaults to 1,024 | Defaults to 1,024; required at `build()` until [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
+| `max_queued` | Defaults to 1,024 | Defaults to 1,024 | Defaults to 1,024 | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |

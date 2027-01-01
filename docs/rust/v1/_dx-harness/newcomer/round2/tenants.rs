@@ -5,7 +5,7 @@
 
 use limitful::{
     ControllerEvent, DynamicGroupController, Error, GroupPolicy, JobOptions, RejectReason,
-    Shutdown, StartDeadline, ThroughputStrategy,
+    Shutdown, Start, StartDeadline, ThroughputStrategy,
 };
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
@@ -36,7 +36,7 @@ fn tenant_limits(
     let pro = GroupPolicy::throughput(
         100,
         Duration::from_secs(1),
-        ThroughputStrategy::token_bucket(200).with_initial_tokens(200),
+        ThroughputStrategy::token_bucket(200, Start::Full),
     )
     .max_queued(500)
     .queue_wait_timeout(Duration::from_secs(2))

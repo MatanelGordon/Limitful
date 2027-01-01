@@ -13,29 +13,31 @@ use tokio::time::Instant;
 
 /// One policy for the whole service: retry only what is safe and transient.
 fn api_retry() -> Retry<reqwest::Error> {
-    Retry::<reqwest::Error>::attempts(3) // nothing else pins E: the classifier calls methods on it
-        .backoff(|ctx| Duration::from_millis(100) * 2u32.pow(ctx.attempt - 1)) // 100, 200 ms
-        .classify(|error| match error {
-            // The server said "later", or we could not reach it at all.
-            Error::Task(e) if e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
-                OutcomeClass::Throttled
-            }
-            Error::Task(e) if e.status().is_some_and(|s| s.is_server_error()) => {
-                OutcomeClass::Overloaded
-            }
-            Error::Task(e) if e.is_connect() || e.is_timeout() => OutcomeClass::TransientFailure,
-            // Our own queue was full: cheap to try again after the backoff.
-            Error::QueueFull | Error::WaitingRoomFull => OutcomeClass::TransientFailure,
-            // A GET is idempotent, so a lost reply may be repeated.
-            Error::TimedOut {
-                stage: TimeoutStage::Execution,
-            } => OutcomeClass::TransientFailure,
-            _ => OutcomeClass::CallerError, // 4xx, cancellation, closed: stop
-        })
+    // Nothing else pins E: the classifier calls methods on it.
+    Retry::<reqwest::Error>::with_backoff(|ctx| {
+        Duration::from_millis(100) * 2u32.pow(ctx.attempt - 1) // 100, 200 ms
+    })
+    .classify(|error| match error {
+        // The server said "later", or we could not reach it at all.
+        Error::Task(e) if e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => {
+            OutcomeClass::Throttled
+        }
+        Error::Task(e) if e.status().is_some_and(|s| s.is_server_error()) => {
+            OutcomeClass::Overloaded
+        }
+        Error::Task(e) if e.is_connect() || e.is_timeout() => OutcomeClass::TransientFailure,
+        // Our own queue was full: cheap to try again after the backoff.
+        Error::QueueFull | Error::WaitingRoomFull => OutcomeClass::TransientFailure,
+        // A GET is idempotent, so a lost reply may be repeated.
+        Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        } => OutcomeClass::TransientFailure,
+        _ => OutcomeClass::CallerError, // 4xx, cancellation, closed: stop
+    })
 }
 
 /// Fetch one order page. `request_gone` ends a backoff at once and withdraws a
-/// queued attempt; a started GET is dropped on its own execution timeout only.
+/// queued attempt, and drops a running one.
 async fn fetch_page(
     limit: &RateController,
     retry: &Retry<reqwest::Error>,

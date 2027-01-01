@@ -21,9 +21,7 @@ async fn fetch(
     url: &str,
     stop: CancellationToken,
 ) -> anyhow::Result<String> {
-    let retry = Retry::attempts(3)
-        .delay(Duration::from_millis(200))
-        .classify(classify);
+    let retry = Retry::with_delay(Duration::from_millis(200)).classify(classify);
     let request = retry.run(|| {
         let opts = JobOptions::new()
             .cancellation(stop.clone())

@@ -15,7 +15,7 @@ it: no public signature names an Asyncband type ([RS-020](./decisions.md#rs-020-
 | At most `N` in flight; a group's and the global ceiling; `max_concurrent_batches` | `semaphore::Semaphore`, owned permits | Which job gets the next slot: only the queue head waits on the semaphore |
 | A sampled limit changes while jobs run | `Semaphore::reduce_permits`, `Semaphore::release` | The sampler, clamping to `N`, `max_scaling_delta` |
 | `max_queued` and the bounded waiting room | Two semaphores: `try_acquire`, `acquire_owned` | The queue: priority, deadlines, timeouts, cancellation by stage |
-| `close(mode)` and `closed()` | `shutdown`: a request plus a guard held by each job | Drain versus cancel-pending, and the escalation in [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) |
+| `close(mode)` and `closed()` | `shutdown`: a request plus a guard held by each job | Drain versus cancel-pending, the grace period, and the escalation in [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) |
 | One outcome for every coalesced caller; one `flush` result for every flusher | `completion` | The in-flight map and its attach count |
 | One answer per job: `JobHandle`, each accumulator item | `oneshot` | Mapping to `Error<E>` |
 | Tests that gate on events, not sleeps | `latch::Latch` (dev only) | The test cases |
@@ -191,9 +191,10 @@ cancellation token. Every step takes the lock briefly and never across an
 
 1. **Call.** If an entry exists for the key, add one caller and clone its
    `Completion`. Otherwise insert an entry and spawn the job.
-2. **Caller leaves** (cancelled or dropped). Subtract one caller. The last one
+2. **Caller leaves** (cancelled, dropped, or its start deadline passed while the job was queued). Subtract one caller. The last one
    out removes the entry and cancels the job, following
-   [D-182](../../decisions.md#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work).
+   [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped):
+   queued work is removed and running work is dropped.
 3. **Job ends.** Remove the entry if it is still this job's, then publish the
    outcome. A call that arrives after the removal starts a new job: nothing is
    cached.

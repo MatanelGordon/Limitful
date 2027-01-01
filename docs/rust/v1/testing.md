@@ -236,8 +236,8 @@ async fn first_after_backoff(draw: f64) -> anyhow::Result<Vec<&'static str>> {
     // 1. A retrying job: attempt 1 runs at once and fails.
     let (failed_tx, failed_rx) = oneshot::channel();
     let failed_tx = Mutex::new(Some(failed_tx));
-    let policy = Retry::<Flaky>::attempts(2)
-        .delay(Duration::from_millis(10))
+    let policy = Retry::<Flaky>::with_delay(Duration::from_millis(10))
+        .attempts(2)
         .retry_priority(RetryPriority::Probabilistic(0.5))
         .random(move || draw) // the injected draw decides, so the outcome is fixed
         .on_event(move |event| {
@@ -332,3 +332,23 @@ Inject the controller handle your code uses, and build it with tiny limits
 reachable in one or two calls. A policy closure (`classify`, a sampler, an
 adaptive reducer) is a plain function: test it without a runtime
 ([adaptive-capacity-policy.md](./adaptive-capacity-policy.md#testing)).
+
+## Matrix cases Rust reads differently
+
+Newer decision records change what some rows of the shared
+[matrix](../../testing.md) ask of Rust. The records win. A Rust test carries the
+same case ID and asserts the Rust column.
+
+| Case | What Rust asserts | Record |
+| --- | --- | --- |
+| LC-003, LC-010, TC-022 | At `CancelPending`, running work gets `graceful_shutdown_period`, then is dropped with `Cancelled { stage: Executing }`; with no period it is dropped at once | [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) |
+| LC-006 | Work is dropped mid-task by `CancelPending`, and by `Drain` when a period ends. A drain with no period drops nothing ([awaiting the owner](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop)) | D-248 |
+| QA-021 | Caller cancellation while executing drops the work future: the caller is answered at once and the slot is released | D-248 |
+| JO-024 | A higher number starts first, equal priorities start first in, first out, and the oldest queued job starts after at most 8 consecutive starts that overtook it | Rust's choice; the row is still open |
+| JO-034 | The last caller to leave a shared job removes it if queued and drops its work if running | D-248 |
+| JO-037, JO-038 | Each caller of a shared job keeps its own `deadline`, `id` and `cancellation`; `priority` and `cost` are `InvalidJobOptions` | [D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation) |
+| RD-004, RD-023 | With no `classify`, only `Error::Task` is retried | [D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure) |
+| RD-008 | Terminal failures never reach `classify` | D-250 |
+| RD-021 | `Retry::new()` is 3 attempts, a fixed 100 ms, no jitter | [D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay) |
+| RD-022 | A full queue is not retried unless `classify` opts in | D-250 |
+| DGC-007, DGC-035, and required accumulator options (a batch bound and `accumulation_interval`) | A `compile_fail` doctest: `build()` does not compile, and a child policy without `max_queued` does not convert into `GroupPolicy` | [D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time), [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound) |

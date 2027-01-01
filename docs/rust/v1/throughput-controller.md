@@ -69,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
 ### Stay under an LLM provider's tokens-per-minute budget
 
 ```rust
-use limitful::{ConfigError, Error, JobOptions, ThroughputController, ThroughputStrategy};
+use limitful::{ConfigError, Error, JobOptions, Start, ThroughputController, ThroughputStrategy};
 use std::time::Duration;
 
 /// How the provider documents its limit. Mirror it; do not approximate it.
@@ -98,7 +98,7 @@ impl Llm {
             // A bucket refills 1,500 tokens/s and lets 20,000 go at once. Start it empty,
             // so a restart cannot spend a fresh burst on top of the provider's own count.
             ProviderLimit::Bucket { burst } => {
-                ThroughputStrategy::token_bucket(burst).with_initial_tokens(0)
+                ThroughputStrategy::token_bucket(burst, Start::Empty)
             }
         };
         let tokens = ThroughputController::builder(90_000, Duration::from_secs(60), strategy)
@@ -166,8 +166,8 @@ impl LlmClient {
 The two strategies are not interchangeable. Over any 60 seconds the bucket can
 admit a full bucket **plus** a minute of refill — up to 110,000 tokens here —
 which a provider enforcing a rolling-minute cap would reject. Use the bucket
-only when the provider documents one, and set `with_initial_tokens` explicitly
-either way: its default is `Undecided`, so `build()` requires it.
+only when the provider documents one. `token_bucket` always takes the starting
+level, `Start::Empty`, `Start::Full` or `Start::Tokens(n)`: there is no default.
 
 ### A daily SMS quota with steady pacing
 
@@ -233,9 +233,8 @@ pub async fn on_billing_event(
         BillingEvent::ChargedBack { credits } => QuotaAdjustment::Subtract(credits), // all or nothing
         BillingEvent::Reconciled { balance } => QuotaAdjustment::Set(balance),
     };
-    // The await covers only taking the controller's state lock and, with a
-    // synchronization scope, the backend round trip. The change is committed
-    // before it returns, queued sends are woken, and a `QuotaAdjusted { balance }`
+    // The await covers only taking the controller's state lock. The change is
+    // committed before it returns, queued sends are woken, and a `QuotaAdjusted { balance }`
     // event is emitted; the new balance is returned.
     match pace.adjust_quota(adjustment).await {
         Ok(balance) => Ok(balance),
@@ -331,7 +330,7 @@ eligible earlier than both the old committed starts and the new rules allow:
 | --- | --- |
 | `FixedWindow` limit or period | From the next window boundary. The current window keeps its allowance and committed count |
 | `SlidingWindow` limit or period | From the update, against the trailing window that still contains every committed start. Until one old period has passed, a start must satisfy the old limit too, so a raise never acts retroactively |
-| `TokenBucket` rate or capacity | From the update. The current token count is kept (clamped to a smaller capacity); refill continues at the new rate with no credit for time already elapsed |
+| `TokenBucket` rate or capacity | From the update. The current token count is kept (clamped to a smaller capacity), whatever `start` the new strategy names; refill continues at the new rate with no credit for time already elapsed |
 | Strategy switch | As a window change: from the next boundary of the old strategy, never with a fresh full allowance |
 | `pacing`, `minimum_start_spacing` | The next start is spaced by the stricter of the old and new spacing from the last committed start; later starts use the new spacing |
 | `quota` | Replenishment rules and anchor from the next quota boundary; a smaller capacity clamps the balance at once |
@@ -391,21 +390,19 @@ pub async fn search(
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `limit` | `u32` (`builder` argument) | **required** | Credits per period: the **nominal** rate. Without a policy it is exact; an `adaptive` policy may raise the effective rate above it only up to the policy's explicit `maximum` ([ceiling or nominal](./adaptive-capacity-policy.md#ceiling-or-nominal-what-the-builder-number-means)) |
+| `limit` | `u32` (`builder` argument) | **required** | Credits per period. This is the **ceiling**: no policy raises it. A token bucket can also spend its stored burst ([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)) |
 | `per` | `Duration` (`builder` argument) | **required** | The period |
-| `strategy` | `ThroughputStrategy` (`builder` argument) | **required** — no default strategy | `FixedWindow`, `SlidingWindow`, `TokenBucket { capacity, initial_tokens }` |
+| `strategy` | `ThroughputStrategy` (`builder` argument) | **required** — no default strategy | `FixedWindow`, `SlidingWindow`, `TokenBucket { capacity, start }`, built with `token_bucket(capacity, start)` |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `overflow` | `Overflow` | `Reject` | Queue-full behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops running work |
+| `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
 | `pacing` | `Pacing` | `Pacing::Burst` (smoothing disabled) | `Smooth` spaces starts at `per / limit` |
 | `minimum_start_spacing` | `Duration` | disabled | Minimum gap between two starts |
 | `quota` | `Quota` | disabled | `Manual`, `Refill`, or `Reset` stored allowance ([table](#a-daily-sms-quota-with-steady-pacing)) |
-| `adaptive` (after v1) | `AdaptiveCapacityPolicy` | off | May move effective throughput. `limit` is the nominal; the policy's `maximum` (≥ nominal, possibly above `limit`) is the absolute ceiling |
 | `clock` | `impl Clock` | `TokioClock` | Monotonic time source |
-| `synchronization` (v1.1) | `SynchronizationScope` | none | Global rate across instances |
 | `name`, `on_event` | — | generated, none | Identity; listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
-| Token-bucket `initial_tokens` | `u32`, via `token_bucket(capacity).with_initial_tokens(n)` | `Undecided` ([question 11](../../utilities/throughput-controller.md#unresolved-design-questions)) — **required at `build()`** for `TokenBucket` (`ConfigError::Missing { option: "initial_tokens" }`) | Tokens in the bucket at activation |
 
 ## Errors and outcomes
 
@@ -503,7 +500,7 @@ impl Geocoder {
             .max_queued(1_000)
             .build()?,
             slots: RateController::builder(10).max_queued(1_000).build()?,
-            retry: Retry::attempts(4).delay(Duration::from_millis(250)),
+            retry: Retry::with_delay(Duration::from_millis(250)).attempts(4),
         })
     }
 

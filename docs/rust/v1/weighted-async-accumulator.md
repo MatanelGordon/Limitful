@@ -284,11 +284,11 @@ burst-capable bucket or a rolling minute
 | `weigh_by` `weight` | `Fn(&I) -> u32 + Send + Sync + 'static` | **required** with `weigh_by` | Called once per item at submit; `Batch::total_weight()` sums the stored values |
 | `weigh_by` `max_batch_weight` | `u32` | **required** with `weigh_by` | Budget per batch |
 | `weigh_by` `over_max` | `OverMaxPolicy` (`Debug + Clone + Copy + PartialEq + Eq`) | `Undecided` ([open item](../../utilities/weighted-async-accumulator.md#open-items)), so **required** with `weigh_by` | `Reject` (strict: a hard bound) or `RunAlone` (flexible: one over-max item may exceed it alone) |
-| `max_batch_size` | `usize` | `Undecided`; unset means weight only | Optional count bound |
+| `max_batch_size` | `usize` | none; unset means weight only | Optional count bound |
 | Zero weight | — | `Undecided`; this proposal rejects with `InvalidJobOptions` at submit, as the TypeScript draft does | — |
 | Carried-over item priority | — | `Undecided`; this proposal keeps it first | — |
 | `on_event` | `Fn(&AccumulatorEvent) + Send + Sync + 'static` | none | Runs synchronously on the submitting or batching task: keep it cheap and hand slow work to a channel |
-| Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `accumulation_interval` is required at `build()`; `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
+| Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `build()` does not compile without `accumulation_interval`; `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 
 ## Errors and outcomes
 
@@ -364,8 +364,7 @@ pub async fn index(
     doc: String,
 ) -> Result<(), Error<IndexError>> {
     // Retry one document: it is re-weighed and may join a different batch.
-    Retry::attempts(3)
-        .delay(Duration::from_millis(100))
+    Retry::with_delay(Duration::from_millis(100))
         .run(|| idx.submit(doc.clone()))
         .await
 }

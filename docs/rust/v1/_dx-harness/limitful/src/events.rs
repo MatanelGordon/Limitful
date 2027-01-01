@@ -24,7 +24,7 @@ pub enum RejectReason {
 #[derive(Clone, Debug)]
 pub enum CancelCause {
     Caller,
-    CancelPending,
+    Shutdown,
 }
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -54,7 +54,7 @@ controller_events! {
     JobStarted { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, queued_for: Duration },
     JobFinished { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, outcome: JobOutcome, duration: Duration },
     JobRejected { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, reason: RejectReason },
-    CallCoalesced { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId },
+    CallCoalesced { task_name: Option<Arc<str>>, group: Option<Arc<str>>, job_id: JobId, caller_id: JobId },
     CreditsSpent { cost: u32, remaining: Option<u32> },
     EligibilityDelayed { until: Instant },
     QuotaAdjusted { balance: u32 },
