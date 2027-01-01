@@ -15,10 +15,8 @@ import {
 } from "./internal/options.js";
 import { maxCostOf, ThroughputMeter } from "./internal/throughput/meter.js";
 import { readThroughputRule } from "./internal/throughput/read-rule.js";
-import {
-  requireInteger,
-  requireNoSynchronization,
-} from "./internal/validate.js";
+import { readScope } from "./internal/synchronization/read-scope.js";
+import { requireInteger } from "./internal/validate.js";
 import {
   fail,
   type LimitfulPromise,
@@ -59,6 +57,8 @@ export type QuotaAdjustment = Readonly<{
 export type QuotaAdjustmentError =
   | Readonly<{ type: "controller-closed" }>
   | Readonly<{ type: "no-quota" }>
+  /** The balance belongs to a synchronization scope, which cannot adjust it yet. */
+  | Readonly<{ type: "quota-is-shared" }>
   | Readonly<{ type: "invalid-adjustment"; reason: string }>
   /** A subtraction larger than the balance changes nothing. */
   | Readonly<{ type: "insufficient-credits"; balance: number }>;
@@ -70,7 +70,11 @@ export type ThroughputSnapshot = ControllerSnapshot &
     strategy: ThroughputStrategy;
     /** Rises by one with every accepted `update()`. Starts at 1. */
     generation: number;
-    /** Credits the strategy would allow right now, before pacing and quota. */
+    /**
+     * Credits the strategy would allow right now, before pacing and quota. With
+     * `synchronization`, other controllers may have spent some of them, and the
+     * same is true of `quota` and `nextStartIn`.
+     */
     availableCredits: number;
     /** Credits spent since creation. */
     spentCredits: number;
@@ -144,12 +148,21 @@ export const DISPATCH_BATCH = 256;
 export function createThroughputController(
   options: ThroughputControllerOptions,
 ): ThroughputController {
-  requireNoSynchronization(options.synchronization);
-  const rule = readThroughputRule(options);
+  const scope = readScope("ThroughputController", options.synchronization);
+  const readRule = (from: ThroughputRule): ThroughputRule => {
+    const next = readThroughputRule(from);
+    return scope === undefined ? next : requireShareable(next);
+  };
+  /** The scope paces the starts of all controllers. Doing it here as well would only add gaps. */
+  const localRule = (from: ThroughputRule): ThroughputRule =>
+    scope === undefined ? from : withoutPacing(from);
+  let rule = readRule(options);
   const lane = readQueueOptions(options);
   const owner = readOwnerOptions(options);
   const { clock } = owner;
-  const gate = new ThroughputGate(new ThroughputMeter(rule, clock.now()));
+  const gate = new ThroughputGate(
+    new ThroughputMeter(localRule(rule), clock.now()),
+  );
   let generation = 1;
   const { controller, scheduler } = createScheduledController<ThroughputEvent>({
     idPrefix: "throughput",
@@ -157,6 +170,17 @@ export function createThroughputController(
     warnings: queueWarnings(lane),
     lanes: [lane],
     gate,
+    claims: scope && {
+      scope,
+      heldWhileRunning: false,
+      describe: (identity, { cost }) => ({
+        type: "throughput",
+        identity,
+        cost,
+        rule,
+        epoch: generation,
+      }),
+    },
     maxCost: () => gate.meter.maxCost,
     announces: "credits",
     dispatchBatch: DISPATCH_BATCH,
@@ -174,7 +198,7 @@ export function createThroughputController(
     let nextRule: ThroughputRule;
     let maxQueued: number | undefined;
     try {
-      nextRule = readThroughputRule(next);
+      nextRule = readRule(next);
       maxQueued =
         next.maxQueued === undefined
           ? undefined
@@ -189,7 +213,8 @@ export function createThroughputController(
     scheduler.reconfigure(
       () => {
         generation++;
-        gate.meter = gate.meter.replaceRule(nextRule, clock.now());
+        rule = nextRule;
+        gate.meter = gate.meter.replaceRule(localRule(rule), clock.now());
         if (maxQueued !== undefined) scheduler.setMaxQueued(0, maxQueued);
       },
       () => ({ type: "configuration-updated", generation, previousGeneration }),
@@ -204,6 +229,7 @@ export function createThroughputController(
     if (isClosed()) return { type: "controller-closed" };
     const { quota } = gate.meter;
     if (quota === undefined) return { type: "no-quota" };
+    if (scope !== undefined) return { type: "quota-is-shared" };
     const reason = invalidAdjustment(type, credits);
     if (reason !== undefined) return { type: "invalid-adjustment", reason };
     const previousBalance = quota.balance(clock.now());
@@ -257,6 +283,22 @@ export function createThroughputController(
     },
   });
 }
+
+/** Refuses a quota that nothing could ever fill up again. */
+function requireShareable(rule: ThroughputRule): ThroughputRule {
+  if (rule.quota?.type === "manual") {
+    throw new TypeError(
+      'quota.type "manual" cannot be used with synchronization, because adjustQuota() does not reach the shared balance yet. Use "refill" or "reset".',
+    );
+  }
+  return rule;
+}
+
+const withoutPacing = ({
+  minimumStartSpacing: _spacing,
+  smooth: _smooth,
+  ...rule
+}: ThroughputRule): ThroughputRule => rule;
 
 const settle = <E extends Readonly<{ type: string }>>(
   error: E | undefined,

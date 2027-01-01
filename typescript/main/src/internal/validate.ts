@@ -48,10 +48,3 @@ export function requireMethod<Owner extends object>(
 ): void {
   requireFunction(`${name}.${method}`, owner[method]);
 }
-
-/** Temporary: refuses the option until controllers can use a scope. */
-export function requireNoSynchronization(scope: unknown): void {
-  if (scope !== undefined) {
-    throw new TypeError("synchronization is not supported yet.");
-  }
-}

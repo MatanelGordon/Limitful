@@ -12,10 +12,8 @@ import {
   readOwnerOptions,
   readQueueOptions,
 } from "./internal/options.js";
-import {
-  requireInteger,
-  requireNoSynchronization,
-} from "./internal/validate.js";
+import { readScope } from "./internal/synchronization/read-scope.js";
+import { requireInteger } from "./internal/validate.js";
 
 export type RateControllerOptions = CommonControllerOptions &
   Readonly<{
@@ -60,7 +58,7 @@ export function createRateController(
   options: RateControllerOptions,
 ): RateController {
   const concurrency = requireInteger("concurrency", options.concurrency);
-  requireNoSynchronization(options.synchronization);
+  const scope = readScope("RateController", options.synchronization);
   const lane = readQueueOptions(options);
   const { controller, scheduler } = createScheduledController<
     RateControllerEvent,
@@ -71,6 +69,15 @@ export function createRateController(
     warnings: queueWarnings(lane),
     lanes: [lane],
     gate: createConcurrencyGate(concurrency),
+    claims: scope && {
+      scope,
+      heldWhileRunning: true,
+      describe: (identity) => ({
+        type: "concurrency",
+        identity,
+        limit: concurrency,
+      }),
+    },
     announces: "slots",
   });
   return Object.freeze({

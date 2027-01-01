@@ -141,14 +141,24 @@ export type {
 export { createRateController } from "./rate-controller.js";
 export type { LimitfulPromise, LimitfulResult, Result } from "./result.js";
 export { LimitfulException } from "./result.js";
+export { createInMemorySynchronization } from "./synchronization/in-memory.js";
 export type {
   ClaimDecision,
   ClaimIdentity,
+  CoordinatedSnapshot,
   GrantedClaim,
+  InMemoryScope,
+  InMemorySynchronization,
+  InMemorySynchronizationOptions,
   SynchronizationCapability,
   SynchronizationClaim,
+  SynchronizationCloseError,
   SynchronizationError,
+  SynchronizationEvent,
+  SynchronizationHealth,
   SynchronizationMode,
+  SynchronizationProvider,
+  SynchronizationProviderSnapshot,
   SynchronizationScope,
   SynchronizationSnapshot,
 } from "./synchronization/types.js";
