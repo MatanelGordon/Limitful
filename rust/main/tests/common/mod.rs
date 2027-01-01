@@ -150,6 +150,20 @@ pub async fn ok() -> Result<(), Infallible> {
     Ok(())
 }
 
+/// Work that never ends by itself.
+pub async fn forever() -> Result<(), Infallible> {
+    std::future::pending().await
+}
+
+/// A runtime of its own, for tests about what happens when one goes away.
+pub fn runtime(paused: bool) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(paused)
+        .build()
+        .expect("a runtime")
+}
+
 /// Work that fails the test if it is ever polled.
 #[allow(clippy::unused_async)]
 pub async fn must_not_run() -> Result<(), ()> {

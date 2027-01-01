@@ -325,8 +325,14 @@ impl Engine {
         })
     }
 
-    fn timer_ended(&self, generation: u64) {
-        self.lock().timer.ended(generation);
+    /// The timer task of this generation is gone. With `restart`, another one
+    /// starts for whatever is still due.
+    fn timer_ended(&self, generation: u64, restart: bool) {
+        if restart {
+            self.commit(|_, state, _| state.timer.ended(generation));
+        } else {
+            self.lock().timer.ended(generation);
+        }
     }
 
     /// When a job with these options would start, if time alone decides it.

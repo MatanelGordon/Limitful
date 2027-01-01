@@ -5,7 +5,7 @@ mod common;
 
 use std::{pin::pin, time::Duration};
 
-use common::{Held, Log, MS, hold, must_not_run, ok, record};
+use common::{Held, Log, MS, forever, hold, must_not_run, ok, record, runtime};
 use futures::{future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, Error, JobOptions, ManualClock, Overflow, RateBuilder,
@@ -288,6 +288,59 @@ async fn work_is_not_timed_out_by_default() {
         ok().await
     });
     assert_eq!(slept.await, Ok(()));
+}
+
+// QA-014 across runtimes: the timer is a task of one runtime, and a timeout
+// still fires once that runtime is gone
+#[test]
+fn a_timeout_fires_after_the_timers_runtime_is_dropped() {
+    let limit = RateController::builder(64)
+        .execution_timeout(SECOND)
+        .build()
+        .unwrap();
+    let first = runtime(false);
+    first.block_on(async {
+        for _ in 0..16 {
+            limit.spawn(forever()).detach();
+        }
+        tokio::task::yield_now().await;
+    });
+    drop(first);
+    assert_eq!(limit.snapshot().in_flight, 0);
+    let second = runtime(true);
+    let outcome =
+        second.block_on(async { tokio::time::timeout(SECOND * 3600, limit.run(forever())).await });
+    assert_eq!(outcome, Ok(timed_out(TimeoutStage::Execution)));
+}
+
+// QA-014 across runtimes: a job running on another runtime gets a timer there
+// when the runtime that had the timer goes away, whichever kind that was
+#[test]
+fn a_timeout_moves_to_a_runtime_that_is_alive() {
+    for multi_thread in [false, true] {
+        let limit = RateController::builder(64)
+            .execution_timeout(SECOND)
+            .build()
+            .unwrap();
+        let first = if multi_thread {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(2).enable_all().build().unwrap()
+        } else {
+            runtime(false)
+        };
+        first.block_on(async {
+            let mut job = pin!(limit.run(forever()));
+            // The timer now belongs to `first`, which may never poll it.
+            assert!(poll!(job.as_mut()).is_pending());
+        });
+        let second = runtime(true);
+        let mut job = Box::pin(limit.run(forever()));
+        second.block_on(async { assert!(poll!(job.as_mut()).is_pending()) });
+        drop(first);
+        assert_eq!(limit.snapshot().in_flight, 1);
+        let outcome = second.block_on(async { tokio::time::timeout(SECOND * 3600, job).await });
+        assert_eq!(outcome, Ok(timed_out(TimeoutStage::Execution)));
+    }
 }
 
 #[test]

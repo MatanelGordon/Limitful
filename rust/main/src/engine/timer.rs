@@ -3,7 +3,10 @@
 use std::{
     future::{Future, poll_fn},
     pin::pin,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
     task::Poll,
 };
 
@@ -44,7 +47,21 @@ impl Timer {
                 let Some(runtime) = &self.runtime else { return };
                 self.armed = Some(due);
                 self.generation += 1;
-                runtime.spawn(drive(engine.clone(), Arc::clone(wake), self.generation));
+                let watch = Arc::new(AtomicU8::new(STARTING));
+                let lifeline = Lifeline {
+                    engine: engine.clone(),
+                    generation: self.generation,
+                    watch: Arc::clone(&watch),
+                };
+                runtime.spawn(drive(lifeline, Arc::clone(wake)));
+                // A runtime that has shut down drops the task inside `spawn`.
+                // Forget that runtime: the next submission brings a live one.
+                let started =
+                    watch.compare_exchange(STARTING, WATCHED, Ordering::AcqRel, Ordering::Acquire);
+                if started.is_err() {
+                    self.armed = None;
+                    self.runtime = None;
+                }
             }
         }
     }
@@ -64,11 +81,10 @@ impl Timer {
 
 /// Sleeps until the next due moment, lets the engine act, and repeats. It ends
 /// when nothing is due or the engine is gone, and never keeps the engine alive.
-async fn drive(engine: Weak<Engine>, wake: Arc<Notify>, generation: u64) {
-    let _disarm = Disarm(engine.clone(), generation);
+async fn drive(lifeline: Lifeline, wake: Arc<Notify>) {
     loop {
         let sleep = {
-            let Some(engine) = engine.upgrade() else {
+            let Some(engine) = lifeline.engine.upgrade() else {
                 return;
             };
             let Some(next) = engine.tick() else { return };
@@ -87,13 +103,34 @@ async fn drive(engine: Weak<Engine>, wake: Arc<Notify>, generation: u64) {
     }
 }
 
-/// Lets a new task start if this one is dropped, as when its runtime shuts down.
-struct Disarm(Weak<Engine>, u64);
+/// `arm` has not seen the task start yet.
+const STARTING: u8 = 0;
+/// The task tells the engine when it goes.
+const WATCHED: u8 = 1;
+/// The task is gone.
+const GONE: u8 = 2;
 
-impl Drop for Disarm {
+/// Tells the engine that its timer task is gone, however it went.
+///
+/// It is an argument of the task, so it is dropped with a task that never ran,
+/// as when the task's runtime shuts down first. The engine then starts a task
+/// on the runtime it saw last, so jobs waiting on another runtime keep their
+/// timeouts.
+struct Lifeline {
+    engine: Weak<Engine>,
+    generation: u64,
+    watch: Arc<AtomicU8>,
+}
+
+impl Drop for Lifeline {
     fn drop(&mut self) {
-        if let Some(engine) = self.0.upgrade() {
-            engine.timer_ended(self.1);
+        // Dropped inside `spawn`: `arm` holds the engine's lock and sees it by itself.
+        if self.watch.swap(GONE, Ordering::AcqRel) != WATCHED {
+            return;
+        }
+        if let Some(engine) = self.engine.upgrade() {
+            // A task that panicked would panic again: wait for the next commit.
+            engine.timer_ended(self.generation, !std::thread::panicking());
         }
     }
 }

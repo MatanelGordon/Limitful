@@ -5,7 +5,7 @@ mod common;
 
 use std::{convert::Infallible, future::pending, pin::pin, time::Duration};
 
-use common::{Log, MS, must_not_run, ok, record};
+use common::{Log, MS, must_not_run, ok, record, runtime};
 use futures::{future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, ConfigError, ControllerEvent, ControllerState, Error,
@@ -244,6 +244,28 @@ async fn one_timer_serves_the_whole_queue() {
     assert_eq!(events.all().iter().filter(|each| delayed(each)).count(), 1);
     clock.0.advance(SECOND * 60).await;
     drop(jobs);
+}
+
+// TC-019 across runtimes: the one timer is a task of one runtime, and a job
+// queued on another runtime still starts once the first is gone
+#[test]
+fn a_queued_job_starts_after_the_timers_runtime_is_dropped() {
+    let hour = SECOND * 3600;
+    let pace = ThroughputController::builder(1, hour, FIXED)
+        .build()
+        .unwrap();
+    let first = runtime(false);
+    first.block_on(async {
+        pace.run(ok()).await.unwrap();
+        let mut queued = pin!(pace.run(ok()));
+        assert!(poll!(queued.as_mut()).is_pending()); // the timer now belongs to `first`
+    });
+    let second = runtime(true);
+    let mut waiting = Box::pin(pace.run(ok()));
+    second.block_on(async { assert!(poll!(waiting.as_mut()).is_pending()) });
+    drop(first);
+    let outcome = second.block_on(async { tokio::time::timeout(hour * 3, waiting).await });
+    assert_eq!(outcome, Ok(Ok(())));
 }
 
 // TC-020: a listener may read the controller while the scheduler is at work
