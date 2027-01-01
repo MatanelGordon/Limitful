@@ -1,0 +1,297 @@
+package limitful
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// WithMaxQueued bounds the number of admitted jobs waiting to start. The
+// default is 1024. Size it as concurrency × tolerable wait ÷ job latency.
+func WithMaxQueued(n int) QueueBoundOption {
+	return option{"WithMaxQueued", positive(n), func(c *config) { c.maxQueued = n }}
+}
+
+// WithOverflow says what happens to a job that finds the queue full. The
+// default is [Reject]. [Wait] also needs [WithMaxWaiting].
+func WithOverflow(policy Overflow) QueueOption {
+	problem := ""
+	if policy < Reject || policy > UnboundedWait {
+		problem = fmt.Sprintf("unknown policy %d", policy)
+	}
+	return option{"WithOverflow", problem, func(c *config) { c.overflow = policy }}
+}
+
+// WithMaxWaiting bounds the callers waiting outside a full queue. It is
+// required with [Wait] and refused without it.
+func WithMaxWaiting(n int) QueueOption {
+	return option{"WithMaxWaiting", positive(n), func(c *config) { c.maxWaiting = n }}
+}
+
+// WithPreAdmissionTimeout bounds the time a caller waits outside a full queue.
+func WithPreAdmissionTimeout(d time.Duration) QueueOption {
+	return option{"WithPreAdmissionTimeout", positiveDuration(d), func(c *config) { c.preAdmissionTimeout = d }}
+}
+
+// WithQueueWaitTimeout bounds the time a job spends queued. An expired job is
+// removed and never runs.
+func WithQueueWaitTimeout(d time.Duration) QueueOption {
+	return option{"WithQueueWaitTimeout", positiveDuration(d), func(c *config) { c.queueWaitTimeout = d }}
+}
+
+// WithExecutionTimeout cancels the context of a job that has run for d. The
+// slot stays taken until the function returns. Without it, running work is
+// never timed out.
+func WithExecutionTimeout(d time.Duration) ExecutionOption {
+	return option{"WithExecutionTimeout", positiveDuration(d), func(c *config) { c.executionTimeout = d }}
+}
+
+// WithGracefulShutdownPeriod gives work that is running when Close is first
+// called d to finish. After that its context is cancelled and jobs still
+// queued by a drain are cancelled too. Without it, Close([Drain]) waits
+// without a limit and Close([CancelPending]) cancels running contexts at once.
+func WithGracefulShutdownPeriod(d time.Duration) ShutdownOption {
+	return option{"WithGracefulShutdownPeriod", positiveDuration(d), func(c *config) { c.gracefulShutdown = d }}
+}
+
+// WithClock replaces the system clock for reading time and scheduling wake-ups.
+func WithClock(clock Clock) TimedOption {
+	return option{"WithClock", notNil(clock), func(c *config) { c.clock = clock }}
+}
+
+// WithObserver calls observe synchronously for every event, outside every
+// lock. Calls may be concurrent and a slow observer delays the work it
+// observes. A panic in it is contained.
+func WithObserver(observe func(Event)) ObservedOption {
+	return option{"WithObserver", notNil(observe), func(c *config) { c.observer = observe }}
+}
+
+// WithSynchronization shares the limit with every instance that uses the same
+// scope. Construction fails when the scope lacks a capability the utility
+// needs.
+func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
+	return option{"WithSynchronization", notNil(scope), func(c *config) { c.scope = scope }}
+}
+
+// WithAdaptive lets policy move the effective limit below the number given to
+// the constructor, which stays the hard ceiling.
+func WithAdaptive(policy AdaptiveCapacityPolicy) AdaptiveOption {
+	return option{"WithAdaptive", notNil(policy), func(c *config) { c.adaptive = policy }}
+}
+
+// WithClassify gives failures a capacity meaning for [WithAdaptive]. Without
+// it every failure is a [TransientFailure], which has none.
+func WithClassify(classify func(error) OutcomeClass) AdaptiveOption {
+	return option{"WithClassify", notNil(classify), func(c *config) { c.classify = classify }}
+}
+
+// WithSafety supplies cached downstream health to [WithAdaptive]. An unsafe or
+// stale reading returns the limit to nominal at once.
+func WithSafety(safety func() (safe, fresh bool)) AdaptiveOption {
+	return option{"WithSafety", notNil(safety), func(c *config) { c.safety = safety }}
+}
+
+// WorkerSampler returns the number of workers wanted now. The result is
+// clamped to the configured bounds. An error, a panic or a timeout keeps the
+// current number.
+type WorkerSampler func(ctx context.Context, now WorkerSnapshot) (int, error)
+
+// WithSample lets sample adjust the number of workers at each sampling
+// interval.
+func WithSample(sample WorkerSampler) SamplingOption {
+	return option{"WithSample", notNil(sample), func(c *config) { c.sample = sample }}
+}
+
+// WithSampleInterval sets the time between samples. The default is one second.
+func WithSampleInterval(d time.Duration) SamplingOption {
+	return option{"WithSampleInterval", positiveDuration(d), func(c *config) { c.sampleInterval = d }}
+}
+
+// WithMaxScalingDelta sets how many workers one sample may add or retire. The
+// default is one.
+func WithMaxScalingDelta(n int) SamplingOption {
+	return option{"WithMaxScalingDelta", positive(n), func(c *config) { c.maxScalingDelta = n }}
+}
+
+// WithMinWorkers sets the lowest number of workers. The default is one.
+func WithMinWorkers(n int) WorkerOption {
+	return option{"WithMinWorkers", positive(n), func(c *config) { c.minWorkers = n }}
+}
+
+// WithSamplerTimeout bounds one sample. The default is the sampling interval.
+func WithSamplerTimeout(d time.Duration) WorkerOption {
+	return option{"WithSamplerTimeout", positiveDuration(d), func(c *config) { c.samplerTimeout = d }}
+}
+
+// StartupSampling says when the first sample runs.
+type StartupSampling int
+
+const (
+	// SamplingImmediate samples as soon as the workers start. It is the default.
+	SamplingImmediate StartupSampling = iota
+	// SamplingDeferred waits one sampling interval first.
+	SamplingDeferred
+)
+
+// WithStartupSampling sets when the first sample runs.
+func WithStartupSampling(when StartupSampling) WorkerOption {
+	problem := ""
+	if when != SamplingImmediate && when != SamplingDeferred {
+		problem = fmt.Sprintf("unknown value %d", when)
+	}
+	return option{"WithStartupSampling", problem, func(c *config) { c.startupSampling = when }}
+}
+
+// WithSmooth spreads starts evenly over the period instead of allowing bursts.
+func WithSmooth(on bool) ThroughputOption {
+	return option{"WithSmooth", "", func(c *config) { c.smooth = on }}
+}
+
+// WithMinimumStartSpacing sets the shortest time between two starts.
+func WithMinimumStartSpacing(d time.Duration) ThroughputOption {
+	return option{"WithMinimumStartSpacing", positiveDuration(d), func(c *config) { c.minimumStartSpacing = d }}
+}
+
+// WithQuota adds a credit balance that every start must also satisfy.
+func WithQuota(quota Quota) ThroughputOption {
+	return option{"WithQuota", quota.problem(), func(c *config) { c.quota = quota }}
+}
+
+func (q Quota) problem() string {
+	switch {
+	case q.kind == 0:
+		return "must come from ManualQuota, RefillQuota or ResetQuota"
+	case q.kind == quotaManual && q.capacity < 0:
+		return fmt.Sprintf("initial balance must not be negative, got %d", q.capacity)
+	case q.kind == quotaManual:
+		return ""
+	case q.capacity <= 0:
+		return fmt.Sprintf("capacity must be positive, got %d", q.capacity)
+	case q.kind == quotaRefill && q.amount <= 0:
+		return fmt.Sprintf("refill amount must be positive, got %d", q.amount)
+	case q.every <= 0:
+		return fmt.Sprintf("interval must be positive, got %v", q.every)
+	}
+	return ""
+}
+
+// WithGlobalConcurrency bounds the jobs running across all groups together.
+func WithGlobalConcurrency(n int) GlobalOption {
+	return option{"WithGlobalConcurrency", positive(n), func(c *config) { c.globalConcurrency = n }}
+}
+
+// WithDefaultGroup sends inputs that match no group to the named group.
+// Without it they fail with [ErrUnmatchedGroup].
+func WithDefaultGroup(name string) GroupedOption {
+	problem := ""
+	if name == "" {
+		problem = "must not be empty"
+	}
+	return option{"WithDefaultGroup", problem, func(c *config) { c.defaultGroup = name }}
+}
+
+// WithMaxConcurrentBatches sets how many batches may run at once. The default
+// is one.
+func WithMaxConcurrentBatches(n int) BatchOption {
+	return option{"WithMaxConcurrentBatches", positive(n), func(c *config) { c.maxConcurrentBatches = n }}
+}
+
+// WithItemExecutionTimeout bounds how long a caller waits for its item once
+// the batch has started. The batch itself goes on.
+func WithItemExecutionTimeout(d time.Duration) BatchOption {
+	return option{"WithItemExecutionTimeout", positiveDuration(d), func(c *config) { c.itemTimeout = d }}
+}
+
+// WithBatchExecutionTimeout fails every caller still waiting for a batch that
+// has run for d. The batch keeps its slot until its function returns.
+func WithBatchExecutionTimeout(d time.Duration) BatchOption {
+	return option{"WithBatchExecutionTimeout", positiveDuration(d), func(c *config) { c.batchTimeout = d }}
+}
+
+// WithLenient accepts a batch function that returns fewer outcomes than
+// inputs: the returned prefix is delivered and the remaining items fail.
+func WithLenient(on bool) BatchOption {
+	return option{"WithLenient", "", func(c *config) { c.lenient = on }}
+}
+
+// WithController runs every batch under a controller.
+func WithController(controller Controller) BatchOption {
+	return option{"WithController", notNil(controller), func(c *config) { c.controller = controller }}
+}
+
+// WithMaxBatchSize also bounds the number of items in a weighted batch.
+func WithMaxBatchSize(n int) WeightedOption {
+	return option{"WithMaxBatchSize", positive(n), func(c *config) { c.maxBatchSize = n }}
+}
+
+// WithAttempts sets the number of attempts, the first one included. The
+// default is three.
+func WithAttempts(n int) RetryPolicyOption {
+	return option{"WithAttempts", positive(n), func(c *config) { c.attempts = n }}
+}
+
+// WithDelay sets a fixed wait before each retry. The default is 100 ms. It
+// cannot be combined with [WithBackoff].
+func WithDelay(d time.Duration) RetryPolicyOption {
+	problem := ""
+	if d < 0 {
+		problem = fmt.Sprintf("must not be negative, got %v", d)
+	}
+	return option{"WithDelay", problem, func(c *config) { c.delay = d }}
+}
+
+// WithBackoff computes the wait before each retry. It cannot be combined with
+// [WithDelay].
+func WithBackoff(backoff Backoff) RetryPolicyOption {
+	return option{"WithBackoff", notNil(backoff), func(c *config) { c.backoff = backoff }}
+}
+
+// WithShouldRetry replaces the default rule for which failures are retried.
+// Cancellation, a closed controller, invalid configuration and panics are
+// never retried, whatever it returns.
+func WithShouldRetry(should func(error) bool) RetryPolicyOption {
+	return option{"WithShouldRetry", notNil(should), func(c *config) { c.shouldRetry = should }}
+}
+
+// WithOnAttempt calls fn after every failed attempt.
+func WithOnAttempt(fn func(Attempt)) RetryPolicyOption {
+	return option{"WithOnAttempt", notNil(fn), func(c *config) { c.onAttempt = fn }}
+}
+
+// WithRetryPriority sets how readily a retry is admitted before new work.
+func WithRetryPriority(priority RetryPriority) RetryPolicyOption {
+	return option{"WithRetryPriority", priority.problem(), func(c *config) { c.retryPriority = priority }}
+}
+
+// WithRandom replaces the source of randomness. It returns values in [0, 1).
+func WithRandom(random func() float64) RetryPolicyOption {
+	return option{"WithRandom", notNil(random), func(c *config) { c.random = random }}
+}
+
+// WithFreshFor sets how long a reading counts as fresh. The default is
+// slightly longer than the refresh interval.
+func WithFreshFor(d time.Duration) ProbeOption {
+	return option{"WithFreshFor", positiveDuration(d), func(c *config) { c.freshFor = d }}
+}
+
+// WithRefreshTimeout bounds one refresh. The default is the refresh interval.
+func WithRefreshTimeout(d time.Duration) ProbeOption {
+	return option{"WithRefreshTimeout", positiveDuration(d), func(c *config) { c.refreshTimeout = d }}
+}
+
+// WithHistoryCapacity sets how many successful readings a probe keeps. The
+// default is one.
+func WithHistoryCapacity(n int) ProbeOption {
+	return option{"WithHistoryCapacity", positive(n), func(c *config) { c.historyCapacity = n }}
+}
+
+// WithScheduler shares one scheduler between probes. See [ProbeFactory].
+func WithScheduler(scheduler ProbeScheduler) ProbeOption {
+	return option{"WithScheduler", notNil(scheduler), func(c *config) { c.scheduler = scheduler }}
+}
+
+// WithMaxConcurrentRefreshes bounds the refreshes running at once across a
+// factory's probes. Without it every due probe refreshes immediately.
+func WithMaxConcurrentRefreshes(n int) ProbeFactoryOption {
+	return option{"WithMaxConcurrentRefreshes", positive(n), func(c *config) { c.maxRefreshes = n }}
+}

@@ -1,0 +1,39 @@
+package limitful
+
+import (
+	"fmt"
+	"time"
+)
+
+// Attempt describes one failed attempt.
+type Attempt struct {
+	// Number counts from one.
+	Number int
+	// Err is the attempt's error.
+	Err error
+}
+
+// Backoff returns the wait between a failed attempt and the next one.
+type Backoff func(Attempt) time.Duration
+
+// RetryPriority is the chance that a retry is admitted ahead of new work.
+// Use [RetryPriorityFull], [RetryPriorityNone] or [RetryPriorityProbabilistic].
+type RetryPriority struct{ chance float64 }
+
+var (
+	// RetryPriorityFull admits every retry ahead of new work.
+	RetryPriorityFull = RetryPriority{chance: 1}
+	// RetryPriorityNone treats a retry like new work. It is the default.
+	RetryPriorityNone = RetryPriority{}
+)
+
+// RetryPriorityProbabilistic admits a retry ahead of new work with the given
+// chance, from 0 to 1.
+func RetryPriorityProbabilistic(chance float64) RetryPriority { return RetryPriority{chance: chance} }
+
+func (p RetryPriority) problem() string {
+	if p.chance >= 0 && p.chance <= 1 {
+		return ""
+	}
+	return fmt.Sprintf("chance must be between 0 and 1, got %v", p.chance)
+}
