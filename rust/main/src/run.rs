@@ -9,7 +9,7 @@ use std::{
 };
 
 use pin_project_lite::pin_project;
-use tokio_util::sync::WaitForCancellationFutureOwned;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
     Error, JobOutcome,
@@ -55,6 +55,15 @@ impl<F> Run<F> {
             work: Some(work),
             stage: Stage::New(Box::new(Submission { admission, request })),
             cancelled: None,
+        }
+    }
+
+    /// Runs work for a job that is already accepted.
+    pub(crate) fn admitted(admitted: Admitted, token: CancellationToken, work: F) -> Self {
+        Self {
+            work: Some(work),
+            stage: Stage::Admitted(admitted),
+            cancelled: Some(Box::pin(token.cancelled_owned())),
         }
     }
 
@@ -161,7 +170,7 @@ where
 
 /// The caller broke the `Future` contract, as with any `async` block.
 #[allow(clippy::panic)]
-fn polled_after_completion<T>() -> Poll<T> {
+pub(crate) fn polled_after_completion<T>() -> Poll<T> {
     panic!("`Run` polled after completion")
 }
 

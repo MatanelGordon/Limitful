@@ -35,8 +35,8 @@ pub(crate) use ticket::{Step, Ticket};
 pub(crate) use window::Rule;
 
 use crate::{
-    Clock, ControllerEvent, ControllerState, JobId, JobOptions, JobOutcome, Overflow, RejectReason,
-    Shutdown, error::Refusal, events::Hub,
+    CancelStage, Clock, ControllerEvent, ControllerState, JobId, JobOptions, JobOutcome, Overflow,
+    RejectReason, Shutdown, error::Refusal, events::Hub,
 };
 use queue::Queue;
 use timer::Timer;
@@ -59,6 +59,9 @@ pub(crate) struct Request {
     pub(crate) task_name: Option<Arc<str>>,
     /// A queued job with the same name and key makes this one a duplicate.
     pub(crate) dedupe: Option<String>,
+    /// The deadline may refuse the job, but does not expire it: it belongs to one of
+    /// several callers.
+    pub(crate) deadline_only_checked: bool,
 }
 
 /// A caller-supplied function that lowers the effective concurrency.
@@ -526,6 +529,13 @@ impl Admitted {
         self.ticket.as_deref()
     }
 
+    pub(crate) fn watch(&self) -> Option<Watch> {
+        self.ticket.as_ref().map(|ticket| Watch {
+            engine: Arc::clone(&self.engine),
+            ticket: Arc::clone(ticket),
+        })
+    }
+
     pub(crate) fn finish(&mut self, outcome: JobOutcome) {
         if let Some(ticket) = self.ticket.take() {
             self.engine.finish(&ticket, outcome);
@@ -555,6 +565,55 @@ impl Drop for Admitted {
 /// Something that accepts jobs: an engine, or a group that picks one.
 pub(crate) trait Admission: Send + Sync {
     fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal>;
+
+    fn clock(&self) -> &Arc<dyn Clock>;
+
+    /// Counts and announces a refusal decided before submission, and returns it.
+    fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal;
+
+    /// Announces that a call joined a job in flight.
+    fn announce_coalesced(&self, task_name: Option<Arc<str>>, job_id: JobId, caller_id: JobId);
+}
+
+/// A look at an accepted job from outside the future that runs it.
+pub(crate) struct Watch {
+    engine: Arc<Engine>,
+    ticket: Arc<Ticket>,
+}
+
+impl Watch {
+    /// When the job started, if it did.
+    pub(crate) fn started(&self) -> Option<Instant> {
+        self.ticket.started()
+    }
+
+    /// Whether the job has started once everything due by now is done.
+    pub(crate) fn starts_now(&self) -> bool {
+        self.engine.resume();
+        self.started().is_some()
+    }
+
+    /// The stage that a caller leaving now is in.
+    pub(crate) fn stage(&self) -> CancelStage {
+        let state = self.engine.lock();
+        match state.jobs.get(&self.ticket.seq) {
+            Some(job) => job.place.cancel_stage(),
+            None if self.started().is_some() => CancelStage::Executing,
+            None => CancelStage::Queued,
+        }
+    }
+
+    /// False only when the job provably starts later than that.
+    pub(crate) fn may_start_by(&self, start_by: Instant) -> bool {
+        if self.started().is_some() {
+            return true;
+        }
+        let now = self.engine.clock.now();
+        let state = self.engine.lock();
+        let now = now.max(state.now);
+        let start = state.start_of(self.ticket.seq, 1, 0, now);
+        start_by >= now && start.is_none_or(|start| start <= start_by)
+    }
 }
 
 impl Admission for Engine {
@@ -566,11 +625,34 @@ impl Admission for Engine {
             polling: false,
         })
     }
+
+    fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal {
+        self.commit(|engine, state, _| engine.reject(state, job_id, task_name, refusal))
+    }
+
+    fn announce_coalesced(&self, task_name: Option<Arc<str>>, job_id: JobId, caller_id: JobId) {
+        self.commit(|engine, state, _| {
+            engine.announce(state, |controller_id, occurred_at| {
+                ControllerEvent::CallCoalesced {
+                    controller_id,
+                    occurred_at,
+                    task_name,
+                    group: engine.settings.group.clone(),
+                    job_id,
+                    caller_id,
+                }
+            });
+        });
+    }
 }
 
 impl Engine {
     /// Announces a refusal and returns it.
-    fn refuse(
+    fn reject(
         &self,
         state: &mut State,
         job_id: JobId,

@@ -108,6 +108,14 @@ impl StartDeadline {
         Self(Limit::At(instant))
     }
 
+    /// The moment given to [`at`](Self::at), which no attempt may restart.
+    pub(crate) fn instant(self) -> Option<Instant> {
+        match self.0 {
+            Limit::Within(_) => None,
+            Limit::At(instant) => Some(instant),
+        }
+    }
+
     /// The absolute deadline, or `None` if it is too far away to represent.
     pub(crate) fn resolve(self, now: Instant) -> Option<Instant> {
         match self.0 {

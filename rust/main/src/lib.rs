@@ -28,7 +28,9 @@ mod error;
 mod events;
 mod options;
 mod rate;
+pub mod retry;
 mod run;
+mod shared;
 mod spawn;
 pub mod throughput;
 mod wrap;
@@ -45,7 +47,9 @@ pub use options::{
     EstimateBasis, JobId, JobOptions, Overflow, Shutdown, StartDeadline, StartEstimate,
 };
 pub use rate::{RateBuilder, RateController, RateSnapshot, Totals};
+pub use retry::{Attempt, OutcomeClass, Retry, RetryContext, RetryEvent, RetryPriority};
 pub use run::Run;
+pub use shared::{Coalesced, CoalescedCall};
 pub use spawn::JobHandle;
 pub use throughput::{
     Pacing, Quota, QuotaAdjustment, QuotaAdjustmentError, Start, ThroughputBuilder,

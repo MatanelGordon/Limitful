@@ -3,7 +3,7 @@
 use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
 
 use crate::{
-    JobHandle, JobOptions, Run,
+    Coalesced, JobHandle, JobOptions, Run,
     engine::{Admission, Request},
     spawn::spawn,
 };
@@ -59,6 +59,47 @@ impl<I, F> Controlled<I, F> {
     }
 }
 
+impl<I, F, Fut, T, E> Controlled<I, F>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    /// Lets concurrent calls with the same key share one job and its outcome.
+    ///
+    /// Use it for reads that may be repeated, such as loading settings. The outcome
+    /// is not cached: a call made after the job ended starts a new one. Your error
+    /// reaches every caller as `Error::Task(Arc<E>)`.
+    ///
+    /// ```
+    /// use limitful::RateController;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let limit = RateController::builder(4).build()?;
+    /// let load = limit
+    ///     .wrap(|id: u32| async move {
+    ///         tokio::task::yield_now().await; // ask the database
+    ///         Ok::<_, std::io::Error>(format!("user {id}"))
+    ///     })
+    ///     .share_job_by(|id| id.to_string());
+    /// let (a, b) = tokio::join!(load.call(7), load.call(7)); // one job
+    /// assert_eq!(a.unwrap(), b.unwrap());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn share_job_by(self, key: impl Fn(&I) -> String + Send + Sync + 'static) -> Coalesced<I, F>
+    where
+        F: Send + Sync + 'static,
+        I: Send + 'static,
+        Fut: Send + 'static,
+        T: Clone + Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
+        Coalesced::new::<T, E>(self.admission, self.name, self.f, Arc::new(key))
+    }
+}
+
 impl<I, F, D> Controlled<I, F, D> {
     /// Names the operation in events.
     #[must_use]
@@ -72,6 +113,7 @@ impl<I, F, D> Controlled<I, F, D> {
             options,
             task_name: self.name.clone(),
             dedupe: self.key.as_ref().map(|key| key(input)),
+            deadline_only_checked: false,
         }
     }
 }

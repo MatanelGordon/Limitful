@@ -1,0 +1,529 @@
+//! One job for many identical concurrent calls.
+
+use std::{
+    any::Any,
+    collections::HashMap,
+    fmt,
+    future::{Future, poll_fn},
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    task::{Context, Poll},
+};
+
+use asyncband::completion::{self, Completer, Completion};
+use tokio::{runtime::Handle, time::Instant};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+
+use crate::{
+    BoxFuture, CancelStage, Error, JobId, JobOptions, Run, StartDeadline, TimeoutStage,
+    engine::{Admission, Request, Watch},
+    error::Refusal,
+    wrap::KeyFn,
+};
+
+/// A function whose concurrent calls with the same key share one job.
+///
+/// Made by [`Controlled::share_job_by`](crate::Controlled::share_job_by). Calls meet
+/// only through one `Coalesced` and its clones, so build it once and keep it.
+pub struct Coalesced<I, F> {
+    admission: Arc<dyn Admission>,
+    name: Option<Arc<str>>,
+    f: Arc<F>,
+    key: KeyFn<I>,
+    /// A `Jobs<T, E>`. The outcome types follow from `F`, but cannot be named here.
+    jobs: Arc<dyn Any + Send + Sync>,
+}
+
+/// What everyone attached to a job receives.
+type Outcome<T, E> = Result<T, Error<Arc<E>>>;
+
+/// How the shared job ended.
+enum Ending<T, E> {
+    Outcome(Outcome<T, E>),
+    Panicked(Option<String>),
+}
+
+/// The jobs in flight, by key. No user code runs while it is locked.
+struct Jobs<T, E>(Mutex<HashMap<String, Entry<T, E>>>);
+
+struct Entry<T, E> {
+    job: Arc<Shared<T, E>>,
+    callers: usize,
+}
+
+struct Shared<T, E> {
+    id: JobId,
+    ending: Completion<Ending<T, E>>,
+    cancellation: CancellationToken,
+    /// Set once the job is accepted.
+    watch: OnceLock<Watch>,
+}
+
+impl<I, F> Coalesced<I, F> {
+    pub(crate) fn new<T, E>(
+        admission: Arc<dyn Admission>,
+        name: Option<Arc<str>>,
+        f: Arc<F>,
+        key: KeyFn<I>,
+    ) -> Self
+    where
+        T: Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
+        Self {
+            admission,
+            name,
+            f,
+            key,
+            jobs: Arc::new(Jobs::<T, E>(Mutex::default())),
+        }
+    }
+
+    /// Names the operation in events.
+    #[must_use]
+    pub fn name(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
+impl<I, F, Fut, T, E> Coalesced<I, F>
+where
+    F: Fn(I) -> Fut + Send + Sync + 'static,
+    I: Send + 'static,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: Clone + Send + Sync + 'static,
+    E: Send + Sync + 'static,
+{
+    /// Joins the job in flight for this input's key, or starts one.
+    ///
+    /// Nothing happens before the first poll. The job runs as a tokio task, and
+    /// the function is called once it is admitted.
+    pub fn call(&self, input: I) -> CoalescedCall<T, E> {
+        self.call_with(input, JobOptions::new())
+    }
+
+    /// [`call`](Self::call) with an id, a start deadline and a cancellation token
+    /// of this caller's own.
+    ///
+    /// A caller whose deadline passes before the job starts leaves with
+    /// [`Error::TimedOut`], and the job stays for the others. A priority or a cost
+    /// is [`Error::InvalidJobOptions`]: one job cannot have two of either.
+    pub fn call_with(&self, input: I, options: JobOptions) -> CoalescedCall<T, E> {
+        let this = self.clone();
+        CoalescedCall {
+            state: State::New(Box::new(move || this.attach(input, options))),
+        }
+    }
+
+    fn attach(self, input: I, options: JobOptions) -> Result<Attached<T, E>, Refusal> {
+        let JobOptions {
+            id,
+            priority,
+            cost,
+            deadline,
+            cancellation,
+        } = options;
+        let caller_id = id.unwrap_or_else(JobId::generate);
+        let refuse = |refusal| {
+            let (id, name) = (caller_id.clone(), self.name.clone());
+            Err(self.admission.refuse(id, name, refusal))
+        };
+        if priority.is_some() || cost.is_some() {
+            return refuse(Error::InvalidJobOptions {
+                reason: "calls that share a job cannot set `priority` or `cost`".into(),
+            });
+        }
+        let Ok(runtime) = Handle::try_current() else {
+            return refuse(Error::InvalidJobOptions {
+                reason: "a shared job runs as a task; call it from inside a tokio runtime".into(),
+            });
+        };
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Error::Cancelled {
+                stage: CancelStage::PreAdmission,
+            });
+        }
+        let key = (self.key)(&input);
+        let Ok(jobs) = Arc::clone(&self.jobs).downcast::<Jobs<T, E>>() else {
+            unreachable!("`new` fixed the outcome types of this function")
+        };
+
+        let (seat, completer) = jobs.sit(&key, &caller_id);
+        let job = Arc::clone(&seat.job);
+        let mut caller = Some(Caller(seat));
+        let start_by = deadline.and_then(|deadline| deadline.resolve(self.admission.clock().now()));
+        if let Some(completer) = completer {
+            let publisher = Publisher {
+                seat: Seat {
+                    jobs,
+                    key,
+                    job: Arc::clone(&job),
+                },
+                completer: Some(completer),
+            };
+            let f = self.f;
+            let work = async move { f(input).await };
+            let start = Start {
+                admission: self.admission.clone(),
+                name: self.name,
+                runtime,
+            };
+            start.run(publisher, &mut caller, work, deadline);
+        } else {
+            let hopeless = start_by.is_some_and(|start_by| {
+                job.watch
+                    .get()
+                    .is_some_and(|watch| !watch.may_start_by(start_by))
+            });
+            if hopeless {
+                drop(caller);
+                return refuse(Error::DeadlineUnreachable);
+            }
+            self.admission
+                .announce_coalesced(self.name.clone(), job.id.clone(), caller_id);
+        }
+        let Some(caller) = caller else {
+            return Err(Error::DeadlineUnreachable);
+        };
+        let ending = Arc::clone(&job);
+        let clock = self.admission.clock();
+        Ok(Attached {
+            ending: Box::pin(async move { ending.outcome().await }),
+            cancelled: cancellation.map(|token| Box::pin(token.cancelled_owned())),
+            deadline: start_by.map(|at| (at, clock.sleep_until(at))),
+            caller,
+        })
+    }
+}
+
+/// What it takes to start a shared job.
+struct Start {
+    admission: Arc<dyn Admission>,
+    name: Option<Arc<str>>,
+    runtime: Handle,
+}
+
+impl Start {
+    /// Submits the job and runs it as a task. A refusal is published to every
+    /// caller, except that an unreachable deadline only sends the first one away.
+    fn run<T, E>(
+        self,
+        mut publisher: Publisher<T, E>,
+        first: &mut Option<Caller<T, E>>,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
+        deadline: Option<StartDeadline>,
+    ) where
+        T: Send + Sync + 'static,
+        E: Send + Sync + 'static,
+    {
+        let job = Arc::clone(&publisher.seat.job);
+        let submit = |deadline| {
+            self.admission.clone().admit(Request {
+                options: JobOptions {
+                    id: Some(job.id.clone()),
+                    deadline,
+                    cancellation: Some(job.cancellation.clone()),
+                    ..JobOptions::new()
+                },
+                task_name: self.name.clone(),
+                dedupe: None,
+                deadline_only_checked: true,
+            })
+        };
+        let mut admitted = submit(deadline);
+        if let Err(Error::DeadlineUnreachable) = admitted {
+            *first = None;
+            if !publisher.seat.is_taken() {
+                return;
+            }
+            // Others joined meanwhile: their job must not depend on this deadline.
+            admitted = submit(None);
+        }
+        match admitted {
+            Err(refusal) => publisher.publish(Ending::Outcome(Err(refusal.widen()))),
+            Ok(admitted) => {
+                if let Some(watch) = admitted.watch() {
+                    let _ = job.watch.set(watch);
+                }
+                let token = job.cancellation.clone();
+                self.runtime.spawn(async move {
+                    let mut run = Box::pin(Run::admitted(admitted, token, work));
+                    let ending = poll_fn(|cx| {
+                        let poll = AssertUnwindSafe(|| run.as_mut().poll_outcome(cx));
+                        match catch_unwind(poll) {
+                            Ok(polled) => polled.map(|outcome| Ending::Outcome(share(outcome))),
+                            Err(panic) => Poll::Ready(Ending::Panicked(message(&*panic))),
+                        }
+                    })
+                    .await;
+                    // The slot is free again before anyone hears the outcome.
+                    drop(run);
+                    publisher.publish(ending);
+                });
+            }
+        }
+    }
+}
+
+fn share<T, E>(outcome: Result<Result<T, E>, Refusal>) -> Outcome<T, E> {
+    match outcome {
+        Ok(result) => result.map_err(|error| Error::Task(Arc::new(error))),
+        Err(refusal) => Err(refusal.widen()),
+    }
+}
+
+fn message(panic: &(dyn Any + Send)) -> Option<String> {
+    let text = panic.downcast_ref::<&str>().map(ToString::to_string);
+    text.or_else(|| panic.downcast_ref::<String>().cloned())
+}
+
+impl<T, E> Jobs<T, E> {
+    /// Joins the job for `key`. With none in flight, adds one and returns the
+    /// completer that its starter must use.
+    #[allow(clippy::type_complexity)]
+    fn sit(
+        self: &Arc<Self>,
+        key: &str,
+        caller_id: &JobId,
+    ) -> (Seat<T, E>, Option<Completer<Ending<T, E>>>) {
+        let mut jobs = self.lock();
+        let mut created = None;
+        let entry = jobs.entry(key.to_owned()).or_insert_with(|| {
+            let (completer, ending) = completion::new();
+            created = Some(completer);
+            Entry {
+                job: Arc::new(Shared {
+                    id: caller_id.clone(),
+                    ending,
+                    cancellation: CancellationToken::new(),
+                    watch: OnceLock::new(),
+                }),
+                callers: 0,
+            }
+        });
+        entry.callers += 1;
+        let seat = Seat {
+            jobs: Arc::clone(self),
+            key: key.to_owned(),
+            job: Arc::clone(&entry.job),
+        };
+        (seat, created)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry<T, E>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A job's place in the map.
+struct Seat<T, E> {
+    jobs: Arc<Jobs<T, E>>,
+    key: String,
+    job: Arc<Shared<T, E>>,
+}
+
+impl<T, E> Seat<T, E> {
+    /// Takes one caller off the job. The last one cancels it.
+    fn leave(&self) {
+        {
+            let mut jobs = self.jobs.lock();
+            let Some(entry) = jobs.get_mut(&self.key).filter(|entry| self.is(entry)) else {
+                return;
+            };
+            entry.callers -= 1;
+            if entry.callers > 0 {
+                return;
+            }
+            jobs.remove(&self.key);
+        }
+        self.job.cancellation.cancel();
+    }
+
+    /// Whether the job still has callers.
+    fn is_taken(&self) -> bool {
+        let jobs = self.jobs.lock();
+        jobs.get(&self.key).is_some_and(|entry| self.is(entry))
+    }
+
+    /// Takes the job off the map, so that the next call starts a new one.
+    fn remove(&self) {
+        let mut jobs = self.jobs.lock();
+        if jobs.get(&self.key).is_some_and(|entry| self.is(entry)) {
+            jobs.remove(&self.key);
+        }
+    }
+
+    fn is(&self, entry: &Entry<T, E>) -> bool {
+        Arc::ptr_eq(&entry.job, &self.job)
+    }
+}
+
+/// Ends the shared job exactly once. Dropping it unpublished, as when the runtime
+/// shuts down, leaves every caller with a cancellation.
+struct Publisher<T, E> {
+    seat: Seat<T, E>,
+    completer: Option<Completer<Ending<T, E>>>,
+}
+
+impl<T, E> Publisher<T, E> {
+    fn publish(&mut self, ending: Ending<T, E>) {
+        // First off the map: a call from now on must not see an old outcome.
+        self.seat.remove();
+        if let Some(completer) = self.completer.take() {
+            let _ = completer.complete(ending);
+        }
+    }
+}
+
+impl<T, E> Drop for Publisher<T, E> {
+    fn drop(&mut self) {
+        self.seat.remove();
+    }
+}
+
+impl<T: Clone, E> Shared<T, E> {
+    async fn outcome(&self) -> Outcome<T, E> {
+        match self.ending.wait().await {
+            Ok(Ending::Outcome(outcome)) => outcome.clone(),
+            Ok(Ending::Panicked(message)) => repeat_panic(message.as_deref()),
+            Err(_) => Err(Error::Cancelled {
+                stage: CancelStage::Executing,
+            }),
+        }
+    }
+}
+
+/// The work panicked for every caller, not only for the task that ran it.
+#[allow(clippy::panic)]
+fn repeat_panic(message: Option<&str>) -> ! {
+    panic!(
+        "the shared job panicked: {}",
+        message.unwrap_or("no message")
+    )
+}
+
+/// One caller's view of a shared job.
+///
+/// Dropping it detaches this caller only. When the last caller is gone, the job is
+/// cancelled: removed if it is queued, its work dropped if it is running.
+#[must_use = "futures do nothing unless awaited"]
+pub struct CoalescedCall<T, E> {
+    state: State<T, E>,
+}
+
+enum State<T, E> {
+    #[allow(clippy::type_complexity)]
+    New(Box<dyn FnOnce() -> Result<Attached<T, E>, Refusal> + Send>),
+    Attached(Attached<T, E>),
+    Done,
+}
+
+struct Attached<T, E> {
+    ending: BoxFuture<'static, Outcome<T, E>>,
+    cancelled: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
+    deadline: Option<(Instant, BoxFuture<'static, ()>)>,
+    caller: Caller<T, E>,
+}
+
+/// Counts one caller for as long as it exists.
+struct Caller<T, E>(Seat<T, E>);
+
+impl<T, E> Drop for Caller<T, E> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+impl<T, E> Attached<T, E> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<T, E>> {
+        let watch = self.caller.0.job.watch.get();
+        if let Some((start_by, sleep)) = &mut self.deadline {
+            let started = watch.and_then(Watch::started);
+            let missed = match started {
+                Some(started) => started > *start_by,
+                // A start at this very moment is still in time: let it happen first.
+                None if sleep.as_mut().poll(cx).is_ready() => !watch.is_some_and(Watch::starts_now),
+                None => false,
+            };
+            if missed {
+                let stage = TimeoutStage::QueueWait;
+                // Unless the job ended before it ever started: then that is the outcome.
+                return match self.ending.as_mut().poll(cx) {
+                    Poll::Ready(outcome) if started.is_none() => Poll::Ready(outcome),
+                    _ => Poll::Ready(Err(Error::TimedOut { stage })),
+                };
+            }
+        }
+        if let Poll::Ready(outcome) = self.ending.as_mut().poll(cx) {
+            return Poll::Ready(outcome);
+        }
+        let cancelled = self.cancelled.as_mut();
+        if cancelled.is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready()) {
+            let stage = watch.map_or(CancelStage::PreAdmission, Watch::stage);
+            return Poll::Ready(Err(Error::Cancelled { stage }));
+        }
+        Poll::Pending
+    }
+}
+
+impl<T, E> Future for CoalescedCall<T, E> {
+    type Output = Result<T, Error<Arc<E>>>;
+
+    /// Panics if the shared job panicked.
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if matches!(self.state, State::New(_)) {
+            if let State::New(attach) = std::mem::replace(&mut self.state, State::Done) {
+                match attach() {
+                    Ok(attached) => self.state = State::Attached(attached),
+                    Err(refusal) => return Poll::Ready(Err(refusal.widen())),
+                }
+            }
+        }
+        let State::Attached(attached) = &mut self.state else {
+            return crate::run::polled_after_completion();
+        };
+        let polled = attached.poll(cx);
+        if polled.is_ready() {
+            self.state = State::Done;
+        }
+        polled
+    }
+}
+
+impl<T, E> fmt::Debug for CoalescedCall<T, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match &self.state {
+            State::New(_) => "new",
+            State::Attached(_) => "attached",
+            State::Done => "done",
+        };
+        f.debug_struct("CoalescedCall")
+            .field("state", &state)
+            .finish()
+    }
+}
+
+impl<I, F> Clone for Coalesced<I, F> {
+    fn clone(&self) -> Self {
+        Self {
+            admission: Arc::clone(&self.admission),
+            name: self.name.clone(),
+            f: Arc::clone(&self.f),
+            key: self.key.clone(),
+            jobs: Arc::clone(&self.jobs),
+        }
+    }
+}
+
+impl<I, F> fmt::Debug for Coalesced<I, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Coalesced")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}

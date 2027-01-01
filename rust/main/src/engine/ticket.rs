@@ -5,6 +5,8 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use tokio::time::Instant;
+
 use crate::{JobId, error::Refusal};
 
 /// One submitted job, seen from its future.
@@ -21,6 +23,7 @@ pub(crate) struct Ticket {
 
 struct Cell {
     phase: Phase,
+    started: Option<Instant>,
     waker: Option<Waker>,
 }
 
@@ -52,6 +55,7 @@ impl Ticket {
             task_name,
             cell: Mutex::new(Cell {
                 phase: Phase::Pending,
+                started: None,
                 waker: None,
             }),
         })
@@ -71,6 +75,17 @@ impl Ticket {
             empty => *empty = Some(cx.waker().clone()),
         }
         step
+    }
+
+    /// When the job started, if it did.
+    pub(super) fn started(&self) -> Option<Instant> {
+        self.lock().started
+    }
+
+    /// Records the start and returns who to wake once the engine is unlocked.
+    pub(super) fn start(&self, now: Instant) -> Option<Waker> {
+        self.lock().started = Some(now);
+        self.set(Phase::Running)
     }
 
     /// What the caller gets when it leaves now: the engine's verdict if there is one.

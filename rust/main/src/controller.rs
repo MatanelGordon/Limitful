@@ -24,6 +24,7 @@ pub(crate) fn request(options: JobOptions) -> Request {
         options,
         task_name: None,
         dedupe: None,
+        deadline_only_checked: false,
     }
 }
 

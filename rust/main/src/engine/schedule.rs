@@ -12,6 +12,9 @@ use crate::{
     JobOutcome, Overflow, Shutdown, TimeoutStage, error::Refusal,
 };
 
+/// Stands for a job that is not submitted yet.
+const NEWCOMER: u64 = u64::MAX;
+
 impl Engine {
     /// Starts, queues, parks or refuses a new job.
     pub(super) fn admit(
@@ -24,6 +27,7 @@ impl Engine {
             options,
             task_name,
             dedupe,
+            deadline_only_checked,
         } = request;
         let job_id = options.id.clone().unwrap_or_else(JobId::generate);
         let has_runtime = state.timer.attach();
@@ -40,7 +44,7 @@ impl Engine {
         let accepted = self.check(state, &options, dedupe.as_ref(), start_by, has_runtime);
         let cost = match accepted {
             Ok(cost) => cost,
-            Err(refusal) => return Err(self.refuse(state, job_id, task_name, refusal)),
+            Err(refusal) => return Err(self.reject(state, job_id, task_name, refusal)),
         };
 
         let seq = next_seq();
@@ -51,7 +55,7 @@ impl Engine {
             priority: options.priority.unwrap_or(0),
             cost,
             submitted: state.now,
-            start_by,
+            start_by: start_by.filter(|_| !deadline_only_checked),
             expiry: None,
             cancellation: options.cancellation,
             dedupe,
@@ -84,7 +88,7 @@ impl Engine {
             state.jobs.remove(&seq);
             self.settle_registration(state, effects, None);
             let (id, name) = (ticket.job_id.clone(), ticket.task_name.clone());
-            return Err(self.refuse(state, id, name, refusal));
+            return Err(self.reject(state, id, name, refusal));
         }
         self.park(state, seq);
         Ok(ticket)
@@ -278,7 +282,7 @@ impl Engine {
         if let Some(key) = key {
             state.keys.remove(&key);
         }
-        effects.wakers.extend(ticket.set(Phase::Running));
+        effects.wakers.extend(ticket.start(now));
         self.announce(state, |controller_id, occurred_at| {
             ControllerEvent::JobStarted {
                 controller_id,
@@ -446,7 +450,7 @@ impl Engine {
                 .wakers
                 .extend(job.ticket.set(Phase::Ended(Error::Closed)));
             let (id, name) = (job.ticket.job_id.clone(), job.ticket.task_name.clone());
-            self.refuse(state, id, name, Error::Closed);
+            self.reject(state, id, name, Error::Closed);
         }
         if target == ControllerState::Cancelling {
             self.cancel_queued(state, effects);
@@ -600,7 +604,18 @@ impl State {
         priority: i32,
         now: Instant,
     ) -> Option<Instant> {
-        const NEWCOMER: u64 = u64::MAX;
+        self.start_of(NEWCOMER, cost, priority, now)
+    }
+
+    /// When the job `target` would start, if only time decides that. The cost and
+    /// the priority are those of a newcomer.
+    pub(super) fn start_of(
+        &self,
+        target: u64,
+        cost: u32,
+        priority: i32,
+        now: Instant,
+    ) -> Option<Instant> {
         let Gate::Credits(credits) = &self.gate else {
             return None;
         };
@@ -618,7 +633,7 @@ impl State {
         let mut costs = Vec::with_capacity(self.queue.len() + self.waiting.len() + 1);
         for seq in order {
             costs.push(self.jobs.get(&seq).map_or(cost, |job| job.cost));
-            if seq == NEWCOMER {
+            if seq == target {
                 break;
             }
         }
@@ -679,7 +694,7 @@ impl Job {
 }
 
 impl Place {
-    fn cancel_stage(&self) -> CancelStage {
+    pub(super) fn cancel_stage(&self) -> CancelStage {
         match self {
             Self::Waiting => CancelStage::PreAdmission,
             Self::Queued => CancelStage::Queued,
