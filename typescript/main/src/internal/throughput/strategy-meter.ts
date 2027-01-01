@@ -1,4 +1,5 @@
 import type { ThroughputRule } from "../../throughput-rule.js";
+import { SpendLog } from "./spend-log.js";
 
 /** Credits already counted against a limit, and how many a job could still spend. */
 export type Usage = Readonly<{
@@ -23,8 +24,13 @@ export interface StrategyMeter {
   /** The earliest time a job of this cost fits, or -Infinity if it fits now. */
   eligibleAt(cost: number, now: number): number;
   spend(cost: number, now: number): void;
-  /** Takes back the credits of a start at `spentAt` that did not happen. */
+  /**
+   * Takes back the credits of a start at `spentAt` that did not happen, unless
+   * it was confirmed or is not known here.
+   */
   refund(cost: number, spentAt: number): void;
+  /** The start at `spentAt` happened. Left out by meters that do not need to know. */
+  confirm?(cost: number, spentAt: number): void;
   usage(now: number): Usage;
   setLimit(limit: number, now: number): void;
   clone(): StrategyMeter;
@@ -60,6 +66,13 @@ export function createStrategyMeter(
     }
     case "token-bucket": {
       const { capacity, initialTokens = capacity } = strategy;
+      // Under an unchanged rule, earlier starts can still be refunded.
+      if (
+        previous instanceof TokenBucket &&
+        previous.follows(limit, per, capacity)
+      ) {
+        return previous;
+      }
       const tokens = Math.min(before?.available ?? initialTokens, capacity);
       return new TokenBucket(limit, per, capacity, now, tokens);
     }
@@ -329,8 +342,9 @@ class TokenBucket implements StrategyMeter {
   /** Times are relative to this, because small numbers are more precise. */
   readonly #origin: number;
   #fullAt: number;
-  /** When the bucket is full if only the latest spend counts. */
-  #earliestFullAt = -Infinity;
+  readonly #log = new SpendLog<number>(
+    (fullAt, cost, at) => Math.max(fullAt, at) + cost * this.#msPerToken,
+  );
 
   constructor(
     limit: number,
@@ -353,18 +367,26 @@ class TokenBucket implements StrategyMeter {
 
   spend(cost: number, now: number): void {
     const at = now - this.#origin;
-    const refill = cost * this.#msPerToken;
-    this.#fullAt = Math.max(this.#fullAt, at) + refill;
-    this.#earliestFullAt = at + refill;
+    // Once the bucket is full, nothing that came before makes a difference.
+    if (this.#fullAt <= at) this.#log.clear();
+    this.#log.add(this.#fullAt, cost, at);
+    this.#fullAt = Math.max(this.#fullAt, at) + cost * this.#msPerToken;
+  }
+
+  confirm(cost: number, spentAt: number): void {
+    this.#log.confirm(cost, spentAt - this.#origin);
   }
 
   refund(cost: number, spentAt: number): void {
-    const refill = cost * this.#msPerToken;
-    // Tokens that would have overflowed a full bucket do not come back.
-    const isLatest = this.#earliestFullAt === spentAt - this.#origin + refill;
-    this.#fullAt = Math.max(
-      this.#fullAt - refill,
-      isLatest ? -Infinity : this.#earliestFullAt,
+    this.#fullAt =
+      this.#log.refund(cost, spentAt - this.#origin) ?? this.#fullAt;
+  }
+
+  follows(limit: number, per: number, capacity: number): boolean {
+    return (
+      this.maxCost === capacity &&
+      this.#per === per &&
+      this.#msPerToken === per / limit
     );
   }
 
@@ -378,14 +400,14 @@ class TokenBucket implements StrategyMeter {
     const { used } = this.usage(now);
     this.#msPerToken = this.#per / limit;
     this.#fullAt = now - this.#origin + used * this.#msPerToken;
-    this.#earliestFullAt = this.#fullAt;
+    // The log cannot repeat spends at the old speed.
+    this.#log.clear();
   }
 
   clone(): StrategyMeter {
     const copy = new TokenBucket(1, this.#per, this.maxCost, this.#origin, 0);
     copy.#msPerToken = this.#msPerToken;
     copy.#fullAt = this.#fullAt;
-    copy.#earliestFullAt = this.#earliestFullAt;
     return copy;
   }
 }

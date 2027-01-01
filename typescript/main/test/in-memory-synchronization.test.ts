@@ -274,6 +274,31 @@ describe("InMemorySynchronization", () => {
     expect(await isGranted(scope, claimOf(body))).toBe(true);
   });
 
+  it("returns no more of a released rate claim than is still missing", async () => {
+    const clock = new VirtualClock();
+    const scope = createInMemorySynchronization({ clock }).scope("s");
+    const body = {
+      type: "throughput",
+      cost: 1,
+      rule: {
+        limit: 2,
+        per: seconds(1),
+        strategy: { type: "token-bucket", capacity: 2 },
+      },
+      epoch: 1,
+    } as const;
+    const first = await scope.claim(claimOf(body), { signal }).orThrow();
+    if (first.type !== "granted") throw new Error("Not granted.");
+    clock.skip(400);
+    expect(await isGranted(scope, claimOf(body))).toBe(true);
+    clock.skip(200);
+    expect(await isGranted(scope, claimOf(body))).toBe(true);
+    await scope.release(first.claim, { signal }).orThrow();
+    expect(await isGranted(scope, claimOf(body))).toBe(false);
+    clock.skip(300);
+    expect(await isGranted(scope, claimOf(body))).toBe(true);
+  });
+
   it("forgets unused scopes, but never one that still limits something", async () => {
     const clock = new VirtualClock();
     let asked = 0;

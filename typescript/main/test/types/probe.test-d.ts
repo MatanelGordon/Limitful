@@ -27,6 +27,43 @@ expectType<Equal<typeof health, Probe<{ aborted: boolean; load: number }>>>();
 const constant = createProbe(() => 1, { every: seconds(5) });
 expectType<Equal<typeof constant, Probe<number>>>();
 
+// So it is when the function makes its promise by hand, or only some paths do.
+const handMade = createProbe(() => new Promise((resolve) => resolve(1)), {
+  every: seconds(5),
+});
+expectType<Equal<typeof handMade, Probe<unknown>>>();
+const typed = createProbe(
+  ({ signal }) =>
+    new Promise<number>((resolve) => {
+      if (!signal.aborted) resolve(1);
+    }),
+  {
+    every: seconds(5),
+    classify: (failure) => ({
+      type: failure.type === "timed-out" ? "ignore" : "throttled",
+    }),
+  },
+);
+expectType<Equal<typeof typed, Probe<number>>>();
+const sometimes = createProbe(
+  () =>
+    Math.random() > 0.5
+      ? Promise.reject(new Error("down"))
+      : Promise.resolve(1),
+  { every: seconds(5) },
+);
+expectType<Equal<typeof sometimes, Probe<number>>>();
+// oxlint-disable-next-line typescript/no-explicit-any
+declare const readAnything: () => Promise<any>;
+const anything = createProbe(readAnything, { every: seconds(5) });
+// oxlint-disable-next-line typescript/no-explicit-any
+expectType<Equal<typeof anything, Probe<any>>>();
+const given = createProbe<number>(async () => 1, { every: seconds(5) });
+expectType<Equal<typeof given, Probe<number>>>();
+const wrapped = (<T>(read: () => Promise<T>) =>
+  createProbe(read, { every: seconds(5) }))(async () => 1);
+expectType<Equal<typeof wrapped, Probe<number>>>();
+
 // A value can only be read after checking that there is one.
 const current = health.current();
 // @ts-expect-error There may be no value yet.
@@ -48,6 +85,7 @@ for (const quota of [
     }),
   }),
   createProbe(async () => fetchQuota({ key: "a" }), { every: seconds(5) }),
+  createProbe(() => fetchQuota({ key: "a" }), { every: seconds(5) }),
 ]) {
   expectType<
     Equal<typeof quota, Probe<number, LimitfulError | ProbeReadError>>

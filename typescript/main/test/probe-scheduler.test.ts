@@ -120,14 +120,81 @@ describe("with maxConcurrentRefreshes", () => {
     expect(e.read.calls).toBe(1);
     await clock.advance(5 * SECOND);
     expect(a.read.calls).toBe(1);
-    // Waiting for a place is not a failure of the source.
-    expect(a.probe.snapshot().lastFailure).toBeUndefined();
+    expect(a.probe.snapshot().lastFailure).toMatchObject({
+      error: { type: "timed-out", stage: "queue-wait" },
+    });
     d.read.succeed(1);
     await settle();
     expect(a.read.calls).toBe(2);
     a.read.succeed(2);
     await settle();
     expect(a.read.calls).toBe(2);
+  });
+
+  // D-264: `timeout` bounds the whole refresh, also the wait for a place
+  it("reports that no place came free, and reads as soon as one does", async () => {
+    const { add, clock } = setup({ maxConcurrentRefreshes: 1 });
+    const hung = add({ timeout: seconds(60) });
+    const b = add({ maxEvery: seconds(60) });
+    const c = add({ timeout: seconds(60) });
+    const { events, types } = recordEvents(b.probe);
+    const refreshed = b.probe.refresh();
+    await clock.advance(SECOND);
+    const error = { type: "timed-out", stage: "queue-wait" };
+    expect(await refreshed).toMatchObject({ ok: false, error });
+    expect(events).toMatchObject([{ type: "refresh-failed", error }]);
+    await clock.advance(2 * SECOND);
+    expect(types()).toEqual(Array(3).fill("refresh-failed"));
+    expect(b.read.calls).toBe(0);
+    // It kept its turn before `c`, and its source is not seen as down.
+    hung.read.succeed(1);
+    await settle();
+    expect([b.read.calls, c.read.calls]).toEqual([1, 0]);
+    b.read.fail();
+    await settle();
+    expect(events.at(-1)).toMatchObject({
+      type: "attempt-failed",
+      nextDelay: 100,
+    });
+  });
+
+  it("does not blame the source for time lost in line", async () => {
+    const { add, clock } = setup({ maxConcurrentRefreshes: 1 });
+    const a = add({ timeout: seconds(60) });
+    const b = add({ maxEvery: seconds(60) });
+    await clock.advance(900);
+    a.read.succeed(1);
+    await settle();
+    expect(b.read.calls).toBe(1);
+    await clock.advance(100);
+    expect(b.read.signals[0]?.aborted).toBe(true);
+    expect(b.probe.snapshot().lastFailure).toMatchObject({
+      error: { type: "timed-out", stage: "refresh" },
+    });
+    await a.probe.close();
+    b.read.fail();
+    await clock.advance(SECOND);
+    expect(b.read.calls).toBe(2);
+    b.read.fail();
+    await clock.advance(100);
+    // All attempts again.
+    expect(b.read.calls).toBe(3);
+  });
+
+  it("leaves the line when a wait ends while the scheduler drains", async () => {
+    const { add, clock, scheduler } = setup({ maxConcurrentRefreshes: 1 });
+    const hung = add();
+    const b = add();
+    await settle();
+    const refreshed = b.probe.refresh();
+    const closing = scheduler.close();
+    await clock.advance(SECOND);
+    expect(await refreshed).toMatchObject({ error: { stage: "queue-wait" } });
+    expect(b.probe.snapshot().state).toBe("closed");
+    hung.read.succeed(1);
+    await closing.orThrow();
+    expect(b.read.calls).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
   });
 
   it("frees the place while a probe waits for its next attempt", async () => {
@@ -294,6 +361,9 @@ it("refuses a configuration that cannot work", () => {
   expect(() => createProbeScheduler({ maxConcurrentRefreshes: 0 })).toThrow(
     /maxConcurrentRefreshes must be a whole number/,
   );
+  expect(() =>
+    createProbeScheduler({ maxConcurrentRefreshes: Infinity }),
+  ).not.toThrow();
   const { add } = setup();
   expect(() => add({ clock: new VirtualClock() })).toThrow(
     /clock belongs to the scheduler/,

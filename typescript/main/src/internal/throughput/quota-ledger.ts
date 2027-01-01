@@ -1,16 +1,26 @@
 import type { Quota } from "../../throughput-rule.js";
+import { SpendLog } from "./spend-log.js";
+
+type Ledger = Readonly<{
+  balance: number;
+  /** The last refill or reset that has been applied. */
+  appliedAt: number;
+}>;
 
 /** A stored allowance. Refills and resets are worked out when it is read, not by a timer. */
 export class QuotaLedger {
   readonly #quota: Quota;
-  #balance: number;
-  /** The last refill or reset that has been applied. */
-  #appliedAt: number;
+  #ledger: Ledger;
+  readonly #log = new SpendLog<Ledger>((ledger, cost, at) =>
+    subtract(bringUpTo(at, ledger, this.#quota), cost),
+  );
 
   constructor(quota: Quota, now: number, balance = initialBalance(quota)) {
     this.#quota = quota;
-    this.#balance = Math.min(balance, quota.capacity);
-    this.#appliedAt = now;
+    this.#ledger = {
+      balance: Math.min(balance, quota.capacity),
+      appliedAt: now,
+    };
   }
 
   get capacity(): number {
@@ -18,84 +28,107 @@ export class QuotaLedger {
   }
 
   balance(now: number): number {
-    this.#apply(now);
-    return this.#balance;
+    return this.#apply(now).balance;
   }
 
   /** When the balance covers `cost`. Infinity if only `adjustQuota` can make that happen. */
   eligibleAt(cost: number, now: number): number {
-    this.#apply(now);
-    const missing = cost - this.#balance;
+    const { appliedAt, balance } = this.#apply(now);
+    const missing = cost - balance;
     if (missing <= 0) return -Infinity;
     const quota = this.#quota;
     switch (quota.type) {
       case "manual":
         return Infinity;
       case "refill":
-        return (
-          this.#appliedAt + Math.ceil(missing / quota.credits) * quota.every
-        );
+        return appliedAt + Math.ceil(missing / quota.credits) * quota.every;
       case "reset":
-        return cost <= quota.credits ? this.#appliedAt + quota.every : Infinity;
+        return cost <= quota.credits ? appliedAt + quota.every : Infinity;
     }
   }
 
   spend(cost: number, now: number): void {
-    this.#apply(now);
-    this.#balance -= cost;
+    const ledger = this.#apply(now);
+    // Once the quota is full, nothing that came before makes a difference.
+    if (ledger.balance >= this.capacity) this.#log.clear();
+    this.#log.add(ledger, cost, now);
+    this.#ledger = subtract(ledger, cost);
   }
 
-  /** Gives back what a start at `spentAt` took, unless a reset has done so already. */
+  confirm(cost: number, spentAt: number): void {
+    this.#log.confirm(cost, spentAt);
+  }
+
+  /** Gives back what an unconfirmed start took, as far as no refill or reset has done so. */
   refund(cost: number, spentAt: number): void {
-    if (this.#quota.type !== "reset" || spentAt >= this.#appliedAt) {
-      this.add(cost);
-    }
+    this.#ledger = this.#log.refund(cost, spentAt) ?? this.#ledger;
   }
 
   /** A ledger for a new quota with the same balance. An unchanged interval keeps its rhythm. */
   continueAs(quota: Quota, now: number): QuotaLedger {
-    const balance = this.balance(now);
     const old = this.#quota;
+    // Under an unchanged quota, earlier starts can still be refunded.
+    if (isSameQuota(quota, old)) return this;
+    const { appliedAt, balance } = this.#apply(now);
     const keepsInterval =
       quota.type !== "manual" &&
       old.type === quota.type &&
       old.every === quota.every;
-    return new QuotaLedger(
-      quota,
-      keepsInterval ? this.#appliedAt : now,
-      balance,
-    );
+    return new QuotaLedger(quota, keepsInterval ? appliedAt : now, balance);
   }
 
   add(credits: number): void {
-    this.#balance = Math.min(this.capacity, this.#balance + credits);
+    this.set(this.#ledger.balance + credits);
   }
 
   set(balance: number): void {
-    this.#balance = Math.min(this.capacity, balance);
+    this.#ledger = {
+      ...this.#ledger,
+      balance: Math.min(this.capacity, balance),
+    };
+    // The log cannot repeat an adjustment.
+    this.#log.clear();
   }
 
   clone(): QuotaLedger {
-    return new QuotaLedger(this.#quota, this.#appliedAt, this.#balance);
+    const { appliedAt, balance } = this.#ledger;
+    return new QuotaLedger(this.#quota, appliedAt, balance);
   }
 
-  #apply(now: number): void {
-    const quota = this.#quota;
-    if (quota.type === "manual") return;
-    // Rounding can leave one more boundary behind `now` after a large step.
-    while (now >= this.#appliedAt + quota.every) {
-      const times = Math.max(
-        1,
-        Math.floor((now - this.#appliedAt) / quota.every),
-      );
-      this.#appliedAt += times * quota.every;
-      this.#balance =
-        quota.type === "reset"
-          ? quota.credits
-          : Math.min(quota.capacity, this.#balance + times * quota.credits);
-    }
+  #apply(now: number): Ledger {
+    return (this.#ledger = bringUpTo(now, this.#ledger, this.#quota));
   }
 }
+
+/** Applies every refill or reset that is due. */
+function bringUpTo(now: number, ledger: Ledger, quota: Quota): Ledger {
+  if (quota.type === "manual" || now < ledger.appliedAt + quota.every) {
+    return ledger;
+  }
+  let { appliedAt, balance } = ledger;
+  // Rounding can leave one more boundary behind `now` after a large step.
+  while (now >= appliedAt + quota.every) {
+    const times = Math.max(1, Math.floor((now - appliedAt) / quota.every));
+    appliedAt += times * quota.every;
+    balance =
+      quota.type === "reset"
+        ? quota.credits
+        : Math.min(quota.capacity, balance + times * quota.credits);
+  }
+  return { appliedAt, balance };
+}
+
+const subtract = (ledger: Ledger, cost: number): Ledger => ({
+  ...ledger,
+  balance: ledger.balance - cost,
+});
+
+/** The initial credits do not matter once a quota is in use. */
+const isSameQuota = (a: Quota, b: Quota): boolean =>
+  a.capacity === b.capacity &&
+  (a.type === "manual"
+    ? b.type === "manual"
+    : a.type === b.type && a.credits === b.credits && a.every === b.every);
 
 const initialBalance = (quota: Quota): number =>
   quota.type === "reset" ? quota.credits : quota.initialCredits;
