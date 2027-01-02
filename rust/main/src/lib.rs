@@ -23,6 +23,7 @@
 mod builder;
 mod clock;
 mod controller;
+mod dynamic;
 mod engine;
 mod error;
 mod events;
@@ -33,10 +34,15 @@ mod run;
 mod shared;
 mod spawn;
 pub mod throughput;
+mod typestate;
 mod wrap;
 
 pub use clock::{BoxFuture, Clock, ManualClock, TokioClock};
 pub use controller::Controller;
+pub use dynamic::{
+    AggregateExposure, DynamicBuilder, DynamicGroup, DynamicGroupController, DynamicKey,
+    DynamicSnapshot, GroupPolicy, GroupSnapshot, RateGroup, ThroughputGroup,
+};
 pub use engine::SampleContext;
 pub use error::{CancelStage, ConfigError, Error, TimeoutStage};
 pub use events::{
@@ -56,4 +62,5 @@ pub use throughput::{
     ThroughputController, ThroughputSnapshot, ThroughputStrategy, ThroughputUpdate, UpdateError,
 };
 pub use tokio_util::sync::CancellationToken;
+pub use typestate::{Set, Unset};
 pub use wrap::{Controlled, Deduplicating, Plain};

@@ -59,6 +59,7 @@ impl QueueOptions {
             queue_wait_timeout: self.queue_wait_timeout,
             execution_timeout: self.execution_timeout,
             graceful_shutdown_period: self.graceful_shutdown_period,
+            parent: None,
         }
     }
 }

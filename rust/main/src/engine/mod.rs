@@ -7,6 +7,7 @@
 mod ceiling;
 mod credits;
 mod gate;
+mod parent;
 mod queue;
 mod schedule;
 mod ticket;
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use ceiling::Ceiling;
 pub(crate) use credits::{Balance, Change, Credits, Rate, Spacing};
 pub(crate) use gate::{Gate, Readiness};
+pub(crate) use parent::{Entry, Parent};
 pub(crate) use ticket::{Step, Ticket};
 pub(crate) use window::Rule;
 
@@ -51,6 +53,8 @@ pub(crate) struct Settings {
     pub(crate) queue_wait_timeout: Option<Duration>,
     pub(crate) execution_timeout: Option<Duration>,
     pub(crate) graceful_shutdown_period: Option<Duration>,
+    /// Set when the engine is one group's child of a dynamic controller.
+    pub(crate) parent: Option<Parent>,
 }
 
 /// One submission.
@@ -129,6 +133,10 @@ struct State {
     timer: Timer,
     rejected: u64,
     closer: Option<Completer<()>>,
+    /// Since when the engine holds no job, by the parent's clock if there is one.
+    idle_since: Option<Instant>,
+    /// Set when the parent evicted the engine: it accepts nothing any more.
+    retired: bool,
 }
 
 type DedupeKey = (Option<Arc<str>>, String);
@@ -245,6 +253,8 @@ impl Engine {
                 timer: Timer::default(),
                 rejected: 0,
                 closer: Some(closer),
+                idle_since: None,
+                retired: false,
             }),
         })
     }
@@ -460,12 +470,15 @@ impl Engine {
     /// The timer task is started or moved as the change requires.
     fn commit<R>(&self, change: impl FnOnce(&Self, &mut State, &mut Effects) -> R) -> R {
         let now = self.clock.now();
+        let parent_now = self.parent_now();
         let mut effects = Effects::default();
         let result = {
             let mut state = self.lock();
             state.now = state.now.max(now);
             let result = change(self, &mut state, &mut effects);
             self.close_if_done(&mut state, &mut effects);
+            let idle_from = parent_now.unwrap_or(state.now);
+            state.track_idleness(idle_from);
             state.arm_timer(&self.me, &self.wake);
             result
         };
@@ -474,6 +487,7 @@ impl Engine {
         }
         if let Some(closer) = effects.closed {
             let _ = closer.complete(());
+            self.tell_parent_closed();
         }
         if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
             ceiling.wake();
@@ -609,7 +623,8 @@ impl Drop for Admitted {
 pub(crate) trait Admission: Send + Sync {
     fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal>;
 
-    fn clock(&self) -> &Arc<dyn Clock>;
+    /// The clock that times jobs admitted here.
+    fn clock(&self) -> Arc<dyn Clock>;
 
     /// Counts and announces a refusal decided before submission, and returns it.
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal;
@@ -669,8 +684,8 @@ impl Admission for Engine {
         })
     }
 
-    fn clock(&self) -> &Arc<dyn Clock> {
-        &self.clock
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal {

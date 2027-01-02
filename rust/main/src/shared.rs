@@ -175,7 +175,7 @@ where
             unreachable!("`new` fixed the outcome types of this function")
         };
 
-        let clock = Arc::clone(self.admission.clock());
+        let clock = self.admission.clock();
         let (seat, completer) = jobs.sit(&key, &caller_id);
         let job = Arc::clone(&seat.job);
         let mut start_by = deadline.and_then(|deadline| deadline.resolve(clock.now()));
