@@ -11,8 +11,8 @@ import warnings
 from typing import Any
 
 import pytest
+from _adaptive_controller_helpers import RefusedError, backing_off, classify
 from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
-from _rate_adaptive_helpers import RefusedError, backing_off, classify
 
 from limitful import (
     AdaptiveCapacityPolicy,

@@ -3,6 +3,7 @@
 import functools
 import warnings
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, TypeVar, TypeVarTuple, Unpack
@@ -133,10 +134,8 @@ class RateController(QueueController):
         self._concurrency.limit = limit
 
     def _begin_close(self, mode: CloseMode) -> None:
-        # Before the shutdown pumps, so that nothing starts above the nominal value.
-        if self._adaptive is not None:
-            self._adaptive.close()
-        super()._begin_close(mode)
+        with nullcontext() if self._adaptive is None else self._adaptive.closing():
+            super()._begin_close(mode)
 
     @property
     def options(self) -> RateControllerOptions:

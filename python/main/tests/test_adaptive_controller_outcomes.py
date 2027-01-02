@@ -4,8 +4,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
-from _rate_adaptive_helpers import (
+from _adaptive_controller_helpers import (
     RefusedError,
     Script,
     backing_off,
@@ -14,6 +13,7 @@ from _rate_adaptive_helpers import (
     outcomes_of,
     refuse,
 )
+from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
 
 from limitful import (
     Err,

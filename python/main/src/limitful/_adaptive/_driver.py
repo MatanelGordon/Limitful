@@ -7,7 +7,8 @@ warnings from its constructor, starts its gate at `engine.effective`, and then:
                             set_limit=..., utilization=..., queued=..., busy=...)
     driver.follow(scheduler)    # each queue whose work the limit holds back
     driver.set_ceiling(number)  # on a live change of the controller's number
-    driver.close()              # first thing in `_begin_close`
+    with driver.closing():      # around the shutdown in `_begin_close`
+        super()._begin_close(mode)
     driver.stop()               # when its queue is thrown away, as on eviction
 
 Sampling starts when there is work, one interval later, and ends at the first
@@ -16,7 +17,8 @@ emit the events, then pump, so the `JobStarted` of a raise never comes before
 its `EffectiveLimitChanged`. Nothing here awaits.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from .._events import EventHub, OutcomeClass
@@ -105,9 +107,20 @@ class AdaptiveDriver:
         """The controller's number changed."""
         self._apply(self.engine.set_ceiling(ceiling))
 
-    def close(self) -> None:
-        """Shutdown has begun: any overclock ends and the limit only goes down from here."""
-        self._apply(self.engine.close())
+    @contextmanager
+    def closing(self) -> Iterator[None]:
+        """Shutdown has begun: end any overclock; the limit only goes down from here.
+
+        The limit is written before the block, so the shutdown's pump starts
+        nothing above nominal, and announced after it, so no listener of the
+        change finds a controller that still takes work.
+        """
+        adjustment = self.engine.close()
+        self._set_limit(self.engine.effective)
+        try:
+            yield
+        finally:
+            self._apply(adjustment)
 
     def stop(self) -> None:
         """Cancel the sampling timer."""
@@ -143,7 +156,7 @@ class AdaptiveDriver:
         if self._hub.has_listeners:
             for event in adjustment.events(self._source, self._clock.now()):
                 self._hub.emit(event)
-        if False:
+        if adjustment.current > adjustment.previous:
             # A listener may have submitted, closed or changed the limit: the pump
             # reads the gate and the queue as they are now.
             self._dispatcher.pump()

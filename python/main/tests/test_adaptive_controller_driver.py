@@ -9,8 +9,7 @@ from functools import partial
 from typing import Any
 
 import pytest
-from _core_helpers import Bench, OnePerPeriod, Rig, clean_loop  # noqa: F401
-from _rate_adaptive_helpers import (
+from _adaptive_controller_helpers import (
     Classifier,
     Script,
     backing_off,
@@ -19,6 +18,7 @@ from _rate_adaptive_helpers import (
     failing_classifier,
     refuse,
 )
+from _core_helpers import Bench, OnePerPeriod, Rig, clean_loop  # noqa: F401
 
 from limitful import (
     AdaptiveCapacityPolicy,

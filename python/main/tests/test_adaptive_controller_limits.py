@@ -6,8 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
-from _rate_adaptive_helpers import (
+from _adaptive_controller_helpers import (
     RefusedError,
     Script,
     backing_off,
@@ -16,6 +15,7 @@ from _rate_adaptive_helpers import (
     failing_classifier,
     refuse,
 )
+from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
 
 from limitful import (
     AdaptivePolicyFailed,
@@ -31,6 +31,7 @@ from limitful import (
     RateController,
     SetCapacity,
     StateChanged,
+    adaptive_policy,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
 
@@ -494,3 +495,112 @@ async def test_repeated_pressure_never_takes_the_limit_below_one(clock: ManualCl
         assert controller.snapshot().effective_concurrency == 1
         bench.release("last")
         await last
+
+
+# AC-025: from the first word of a shutdown, its listeners see a controller that takes no work.
+@pytest.mark.parametrize("mode", ["drain", "cancel-pending"])
+async def test_a_listener_of_the_shutdown_change_cannot_still_submit(
+    clock: ManualClock, mode: Any
+) -> None:
+    script, bench = Script(), Bench()
+    seen: list[tuple[str, int, bool]] = []
+    controller = RateController(4, adaptive=script.policy(nominal=2), clock=clock)
+
+    def look(event: LimitfulEvent) -> None:
+        if isinstance(event, EffectiveLimitChanged):
+            snapshot = controller.snapshot()
+            seen.append(
+                (snapshot.state, snapshot.effective_concurrency, controller.can_start_now())
+            )
+
+    script.answers = [SetCapacity(4, "up")]
+    tasks = _backlog(controller, bench, 1)
+    await clock.advance(1.0)
+    with controller.subscribe(look):
+        closing = asyncio.create_task(controller.aclose(mode=mode))
+        await settle()
+        bench.release_all()
+        await closing
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert seen == [("draining" if mode == "drain" else "cancelling", 2, False)]
+
+
+# AC-023: a policy that submits to its own controller does not deadlock or overshoot.
+# AC-024: nor does that submission evaluate it again.
+@pytest.mark.parametrize("eager", [False, True])
+async def test_a_policy_that_submits(clock: ManualClock, eager: bool) -> None:
+    _use_task_factory(eager)
+    bench = Bench()
+    extra: list[asyncio.Task[str]] = []
+    evaluations: list[float] = []
+
+    def submits(state: None, sample: AdaptiveSample) -> tuple[None, SetCapacity]:
+        evaluations.append(sample.at)
+        extra.append(spawn(controller.run(bench.job, f"extra-{len(evaluations)}")))
+        return None, SetCapacity(2, "up")
+
+    policy = adaptive_policy(submits, initial=None, nominal=1)
+    async with RateController(2, adaptive=policy, clock=clock) as controller:
+        tasks = _backlog(controller, bench, 1)
+        await clock.advance(1.0)
+        assert evaluations == [1.0]
+        assert (bench.running, controller.snapshot().effective_concurrency) == (2, 2)
+        bench.release_all()
+        await asyncio.gather(*tasks, *extra)
+    assert bench.peak == 2
+    assert clock.pending_timers == 0
+
+
+# AC-023: a policy that closes its own controller.
+# AC-025: and the capacity it proposes in the same answer is not applied.
+@pytest.mark.parametrize("eager", [False, True])
+async def test_a_policy_that_closes_the_controller(clock: ManualClock, eager: bool) -> None:
+    _use_task_factory(eager)
+    bench = Bench()
+    events = EventRecorder()
+    closing: list[asyncio.Task[None]] = []
+
+    def closes(state: None, sample: AdaptiveSample) -> tuple[None, SetCapacity]:
+        if not closing:
+            closing.append(asyncio.create_task(controller.aclose()))
+        return None, SetCapacity(4, "up")
+
+    policy = adaptive_policy(closes, initial=None, nominal=1)
+    controller = RateController(4, adaptive=policy, clock=clock)
+    with controller.subscribe(events):
+        tasks = _backlog(controller, bench, 3)
+        await clock.advance(1.0)
+        await clock.advance(1.0)
+        assert controller.snapshot().effective_concurrency == 1
+        bench.release_all()
+        await asyncio.gather(*tasks, *closing)
+    assert controller.snapshot().state == "closed"
+    assert clock.pending_timers == 0
+    # Closed inside the evaluation, the answer is never applied. A close task that
+    # only runs later finds it applied, and takes it back.
+    assert changes(events) == ([] if eager else [(1, 4, "up"), (4, 1, "shutdown")])
+
+
+# AC-023: a policy that raises on every sample fails no job and keeps being sampled.
+async def test_a_policy_that_always_raises(clock: ManualClock) -> None:
+    script, bench = Script(), Bench()
+    script.answers = [RuntimeError("one"), RuntimeError("two")]
+    events = EventRecorder()
+    async with RateController(2, adaptive=script.policy(), clock=clock) as controller:
+        with controller.subscribe(events):
+            tasks = _backlog(controller, bench, 3)
+            await clock.advance(2.0)
+            bench.release_all()
+            assert await asyncio.gather(*tasks) == ["0", "1", "2"]
+    assert [str(e.error) for e in events.of_type(AdaptivePolicyFailed)] == ["one", "two"]
+    assert changes(events) == []
+
+
+def _use_task_factory(eager: bool) -> None:
+    """Run new tasks inside `create_task` when `eager`, so re-entry happens for real."""
+    if not eager:
+        return
+    factory = getattr(asyncio, "eager_task_factory", None)
+    if factory is None:
+        pytest.skip("eager tasks need Python 3.12")
+    asyncio.get_running_loop().set_task_factory(factory)
