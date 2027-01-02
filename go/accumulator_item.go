@@ -82,6 +82,31 @@ func (it *batchItem[I, O]) stage() Stage {
 	return Queued
 }
 
+// endStage returns the stage for the event about a settled item. The error alone
+// does not say whether a batch ran: its function may return the same refusal of
+// a controller as the one that keeps a batch from starting.
+func (it *batchItem[I, O]) endStage() Stage {
+	refusal, own := it.receipt.err.(*Error) //nolint:errorlint // only the item's own error, never a cause
+	if own && refusal.Stage != "" {
+		return refusal.Stage
+	}
+	// Without a stage of its own, the item ended together with its batch, and
+	// began no longer changes.
+	if it.batch == nil || it.batch.began {
+		return ""
+	}
+	if task, ok := it.receipt.err.(*TaskError); ok { //nolint:errorlint // as above
+		if refusal, ok := task.Err.(*Error); ok { //nolint:errorlint // only the controller's own refusal
+			switch refusal.Stage {
+			case PreAdmission, QueueWait, Queued:
+				return refusal.Stage
+			case Execution, Executing: // not of this batch
+			}
+		}
+	}
+	return Queued
+}
+
 // lapsed returns why an item that is about to start must not, or nil. Neither
 // the watch on its context nor its timer may have fired yet.
 func (it *batchItem[I, O]) lapsed(now time.Time) error {

@@ -252,7 +252,11 @@ func WithLenient(on bool) BatchOption {
 	return option{"WithLenient", "", func(c *config) { c.lenient = on }}
 }
 
-// WithController runs every batch under a controller.
+// WithController runs every batch under a controller. When the controller does
+// not let a batch start, its items fail with a [*TaskError], and the Stage of
+// their [ItemComplete] events says where the batch waited: the stage of the
+// controller's refusal, or [Queued] if that has none. An item whose batch
+// failed while it ran has no Stage.
 func WithController(controller Controller) BatchOption {
 	return option{"WithController", notNil(controller), func(c *config) { c.controller = controller }}
 }

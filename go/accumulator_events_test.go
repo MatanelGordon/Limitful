@@ -352,3 +352,81 @@ func TestEventsComeBeforeTheirEffects(t *testing.T) {
 		wantValues(t, receipts, 10, 20)
 	})
 }
+
+// OB-001: the event of an item says where its batch waited when the controller
+// refused it. A function that ran and returned the refusal of another controller
+// has the same error and no stage.
+func TestRefusedBatchNamesItsStage(t *testing.T) {
+	refusal := func(kind error, stage limitful.Stage) error { return &limitful.Error{Kind: kind, Stage: stage} }
+	for name, test := range map[string]struct {
+		refused error
+		runs    bool
+		want    limitful.Stage
+	}{
+		"queue full":                 {refusal(limitful.ErrQueueFull, ""), false, limitful.Queued},
+		"deadline unreachable":       {refusal(limitful.ErrDeadlineUnreachable, ""), false, limitful.Queued},
+		"queue wait":                 {refusal(limitful.ErrTimedOut, limitful.QueueWait), false, limitful.QueueWait},
+		"pre-admission":              {refusal(limitful.ErrTimedOut, limitful.PreAdmission), false, limitful.PreAdmission},
+		"cancelled in the queue":     {refusal(limitful.ErrCancelled, limitful.Queued), false, limitful.Queued},
+		"wrongly said to have run":   {refusal(limitful.ErrCancelled, limitful.Executing), false, limitful.Queued},
+		"an application's own error": {errors.New("refused"), false, limitful.Queued},
+		"returned by the function":   {refusal(limitful.ErrQueueFull, ""), true, ""},
+		"timeout in the function":    {refusal(limitful.ErrTimedOut, limitful.QueueWait), true, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forBoth(t, func(t *testing.T, build builder) {
+				var events recorder
+				c := controllerFunc(func(ctx context.Context, fn func(context.Context) error) error {
+					if test.runs {
+						return fn(ctx)
+					}
+					return test.refused
+				})
+				batch := func(context.Context, []int) (outcomes, error) { return nil, test.refused }
+				a := build(t, batch, 2, time.Minute, hooks{}, limitful.WithController(c), limitful.WithObserver(events.observe))
+				wantFailures(t, test.refused, enqueue(t, a, 1, 2)...)
+				a.Close(limitful.Drain)
+				complete := events.of(limitful.ItemComplete)
+				if len(complete) != 2 {
+					t.Fatalf("%d items announced", len(complete))
+				}
+				for _, e := range complete {
+					if e.Stage != test.want {
+						t.Errorf("got stage %q, want %q", e.Stage, test.want)
+					}
+				}
+			})
+		})
+	}
+	t.Run("success without running", func(t *testing.T) {
+		forBoth(t, func(t *testing.T, build builder) {
+			var events recorder
+			c := controllerFunc(func(context.Context, func(context.Context) error) error { return nil })
+			a := build(t, tenfold, 1, time.Minute, hooks{}, limitful.WithController(c), limitful.WithObserver(events.observe))
+			wantRefusals(t, limitful.ErrContractViolation, "", enqueue(t, a, 1)...)
+			a.Close(limitful.Drain)
+			if got := events.of(limitful.ItemComplete); len(got) != 1 || got[0].Stage != limitful.Queued {
+				t.Errorf("unexpected events %+v", got)
+			}
+		})
+	})
+	t.Run("through a controller of the package", func(t *testing.T) {
+		forBoth(t, func(t *testing.T, build builder) {
+			var events recorder
+			c := newRate(t, 1, limitful.WithQueueWaitTimeout(time.Second))
+			a := build(t, tenfold, 1, time.Minute, hooks{}, limitful.WithController(c), limitful.WithObserver(events.observe))
+			other := hold(t.Context(), c)
+			late := enqueue(t, a, 1)
+			pass(time.Second)
+			wantFailures(t, limitful.ErrTimedOut, late...)
+			other.finish(nil)
+			c.Close(limitful.Drain)
+			wantFailures(t, limitful.ErrClosed, enqueue(t, a, 2)...)
+			a.Close(limitful.Drain)
+			got := events.of(limitful.ItemComplete)
+			if len(got) != 2 || got[0].Stage != limitful.QueueWait || got[1].Stage != limitful.Queued {
+				t.Errorf("unexpected events %+v", got)
+			}
+		})
+	})
+}

@@ -126,11 +126,7 @@ func (b *batcher[I, O]) deliver(items []*batchItem[I, O]) {
 			it.unwatch()
 		}
 		if !b.hub.silent() {
-			e := Event{Kind: ItemComplete, JobID: it.id(), Duration: it.spent, Err: it.receipt.err}
-			if refusal, ok := e.Err.(*Error); ok { //nolint:errorlint // only the item's own error, never a cause
-				e.Stage = refusal.Stage
-			}
-			b.hub.emit(e)
+			b.hub.emit(Event{Kind: ItemComplete, JobID: it.id(), Duration: it.spent, Stage: it.endStage(), Err: it.receipt.err})
 		}
 	}
 }
