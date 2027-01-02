@@ -98,7 +98,12 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import DynamicSnapshot, GroupedSnapshot, RateControllerSnapshot
+from ._snapshots import (
+    DynamicSnapshot,
+    GroupedSnapshot,
+    RateControllerSnapshot,
+    ThroughputControllerSnapshot,
+)
 from ._synchronization import (
     Capability,
     ClaimDecision,
@@ -114,6 +119,7 @@ from ._synchronization import (
     ThroughputRule,
 )
 from ._throughput import QuotaSnapshot
+from ._throughput._controller import ThroughputController
 from ._time import Clock
 
 try:
@@ -216,6 +222,8 @@ __all__ = [
     "SynchronizationRecovered",
     "SynchronizationScope",
     "TaskFailedError",
+    "ThroughputController",
+    "ThroughputControllerSnapshot",
     "ThroughputRule",
     "TimedOutError",
     "TokenBucket",
