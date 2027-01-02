@@ -288,7 +288,10 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 | `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Registers observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` unregisters them |
 
 Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`;
-both adapters can be attached to one controller.
+both adapters can be attached to one controller. An adapter of your own that
+registers something besides a listener returns `Subscription::new(on_drop)`:
+`on_drop` runs once when the `Subscription` is dropped, and never after
+`detach()`.
 
 ## OpenTelemetry
 

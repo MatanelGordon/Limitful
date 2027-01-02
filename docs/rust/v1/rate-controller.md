@@ -220,7 +220,7 @@ One ceiling shared by every instance of a service arrives in v1.1, with
 | `queue_wait_timeout` | `Duration` | not configured | Limit on time queued; expired jobs are removed |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops the running work and reports `TimedOut { stage: Execution }` |
 | `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
-| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`. |
+| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`; `None` keeps the current value. `SampleContext` carries `concurrency` (the ceiling `N`), `effective_concurrency`, `in_flight`, `queued` and `completed_since_last_sample`, all of the moment of the sample |
 | `sample_interval` | `Duration` | 1 s ([D-174](../../decisions.md#d-174-parallelworkers-defaults-sampling-to-one-second)) | How often the sampler runs |
 | `max_scaling_delta` | `usize` | 1 ([D-021](../../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) | Largest change per sample |
 | `clock` | `impl Clock` | `TokioClock` | Time source for timeouts and sampling |

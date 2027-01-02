@@ -13,7 +13,10 @@ pub use policy::{GroupPolicy, RateGroup, ThroughputGroup};
 
 use crate::{
     Controller, ControllerEvent, ControllerState, JobOptions, Run, Shutdown, Subscription,
-    controller::{admission_methods, request, sealed::Sealed},
+    controller::{
+        admission_methods, request,
+        sealed::{Sealed, Token},
+    },
     engine::Admission,
 };
 use admission::Seat;
@@ -442,11 +445,11 @@ impl<K> Clone for DynamicGroup<K> {
 
 impl<K: DynamicKey> Sealed for DynamicGroup<K> {
     #[allow(private_interfaces)]
-    fn admission(&self) -> Arc<dyn Admission> {
+    fn admission(&self, _: Token) -> Arc<dyn Admission> {
         Arc::clone(&self.seat) as Arc<dyn Admission>
     }
 
-    fn estimate(&self, options: &JobOptions) -> Option<Duration> {
+    fn estimate(&self, options: &JobOptions, _: Token) -> Option<Duration> {
         self.seat.estimate(options)
     }
 }

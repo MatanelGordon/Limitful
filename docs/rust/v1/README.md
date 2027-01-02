@@ -34,7 +34,7 @@ reqwest = "0.13"
 thiserror = "2"
 ```
 
-Core needs Rust 1.86 or newer (edition 2024) and tokio 1.x
+Core needs Rust 1.86 or newer (edition 2024) and tokio 1.28 or newer
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
 Core uses [Apache Asyncband](./building-blocks.md) internally; you never
 name an Asyncband type, and you do not add it yourself ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).

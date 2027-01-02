@@ -1816,7 +1816,9 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static { /* run, r
 
 ### Decision
 
-v1 targets **tokio 1.x** only, **edition 2024**, **MSRV 1.86**: 1.85 is the
+v1 targets **tokio 1.x** only (1.28 or newer, the oldest release the crate
+builds and passes its tests with; CI checks the stated minimum of every direct
+dependency), **edition 2024**, **MSRV 1.86**: 1.85 is the
 first release with edition 2024, and [RS-020](#rs-020-is-asyncband-limitfuls-building-block) raises it one release to
 Asyncband's minimum (current stable is 1.100). The
 admission core is written without runtime calls so a `smol` feature can be

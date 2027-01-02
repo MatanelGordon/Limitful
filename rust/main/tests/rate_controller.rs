@@ -470,8 +470,20 @@ fn bad_configuration_names_the_option() {
         option(build().pre_admission_timeout(SECOND).build()),
         "pre_admission_timeout"
     );
+    let waiting = || build().overflow(limitful::Overflow::UnboundedWait);
+    assert!(waiting().pre_admission_timeout(SECOND).build().is_ok());
+    assert_eq!(
+        option(waiting().pre_admission_timeout(zero).build()),
+        "pre_admission_timeout"
+    );
     assert_eq!(
         option(build().sample_interval(SECOND).build()),
+        "sample_interval"
+    );
+    let sampled = || build().concurrency_sampler(|_| None);
+    assert!(sampled().sample_interval(SECOND).build().is_ok());
+    assert_eq!(
+        option(sampled().sample_interval(zero).build()),
         "sample_interval"
     );
     assert_eq!(

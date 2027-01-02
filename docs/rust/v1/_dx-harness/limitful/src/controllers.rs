@@ -4,6 +4,9 @@ use std::hash::Hash;
 /// What a `concurrency_sampler` sees at each sample.
 pub struct SampleContext {
     pub concurrency: usize,
+    pub effective_concurrency: usize,
+    pub in_flight: usize,
+    pub queued: usize,
     pub completed_since_last_sample: u64,
 }
 

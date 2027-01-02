@@ -112,8 +112,8 @@
 //!
 //! # Cargo features and Rust version
 //!
-//! The crate has no optional features. It needs tokio 1.x and Rust 1.86 or
-//! newer.
+//! The crate has no optional features. It needs tokio 1.28 or newer and Rust
+//! 1.86 or newer.
 
 // Compiles and runs every example of the README with `cargo test --doc`.
 #[cfg(doctest)]

@@ -6,17 +6,18 @@ mod common;
 use std::{
     collections::{BTreeMap, HashSet},
     error::Error as _,
+    panic::AssertUnwindSafe,
     pin::pin,
     sync::Arc,
     time::Duration,
 };
 
 use common::{Log, MS, Meter, hold, must_not_run, ok, record};
-use futures::{future::join_all, poll};
+use futures::{FutureExt, future::join_all, poll};
 use limitful::{
     CancelCause, CancelStage, CancellationToken, ControllerEvent, Error, JobId, JobOptions,
     JobOutcome, ManualClock, Overflow, RateController, RejectReason, Shutdown, StartDeadline,
-    TimeoutStage,
+    ThroughputController, ThroughputStrategy, TimeoutStage,
 };
 use tokio::sync::{Barrier, oneshot};
 
@@ -421,6 +422,178 @@ async fn a_cancelled_twin_does_not_block_its_key() {
     assert_eq!(first.await, Err(Error::Cancelled { stage }));
     assert_eq!(second.await, Ok(7));
     ahead.await.unwrap();
+}
+
+// JO-001: a job needs no options: every way to submit works with the function
+// alone, and is the same job as one submitted with empty options
+#[tokio::test]
+async fn a_job_needs_no_options() {
+    let limit = one_slot();
+    let events = record(&limit);
+    let double = limit.wrap(|n: u32| async move { Ok::<_, &str>(n * 2) });
+    limit.run(ok()).await.unwrap();
+    limit.spawn(ok()).await.unwrap();
+    assert_eq!(double.call(2).await, Ok(4));
+    assert_eq!(double.spawn(3).await, Ok(6));
+    limit.run_with(JobOptions::new(), ok()).await.unwrap();
+    limit.run_with(JobOptions::default(), ok()).await.unwrap();
+    let outcomes = events.outcomes();
+    assert_eq!(outcomes.len(), 6);
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == JobOutcome::Succeeded)
+    );
+}
+
+// JO-005: options are read once, at submission. A `within` deadline counts from
+// the submission of each job that carries it, and a priority is the one the job
+// was submitted with
+#[tokio::test]
+async fn options_are_read_once_at_submission() {
+    let clock = ManualClock::new();
+    let limit = RateController::builder(1)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let soon = JobOptions::new().deadline(StartDeadline::within(SECOND));
+    let first = limit.spawn_with(soon.clone(), must_not_run());
+    clock.advance(SECOND * 6 / 10).await;
+    let second = limit.spawn_with(soon, must_not_run());
+    clock.advance(SECOND * 4 / 10).await;
+    let stage = TimeoutStage::QueueWait;
+    assert!(first.is_finished() && !second.is_finished());
+    assert_eq!(first.await, Err(Error::TimedOut { stage }));
+    clock.advance(SECOND * 6 / 10).await;
+    assert_eq!(second.await, Err(Error::TimedOut { stage }));
+
+    // The order was decided when each job was submitted.
+    let order = Log::default();
+    let submit = |priority: i32| {
+        let order = order.clone();
+        limit.spawn_with(JobOptions::new().priority(priority), async move {
+            order.push(priority);
+            ok().await
+        })
+    };
+    let jobs = [submit(1), submit(3), submit(2)];
+    held.finish(()).await;
+    join_all(jobs).await;
+    assert_eq!(order.all(), [3, 2, 1]);
+}
+
+// JO-006, JO-007: a cost that is zero, or that no amount of waiting can pay,
+// is refused at submission and announced; it never enters the queue
+#[tokio::test(start_paused = true)]
+async fn an_impossible_cost_fails_at_submission() {
+    let pace = ThroughputController::builder(5, SECOND, ThroughputStrategy::FixedWindow)
+        .build()
+        .unwrap();
+    let events = record(&pace);
+    for cost in [0, 6, u32::MAX] {
+        let refused = pace
+            .run_with(JobOptions::new().cost(cost), must_not_run())
+            .await;
+        let Err(Error::InvalidJobOptions { reason }) = &refused else {
+            panic!("cost {cost} was not refused: {refused:?}");
+        };
+        assert!(reason.contains("cost"), "{reason}");
+        assert!(refused.unwrap_err().is_rejection());
+    }
+    let snapshot = pace.snapshot();
+    assert_eq!((snapshot.queued, snapshot.totals.rejected), (0, 3));
+    assert_eq!(snapshot.credits_available, 5, "a refusal spends nothing");
+    let reasons: Vec<_> = events
+        .all()
+        .into_iter()
+        .filter_map(|event| match event {
+            ControllerEvent::JobRejected { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, [RejectReason::InvalidJobOptions; 3]);
+    // The largest cost that can ever be paid is accepted.
+    pace.run_with(JobOptions::new().cost(5), ok())
+        .await
+        .unwrap();
+}
+
+// JO-027, JO-028: a snapshot shows how full the controller is (running, queued,
+// waiting for room, and the credits a cost is paid from), and reading it
+// reserves nothing
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_shows_saturation_and_reserves_nothing() {
+    let limit = RateController::builder(1)
+        .max_queued(1)
+        .overflow(Overflow::Wait { max_waiting: 1 })
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let queued = limit.spawn(ok());
+    let waiting = limit.spawn(ok());
+    for _ in 0..3 {
+        let now = limit.snapshot();
+        let seen = (now.in_flight, now.queued, now.waiting_for_queue);
+        assert_eq!(seen, (1, 1, 1));
+        assert_eq!((now.concurrency, now.effective_concurrency), (1, 1));
+    }
+    // Looking did not take the place of the caller who is told that all is full.
+    assert_eq!(limit.run(must_not_run()).await, Err(Error::WaitingRoomFull));
+    held.finish(()).await;
+    queued.await.unwrap();
+    waiting.await.unwrap();
+    let idle = limit.snapshot();
+    assert_eq!(
+        (idle.in_flight, idle.queued, idle.waiting_for_queue),
+        (0, 0, 0)
+    );
+
+    let pace = ThroughputController::builder(5, SECOND, ThroughputStrategy::FixedWindow)
+        .build()
+        .unwrap();
+    pace.run_with(JobOptions::new().cost(3), ok())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(pace.snapshot().credits_available, 2);
+    }
+    pace.run_with(JobOptions::new().cost(2), ok())
+        .await
+        .unwrap();
+    assert_eq!(pace.snapshot().credits_available, 0);
+}
+
+// ER-002: a failure comes back as a value. Nothing is thrown at the caller, who
+// turns it into a panic or an early return only by saying so
+#[tokio::test]
+async fn a_failure_is_returned_not_thrown() {
+    async fn checked(limit: &RateController) -> Result<u8, Error<&'static str>> {
+        let value = limit.run(async { Err::<u8, _>("down") }).await?;
+        Ok(value + 1)
+    }
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let failed = AssertUnwindSafe(limit.run(async { Err::<u8, _>("down") }))
+        .catch_unwind()
+        .await;
+    assert_eq!(failed.unwrap(), Err(Error::Task("down")));
+    assert_eq!(
+        limit.spawn(async { Err::<u8, _>("down") }).await,
+        Err(Error::Task("down"))
+    );
+    assert_eq!(checked(&limit).await, Err(Error::Task("down")));
+
+    // A refusal is a value as well.
+    let held = hold(&limit).await;
+    let refused = AssertUnwindSafe(limit.run(must_not_run()))
+        .catch_unwind()
+        .await;
+    assert_eq!(refused.unwrap(), Err(Error::QueueFull));
+    let opted_in = AssertUnwindSafe(async { limit.run(must_not_run()).await.unwrap() })
+        .catch_unwind()
+        .await;
+    assert!(opted_in.is_err(), "`unwrap` is the caller's own choice");
+    held.finish(()).await;
 }
 
 // ER-001, ER-004, ER-005: a task failure is a value that keeps its cause, typed
