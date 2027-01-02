@@ -231,7 +231,7 @@ pub async fn run_payments(
             charge.call_with(order.clone(), attempt.job_options())
         })
         .await;
-    match outcome {
+    match outcome.as_ref().map_err(ended_by) {
         Ok(receipt) => println!("charged: {}", receipt.id),
         Err(Error::Task(GatewayError::Declined)) => println!("card declined"),
         // The charge started and its answer never arrived: it may have succeeded.
@@ -252,6 +252,14 @@ pub async fn run_payments(
     limit.close(Shutdown::Drain);
     limit.closed().await;
     Ok(())
+}
+
+/// The failure that ended a retried call. After earlier failures it is the last of `RetryExhausted`.
+fn ended_by<E>(error: &Error<E>) -> &Error<E> {
+    match error {
+        Error::RetryExhausted { errors } => errors.last().unwrap_or(error),
+        other => other,
+    }
 }
 
 // --- application types assumed by this example ---

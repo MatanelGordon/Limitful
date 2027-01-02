@@ -651,7 +651,7 @@ except on a dynamic group's child: `GroupPolicy::rate` and
 
 Every other option is a chained method with the spec's default. Every enum a
 builder takes (`Overflow`, `Shutdown`, `Pacing`, `OverMaxPolicy`,
-`StartupSampling`, `RetryPriority`, `Safety`) derives `Debug, Clone, Copy,
+`StartupSampling`, `Safety`) derives `Debug, Clone, Copy,
 PartialEq` (and `Eq` unless a float is inside), so it can be logged,
 compared, and stored in settings; and every public type is re-exported at the
 crate root. Integer widths follow one rule: counts and concurrency are `usize` (ceilings, queue sizes,
@@ -665,7 +665,7 @@ options table says which:
 | Treatment | When | Options |
 | --- | --- | --- |
 | **Required by the type** | Omitting it would mean inventing a capacity or a schedule | accumulator `max_batch_size` (or `weigh_by`) and `accumulation_interval`, dynamic group `idle_time_to_live`, `max_active_groups` and child `max_queued`. `over_max` is part of `weigh_by`, and a token bucket's starting level is an argument of `token_bucket` |
-| **Off when unset** | Omission has a safe, observable meaning | `retry_priority` (no boost: attempts submitted exactly as your closure submits them), a weighted accumulator's `max_batch_size` (weight only), `graceful_shutdown_period` (D-248) |
+| **Off when unset** | Omission has a safe, observable meaning | a weighted accumulator's `max_batch_size` (weight only), `graceful_shutdown_period` (D-248) |
 | **Spec candidate when unset** | The spec records a candidate value and omission cannot break a bound | `max_concurrent_batches` (1) |
 
 Utilities that come after v1 (overclock dwell times, a probe's `fresh_for`,
@@ -1111,7 +1111,7 @@ re-implemented in each policy.
 | Criterion | A `Retry` policy | B extension trait | C inside controller | D tower `retry` |
 | --- | --- | --- | --- | --- |
 | Simple-path ergonomics | `policy.run(\|\| ...)`; `Retry::new()` has working defaults | `(\|\| ...).retry(p)` | One option | Needs a `Service` |
-| Advanced power | Classify, schedules, priority, hooks | Same | Hidden ordering | `Policy` trait |
+| Advanced power | Classify, schedules, jitter, hooks | Same | Hidden ordering | `Policy` trait |
 | Type-system friction | `FnMut() -> Fut` | Same + trait import | None | `Clone` requests |
 | Ecosystem fit | backon semantics | backon syntax | None | tower |
 | Testability | Clock-injected backoff | Same | Same | tower mocks |
@@ -1131,10 +1131,47 @@ classifier may opt in the failures listed by
 retry is a spawned task running the policy. Option D is not shipped;
 `limitful-tower` users retry outside the service call.
 
-**A choice for the owner.** D-250 lets a classifier opt in "other admission
-refusals". Rust keeps `AlreadyQueued`, `UnmatchedGroup` and
-`DeadlineUnreachable` always terminal, which is narrower: a retry cannot usefully
-change any of them.
+**Which failures are terminal** follows D-250:
+
+- Never shown to `classify`: `Cancelled`, `Closed`, `InvalidJobOptions`,
+  `InvalidGroupConfiguration`, and the caller's deadline, which is
+  `DeadlineUnreachable` and a missed deadline (below). `ContractViolation` is
+  terminal too; D-250 does not list it, and it is a bug in a batch function.
+- `AlreadyQueued` and `UnmatchedGroup` are admission refusals. They are not
+  retried by default, and a classifier may opt them in. An earlier text of
+  this record kept them terminal because "a retry cannot usefully change any
+  of them". That was wrong: a duplicate is accepted as soon as its twin has
+  started.
+- A controller reports a missed start deadline as `TimedOut { stage:
+  QueueWait }` (`PreAdmission` in a waiting room), the same error as its own
+  `queue_wait_timeout`. `Retry` tells them apart by time: when the error
+  arrives and the attempt's deadline (the `at` instant, or the attempt's start
+  plus `within`) has passed on the policy's clock, it is the caller's deadline
+  and terminal. Before that it is the controller's timeout, which a classifier
+  may opt in.
+
+**A choice for the owner.** `StartDeadline::within` restarts for every attempt,
+so one attempt that misses it ends the operation, but the deadline does not
+bound the operation as a whole. D-250 does not say which of the two a relative
+deadline means under retry. An error that said which limit expired would
+remove the need to tell the two timeouts apart by time.
+
+**What a stopped retry returns**
+([RD-009](../../testing.md#retrydecorator-rd)): when retrying ends on a failure
+that is not repeated, declined or terminal, a single failure is returned as it
+is. After earlier failures the result is `RetryExhausted { errors }` with every
+error, oldest first, and the one that ended the operation last. D-017 leaves
+this open; Rust follows the matrix row. The cancellation of the token given to
+`run_with` is the exception: it is always a plain `Cancelled`.
+
+**Not in Rust v1: `retry_priority`.** The three modes of
+[D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable) are
+the matrix rows RD-017 to RD-020, which are blocked: arbitration against queued
+work and the guarantee against starvation are undecided, and
+[D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)
+asks whether the modes should become `JobOptions::priority`. A caller sets that
+priority from `attempt.attempt`
+([recipe](./retry-decorator.md#not-in-rust-v1-retry-priority-modes)).
 
 Construction ([D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay)):
 
@@ -1148,9 +1185,14 @@ Construction ([D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fi
   `slice::chunks(0)`, because a literal zero is a programming error.
   `.try_attempts(n)` returns `Result<Retry<E>, ConfigError>` for values read
   from configuration.
-- `classify`, `retry_priority`, `random`, `clock`, and `on_event` chain too;
-  omitted, they mean the D-250 default, no retry priority boost, the
-  thread-local RNG, `TokioClock`, and no hook.
+- `classify`, `random`, `clock`, and `on_event` chain too; omitted, they mean
+  the D-250 default, random numbers from the standard library's seeded hasher,
+  `TokioClock`, and no hook. `random` is the source of `RetryContext::random()`,
+  which a backoff function calls for jitter; it does not reach a schedule.
+- The future of `run` is `Send` when the closure, its futures and `T` are, and
+  `E` is `Send + Sync`: the errors kept between attempts can hold a batch's
+  shared `Arc<E>`. With the default clock a backoff outside a tokio runtime
+  panics; an injected `Clock` is used instead.
 - `E` is inferred from the closure passed to `run`, which comes last. A
   `classify` or backoff that calls a method on the error, or a policy built
   before it is used, names it: `Retry::<reqwest::Error>::new()`; otherwise
@@ -1166,9 +1208,8 @@ Per-call cancellation and job metadata use `policy.run_with(JobOptions, |attempt
 The options' token interrupts a backoff at once
 ([D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry)),
 is checked before every attempt, and is copied with the id and deadline into
-`attempt.job_options()`, which also carries the retry priority for that
-attempt. `StartDeadline::at` is therefore one absolute budget across attempts;
-`StartDeadline::within` restarts at each submission.
+`attempt.job_options()`. `StartDeadline::at` is therefore one absolute budget
+across attempts; `StartDeadline::within` restarts at each submission.
 
 ### Why
 
@@ -1199,9 +1240,12 @@ attempt. `StartDeadline::at` is therefore one absolute budget across attempts;
   different error types keeps one policy per dependency, which is how such
   policies are usually organized anyway; typed `classify` (matching
   `PspError::RateLimited { retry_after }`) is the feature that costs it.
-- Retry priority ([D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable))
-  and caller cancellation are reached through `run_with(options, |attempt| ...)`;
-  plain `run(|| ...)` is `run_with(JobOptions::new(), |_| ...)`.
+- Caller cancellation, the deadline and a priority for repeat attempts are
+  reached through `run_with(options, |attempt| ...)`; plain `run(|| ...)` is
+  `run_with(JobOptions::new(), |_| ...)`.
+- A caller that matches on one failure after a retry (`Err(Error::Task(..))`)
+  must also look at the last of `RetryExhausted { errors }`, because that is
+  where the failure sits when earlier attempts failed.
 - `RetryEvent<'_, E>` borrows the attempt's error; hooks that forward events
   copy them into owned values ([retry-decorator.md](./retry-decorator.md#observability)).
 
@@ -2613,8 +2657,9 @@ Every utility reads time through `limitful::Clock` (`now() -> tokio::time::Insta
 uses `tokio::time`, so `#[tokio::test(start_paused = true)]` makes every
 Limitful timer virtual with no configuration. `ManualClock` (cheap `Clone`)
 advances only when told (`advance(d).await`) and is **not** affected by tokio's
-pause or auto-advance. Limitful never reads `std::time::Instant`. Retry jitter
-uses an injectable `random` source.
+pause or auto-advance. Limitful never reads `std::time::Instant`. Jitter in a
+retry backoff function comes from `RetryContext::random()`, whose source is
+injectable with `Retry::random`.
 
 ### Why
 
