@@ -15,10 +15,11 @@ import (
 // while one runs.
 const membersPerCall = 500
 
-// groupsAtOnce is how many groups have a call of a heartbeat on its way at the
-// same time. Leases are renewed with one call for each group that has running
-// work, and all of them have to arrive before the first lease ends.
-const groupsAtOnce = 16
+// heartbeatCalls is how many calls the heartbeats of all scopes have on their
+// way at the same time. Leases are renewed with one call for each group that has
+// running work, and all of them have to arrive before the first lease ends. More
+// calls could take every connection, and a Redis that is well would seem lost.
+const heartbeatCalls = 8
 
 // ask sends one claim to Redis.
 func (b *accurateBudget) ask(claim limitful.SynchronizationClaim) (granted bool, retryAfter time.Duration, err error) {
@@ -98,11 +99,22 @@ func (b *accurateBudget) keepRules() {
 			if b.provider.isClosed() {
 				return
 			}
-			if _, err := b.call(claim, "touch"); err != nil {
+			if err := b.touch(claim); err != nil {
 				return // the next heartbeat finds out for itself
 			}
 		}
 	}()
+}
+
+// touch sends one of the calls of keepRules, in its turn.
+func (b *accurateBudget) touch(claim limitful.SynchronizationClaim) error {
+	p := b.provider
+	p.touching <- struct{}{}
+	defer func() { <-p.touching }()
+	p.renewing <- struct{}{}
+	defer func() { <-p.renewing }()
+	_, err := b.call(claim, "touch")
+	return err
 }
 
 // extend renews the lease of every slot that this instance holds.
@@ -116,7 +128,7 @@ func (b *accurateBudget) extend() error {
 		}
 	}
 	b.mu.Unlock()
-	return held.send(func(claim limitful.SynchronizationClaim, members []string) error {
+	return held.send(b.provider.renewing, func(claim limitful.SynchronizationClaim, members []string) error {
 		if _, err := b.call(claim, "hold", operands(members)...); err != nil {
 			return err
 		}
@@ -153,7 +165,7 @@ func (b *accurateBudget) count() error {
 	for _, member := range members {
 		uncounted.add(claims[member], member)
 	}
-	return uncounted.send(func(claim limitful.SynchronizationClaim, members []string) error {
+	return uncounted.send(b.provider.renewing, func(claim limitful.SynchronizationClaim, members []string) error {
 		args := make([]any, 0, 3*len(members))
 		for _, member := range members {
 			args = append(args, member, claims[member].Cost, ages[member].Microseconds())
@@ -213,7 +225,12 @@ func (b *accurateBudget) sendRemovals(only []string) error {
 			}
 		}
 	}
-	err := refunds.send(func(claim limitful.SynchronizationClaim, members []string) error {
+	// A job's own release is not held up by the heartbeats.
+	var limit chan struct{}
+	if only == nil {
+		limit = b.provider.renewing
+	}
+	err := refunds.send(limit, func(claim limitful.SynchronizationClaim, members []string) error {
 		args := make([]any, 0, 2*len(members))
 		for _, member := range members {
 			args = append(args, member, due[member].claim.Cost)
@@ -227,7 +244,7 @@ func (b *accurateBudget) sendRemovals(only []string) error {
 	if err != nil {
 		return err
 	}
-	return releases.send(func(claim limitful.SynchronizationClaim, members []string) error {
+	return releases.send(limit, func(claim limitful.SynchronizationClaim, members []string) error {
 		if _, err := b.provider.backend.run(removeScript, b.slotKeys(claim), operands(members)...); err != nil {
 			return err
 		}
@@ -321,29 +338,37 @@ func (m batches) add(claim limitful.SynchronizationClaim, member string) {
 	m[claim] = append(m[claim], member)
 }
 
-// send calls for every claim, for several claims at once and for the members of
-// one claim in their order. After a failure it starts nothing more.
-func (m batches) send(call func(limitful.SynchronizationClaim, []string) error) error {
+// send calls for every claim, and for the members of one claim in their order.
+// With a limit the claims go side by side, each holding a place in it; without
+// one they go in turn. After a failure it starts nothing more.
+func (m batches) send(limit chan struct{}, call func(limitful.SynchronizationClaim, []string) error) error {
 	var (
 		calls   sync.WaitGroup
 		failure atomic.Pointer[error]
 	)
-	slots := make(chan struct{}, groupsAtOnce)
+	inOrder := func(claim limitful.SynchronizationClaim, members []string) {
+		for len(members) > 0 && failure.Load() == nil {
+			size := min(len(members), membersPerCall)
+			if err := call(claim, members[:size]); err != nil {
+				failure.CompareAndSwap(nil, &err)
+				return
+			}
+			members = members[size:]
+		}
+	}
 	for claim, members := range m {
-		slots <- struct{}{}
+		if limit == nil {
+			inOrder(claim, members)
+			continue
+		}
+		limit <- struct{}{}
 		if failure.Load() != nil {
+			<-limit
 			break
 		}
 		calls.Go(func() {
-			defer func() { <-slots }()
-			for len(members) > 0 && failure.Load() == nil {
-				size := min(len(members), membersPerCall)
-				if err := call(claim, members[:size]); err != nil {
-					failure.CompareAndSwap(nil, &err)
-					return
-				}
-				members = members[size:]
-			}
+			defer func() { <-limit }()
+			inOrder(claim, members)
 		})
 	}
 	calls.Wait()

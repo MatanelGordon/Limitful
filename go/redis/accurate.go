@@ -41,6 +41,11 @@ type RedisSynchronization struct { //nolint:revive // the name is the same in ev
 	scopesMu sync.Mutex
 	scopes   map[string]*accurateBudget
 	sweepAt  int
+
+	// Calls that the heartbeats of all scopes have on their way. They share the
+	// client's connections with each other and with claims.
+	renewing chan struct{} // at most heartbeatCalls
+	touching chan struct{} // one of those may be a touch
 }
 
 var _ limitful.SynchronizationProvider = (*RedisSynchronization)(nil)
@@ -66,6 +71,8 @@ func NewRedisSynchronization(h *RedisHealthcheck, options ...AccurateOption) (*R
 		events:      limitful.NewEventSource(h.domain, h.clock),
 		scopes:      make(map[string]*accurateBudget),
 		sweepAt:     sweepScopesAt,
+		renewing:    make(chan struct{}, heartbeatCalls),
+		touching:    make(chan struct{}, 1),
 	}
 	h.join(p)
 	return p, nil
