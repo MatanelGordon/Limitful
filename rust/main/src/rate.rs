@@ -81,6 +81,9 @@ impl RateController {
     /// is isolated and counted in
     /// [`RateSnapshot::listener_panics`].
     ///
+    /// The controller's timer tasks call them too, for a timed start, a timeout
+    /// or a sample. While a listener runs on one, that task times nothing.
+    ///
     /// A listener that owns a handle to this controller keeps it alive, and the
     /// controller keeps the listener, also after `close`. Drop the
     /// [`Subscription`] when you are done, or let the listener own a `Weak` or
