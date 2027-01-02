@@ -280,32 +280,35 @@ function expectTimeBox(history: History, isOnTime: boolean): void {
   }
 }
 
-describe.each(KINDS)("random loads on a $name", (kind) => {
-  const cases = Object.entries(PERIODS).flatMap(([length, per]) =>
-    seedList(6).map((seed) => ({ length, per, seed })),
-  );
-
-  let recoveries = 0;
-
-  // AC-011, AC-015, AC-016, AC-017, AC-026
-  it.each(cases)("keeps every bound per $length (seed $seed)", async (it) => {
-    const isOnTime = it.seed % 3 !== 0;
-    const history = await simulate(
-      kind,
-      it.per,
-      randomFrom(it.seed * 7_919),
-      isOnTime,
+// Not shuffled: the last test reads what the ones before it counted.
+for (const kind of KINDS) {
+  describe(`random loads on a ${kind.name}`, { shuffle: false }, () => {
+    const cases = Object.entries(PERIODS).flatMap(([length, per]) =>
+      seedList(6).map((seed) => ({ length, per, seed })),
     );
-    const { type } = kind.strategy;
-    if (type === "token-bucket") expectBucket(history);
-    else {
-      expectWindows(history, type === "fixed-window");
-      recoveries += expectRecovery(history, type === "fixed-window");
-    }
-    expectTimeBox(history, isOnTime);
-  });
 
-  it.runIf(kind.name.match(/^(sliding|fixed)/))("has seen recoveries", () => {
-    expect(recoveries).toBeGreaterThan(0);
+    let recoveries = 0;
+
+    // AC-011, AC-015, AC-016, AC-017, AC-026
+    it.each(cases)("keeps every bound per $length (seed $seed)", async (it) => {
+      const isOnTime = it.seed % 3 !== 0;
+      const history = await simulate(
+        kind,
+        it.per,
+        randomFrom(it.seed * 7_919),
+        isOnTime,
+      );
+      const { type } = kind.strategy;
+      if (type === "token-bucket") expectBucket(history);
+      else {
+        expectWindows(history, type === "fixed-window");
+        recoveries += expectRecovery(history, type === "fixed-window");
+      }
+      expectTimeBox(history, isOnTime);
+    });
+
+    it.runIf(kind.name.match(/^(sliding|fixed)/))("has seen recoveries", () => {
+      expect(recoveries).toBeGreaterThan(0);
+    });
   });
-});
+}
