@@ -13,9 +13,12 @@ import { defineScript } from "./script.js";
  * - `touch`, then controller, epoch, rule each: these controllers are alive.
  * - `forget`, then controller, epoch each: these rules no longer apply.
  *
- * The log is a sorted set of reservations by server time in microseconds. It
- * makes repeats harmless and is the sliding window. `used` in the state is a
- * sum over the log that saves reading all of it for every start.
+ * The log is a sorted set by server time in microseconds. It makes repeats
+ * harmless and is the sliding window. Its members are `s|cost|id` for a start,
+ * `h|cost|time` for credits that a changed rule holds back, and `m|cost|time`
+ * for older starts that were merged. `used` in the state is a sum over the log
+ * that saves reading all of it for every start. What leaves the log is added to
+ * `past`, because a rule with a longer period may count it again.
  *
  * The rules hash has the newest rule of every live controller and the end of
  * its lease. The strictest of them decides. Epoch 0 stands for a controller
@@ -23,7 +26,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "c081380ff7079990666e7a8e1f0d504eff9d3c42",
+  "1f307450f5ba0d864aa3af9d840d890f7d70b4ce",
   `
 local STATE, LOG = KEYS[1], KEYS[2]
 local RULES = KEYS[3]
@@ -51,7 +54,7 @@ local function parse(rule)
 end
 
 local FIELDS = { 'checked', 'time', 'start', 'used', 'held', 'edge', 'full',
-  'filled', 'last', 'paced', 'balance', 'applied', 'quoted' }
+  'filled', 'last', 'paced', 'balance', 'applied', 'quoted', 'past', 'pastAt' }
 
 local function load()
   local raw = redis.call('HMGET', STATE, 'rule', unpack(FIELDS))
@@ -157,7 +160,7 @@ end
 local function begin(rule)
   state = { start = now, used = 0, held = 0, edge = now - rule.per,
     full = now + (rule.capacity - rule.initial) * perToken(rule),
-    filled = now, last = 0, paced = 0 }
+    filled = now, last = 0, paced = 0, past = 0, pastAt = 0 }
   redis.call('DEL', LOG)
   startQuota(rule)
 end
@@ -207,9 +210,32 @@ local function closeLog()
   end
 end
 
+-- Sets the window of a rule with another kind or period. Starts that had stopped
+-- counting may count again.
+local function countAgain(since)
+  if state.past > 0 and state.pastAt > since then
+    redis.call('ZADD', LOG, text(state.pastAt),
+      'm|' .. text(state.past) .. '|' .. text(state.pastAt))
+    state.past = 0
+  end
+  state.used = 0
+  local entries = redis.call('ZRANGEBYSCORE', LOG, '(' .. text(since), '+inf')
+  for _, entry in ipairs(entries) do
+    state.used = state.used + tonumber(string.match(entry, '^%a|([^|]+)|'))
+  end
+end
+
+-- Credits are only held back in the window that they were held in.
+local function dropHeld()
+  for _, entry in ipairs(redis.call('ZRANGEBYSCORE', LOG, '-inf', '+inf')) do
+    if string.sub(entry, 1, 2) == 'h|' then redis.call('ZREM', LOG, entry) end
+  end
+end
+
 -- Starts already made keep counting, and a higher limit gives no credit for
 -- time that has passed.
 local function change(old, rule)
+  closeLog()
   advanceWindow(old)
   advanceQuota(old)
   local open = available(old)
@@ -221,20 +247,24 @@ local function change(old, rule)
   else
     spent = state.used
   end
+  if old.kind == 'sliding' and rule.kind ~= 'sliding' then dropHeld() end
   if rule.kind == 'token' then
     if old.kind ~= 'token' or old.limit ~= rule.limit or old.per ~= rule.per
       or old.capacity ~= rule.capacity then
       local tokens = math.min(open, rule.capacity)
       state.full = now + (rule.capacity - tokens) * perToken(rule)
       state.filled = now
-      closeLog()
     end
     state.used, state.held = 0, 0
   else
-    if old.kind ~= rule.kind then
-      -- Only how much was spent is known, and not when. All of it is held.
-      state.start, state.used, state.held, state.edge = now, 0, 0, now - 1
-      closeLog()
+    if rule.kind == 'sliding' then
+      if old.kind ~= 'sliding' or rule.per > old.per then
+        state.edge, state.held = now - rule.per, 0
+        countAgain(state.edge)
+      end
+    elseif old.kind ~= 'fixed' or rule.per > old.per then
+      if old.kind ~= 'fixed' then state.start = now end
+      countAgain(now - rule.per)
     end
     advanceWindow(rule)
     local known = state.used
@@ -519,7 +549,18 @@ if governing.kind == 'sliding' then
 elseif governing.kind == 'fixed' then
   forgotten = math.min(forgotten, state.start - 1)
 end
-redis.call('ZREMRANGEBYSCORE', LOG, '-inf', text(forgotten))
+local old = redis.call('ZRANGEBYSCORE', LOG, '-inf', text(forgotten),
+  'WITHSCORES')
+for index = 1, #old, 2 do
+  local cost = string.match(old[index], '^[sm]|([^|]+)|')
+  if cost then
+    state.past = state.past + tonumber(cost)
+    state.pastAt = tonumber(old[index + 1])
+  end
+end
+if #old > 0 then
+  redis.call('ZREMRANGEBYSCORE', LOG, '-inf', text(forgotten))
+end
 
 local fields = { 'rule', state.rule }
 for _, field in ipairs(FIELDS) do
