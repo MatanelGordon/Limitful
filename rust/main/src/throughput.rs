@@ -206,7 +206,7 @@ fn check_rule(rule: Rule) -> Result<(), ConfigError> {
     if u64::try_from(rule.per.as_nanos()).is_err() {
         return Err(ConfigError::invalid(
             "per",
-            "must be shorter than 500 years",
+            "must fit in 64 bits of nanoseconds (about 584 years)",
         ));
     }
     if let ThroughputStrategy::TokenBucket { capacity, start } = rule.strategy {

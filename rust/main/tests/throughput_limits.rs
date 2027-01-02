@@ -9,9 +9,9 @@ use std::{convert::Infallible, future::pending, time::Duration};
 use common::{LateClock as StepClock, Log, MS, must_not_run, ok, settle};
 use futures::{FutureExt, StreamExt};
 use limitful::{
-    CancelStage, Clock, Error, JobHandle, JobOptions, Overflow, Pacing, Quota, QuotaAdjustment,
-    Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController, ThroughputStrategy,
-    ThroughputUpdate, TimeoutStage, UpdateError,
+    CancelStage, Clock, ConfigError, Error, JobHandle, JobOptions, Overflow, Pacing, Quota,
+    QuotaAdjustment, Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController,
+    ThroughputStrategy, ThroughputUpdate, TimeoutStage, UpdateError,
 };
 use tokio::time::Instant;
 
@@ -676,4 +676,23 @@ async fn an_estimate_counts_the_quota_and_the_queue() {
     ahead.await.unwrap();
     job.await.unwrap();
     assert_eq!(zero.elapsed(), SECOND * 3);
+}
+
+// RC-015 for a throughput period: the longest one is what the message says
+#[tokio::test(start_paused = true)]
+async fn the_longest_period_is_the_one_the_message_names() {
+    let longest = Duration::from_nanos(u64::MAX);
+    let pace = ThroughputController::builder(1, longest, FIXED).build();
+    let pace = pace.expect("every period that nanoseconds can count in 64 bits");
+    pace.run(ok()).await.unwrap();
+    assert_eq!(pace.snapshot().credits_available, 0);
+
+    let too_long = longest + Duration::from_nanos(1);
+    match ThroughputController::builder(1, too_long, FIXED).build() {
+        Err(ConfigError::Invalid { option, reason }) => {
+            assert_eq!(option, "per");
+            assert!(reason.contains("about 584 years"), "{reason}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
 }
