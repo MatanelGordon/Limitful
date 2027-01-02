@@ -11,7 +11,7 @@ import { fail } from "../../result.js";
 import type { RetryContext, RetryEvent } from "../../retry.js";
 import { cancelled, timedOut } from "../outcomes.js";
 import { leaveRunning } from "../unfinished-work.js";
-import { isAdmissionRefusal, isTerminal } from "./failures.js";
+import { isAdmissionRefusal, isTerminal, isVerdict } from "./failures.js";
 import type { RetryPolicy } from "./policy.js";
 import type { AttemptResult } from "./starter.js";
 
@@ -30,6 +30,8 @@ export type RetriedCall = Readonly<{
   ) => Promise<AttemptResult>;
   /** True if an attempt reports an aborted signal by itself. */
   cancelsItself: boolean;
+  /** True if a refusal means that the function never ran. Without a queue it always does. */
+  hasQueue?: boolean;
   /** Waits for `delay`, or until the signal aborts. Nothing else is held meanwhile. */
   sleep: (delay: Duration, signal: AbortSignal | undefined) => Promise<void>;
   cancelReason?: () => CancellationReason;
@@ -104,15 +106,16 @@ async function repeat(
     if (result.ok) return result;
 
     const { error } = result;
-    if (isTerminal(error)) {
+    if (isVerdict(error, isCancelled())) {
       return isCancelled() ? withReason(result, call.cancelReason?.()) : result;
     }
+    const isFinal = isTerminal(error, isCancelled());
     errors.push(error);
     const elapsedMs = policy.clock.now() - begunAt;
-    hasStarted ||= !isAdmissionRefusal(error);
+    hasStarted ||= !call.hasQueue || !isAdmissionRefusal(error);
     const isTooLate = (wait: number): boolean =>
       !hasStarted && begunAt + elapsedMs + wait >= deadlineAt;
-    const mayRepeat = !isTooLate(0) && !isCancelled();
+    const mayRepeat = !isFinal && !isTooLate(0) && !isCancelled();
 
     const context: RetryContext<object, object> = Object.freeze({
       input,
@@ -147,7 +150,9 @@ async function repeat(
     if (delay !== undefined) call.beforeRetry?.();
     const mayWait = delay !== undefined && !isCancelled() && !isTooLate(delay);
     announce(mayWait ? delay : undefined);
-    if (!mayRepeat) return isCancelled() ? cancelledBetween() : result;
+    if (!mayRepeat) {
+      return isCancelled() && !isFinal ? cancelledBetween() : result;
+    }
     if (delay === undefined) {
       return !retryable && attempt === 1
         ? result

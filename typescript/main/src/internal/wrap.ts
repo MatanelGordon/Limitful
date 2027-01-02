@@ -17,7 +17,7 @@ import {
   readCallOptions,
   refuseSingleCallOptions,
 } from "./call-options.js";
-import { markControlled } from "./controlled.js";
+import { markControlled, type RunningListener } from "./controlled.js";
 import { Coalescer } from "./coalescer.js";
 import type { CallError, JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
@@ -65,7 +65,10 @@ type Call = Readonly<{
   options: CallOptions;
   settle: Settle;
   route?: Route | Refusal | undefined;
+  /** Called once the call occupies no queue position. */
   onLeftQueue?: () => void;
+  /** Called when the task starts. */
+  onStart?: (() => void) | undefined;
 }>;
 
 /** Controls a task whose return value is the value. */
@@ -145,11 +148,15 @@ function control<
       call.onLeftQueue?.();
       call.settle(outcome);
     };
+    const onStart = (): void => {
+      call.onLeftQueue?.();
+      call.onStart?.();
+    };
     if (keyOf === undefined || key === undefined) {
       const request = {
         ...base,
         ...metadata(call.options),
-        onStart: call.onLeftQueue,
+        onStart,
         onSettle: settle,
       };
       return scheduler.submit(scheduler.createJob(request));
@@ -161,7 +168,7 @@ function control<
         ...base,
         ...metadata(call.options),
         key: { unique: `${keyOf.scope}:${key.value}`, display: key.value },
-        onStart: call.onLeftQueue,
+        onStart,
         onSettle: settle,
       };
       return scheduler.submit(scheduler.createJob(request));
@@ -190,13 +197,15 @@ function control<
       scheduler,
       request: (hooks) => ({ ...base, ...hooks }),
       onLeftQueue: call.onLeftQueue,
+      onStart: call.onStart,
       settle,
     });
   };
 
-  const controlled = (
-    input: Readonly<Input>,
-    callOptions?: Options,
+  const start = (
+    input: object,
+    callOptions: CallOptions | undefined,
+    onRunning?: RunningListener,
   ): LimitfulPromise<Value, Failure> => {
     const { promise, settle } = pending<Value, Failure>();
     const call = readCallOptions(callOptions);
@@ -205,9 +214,15 @@ function control<
       id: jobIdOf(call, host.createJobId),
       options: call,
       settle,
+      onStart: onRunning && (() => onRunning(true)),
     });
     return promise;
   };
+
+  const controlled = (
+    input: Readonly<Input>,
+    callOptions?: Options,
+  ): LimitfulPromise<Value, Failure> => start(input, callOptions);
 
   const mapWithIds = (
     inputs: readonly object[],
@@ -259,6 +274,7 @@ function control<
 
   return markControlled(Object.freeze(Object.assign(controlled, { map })), {
     hasQueue: true,
+    start,
     mapWithIds,
     acceptsPriority: keyOf?.mode !== "share",
   });

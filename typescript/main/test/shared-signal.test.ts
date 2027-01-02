@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { createRateController } from "../src/index.js";
+import {
+  createDeferredRetryQueue,
+  createRateController,
+} from "../src/index.js";
 import { setupBatches } from "./support/batches.js";
 import { countedSignal } from "./support/counted-signal.js";
 import { item, ManualTask } from "./support/tasks.js";
@@ -93,5 +96,58 @@ describe.each([
     expect((await Promise.all(results)).some((it) => it.ok)).toBe(false);
     expect(shared.removedAfterAbort()).toBe(0);
     expect(source.snapshot().totals.cancelled).toBe(4);
+  });
+});
+
+function setupJobs() {
+  const task = new ManualTask();
+  const clock = new VirtualClock();
+  const queue = createDeferredRetryQueue(task.run, { clock });
+  const shared = countedSignal();
+  const submit = (id: number) =>
+    queue.submit(item(id), { signal: shared.signal }).orThrow();
+  return { clock, queue, shared, submit, task };
+}
+
+describe("one signal for many jobs of a deferred retry queue", () => {
+  it("has one listener, which leaves with the last job", async () => {
+    const { clock, shared, submit, task } = setupJobs();
+    const jobs = [await submit(1), await submit(2), await submit(3)];
+    expect(shared.added()).toBe(1);
+    task.succeed(1);
+    task.fail(2, new Error("boom"));
+    await clock.advance(100);
+    task.succeed(2);
+    await settle();
+    expect(shared.removed()).toBe(0);
+    task.succeed(3);
+    for (const job of jobs) expect((await job.done).ok).toBe(true);
+    await settle();
+    expect(shared.removed()).toBe(1);
+
+    await submit(4);
+    expect(shared.added()).toBe(2);
+  });
+
+  // D-012
+  it("cancels jobs that run and wait, and is not searched again", async () => {
+    const { clock, queue, shared, submit, task } = setupJobs();
+    const jobs = [await submit(1), await submit(2), await submit(3)];
+    task.fail(1, new Error("boom"));
+    await settle();
+    shared.abort.abort();
+    jobs.push(await submit(4));
+    for (const job of jobs) {
+      expect(await job.done).toMatchObject({
+        error: { type: "cancelled", reason: "caller" },
+      });
+    }
+    expect(task.started).toEqual([1, 2, 3]);
+    expect(shared.added()).toBe(1);
+    expect(shared.removedAfterAbort()).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
+    task.succeedAll();
+    await queue.close().orThrow();
+    expect(queue.snapshot().totals.cancelled).toBe(4);
   });
 });

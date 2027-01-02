@@ -5,13 +5,35 @@ import {
   type DeferredRetryQueueOptions,
   milliseconds,
   type TaskThrewError,
+  withRetry,
 } from "../src/index.js";
 import { item, type Item, ManualTask, recordEvents } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
 
-function setup(
-  options: DeferredRetryQueueOptions<Item, string, TaskThrewError> = {},
-) {
+/** A clock whose `now()` throws when a test wants it to. */
+class BreakableClock extends VirtualClock {
+  /** How many more calls of `now()` work. */
+  failAfter = Infinity;
+
+  override now(): number {
+    if (this.failAfter-- <= 0) throw new Error("clock");
+    return super.now();
+  }
+
+  /** Runs something with a broken clock, which works again afterwards. */
+  async break<T>(run: () => Promise<T>): Promise<T> {
+    this.failAfter = 0;
+    try {
+      return await run();
+    } finally {
+      this.failAfter = Infinity;
+    }
+  }
+}
+
+type Options = DeferredRetryQueueOptions<Item, string, TaskThrewError>;
+
+function setup(options: Options = {}) {
   const clock = new VirtualClock(0);
   const task = new ManualTask();
   const queue = createDeferredRetryQueue(task.run, { clock, ...options });
@@ -21,6 +43,11 @@ function setup(
     await settle();
   };
   return { clock, fail, queue, submit, task };
+}
+
+function setupBreakable(options: Options = {}) {
+  const clock = new BreakableClock(0);
+  return { ...setup({ ...options, clock }), clock };
 }
 
 describe("jobs", () => {
@@ -181,29 +208,51 @@ describe("jobs", () => {
   });
 
   it("does not strand a job or close() if the clock throws", async () => {
-    let isBroken = false;
-    class BreakableClock extends VirtualClock {
-      override now(): number {
-        if (isBroken) throw new Error("clock");
-        return super.now();
-      }
-    }
     for (const breaksWhile of ["running", "waiting"]) {
-      const clock = new BreakableClock(0);
-      const { fail, queue, submit } = setup({ clock });
+      const { clock, fail, queue, submit } = setupBreakable();
       const job = await submit(1);
       if (breaksWhile === "waiting") await fail(1);
-      isBroken = true;
-      if (breaksWhile === "running") await fail(1);
-      else await clock.advance(100).catch(() => {});
-      isBroken = false;
-      await settle();
+      await clock.break(() =>
+        breaksWhile === "running" ? fail(1) : clock.advance(100),
+      );
       expect(job.status).toBe("failed");
       expect(await job.done).toMatchObject({
         error: { type: "retry-policy-threw", cause: new Error("clock") },
       });
       await queue.close().orThrow();
     }
+  });
+
+  it("does not strand several waiting jobs if the clock throws in the timer", async () => {
+    const { clock, fail, queue, submit } = setupBreakable();
+    const jobs = [await submit(1), await submit(2), await submit(3)];
+    for (const id of [1, 2, 3]) await fail(id);
+    await clock.break(() => clock.advance(100));
+    for (const job of jobs) {
+      expect(await job.done).toMatchObject({
+        error: { type: "retry-policy-threw", cause: new Error("clock") },
+      });
+    }
+    expect(clock.pendingTimers).toBe(0);
+    await queue.close().orThrow();
+  });
+
+  it("keeps the other waits if the clock throws while one is added", async () => {
+    const { clock, fail, submit, task } = setupBreakable();
+    const [first, second] = [await submit(1), await submit(2)];
+    await fail(1);
+    clock.skip(-50);
+    // The next wait would end sooner, so the timer has to be set again.
+    clock.failAfter = 2;
+    await fail(2);
+    clock.failAfter = Infinity;
+    expect(await second.done).toMatchObject({
+      error: { type: "retry-policy-threw" },
+    });
+    await clock.advance(150);
+    expect(task.started).toEqual([1, 2, 1]);
+    task.succeed(1);
+    expect((await first.done).ok).toBe(true);
   });
 
   it("is not affected by a subscriber that throws", async () => {
@@ -300,6 +349,122 @@ describe("closing", () => {
     task.succeed(3);
     await closed.orThrow();
     expect(task.started).toEqual([1, 2, 3]);
+  });
+
+  // D-248: what is queued in the controller has not started, so it gets no period
+  describe.each(["directly", "through a retry", "with shared jobs"])(
+    "a controlled function, %s",
+    (how) => {
+      const setupControlled = () => {
+        const clock = new VirtualClock(0);
+        const controller = createRateController({ concurrency: 1, clock });
+        const task = new ManualTask();
+        const run = controller.wrap(
+          task.run,
+          how === "with shared jobs"
+            ? { shareJobBy: ({ id }) => String(id) }
+            : {},
+        );
+        const queue = createDeferredRetryQueue(
+          how === "through a retry" ? withRetry(run, { clock }) : run,
+          { clock, gracefulShutdownPeriod: milliseconds(50) },
+        );
+        const submit = (id: number) => queue.submit(item(id)).orThrow();
+        return { clock, queue, submit, task };
+      };
+
+      it.each([false, true])(
+        "cancels queued attempts at once (after a drain: %s)",
+        async (drainsFirst) => {
+          const { queue, submit, task } = setupControlled();
+          const [running, queued] = [await submit(1), await submit(2)];
+          if (drainsFirst) void queue.close();
+          const closed = queue.close({ mode: "cancel-pending" });
+          expect(await queued.done).toMatchObject({
+            error: { type: "cancelled", stage: "queued", reason: "shutdown" },
+          });
+          expect(running.status).toBe("running");
+          task.succeed(1);
+          expect((await running.done).ok).toBe(true);
+          await closed.orThrow();
+          expect(task.started).toEqual([1]);
+        },
+      );
+
+      it("cancels a retry that is queued or waits", async () => {
+        const { clock, queue, submit, task } = setupControlled();
+        const [retried, blocking] = [await submit(1), await submit(2)];
+        task.fail(1, new Error("boom"));
+        await clock.advance(100);
+        expect(task.started).toEqual([1, 2]);
+        const closed = queue.close({ mode: "cancel-pending" });
+        expect(await retried.done).toMatchObject({
+          error: { type: "cancelled", reason: "shutdown" },
+        });
+        task.fail(2, new Error("boom"));
+        expect(await blocking.done).toMatchObject({
+          error: { type: "cancelled", reason: "shutdown" },
+        });
+        await closed.orThrow();
+        expect(task.started).toEqual([1, 2]);
+        expect(clock.pendingTimers).toBe(0);
+      });
+    },
+  );
+
+  it("lets a job go on that shares one that runs already", async () => {
+    const clock = new VirtualClock(0);
+    const controller = createRateController({ concurrency: 1, clock });
+    const task = new ManualTask();
+    const queue = createDeferredRetryQueue(
+      controller.wrap(task.run, { shareJobBy: ({ id }) => String(id) }),
+      { clock, gracefulShutdownPeriod: milliseconds(50) },
+    );
+    const jobs = [
+      await queue.submit(item(1)).orThrow(),
+      await queue.submit(item(1)).orThrow(),
+    ];
+    const closed = queue.close({ mode: "cancel-pending" });
+    task.succeed(1);
+    for (const job of jobs) expect((await job.done).ok).toBe(true);
+    await closed.orThrow();
+  });
+
+  it.each(["drain", "cancel-pending"] as const)(
+    "closes as without a period if the clock throws (%s)",
+    async (mode) => {
+      const errors: unknown[] = [];
+      const { clock, queue, submit, task } = setupBreakable({
+        gracefulShutdownPeriod: milliseconds(50),
+        onListenerError: (error) => errors.push(error),
+      });
+      const job = await submit(1);
+      const closed = await clock.break(() =>
+        Promise.resolve({ pending: queue.close({ mode }) }),
+      );
+      expect(errors).toEqual([new Error("clock")]);
+      expect(task.contexts.get(1)?.signal.aborted).toBe(mode !== "drain");
+      await clock.advance(1_000);
+      expect(queue.snapshot().state).not.toBe("closed");
+      task.succeed(1);
+      expect((await job.done).ok).toBe(mode === "drain");
+      await closed.pending.orThrow();
+      expect(clock.pendingTimers).toBe(0);
+    },
+  );
+
+  it("stops running jobs if the clock throws when the period ends", async () => {
+    const { clock, queue, submit, task } = setupBreakable({
+      gracefulShutdownPeriod: milliseconds(50),
+    });
+    const job = await submit(1);
+    const closed = queue.close({ mode: "cancel-pending" });
+    await clock.break(() => clock.advance(50));
+    expect(await job.done).toMatchObject({
+      error: { type: "cancelled", reason: "shutdown" },
+    });
+    task.succeed(1);
+    await closed.orThrow();
   });
 
   it("turns a drain into a cancellation when its period ends", async () => {

@@ -75,15 +75,19 @@ export { createDynamicGroupController } from "./dynamic-group-controller.js";
 export type { RandomSource } from "./backoff.js";
 export { exponentialBackoff, exponentialBackoffPolicy } from "./backoff.js";
 export type {
+  AnyControlledFunction,
+  ControlledParts,
   OutcomeClass,
   RetryCallOptions,
   RetryContext,
   RetryError,
   RetryEvent,
   RetryExhaustedError,
+  RetryFailure,
   RetryOptions,
   RetryPolicyError,
   RetryPriority,
+  RetryValue,
   TaskThrewError,
 } from "./retry.js";
 export { withRetry } from "./retry.js";
