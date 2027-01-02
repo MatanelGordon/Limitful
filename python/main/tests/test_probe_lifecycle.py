@@ -49,9 +49,11 @@ async def test_closing_cancels_the_read_and_stops(
     waiting = _refresh(probe)
     await settle()
 
-    await probe.aclose(mode=mode)
+    # Not awaited directly: a read left running would hang the test instead of failing it.
+    closing = asyncio.create_task(probe.aclose(mode=mode))
     await settle()
 
+    assert closing.done()
     assert reader.cancelled == 1 and reader.active == 0
     _assert_cancelled_by_shutdown(waiting)
     assert clock.pending_timers == 0
@@ -343,9 +345,10 @@ async def test_closing_the_scheduler_closes_its_probes(
     callers = [_refresh(busy), _refresh(waiting)]
     await settle()
 
-    await scheduler.aclose(mode=mode)
+    closing = asyncio.create_task(scheduler.aclose(mode=mode))
     await settle()
 
+    assert closing.done()
     for caller in callers:
         _assert_cancelled_by_shutdown(caller)
     assert held.cancelled == 1

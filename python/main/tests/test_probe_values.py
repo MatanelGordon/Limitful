@@ -355,7 +355,6 @@ def test_names_are_given_or_generated() -> None:
     assert Probe(Reader(), every=1.0).name.startswith("probe-")
 
 
-# OB-002: without a listener nothing changes.
 # OB-003: a listener that raises does not break the probe.
 async def test_a_raising_listener_is_isolated(
     clock: ManualClock, loop_errors: list[dict[str, Any]]
