@@ -382,6 +382,10 @@ compensation is awaited before `aclose` returns. Like a controller's
 cancel-pending, it stops running work, but always at once: accumulators have no
 `graceful_shutdown_period` (D-187, D-248).
 
+Do not await `aclose` from inside `compensate`, or from inside the batch function
+as a drain: the shutdown would wait for the very call that is waiting for it. The
+accumulator does not detect this.
+
 The example below holds the only batch slot with a slow export, so the second
 item really is queued when its caller's timeout fires:
 
