@@ -42,6 +42,19 @@ Give the shared gate to one `Dispatcher(clock, gates=[shared])` and attach every
 `Scheduler` to that dispatcher, each with its own `gates=`. Remove an idle one
 with `Dispatcher.detach`.
 
+Answered is not released
+------------------------
+`job.done` answers the CALLER. It says nothing about capacity: after an execution
+timeout or a shutdown cancellation it is set while the work is still unwinding and
+still holds every gate. Capacity returns job by job through `Gate.release`, and a
+queue's owner learns that nothing is left from `Scheduler.on_idle` (or `idle`).
+
+Cost of a pump
+--------------
+A scheduler tells its dispatcher where it stands (`Dispatcher.track`) after every
+job that moves, so a pump visits only those with queued or waiting work. Attached
+but idle schedulers cost nothing.
+
 Starting is two steps
 ---------------------
 By default a reserved job launches at once. A `Scheduler(starter=...)` receives

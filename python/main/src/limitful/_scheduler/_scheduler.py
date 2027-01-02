@@ -53,6 +53,11 @@ class Scheduler:
 
     `starter`, when given, receives each reserved job instead of it being
     launched at once; it must later call `launch` or `unreserve`.
+
+    `on_idle`, when set, is called each time the last job has gone: nothing is
+    waiting, queued, reserved or running, and cancelled work has really ended.
+    A job's `done` does not say that. It runs after the job's events, and not at
+    all if a listener of those submitted again.
     """
 
     def __init__(
@@ -65,11 +70,15 @@ class Scheduler:
         gates: Sequence[Gate] = (),
         group: str | None = None,
         starter: Callable[[Job], None] | None = None,
+        on_idle: Callable[[], None] | None = None,
     ) -> None:
         self.source = source
         self.settings = settings
         self.gates = tuple(gates)
         self.group = group
+        self.on_idle = on_idle
+        # Had a job since `on_idle` was last due, so a refusal alone never reports it.
+        self._was_busy = False
         self._dispatcher = dispatcher
         self._clock = dispatcher.clock
         self._announce = Announcer(hub, dispatcher.clock, source=source, group=group)
@@ -250,6 +259,7 @@ class Scheduler:
             )
         job.move(JobState.WAITING)
         self._waiting[job] = None
+        self._track()
         limit = self.settings.pre_admission_timeout
         job.admit_by = None if limit is None else now + limit
         self._arm(job, job.admit_by, "pre-admission")
@@ -261,6 +271,7 @@ class Scheduler:
         limit = self.settings.queue_wait_timeout
         job.expires_at = None if limit is None else now + limit
         self._ready.add(job)
+        self._track()
         self._accepted += 1
         self._arm(job, job.expires_at, "queue-wait")
 
@@ -296,6 +307,7 @@ class Scheduler:
         job.move(JobState.RESERVED)
         job.grants = gates
         self._reserved[job] = None
+        self._track()
         if self._starter is None:
             self.launch(job)
         else:
@@ -338,6 +350,7 @@ class Scheduler:
         self._cancel_grants(job)
         job.move(JobState.QUEUED)
         self._ready.restore(job)
+        self._track()
         self._dispatcher.pump()
         return True
 
@@ -370,8 +383,10 @@ class Scheduler:
             job.move(JobState.FINISHED)
             job.dequeued()
             self._rejected += 1
+            self._track()
             job.resolve(error=ControllerClosedError(source=self.source))
             self._announce.rejected(job.task_name, job.id, "controller-closed")
+        self._report_idle()
 
     def cancel_queued(self) -> None:
         """Cancel every job that has not launched. The caller pumps afterwards."""
@@ -437,10 +452,12 @@ class Scheduler:
             del self._reserved[job]
             self._cancel_grants(job)
         job.move(JobState.FINISHED)
+        self._track()
         job.dequeued()
         self._ended[outcome] += 1
         job.resolve(error=error)
         self._announce.finished(job, outcome, 0.0, error)
+        self._report_idle()
 
     def _cancel_grants(self, job: Job) -> None:
         grants, job.grants = job.grants, ()
@@ -454,6 +471,7 @@ class Scheduler:
         del self._running[job]
         job.stop_timer()
         job.move(JobState.FINISHED)
+        self._track()
         grants, job.grants = job.grants, ()
         for gate in grants:
             gate.release(job)
@@ -468,7 +486,28 @@ class Scheduler:
         self._ended[outcome] += 1
         error = raised if isinstance(raised, Exception) else None
         self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
+        self._report_idle()
         self._dispatcher.pump()
+
+    # -- where this scheduler stands ---------------------------------------------
+
+    def _track(self) -> None:
+        busy = not self.idle
+        self._was_busy = self._was_busy or busy
+        self._dispatcher.track(self, queued=bool(len(self._ready) or self._waiting), busy=busy)
+
+    def _report_idle(self) -> None:
+        if not self._was_busy or not self.idle:
+            return
+        self._was_busy = False
+        if self.on_idle is None:
+            return
+        try:
+            self.on_idle()
+        except Exception as error:  # the owner's bug must not disturb the scheduler
+            asyncio.get_running_loop().call_exception_handler(
+                {"message": f"on_idle of {self.source!r} raised", "exception": error}
+            )
 
     def announce_queued(self, job: Job) -> None:
         """Report a job that had to wait; one that started at once is not reported."""

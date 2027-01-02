@@ -55,6 +55,10 @@ class Dispatcher:
         self.gates = tuple(gates)
         self.timers = Timers(clock)
         self._members: dict[Member, None] = {}
+        # A pump visits only those with queued or waiting work, however many are
+        # attached; `_busy` also holds those with work still running.
+        self._queued: dict[Member, None] = {}
+        self._busy: set[Member] = set()
         self._pumping = False
         self._requests = 0
         self._wake: TimerHandle | None = None
@@ -63,10 +67,21 @@ class Dispatcher:
     @property
     def idle(self) -> bool:
         """No member has anything waiting, queued, reserved or running."""
-        return all(member.idle for member in self._members)
+        return not self._busy
 
     def attach(self, member: Member) -> None:
         self._members[member] = None
+
+    def track(self, member: Member, *, queued: bool, busy: bool) -> None:
+        """Record where `member` stands. It calls this after every job that moves."""
+        if queued:
+            self._queued[member] = None
+        else:
+            self._queued.pop(member, None)
+        if busy:
+            self._busy.add(member)
+        else:
+            self._busy.discard(member)
 
     def detach(self, member: Member) -> None:
         """Forget an idle member, as when a dynamic group is evicted."""
@@ -108,7 +123,7 @@ class Dispatcher:
             handled = self._requests
             wake_at = self._start_eligible()
             admitted = [
-                (member, job) for member in list(self._members) for job in member.admit_waiting()
+                (member, job) for member in list(self._queued) for job in member.admit_waiting()
             ]
             if admitted:
                 queued += admitted
@@ -126,7 +141,7 @@ class Dispatcher:
             now = self.clock.now()
             wake_at: float | None = None
             best: tuple[Member, Job] | None = None
-            for member in list(self._members):
+            for member in list(self._queued):
                 job = member.candidate(now)
                 if job is None:
                     continue
