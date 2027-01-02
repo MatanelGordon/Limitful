@@ -143,7 +143,7 @@ async def test_a_call_that_timed_out_is_cancelled(cluster: Cluster, clock: Manua
 async def test_a_repeated_claim_is_granted_even_when_the_set_is_full(
     server: FakeRedisAdapter,
 ) -> None:
-    arguments = [1_000, "a|1", 1]
+    arguments: list[str | int] = [1_000, "a|1", 1]
 
     replies = [
         await server.evalsha_or_eval(CLAIM.source, CLAIM.sha1, [CLAIMS], arguments)
