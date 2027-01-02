@@ -80,6 +80,7 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
+from ._rate import RateController
 from ._retry import (
     DeferredRetryQueue,
     RetryContext,
@@ -87,6 +88,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
+from ._snapshots import RateControllerSnapshot, ScopeStatus
 from ._time import Clock
 
 try:
@@ -145,6 +147,8 @@ __all__ = [
     "ProbeFailed",
     "ProbeRefreshed",
     "QueueFullError",
+    "RateController",
+    "RateControllerSnapshot",
     "RateJobOptions",
     "RefillQuota",
     "Reject",
@@ -155,6 +159,7 @@ __all__ = [
     "RetryExhaustedError",
     "RetryFinished",
     "RetryPolicy",
+    "ScopeStatus",
     "SetCapacity",
     "SlidingWindow",
     "StartEstimate",
