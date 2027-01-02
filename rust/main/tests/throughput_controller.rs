@@ -282,7 +282,10 @@ fn queued_jobs_survive_the_runtime_that_owned_the_timer() {
         assert!(poll!(older.as_mut()).is_pending()); // waits for the next window
         common::settle().await; // the timer runs as a task of `first`, and sleeps
     });
-    let queued = second.block_on(async { pace.spawn(ok()) });
+    let queued = {
+        let _inside = second.enter();
+        pace.spawn(ok())
+    };
     // Nothing is submitted or finished from here on: only a timer starts jobs.
     drop(first);
     let started = second.block_on(async {
