@@ -77,5 +77,31 @@ class ReadyQueue:
         return bool(self._priorities) and self._priorities[-1] >= priority
 
     def ahead_of(self, priority: int) -> list[Job]:
-        """The queued jobs that certainly start before a new one of `priority`."""
-        return [job for job in self if job.priority >= priority]
+        """The queued jobs that start before a new one of `priority`, in the order
+        `peek` will select them while none leaves and none arrives.
+
+        The order matters to a time gate: a fairness turn can pack the jobs tighter
+        than priority order would, and a lower-priority job may take one.
+        """
+        if len(self._bands) < 2:
+            return [job for job in self if job.priority >= priority]
+        order = list(reversed(self._priorities))
+        bands = [iter(self._bands[band]) for band in order]
+        heads: list[Job | None] = [next(band) for band in bands]
+        left = sum(len(self._bands[band]) for band in order if band >= priority)
+        taken, top, ahead = self._taken, 0, list[Job]()
+        while left:
+            taken += 1
+            while heads[top] is None:
+                top += 1
+            index, job = top, heads[top]
+            if taken % FAIR_EVERY == 0:
+                index, job = min(
+                    ((i, head) for i, head in enumerate(heads) if head is not None),
+                    key=lambda entry: entry[1].sequence,
+                )
+            assert job is not None  # `left` counts jobs that are still at a head or behind one
+            heads[index] = next(bands[index], None)
+            ahead.append(job)
+            left -= job.priority >= priority
+        return ahead

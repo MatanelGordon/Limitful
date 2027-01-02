@@ -61,7 +61,8 @@ there is no hidden default ([D-178](../../decisions.md#d-178-throughputcontrolle
 - **Sliding window.** An exact log of the starts still inside the window, so no
   stretch of `per` seconds holds more than `limit` credits. When `update`
   changes `per`, a start already made never leaves the log earlier than it would
-  have, and new starts use the new period.
+  have, and new starts use the new period. A longer period cannot recall starts
+  that had already left the shorter one.
 - **Token bucket.** The bucket starts full, or with `initial_tokens`, and
   refills steadily at `limit` per `per`. `capacity` is separate from `limit`, so
   a full bucket can start `capacity + limit` credits in the first period.
@@ -71,6 +72,13 @@ there is no hidden default ([D-178](../../decisions.md#d-178-throughputcontrolle
 - **Reset quota.** A job whose `cost` is above `ResetQuota.credits` is refused
   at submission, even if a manual addition would have made room for it, because
   no reset brings that many.
+- **Changing strategy.** The new strategy starts charged with what was just
+  spent, so a switch is never a fresh allowance.
+- **Start estimates.** An estimate follows every limit at once and assumes that
+  nothing queued ahead is cancelled and that no limit changes. There is none
+  (`None`) when only your own change could let the job start: a `ManualQuota`
+  too low for it and the jobs ahead. A `deadline=` is then not refused at
+  submission; it expires in the queue.
 
 ## Recipes
 
