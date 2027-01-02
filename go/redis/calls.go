@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
@@ -12,6 +14,11 @@ import (
 // membersPerCall keeps each script short, because Redis does nothing else
 // while one runs.
 const membersPerCall = 500
+
+// groupsAtOnce is how many groups have a call of a heartbeat on its way at the
+// same time. Leases are renewed with one call for each group that has running
+// work, and all of them have to arrive before the first lease ends.
+const groupsAtOnce = 16
 
 // ask sends one claim to Redis.
 func (b *accurateBudget) ask(claim limitful.SynchronizationClaim) (granted bool, retryAfter time.Duration, err error) {
@@ -314,15 +321,34 @@ func (m batches) add(claim limitful.SynchronizationClaim, member string) {
 	m[claim] = append(m[claim], member)
 }
 
+// send calls for every claim, for several claims at once and for the members of
+// one claim in their order. After a failure it starts nothing more.
 func (m batches) send(call func(limitful.SynchronizationClaim, []string) error) error {
+	var (
+		calls   sync.WaitGroup
+		failure atomic.Pointer[error]
+	)
+	slots := make(chan struct{}, groupsAtOnce)
 	for claim, members := range m {
-		for len(members) > 0 {
-			size := min(len(members), membersPerCall)
-			if err := call(claim, members[:size]); err != nil {
-				return err
-			}
-			members = members[size:]
+		slots <- struct{}{}
+		if failure.Load() != nil {
+			break
 		}
+		calls.Go(func() {
+			defer func() { <-slots }()
+			for len(members) > 0 && failure.Load() == nil {
+				size := min(len(members), membersPerCall)
+				if err := call(claim, members[:size]); err != nil {
+					failure.CompareAndSwap(nil, &err)
+					return
+				}
+				members = members[size:]
+			}
+		})
+	}
+	calls.Wait()
+	if err := failure.Load(); err != nil {
+		return *err
 	}
 	return nil
 }
