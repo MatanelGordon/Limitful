@@ -766,6 +766,149 @@ describe("update", () => {
   });
 });
 
+const inFirst = (ms: number, times: readonly number[]): number =>
+  times.filter((at) => at < ms).length;
+
+describe("an update with a longer period or another strategy", () => {
+  const TEN = { limit: 10, maxQueued: 10_000 } as const;
+  const BUCKET = { type: "token-bucket", capacity: 10 } as const;
+
+  it.each([
+    ["sliding-window", SLIDING, 100, 150, SLIDING],
+    ["fixed-window", FIXED, 100, 150, FIXED],
+    ["sliding-window to fixed-window", SLIDING, 100, 150, FIXED],
+    ["fixed-window to sliding-window", FIXED, 300, 350, SLIDING],
+    ["token-bucket to sliding-window", BUCKET, 1_000, 500, SLIDING],
+    ["token-bucket to fixed-window", BUCKET, 1_000, 500, FIXED],
+  ] as const)(
+    "counts the starts that no longer counted: %s",
+    async (_, strategy, per, updateAt, next) => {
+      const { clock, controller, submit, times } = setup({
+        ...TEN,
+        strategy,
+        per: milliseconds(per),
+      });
+      submit(10);
+      await clock.advance(updateAt);
+      await controller
+        .update({ limit: 10, per: seconds(1), strategy: next })
+        .orThrow();
+      submit(10);
+      await clock.advance(2_000);
+      expect(inFirst(1_000, times())).toBe(10);
+      expect(times()).toHaveLength(20);
+    },
+  );
+
+  it("remembers starts through an update in between", async () => {
+    const { clock, controller, submit, times } = setup({
+      ...TEN,
+      per: milliseconds(100),
+    });
+    submit(10);
+    await clock.advance(150);
+    for (const strategy of [BUCKET, FIXED, SLIDING]) {
+      await controller
+        .update({ limit: 10, per: milliseconds(100), strategy })
+        .orThrow();
+    }
+    await controller
+      .update({ limit: 10, per: seconds(1), strategy: SLIDING })
+      .orThrow();
+    submit(10);
+    await clock.advance(2_000);
+    expect(inFirst(1_000, times())).toBe(10);
+    expect(times()).toHaveLength(20);
+  });
+
+  it.each([SLIDING, FIXED])(
+    "holds nothing back for starts that never happened: $type",
+    async (strategy) => {
+      const { clock, controller, submit } = setup({
+        ...TEN,
+        strategy,
+        per: milliseconds(100),
+      });
+      for (let turn = 0; turn < 3; turn++) {
+        submit(1);
+        await clock.advance(200);
+      }
+      await controller
+        .update({ limit: 10, per: seconds(1), strategy })
+        .orThrow();
+      expect(controller.snapshot().availableCredits).toBe(7);
+    },
+  );
+
+  it("recovers after one period, whatever it has forgotten", async () => {
+    const { clock, controller, submit } = setup({
+      ...TEN,
+      per: milliseconds(10),
+    });
+    for (let turn = 0; turn < 500; turn++) {
+      submit(1);
+      await clock.advance(20);
+    }
+    await controller
+      .update({ limit: 400, per: seconds(10), strategy: SLIDING })
+      .orThrow();
+    expect(controller.snapshot().availableCredits).toBe(0);
+    await clock.advance(10_000);
+    expect(controller.snapshot().availableCredits).toBe(400);
+  });
+
+  // INV-4 for time, with every start ever made on record
+  it("never exceeds a sliding window that updates lead to", async () => {
+    for (let seed = 1; seed <= 60; seed++) {
+      let state = seed;
+      const random = (below: number): number => {
+        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+        return Math.floor((state / 2_147_483_648) * below);
+      };
+      const pick = <T>(from: readonly [T, ...T[]]): T =>
+        from[random(from.length)] ?? from[0];
+      const { clock, controller, run, starts } = setup({
+        limit: 5,
+        maxQueued: 10_000,
+      });
+      let rule: { limit: number; per: number; strategy: ThroughputStrategy } = {
+        limit: 5,
+        per: 1_000,
+        strategy: SLIDING,
+      };
+      let seen = 0;
+      const check = (): void => {
+        for (; seen < starts.length; seen++) {
+          if (rule.strategy.type !== "sliding-window") continue;
+          const at = starts[seen]?.[1] ?? 0;
+          const inWindow = starts
+            .slice(0, seen + 1)
+            .filter(([, other]) => other > at - rule.per).length;
+          expect(inWindow, `seed ${seed}`).toBeLessThanOrEqual(rule.limit);
+        }
+      };
+      for (let turn = 0; turn < 60; turn++) {
+        for (let id = random(4); id > 0; id--) void run(item(turn));
+        await clock.advance(random(250));
+        check();
+        if (random(4) > 0) continue;
+        rule = {
+          limit: 3 + random(6),
+          per: pick([100, 400, 1_000, 3_000]),
+          strategy: pick<ThroughputStrategy>([SLIDING, SLIDING, FIXED, BUCKET]),
+        };
+        const before = starts.length;
+        await controller
+          .update({ ...rule, per: milliseconds(rule.per) })
+          .orThrow();
+        await settle();
+        expect(seen).toBe(before);
+        check();
+      }
+    }
+  });
+});
+
 describe("repeated updates", () => {
   /** The most starts within one second, at no more than 3 a second. */
   const rules: [string, ThroughputStrategy, number][] = [

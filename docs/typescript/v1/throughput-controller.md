@@ -155,6 +155,9 @@ it is.
 - Earlier starts keep counting, and stored credits stay, up to the new capacity.
 - What a higher limit adds becomes available after one period, so an update never
   causes a burst.
+- After a longer `per` or another `strategy`, starts that had stopped counting may
+  count again. If the exact times are no longer known, they all count from the last
+  one. New starts can then wait for up to one period, but never come too early.
 - A lower limit or a lower `maxQueued` never removes a queued job.
 - `initialTokens` has no effect in an update.
 - `expectedGeneration` is optional. It refuses the update if someone else has
