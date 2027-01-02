@@ -13,6 +13,23 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// What a full queue does with a new job.
+///
+/// Rejecting is the default, because it keeps memory bounded and tells the
+/// caller at once.
+///
+/// ```
+/// use limitful::{Overflow, RateController};
+/// use std::time::Duration;
+///
+/// // Up to 100 jobs queue, and up to 20 more callers wait for room, for 2 s at most.
+/// let limit = RateController::builder(8)
+///     .max_queued(100)
+///     .overflow(Overflow::Wait { max_waiting: 20 })
+///     .pre_admission_timeout(Duration::from_secs(2))
+///     .build()?;
+/// # let _ = limit;
+/// # Ok::<(), limitful::ConfigError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow {
     /// Refuse it at once with [`Error::QueueFull`](crate::Error::QueueFull).
@@ -28,6 +45,23 @@ pub enum Overflow {
 }
 
 /// How a utility shuts down.
+///
+/// Either mode refuses new work with [`Error::Closed`](crate::Error::Closed)
+/// from the first `close` on. A later `CancelPending` escalates a drain; no
+/// other repeat changes anything.
+///
+/// ```
+/// use limitful::{ControllerState, RateController, Shutdown};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(8).build()?;
+/// limit.close(Shutdown::Drain); // returns at once
+/// limit.closed().await; // waits for the work that was accepted
+/// assert_eq!(limit.snapshot().state, ControllerState::Closed);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shutdown {
     /// Refuse new work and finish everything already accepted.
@@ -39,7 +73,17 @@ pub enum Shutdown {
 
 /// Identifies a job in events.
 ///
-/// It is for correlation only: two jobs may carry the same id.
+/// It is for correlation only: two jobs may carry the same id. Make one from a
+/// string with [`JobOptions::id`]. A job without one gets a generated id of
+/// the form `job-N`, which no other generated id in the process has.
+///
+/// ```
+/// use limitful::JobId;
+///
+/// let id = JobId::from("report-42");
+/// assert_eq!(id.to_string(), "report-42");
+/// assert_eq!(id, JobId::from(String::from("report-42")));
+/// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct JobId(Id);
 
@@ -85,6 +129,32 @@ impl fmt::Debug for JobId {
 }
 
 /// The latest acceptable moment for a job to **start**.
+///
+/// It bounds the wait, not the work: a job that started in time may run for
+/// as long as it needs. A job is refused at submission with
+/// [`Error::DeadlineUnreachable`](crate::Error::DeadlineUnreachable) when the
+/// controller can prove that it would start too late. A queued job whose
+/// deadline passes is removed, never runs, and resolves to
+/// [`Error::TimedOut`](crate::Error::TimedOut).
+///
+/// ```
+/// use limitful::{Error, JobOptions, RateController, StartDeadline};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(1).build()?;
+/// let _busy = limit.spawn(std::future::pending::<Result<(), std::io::Error>>());
+///
+/// // The one slot never frees, so this job cannot start within 300 ms.
+/// let deadline = StartDeadline::within(Duration::from_millis(300));
+/// let late = limit
+///     .run_with(JobOptions::new().deadline(deadline), async { Ok::<_, std::io::Error>(()) })
+///     .await;
+/// assert!(matches!(late, Err(Error::TimedOut { .. })));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartDeadline(Limit);
 
@@ -97,12 +167,36 @@ enum Limit {
 impl StartDeadline {
     /// Start within `limit` of each submission. A cloned [`JobOptions`] restarts
     /// it for every job or retry attempt.
+    ///
+    /// ```
+    /// use limitful::{JobOptions, StartDeadline};
+    /// use std::time::Duration;
+    ///
+    /// // Every job submitted with these options gets its own 200 ms.
+    /// let deadline = StartDeadline::within(Duration::from_millis(200));
+    /// let options = JobOptions::new().deadline(deadline);
+    /// # let _ = options;
+    /// ```
     #[must_use]
     pub fn within(limit: Duration) -> Self {
         Self(Limit::Within(limit))
     }
 
     /// Start no later than `instant`: one budget shared by every job carrying it.
+    ///
+    /// The instant is tokio's, so it follows paused time in tests.
+    ///
+    /// ```
+    /// use limitful::{JobOptions, StartDeadline};
+    /// use std::time::Duration;
+    /// use tokio::time::Instant;
+    ///
+    /// // One budget for a whole request: each of its jobs must start by then.
+    /// let start_by = StartDeadline::at(Instant::now() + Duration::from_secs(2));
+    /// let lookup = JobOptions::new().deadline(start_by);
+    /// let render = JobOptions::new().deadline(start_by);
+    /// # let _ = (lookup, render);
+    /// ```
     #[must_use]
     pub fn at(instant: Instant) -> Self {
         Self(Limit::At(instant))
@@ -126,6 +220,11 @@ impl StartDeadline {
 }
 
 /// Optional metadata for one job.
+///
+/// Pass it to `run_with`, `spawn_with` or `call_with`. Every option is
+/// optional, and an option a utility cannot honor is refused with
+/// [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions) when the job
+/// is submitted; it is never ignored.
 ///
 /// ```
 /// use limitful::{JobOptions, StartDeadline};
@@ -174,6 +273,11 @@ impl JobOptions {
     /// Credits the job spends on a
     /// [`ThroughputController`](crate::ThroughputController). Counts as `1` when
     /// not set. A `RateController` refuses any explicit cost.
+    ///
+    /// A cost of zero, and a cost above what the controller ever has available
+    /// at once, are refused with
+    /// [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions) when the
+    /// job is submitted.
     #[must_use]
     pub fn cost(mut self, cost: u32) -> Self {
         self.cost = Some(cost);
@@ -188,7 +292,17 @@ impl JobOptions {
     }
 
     /// Cancels the job when `token` fires: queued work is removed, and running
-    /// work is dropped.
+    /// work is dropped. The job then resolves to
+    /// [`Error::Cancelled`](crate::Error::Cancelled) with the stage it was in.
+    ///
+    /// ```
+    /// use limitful::{CancellationToken, JobOptions};
+    ///
+    /// let shutdown = CancellationToken::new();
+    /// // One child token per job: cancelling `shutdown` cancels them all.
+    /// let options = JobOptions::new().cancellation(shutdown.child_token());
+    /// # let _ = options;
+    /// ```
     #[must_use]
     pub fn cancellation(mut self, token: CancellationToken) -> Self {
         self.cancellation = Some(token);
@@ -197,6 +311,8 @@ impl JobOptions {
 }
 
 /// How a [`StartEstimate`] was obtained.
+///
+/// Act on a `Computed` estimate, and treat a `Statistical` one as a hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EstimateBasis {
@@ -207,6 +323,26 @@ pub enum EstimateBasis {
 }
 
 /// When a job submitted now would probably start. It reserves nothing.
+///
+/// A controller's `estimated_start_at` returns it, or `None` when no honest
+/// estimate exists.
+///
+/// ```
+/// use limitful::{EstimateBasis, JobOptions, ThroughputController, ThroughputStrategy};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let strategy = ThroughputStrategy::FixedWindow;
+/// let pace = ThroughputController::builder(1, Duration::from_secs(10), strategy).build()?;
+/// pace.run(async { Ok::<_, std::io::Error>(()) }).await?; // spends this window's credit
+///
+/// let estimate = pace.estimated_start_at(&JobOptions::new()).expect("the schedule is known");
+/// assert_eq!(estimate.basis, EstimateBasis::Computed);
+/// assert_eq!(estimate.starts_in(), Duration::from_secs(10));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StartEstimate {

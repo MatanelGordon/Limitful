@@ -81,7 +81,8 @@ pub(crate) fn name_or_generated(name: Option<Arc<str>>, kind: &str) -> Arc<str> 
 macro_rules! queue_methods {
     () => {
         /// What a full queue does with a new job. The default is
-        /// [`Overflow::Reject`](crate::Overflow::Reject).
+        /// [`Overflow::Reject`](crate::Overflow::Reject), which keeps memory
+        /// bounded.
         pub fn overflow(mut self, overflow: $crate::Overflow) -> Self {
             self.queue.overflow = overflow;
             self
@@ -89,6 +90,12 @@ macro_rules! queue_methods {
 
         /// How long a caller may wait for room in a full queue. Needs an
         /// [`overflow`](Self::overflow) mode that waits. Not limited by default.
+        ///
+        /// A caller that waits longer gets
+        /// [`Error::TimedOut`](crate::Error::TimedOut) with
+        /// [`TimeoutStage::PreAdmission`](crate::TimeoutStage::PreAdmission), and
+        /// its job never enters the queue. Zero is a configuration error, and
+        /// so is this option under `Overflow::Reject`, where nobody waits.
         pub fn pre_admission_timeout(mut self, timeout: ::std::time::Duration) -> Self {
             self.queue.pre_admission_timeout = Some(timeout);
             self
@@ -96,12 +103,22 @@ macro_rules! queue_methods {
 
         /// How long a job may stay queued. An expired job is removed and never
         /// runs. Not limited by default.
+        ///
+        /// Its caller gets [`Error::TimedOut`](crate::Error::TimedOut) with
+        /// [`TimeoutStage::QueueWait`](crate::TimeoutStage::QueueWait). Zero is
+        /// a configuration error.
         pub fn queue_wait_timeout(mut self, timeout: ::std::time::Duration) -> Self {
             self.queue.queue_wait_timeout = Some(timeout);
             self
         }
 
         /// How long work may run before it is dropped. Not limited by default.
+        ///
+        /// The work future is not polled again, its place is released, and its
+        /// caller gets [`Error::TimedOut`](crate::Error::TimedOut) with
+        /// [`TimeoutStage::Execution`](crate::TimeoutStage::Execution). Effects
+        /// the work already caused remain, so the outcome of a write is then
+        /// unknown. Zero is a configuration error.
         pub fn execution_timeout(mut self, timeout: ::std::time::Duration) -> Self {
             self.queue.execution_timeout = Some(timeout);
             self
@@ -112,7 +129,8 @@ macro_rules! queue_methods {
         /// are cancelled.
         ///
         /// Without it, `CancelPending` drops running work at once, and `Drain`
-        /// waits for as long as the work takes.
+        /// waits for as long as the work takes. Work that finishes within the
+        /// period returns its own result. Zero is a configuration error.
         pub fn graceful_shutdown_period(mut self, period: ::std::time::Duration) -> Self {
             self.queue.graceful_shutdown_period = Some(period);
             self
