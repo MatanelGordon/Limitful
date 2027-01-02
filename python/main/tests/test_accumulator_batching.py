@@ -120,21 +120,50 @@ async def test_a_later_item_does_not_restart_the_window(kind: Kind, clock: Manua
         assert batch.calls == [["a", "b"]]
 
 
-# AA-005: an item that arrives while the only slot is busy still gets its window
-async def test_an_item_arriving_during_a_batch_opens_its_own_window(
+# AA-006: what is left behind a full batch leaves as soon as the slot frees
+async def test_an_item_left_behind_a_full_batch_needs_no_window(
     kind: Kind, clock: ManualClock
 ) -> None:
-    batch = Batch()
-    async with make(kind, batch, clock=clock, size=3, interval=0.5) as acc:
-        tasks = [asyncio.create_task(acc.submit(item)) for item in "abcd"]
-        await settle()
-        assert batch.calls == [["a", "b", "c"]]
-
-        await clock.advance(0.499)
-        assert batch.calls == [["a", "b", "c"]]
-        await clock.advance(0.001)
+    batch = Batch(gated=True)
+    async with make(kind, batch, clock=clock, size=3) as acc:
+        await start(acc, *"abcd")
+        await batch.release()
         assert batch.calls == [["a", "b", "c"], ["d"]]
-        assert await asyncio.gather(*tasks) == ["A", "B", "C", "D"]
+        assert clock.now() == 0.0
+        await batch.open()
+
+
+# AA-006 (D-046, "queued work remains, fire the next batch immediately"): an item that
+# arrived while no slot was free opens no window
+async def test_an_item_that_arrived_during_a_batch_leaves_when_it_ends(
+    kind: Kind, clock: ManualClock
+) -> None:
+    batch = Batch(gated=True)
+    async with make(kind, batch, clock=clock, size=2) as acc:
+        await start(acc, "a", "b")
+        await start(acc, "c")
+        assert clock.pending_timers == 0
+        await clock.advance(0.1)
+        await batch.release()
+        assert batch.calls == [["a", "b"], ["c"]]
+        await batch.open()
+
+
+# AA-007: another batch ending does not cut short a window that opened with a slot free
+async def test_a_window_opened_with_a_free_slot_runs_its_full_length(
+    kind: Kind, clock: ManualClock
+) -> None:
+    batch = Batch(gated=True)
+    async with make(kind, batch, clock=clock, size=3, max_concurrent_batches=2) as acc:
+        await start(acc, "a")
+        await clock.advance(1.0)
+        await start(acc, "b")
+        await batch.release()
+        await clock.advance(0.999)
+        assert batch.calls == [["a"]]
+        await clock.advance(0.001)
+        assert batch.calls == [["a"], ["b"]]
+        await batch.open()
 
 
 # AA-006: while backlog remains, consecutive batches fire immediately with no cadence wait

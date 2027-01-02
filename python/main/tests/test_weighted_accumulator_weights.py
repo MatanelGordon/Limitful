@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 import pytest
-from _accumulator_helpers import Batch, failure_of, start
+from _accumulator_helpers import Batch, Weighted, failure_of, start
 
 from limitful import (
     BatchStarted,
@@ -49,7 +49,7 @@ def weighted(
     **options: Any,
 ) -> WeightedAsyncAccumulator[str, str]:
     options.setdefault("weight", weight_of)
-    return WeightedAsyncAccumulator(
+    return Weighted(
         batch,
         max_batch_weight=budget,
         over_max=over_max,
@@ -88,11 +88,9 @@ async def test_an_item_that_does_not_fit_is_carried_over(
         acc.subscribe(recorder)
         tasks = await start(acc, "a:6", "b:6")
 
-        assert batch.calls == [["a:6"]]  # closed because b would not fit
-        await clock.advance(0.999)
-        assert len(batch.calls) == 1  # b opened a window of its own
-        await clock.advance(0.001)
+        # a closed because b would not fit; b left when the slot freed, with no window
         assert batch.calls == [["a:6"], ["b:6"]]
+        assert clock.now() == 0.0
         assert [task.result() for task in tasks] == ["A:6", "B:6"]
 
     (carried,) = recorder.of_type(ItemCarriedOver)

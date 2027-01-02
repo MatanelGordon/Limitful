@@ -168,11 +168,15 @@ class BatchStarted(LimitfulEvent):
 
 @dataclass(frozen=True, slots=True)
 class BatchFinished(LimitfulEvent):
-    """A batch call ended."""
+    """A batch call ended.
+
+    `error` is what the batch function raised, or the contract violation of its result.
+    """
 
     batch_id: str
     outcome: JobOutcome
     duration: float
+    error: Exception | None = None
 
 
 @dataclass(frozen=True, slots=True)

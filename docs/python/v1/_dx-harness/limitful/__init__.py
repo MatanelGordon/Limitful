@@ -306,6 +306,7 @@ class BatchFinished(LimitfulEvent):
     batch_id: str
     outcome: _Outcome
     duration: float
+    error: Exception | None = None
 
 
 @dataclass(frozen=True, slots=True)

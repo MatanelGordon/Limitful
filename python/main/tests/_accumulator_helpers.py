@@ -7,6 +7,7 @@ WAA-016: the weighted class behaves the same wherever weight does not matter.
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from types import TracebackType
 from typing import Any, Literal
 
 from limitful import AsyncAccumulator, WeightedAsyncAccumulator
@@ -70,6 +71,47 @@ class Batch:
         await settle()
 
 
+async def _leave_at_once(acc: AsyncAccumulator[str, str], failed: bool) -> None:
+    """Stop the work of a test that failed inside `async with`.
+
+    The exit drains, and a drain waits forever for a gate that only the rest of the
+    block would have opened: a regression would show as a hang instead of a failure.
+    """
+    if not failed:
+        return
+    for hook in (acc._settings.batch, acc._settings.compensate):  # pyright: ignore[reportPrivateUsage]
+        gate = getattr(hook, "gate", None)
+        if isinstance(gate, asyncio.Event):
+            gate.set()
+    await acc.aclose(mode="cancel-pending")
+
+
+class Plain(AsyncAccumulator[str, str]):
+    """An `AsyncAccumulator` that a failed test leaves at once."""
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await _leave_at_once(self, exc_type is not None)
+        await super().__aexit__(exc_type, exc, tb)
+
+
+class Weighted(WeightedAsyncAccumulator[str, str]):
+    """A `WeightedAsyncAccumulator` that a failed test leaves at once."""
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await _leave_at_once(self, exc_type is not None)
+        await super().__aexit__(exc_type, exc, tb)
+
+
 def make(
     kind: Kind,
     batch: Callable[[Sequence[str]], Awaitable[Any]],
@@ -81,10 +123,10 @@ def make(
 ) -> AsyncAccumulator[str, str]:
     """An accumulator of either class whose batches hold at most `size` items."""
     if kind == "plain":
-        return AsyncAccumulator(
+        return Plain(
             batch, max_batch_size=size, accumulation_interval=interval, clock=clock, **options
         )
-    return WeightedAsyncAccumulator(
+    return Weighted(
         batch,
         weight=lambda _item: 1,
         max_batch_weight=size,

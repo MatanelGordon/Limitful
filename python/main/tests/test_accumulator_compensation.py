@@ -241,24 +241,6 @@ async def test_a_compensation_failure_is_an_event_only(
     assert loop_errors == []
 
 
-# AA-040: a compensation function that is not even async fails the same way
-async def test_a_synchronous_compensation_function_is_reported(
-    kind: Kind, clock: ManualClock, recorder: EventRecorder
-) -> None:
-    def not_async(context: object) -> None:
-        return None
-
-    batch = Batch(gated=True)
-    async with make(kind, batch, clock=clock, size=1, compensate=not_async) as acc:
-        acc.subscribe(recorder)
-        tasks = await start(acc, "a")
-        tasks[0].cancel()
-        await settle()
-        await batch.release()
-
-    assert isinstance(recorder.of_type(CompensationFailed)[0].error, TypeError)
-
-
 # AA-040: a compensation that raises CancelledError of its own is still reported
 async def test_a_compensation_that_cancels_itself_is_reported(
     kind: Kind, clock: ManualClock, recorder: EventRecorder

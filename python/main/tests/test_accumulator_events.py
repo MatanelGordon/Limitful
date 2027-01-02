@@ -140,6 +140,7 @@ async def test_non_executions_are_observable(
         batch,
         clock=clock,
         size=1,
+        interval=0.5,
         max_queued=2,
         overflow=Wait(max_waiting=2),
         queue_wait_timeout=1.0,

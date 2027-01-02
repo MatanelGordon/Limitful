@@ -55,6 +55,17 @@ class Item(Generic[I]):
 
 
 @dataclass(eq=False, slots=True)
+class Flush(Generic[I]):
+    """One `flush()` call and what it still waits for."""
+
+    # Every item admitted up to this number has to finish.
+    barrier: int
+    # Callers that were waiting for room at the call and have not been admitted yet.
+    joining: dict[Item[I], None]
+    done: "asyncio.Future[None]"
+
+
+@dataclass(eq=False, slots=True)
 class Batch(Generic[I]):
     """A closed batch, from taking its slot until its function has really ended."""
 

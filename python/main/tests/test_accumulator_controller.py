@@ -541,7 +541,13 @@ async def test_a_batch_nobody_waits_for_is_never_called(kind: Kind, clock: Manua
 
     batch = Batch()
     async with make(
-        kind, batch, clock=clock, size=1, controller=Stubborn(), queue_wait_timeout=1.0
+        kind,
+        batch,
+        clock=clock,
+        size=1,
+        interval=0.5,
+        controller=Stubborn(),
+        queue_wait_timeout=1.0,
     ) as acc:
         tasks = await start(acc, "a")
         await clock.advance(1.0)

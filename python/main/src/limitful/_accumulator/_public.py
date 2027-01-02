@@ -9,7 +9,14 @@ from .._time import Clock
 from ._correlate import Mismatch
 from ._engine import Engine
 from ._forming import Forming
-from ._options import BatchOptions, Duration, OverMax, build_settings, check_weighting
+from ._options import (
+    BatchOptions,
+    Duration,
+    OverMax,
+    build_settings,
+    check_weighting,
+    warn_if_senseless,
+)
 from ._values import Compensation
 
 I = TypeVar("I")  # noqa: E741  # the name the docs and the type stub use for the item type
@@ -91,6 +98,7 @@ class AsyncAccumulator(Engine[I], Generic[I, T]):
             weigh=None,
             over_max=None,
         )
+        warn_if_senseless(settings, size)
         super().__init__(
             kind="accumulator",
             name=name,
@@ -191,6 +199,7 @@ class WeightedAsyncAccumulator(AsyncAccumulator[I, T]):
             weigh=weight,
             over_max=over_max,
         )
+        warn_if_senseless(settings, max_batch_size)
         # Not AsyncAccumulator's constructor, whose signature requires a size bound.
         super(AsyncAccumulator, self).__init__(
             kind="weighted-accumulator",
