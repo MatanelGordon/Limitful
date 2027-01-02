@@ -5,8 +5,8 @@ type Spend = {
   open: number;
 };
 
-/** More starts than this never wait for an answer. Older ones count as confirmed. */
-const MOST_SPENDS = 1_024;
+/** The most starts that may wait for an answer. Older ones count as confirmed. */
+export const MOST_OPEN_SPENDS = 1_024;
 
 /** Absorbs the rounding of fractional costs. */
 const ROUNDING = 1e-9;
@@ -84,7 +84,7 @@ export class SpendLog<State> {
       const first = this.#spends[0];
       if (
         first === undefined ||
-        (first.open > ROUNDING && this.#spends.length <= MOST_SPENDS)
+        (first.open > ROUNDING && this.#spends.length <= MOST_OPEN_SPENDS)
       ) {
         return;
       }

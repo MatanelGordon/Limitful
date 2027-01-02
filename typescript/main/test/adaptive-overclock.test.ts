@@ -455,3 +455,18 @@ describe("configuration", () => {
     expect(grouped({}, { adaptive })).toThrow("groups.a.adaptive");
   });
 });
+
+it("paces the next start by the limit as it is now", async () => {
+  const control = manualPolicy({ every: seconds(2) });
+  const { clock, load, starts } = throughputSetup(control.policy, {
+    limit: 3_600,
+    per: minutes(60),
+    strategy: { type: "token-bucket", capacity: 100 },
+    smooth: true,
+  });
+  control.propose = ({ now }) => (now < 4_000 ? set(1) : NOMINAL);
+  load(10);
+  await clock.advance(6_000);
+  // From 2 s on one start per hour, and from 4 s on one per second again.
+  expect(starts).toEqual([0, 1_000, 2_000, 4_000, 5_000, 6_000]);
+});

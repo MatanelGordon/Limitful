@@ -17,6 +17,8 @@ export type Limit = Readonly<{
   maxCost?: (() => number) | undefined;
   /** When a new limit would allow nothing that this one does not. Left out if that is always so. */
   freshAt?: ((now: number) => number) | undefined;
+  /** Left out if the lanes are independent. With a scope, they never are. */
+  lanesShareLimit?: boolean;
   announces?: SchedulerOptions["announces"];
   dispatchBatch?: number;
 }>;
@@ -34,7 +36,13 @@ export function enforce(
   limit: Limit,
   options: Omit<
     SchedulerOptions,
-    "gate" | "claims" | "announces" | "dispatchBatch" | "onOutcome" | "onQueued"
+    | "gate"
+    | "claims"
+    | "lanesShareLimit"
+    | "announces"
+    | "dispatchBatch"
+    | "onOutcome"
+    | "onQueued"
   > &
     Readonly<{
       /** Who the scope sees. Left out if no other scheduler has the same `controllerId`. */
@@ -62,6 +70,7 @@ export function enforce(
         : limitClaims(limit.gate, options.lanes.length),
     ),
     claims: claims && { ...claims, clock, claimantId, lastInstances },
+    lanesShareLimit: limit.lanesShareLimit ?? claims !== undefined,
     // A task that ran was routed to its group, so its error is never about routing.
     onOutcome:
       adaptation &&

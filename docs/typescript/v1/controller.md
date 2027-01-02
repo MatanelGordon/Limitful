@@ -170,9 +170,9 @@ const result = await loadUser(
 
 Calls with the same priority start in the order they came. Every eighth start
 goes to the call that has waited longest, so a low priority still gets its turn.
+With static groups, the same share holds within each group.
 With `synchronization`, the order is not exact, because several calls wait for an
 answer at the same time.
-With static groups, that also holds within each group.
 
 A wrong option gives an `invalid-call-options` error. The job does not run.
 

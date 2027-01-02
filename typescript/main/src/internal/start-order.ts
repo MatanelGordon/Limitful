@@ -1,9 +1,10 @@
 import type { Gate } from "./gate.js";
 import type { Job } from "./job.js";
 import type { Lane } from "./lane.js";
+import type { RoundedRehearsal } from "./rounded-rehearsal.js";
 
-/** Every eighth start goes to the oldest job, so no priority starves. */
-const FAIR_START_INTERVAL = 8;
+/** So many starts go by priority before one goes to the oldest job. Then no priority starves. */
+const STARTS_BY_PRIORITY = 7;
 
 /** How many queued jobs a rehearsal looks at. The default queue fits. */
 const MOST_REHEARSED = 1_024;
@@ -11,13 +12,20 @@ const MOST_REHEARSED = 1_024;
 /**
  * Decides which queued job starts next.
  *
- * Turns are counted for each lane and for all of them together. With only the
- * common count, a lane that is full whenever its turn comes would miss it every
- * time. With only the lanes' own, a lane of low priorities could wait forever
- * for a limit that all lanes share.
+ * Turns are counted for each lane. Lanes that share a limit also count them
+ * together, because a lane of low priorities could otherwise wait forever for
+ * that limit. A common turn goes to the lane with the oldest job. The lane pays
+ * for it with its own turns, so none gives more than its share to old jobs.
  */
 export class StartOrder {
+  readonly #sharesLimit: boolean;
   #startsSinceFair = 0;
+  /** Where the last rehearsal stopped because it could not tell. */
+  #horizon: Readonly<{ lane: Lane; band: number; at: number }> | undefined;
+
+  constructor(sharesLimit: boolean) {
+    this.#sharesLimit = sharesLimit;
+  }
 
   /**
    * Picks the next job, or reports when the earliest one could start. A lane
@@ -28,20 +36,20 @@ export class StartOrder {
     gate: Gate,
     now: number,
   ): { job: Job | undefined; wakeAt: number } {
-    const fair = isFairTurn(this.#startsSinceFair);
+    const fair = this.#isCommonTurn;
     let best: { job: Job; rank: Job } | undefined;
     let wakeAt = Infinity;
     for (const lane of lanes) {
       const highest = lane.highest();
       if (highest === undefined) continue;
-      const isOldestNext = fair || isFairTurn(lane.startsSinceFair);
+      const isOldestNext = isFairStart(lane, fair);
       const job = (isOldestNext ? lane.oldest() : undefined) ?? highest;
       const eligibleAt = Math.max(
         lane.blockedUntil(job.cost),
         gate.eligibleAt(lane.index, job.cost, now),
       );
       // A lane's own turn changes its order, not its place among the others.
-      const rank = fair ? job : highest;
+      const rank = (fair ? lane.oldest() : undefined) ?? highest;
       if (eligibleAt > now) wakeAt = Math.min(wakeAt, eligibleAt);
       else if (best === undefined || goesFirst(rank, best.rank, fair)) {
         best = { job, rank };
@@ -52,34 +60,54 @@ export class StartOrder {
 
   /** Records that `job`, still in its lane, is starting now. */
   countStart(job: Job, lane: Lane): void {
-    const fair = isFairTurn(this.#startsSinceFair);
-    job.hasFairTurn = fair || isFairTurn(lane.startsSinceFair);
-    lane.startsSinceFair = job.hasFairTurn ? 0 : lane.startsSinceFair + 1;
-    this.#startsSinceFair = fair ? 0 : this.#startsSinceFair + 1;
+    const fair = this.#isCommonTurn;
+    const inLane = stepOf(isFairStart(lane, fair));
+    const inAll = stepOf(fair);
+    job.turn = { inLane, inAll };
+    lane.startsSinceFair += inLane;
+    this.#startsSinceFair += inAll;
   }
 
-  /** A synchronization scope denied the start. Without this, every fair turn could be lost. */
-  returnTurn(job: Job, lane: Lane): void {
-    if (!job.hasFairTurn) return;
-    lane.startsSinceFair = FAIR_START_INTERVAL - 1;
-    this.#startsSinceFair = FAIR_START_INTERVAL - 1;
+  /** The start did not happen after all. Other jobs may have started since. */
+  uncountStart(job: Job, lane: Lane): void {
+    lane.startsSinceFair -= job.turn.inLane;
+    this.#startsSinceFair -= job.turn.inAll;
+  }
+
+  /**
+   * Whether an earlier rehearsal showed that the jobs ahead make it impossible
+   * to tell. A job that came later can only add to them.
+   */
+  isBeyondHorizon(lane: Lane, band: number, giveUpAt: number): boolean {
+    const horizon = this.#horizon;
+    return (
+      horizon?.lane === lane && band <= horizon.band && giveUpAt > horizon.at
+    );
+  }
+
+  /** To be called when a job leaves its queue, or the gate changes. */
+  forgetHorizon(): void {
+    this.#horizon = undefined;
   }
 
   /**
    * When a new job with this band and cost would start in a lane, if every job
    * ahead of it keeps its place. Jobs that expire first are left out. May stop
    * early and return a time at or after `giveUpAt` once that is certain.
-   * Undefined if too many jobs are ahead to tell.
+   *
+   * Undefined if too many jobs are ahead to tell, or if one of them expires
+   * because of a timer that is a little late, which can let others start earlier.
    */
   rehearse(
     lane: Lane,
     call: Readonly<{ band: number; cost: number }>,
     trial: GateTrial,
+    rounded: RoundedRehearsal,
     now: number,
     giveUpAt: number,
   ): number | undefined {
     const heads = lane.heads();
-    let turn = this.#startsSinceFair;
+    let turn = lane.startsSinceFair;
     let at = now;
     for (let looked = 0; looked < MOST_REHEARSED; looked++) {
       const fair = isFairTurn(turn);
@@ -90,25 +118,43 @@ export class StartOrder {
       );
       if (job === undefined) return startAt;
       heads[job.band] = job.next;
-      if (startAt >= job.expiresAt) {
+      const { cost, expiresAt } = job;
+      if (startAt >= expiresAt) {
         // Until then it held up everything behind it.
-        at = Math.max(at, job.expiresAt);
-      } else {
-        if (startAt === Infinity || startAt >= giveUpAt) return startAt;
-        // A job that may start later than this may also expire first.
-        if (!trial.isLowerBound || job.expiresAt === Infinity) {
-          trial.spend(job.cost, startAt);
-        }
-        at = startAt;
-        turn = fair ? 0 : turn + 1;
+        at = Math.max(at, expiresAt);
+        rounded.expire(expiresAt);
+        continue;
+      }
+      if (startAt === Infinity || startAt >= giveUpAt) return startAt;
+      at = startAt;
+      turn += stepOf(fair);
+      if (!trial.isLowerBound) {
+        if (!rounded.start(cost, expiresAt)) break;
+        trial.spend(cost, startAt);
+      } else if (expiresAt === Infinity) {
+        // Any other job may start later than this, and so expire first.
+        trial.spend(cost, startAt);
       }
     }
+    this.#horizon = { lane, band: call.band, at };
     return undefined;
+  }
+
+  get #isCommonTurn(): boolean {
+    return this.#sharesLimit && isFairTurn(this.#startsSinceFair);
   }
 }
 
 const isFairTurn = (startsSince: number): boolean =>
-  startsSince + 1 >= FAIR_START_INTERVAL;
+  startsSince >= STARTS_BY_PRIORITY;
+
+/** Whether a lane starts its oldest job next. It may take a turn early, but only one. */
+const isFairStart = (lane: Lane, isCommonTurn: boolean): boolean =>
+  isFairTurn(lane.startsSinceFair) ||
+  (isCommonTurn && lane.startsSinceFair >= 0);
+
+/** How a start changes a count, so that one in eight is fair in the long run. */
+const stepOf = (isFair: boolean): number => (isFair ? -STARTS_BY_PRIORITY : 1);
 
 /** A copy of a gate's state that can be spent without consequences. */
 export type GateTrial = Readonly<{

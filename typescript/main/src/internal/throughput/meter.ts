@@ -10,8 +10,12 @@ type Carried = Readonly<{
   strategy: StrategyMeter;
   quota: QuotaLedger | undefined;
   lastStart: number;
-  pacedUntil: number;
+  pacedFrom: number;
+  lastCost: number;
 }>;
+
+/** Timers fire at whole milliseconds, so a start can be late by nearly one. */
+const TIMER_STEP = 1;
 
 /**
  * Everything that decides when a job may start under a {@link ThroughputRule}:
@@ -23,7 +27,9 @@ export class ThroughputMeter {
   #strategy: StrategyMeter;
   #quota: QuotaLedger | undefined;
   #lastStart = -Infinity;
-  #pacedUntil = -Infinity;
+  /** The time the last start counts as for the pace. */
+  #pacedFrom = -Infinity;
+  #lastCost = 0;
 
   constructor(
     rule: ThroughputRule,
@@ -45,7 +51,8 @@ export class ThroughputMeter {
           new QuotaLedger(rule.quota, now));
     if (carried !== undefined) {
       this.#lastStart = carried.lastStart;
-      this.#pacedUntil = carried.pacedUntil;
+      this.#pacedFrom = carried.pacedFrom;
+      this.#lastCost = carried.lastCost;
     }
   }
 
@@ -76,10 +83,32 @@ export class ThroughputMeter {
     this.#strategy.spend(cost, now);
     this.#quota?.spend(cost, now);
     this.#lastStart = now;
-    if (this.rule.smooth) {
-      // Counting from the real start means a late timer is never caught up.
-      this.#pacedUntil = now + (cost * this.rule.per) / this.#limit;
-    }
+    this.#pacedFrom = this.#paceFrom(cost, now);
+    this.#lastCost = cost;
+  }
+
+  /** Worked out from the limit as it is now, so a change of it counts at once. */
+  get #pacedUntil(): number {
+    return this.rule.smooth
+      ? this.#pacedFrom + this.#paceOf(this.#lastCost)
+      : -Infinity;
+  }
+
+  /**
+   * The time a start at `now` counts as. A start that is late by less than a
+   * timer step counts as on time, so the steps do not add up. One that is later
+   * is not caught up. But if several starts fit in a step, those of one step
+   * may follow at once, or there could never be more than one per timer.
+   */
+  #paceFrom(cost: number, now: number): number {
+    if (!this.rule.smooth) return now;
+    const late = now - this.#pacedUntil;
+    if (late >= 0 && late < TIMER_STEP) return this.#pacedUntil;
+    return late > 0 && this.#paceOf(cost) < TIMER_STEP ? now - TIMER_STEP : now;
+  }
+
+  #paceOf(cost: number): number {
+    return (cost * this.rule.per) / this.#limit;
   }
 
   /**
@@ -131,10 +160,12 @@ export class ThroughputMeter {
     const initialTokens =
       (strategy.type === "token-bucket" ? strategy.initialTokens : undefined) ??
       this.#strategy.maxCost;
+    // A new meter may let the starts of one timer step follow at once.
+    const headStart = this.#paceOf(1) < TIMER_STEP ? TIMER_STEP : 0;
     return Math.max(
       this.#strategy.eligibleAt(initialTokens, now),
       this.#quota?.eligibleAt(initialCredits, now) ?? -Infinity,
-      this.#pacedUntil,
+      this.#pacedUntil + headStart,
       this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
     );
   }
@@ -159,7 +190,8 @@ export class ThroughputMeter {
       strategy: this.#strategy,
       quota: this.#quota,
       lastStart: this.#lastStart,
-      pacedUntil: this.#pacedUntil,
+      pacedFrom: this.#pacedFrom,
+      lastCost: this.#lastCost,
     });
   }
 
@@ -170,7 +202,8 @@ export class ThroughputMeter {
     copy.#strategy = this.#strategy.clone();
     copy.#quota = this.#quota?.clone();
     copy.#lastStart = this.#lastStart;
-    copy.#pacedUntil = this.#pacedUntil;
+    copy.#lastCost = this.#lastCost;
+    copy.#pacedFrom = this.#pacedFrom;
     return copy;
   }
 }
