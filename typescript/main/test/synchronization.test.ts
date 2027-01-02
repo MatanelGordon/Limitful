@@ -14,6 +14,7 @@ import {
   type SynchronizationCapability,
   type SynchronizationScope,
   type ThroughputControllerOptions,
+  type ThroughputRule,
 } from "../src/index.js";
 import {
   ALL_CAPABILITIES,
@@ -878,6 +879,12 @@ describe("losing the scope", () => {
   });
 });
 
+const perMinute = (limit: number): ThroughputRule => ({
+  limit,
+  per: minutes(1),
+  strategy: { type: "sliding-window" },
+});
+
 describe("a throughput controller with a scope", () => {
   it("shares its credits and continues when they come back", async () => {
     const clock = new VirtualClock();
@@ -988,6 +995,72 @@ describe("a throughput controller with a scope", () => {
       ok: false,
       error: { type: "queued-cost-too-high", cost: 2, maxCost: 1 },
     });
+  });
+
+  // SP-015
+  it("gives up its rule when it closes, however often it was updated", async () => {
+    const clock = new VirtualClock();
+    const provider = createInMemorySynchronization({ clock });
+    const connect = (limit: number) =>
+      setupThroughput(
+        { limit },
+        clock,
+        new ScriptedScope(provider.scope("api")),
+      );
+    const first = connect(5);
+    await first.controller.update(perMinute(6)).orThrow();
+    await first.controller.update(perMinute(9)).orThrow();
+    void first.run(item(0));
+    await settle();
+    first.task.succeed(0);
+    await first.controller.close().orThrow();
+    expect(first.scope.forgotten).toContain(first.controller.id);
+    await clock.advance(60_000);
+
+    const [second, third] = [connect(2), connect(2)];
+    for (let id = 1; id < 4; id++) {
+      void second.run(item(id));
+      void third.run(item(id));
+    }
+    await settle();
+    const started = [...second.task.started, ...third.task.started];
+    expect(started).toHaveLength(2);
+  });
+
+  // SP-015
+  it("raises the limit once every controller has it, also if one is idle", async () => {
+    const clock = new VirtualClock();
+    const provider = createInMemorySynchronization({ clock });
+    const [busy, idle] = [1, 2].map(() =>
+      setupThroughput(
+        { limit: 1 },
+        clock,
+        new ScriptedScope(provider.scope("api")),
+      ),
+    ) as [
+      ReturnType<typeof setupThroughput>,
+      ReturnType<typeof setupThroughput>,
+    ];
+    void idle.run(item(0));
+    await settle();
+    await busy.controller.update(perMinute(3)).orThrow();
+    for (let id = 1; id < 9; id++) void busy.run(item(id));
+    await clock.advance(60_000);
+    expect(busy.task.started).toEqual([1]);
+
+    await idle.controller.update(perMinute(3)).orThrow();
+    await clock.advance(60_000);
+    expect(busy.task.started).toEqual([1, 2, 3, 4]);
+  });
+
+  it("finishes closing although the scope cannot forget its rule", async () => {
+    const { controller, scope } = setupThroughput();
+    const { types } = recordEvents(controller);
+    scope.forgetRule = () => {
+      throw new Error("gone");
+    };
+    await controller.close().orThrow();
+    expect(types()).toContain("synchronization-failed");
   });
 
   it("lets only the scope pace starts", async () => {

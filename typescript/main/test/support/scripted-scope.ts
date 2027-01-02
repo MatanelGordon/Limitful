@@ -36,6 +36,7 @@ export class ScriptedScope implements SynchronizationScope {
   readonly claims: SynchronizationClaim[] = [];
   readonly signals: AbortSignal[] = [];
   readonly releases: GrantedClaim[] = [];
+  readonly forgotten: string[] = [];
   /** Runs instead of the backend. May throw or return anything. */
   onClaim: ((request: SynchronizationClaim) => unknown) | undefined;
   onRelease: ((claim: GrantedClaim) => unknown) | undefined;
@@ -71,7 +72,7 @@ export class ScriptedScope implements SynchronizationScope {
       }
       return result;
     });
-    if (!this.isPaused) return decision as never;
+    if (!this.isPaused) return decision;
     return new Promise<void>((resolve) => this.#waiting.push(resolve)).then(
       () => decision,
     ) as never;
@@ -82,6 +83,11 @@ export class ScriptedScope implements SynchronizationScope {
     if (this.onRelease !== undefined) return this.onRelease(claim) as never;
     this.#held.delete(claim.request.identity.reservation);
     return this.#backend.release(claim, options);
+  };
+
+  forgetRule = (controllerId: string): void => {
+    this.forgotten.push(controllerId);
+    this.#backend.forgetRule(controllerId);
   };
 
   snapshot = (): CoordinatedSnapshot => ({
