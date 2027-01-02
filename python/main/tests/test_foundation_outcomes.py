@@ -317,16 +317,18 @@ def _origin(outcome: object) -> tuple[str | None, str | None]:
 # One failed batch reaching several callers: every stamp lands before any capture reads.
 async def test_each_task_reads_its_own_stamp_of_a_shared_exception() -> None:
     shared = ValueError("batch failed")
-    batch_done = asyncio.Event()
+    all_marked = asyncio.Event()
 
     async def submit(job_id: str) -> None:
-        await batch_done.wait()
         mark_job_failure(shared, source="acc", job_id=job_id)
-        raise shared
+        try:
+            raise shared
+        finally:
+            await all_marked.wait()  # unwinding that suspends, as a cleanup can
 
     callers = [asyncio.create_task(capture(submit(f"job-{n}"))) for n in range(3)]
     await asyncio.sleep(0)
-    batch_done.set()
+    all_marked.set()
 
     outcomes = await asyncio.gather(*callers)
 
