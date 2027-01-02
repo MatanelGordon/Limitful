@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ._events import ResourceState
+from ._groups import DynamicSnapshot as _GroupCounts
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,3 +56,13 @@ class RateControllerSnapshot(ControllerSnapshot):
 
     concurrency: int
     effective_concurrency: int
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicSnapshot(_GroupCounts):
+    """A `DynamicGroupController` at one moment.
+
+    `totals` counts the jobs of every group there has been, evicted ones included.
+    """
+
+    totals: JobTotals

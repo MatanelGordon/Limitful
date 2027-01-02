@@ -12,6 +12,7 @@ from ._adaptive import (
     SetCapacity,
     adaptive_policy,
 )
+from ._dynamic import DynamicGroupController
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -88,7 +89,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import RateControllerSnapshot, ScopeStatus
+from ._snapshots import DynamicSnapshot, RateControllerSnapshot, ScopeStatus
 from ._time import Clock
 
 try:
@@ -115,6 +116,8 @@ __all__ = [
     "DeadlineUnreachableError",
     "DefaultOverclockPolicy",
     "DeferredRetryQueue",
+    "DynamicGroupController",
+    "DynamicSnapshot",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
