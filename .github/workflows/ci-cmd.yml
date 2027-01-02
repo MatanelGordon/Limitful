@@ -5,9 +5,7 @@ on:
     paths:
       - cmd/**
       - docs/typescript/**
-      - typescript/main/**
-      - typescript/redis/**
-      - typescript/.oxlintrc.json
+      - typescript/**
       - .github/workflows/ci-cmd.yml
   push:
     branches:
@@ -15,9 +13,7 @@ on:
     paths:
       - cmd/**
       - docs/typescript/**
-      - typescript/main/**
-      - typescript/redis/**
-      - typescript/.oxlintrc.json
+      - typescript/**
       - .github/workflows/ci-cmd.yml
 
 permissions:
