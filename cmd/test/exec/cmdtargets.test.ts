@@ -14,7 +14,6 @@ const VALUES = [
   'plain',
   'a b',
   "it's",
-  'say "hi"',
   '100%',
   '%PATH%',
   'a%b%c',
@@ -32,8 +31,6 @@ const VALUES = [
   'c:\\dir\\sub',
   'trailing\\',
   'two trailing\\\\',
-  'back\\"slash\\" pair',
-  'say "hi" & more',
   'a,b',
   'a=b',
   '*?',
@@ -140,18 +137,85 @@ windowsOnly('Windows .cmd targets', () => {
     expect(result).toMatchObject({ kind: 'exit', code: 42 });
   });
 
-  it('refuses values that cmd.exe would read as commands, and starts nothing', async () => {
+  it('refuses every value with a double quote and starts nothing', async () => {
     const dir = tempDir();
     const marker = path.join(dir, 'ran.txt');
     const file = writeBatch(dir, 'mark.cmd', `echo started> "${marker}"`);
-    for (const value of ['a"b&echo pwned>x.txt', 'a"b', 'line\nbreak', 'a"b|c"d']) {
+    for (const value of ['say "hi"', 'a"b', '"', 'line\nbreak']) {
       const result = await runProcess(plan({ kind: 'argv', command: file, args: [value] }), {
         mode: 'capture',
       });
-      expect(result).toMatchObject({ kind: 'spawn_error', code: 126 });
+      expect(result, value).toMatchObject({ kind: 'spawn_error', code: 126 });
       if (result.kind === 'spawn_error') expect(result.message).toContain('mark.cmd');
     }
     expect(existsSync(marker)).toBe(false);
+  });
+
+  // BatBadBut: cmd reads the arguments a second time when the batch file forwards them, and the
+  // first pass eats carets, so `^&` between quotes becomes a live `&`. Each payload tries to
+  // write canary.txt in the working directory; the payloads must be refused, and even a value
+  // without a quote (which stays inside quotes) must never run anything.
+  const INJECTIONS = [
+    '"^&echo PWNED^>canary.txt^&"',
+    'x"^&echo PWNED^>canary.txt^&"y',
+    'a" ^& echo PWNED ^> canary.txt ^& "b',
+    '"^&echo PWNED^&"',
+    'x"^y"',
+    '"^"',
+  ];
+  const UNQUOTED_INJECTIONS = [
+    '^&echo PWNED^>canary.txt^&',
+    '&echo PWNED>canary.txt&',
+    '|echo PWNED>canary.txt',
+  ];
+
+  it.each(['star', 'numbered', 'tilde'] as const)(
+    'refuses quote-based injection into a batch file that forwards arguments (%s)',
+    async (kind) => {
+      const files = batchFiles();
+      const cwd = tempDir();
+      for (const payload of INJECTIONS) {
+        const result = await runProcess(
+          plan({ kind: 'argv', command: files[kind], args: [payload] }),
+          { mode: 'capture', cwd },
+        );
+        expect(result, payload).toMatchObject({ kind: 'spawn_error', code: 126 });
+      }
+      for (const payload of UNQUOTED_INJECTIONS) {
+        const result = await runProcess(
+          plan({ kind: 'argv', command: files[kind], args: [payload] }),
+          { mode: 'capture', cwd },
+        );
+        if (result.kind !== 'exit') throw new Error(result.kind);
+        expect(JSON.parse(result.stdout.toString())).toEqual([
+          payload,
+          ...(kind === 'tilde' ? Array<string>(8).fill('') : []),
+        ]);
+      }
+      expect(existsSync(path.join(cwd, 'canary.txt'))).toBe(false);
+    },
+  );
+
+  it('refuses the injection payloads for a real npm shim', async () => {
+    const cwd = tempDir();
+    for (const payload of INJECTIONS) {
+      const result = await runProcess(
+        plan({ kind: 'argv', command: 'npm', args: ['--version', payload] }),
+        { mode: 'capture', cwd },
+      );
+      expect(result, payload).toMatchObject({ kind: 'spawn_error', code: 126 });
+    }
+    expect(existsSync(path.join(cwd, 'canary.txt'))).toBe(false);
+  });
+
+  it('refuses a command line that is too long for cmd.exe, with 126', async () => {
+    const { star } = batchFiles();
+    const result = await runProcess(
+      plan({ kind: 'argv', command: star, args: ['x'.repeat(4000), 'y'.repeat(4000)] }),
+      { mode: 'capture' },
+    );
+    expect(result).toMatchObject({ kind: 'spawn_error', code: 126 });
+    if (result.kind === 'spawn_error') expect(result.message).toMatch(/too long|8191|limit/i);
   });
 
   it('runs a real npm shim (npm is a .cmd) and a local .bin shim', async () => {

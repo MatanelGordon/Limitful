@@ -23,8 +23,17 @@ export function escapeForShell(shell: EscapableShell, value: string): string {
     case 'bash':
     case 'sh':
       return `'${value.replaceAll("'", "'\\''")}'`;
-    case 'pwsh':
     case 'powershell':
+      // Windows PowerShell 5.1 strips embedded double quotes and drops an empty string when it
+      // passes arguments to a program; the loss happens after any quoting, so refuse instead.
+      if (value === '' || value.includes('"')) {
+        throw new ShellEscapeError(
+          `the value ${JSON.stringify(value)} cannot be passed through Windows PowerShell 5.1 ` +
+            '(it drops empty values and double quotes before a program starts); use --shell pwsh',
+        );
+      }
+      return `'${value.replace(POWERSHELL_QUOTES, (quote) => quote + quote)}'`;
+    case 'pwsh':
       return `'${value.replace(POWERSHELL_QUOTES, (quote) => quote + quote)}'`;
     case 'cmd': {
       const quoted = quoteCmdArg(value);

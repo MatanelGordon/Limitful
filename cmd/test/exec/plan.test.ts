@@ -178,7 +178,8 @@ describe('planProcess: opt-in shell', () => {
     const script = plan.args[4] ?? '';
     // Its own line, so a trailing comment cannot swallow the exit-code handling.
     expect(script.split('\n')).toContain('node x.js # note');
-    expect(script).toContain('exit $LASTEXITCODE');
+    expect(script).toContain('$limitfulCode');
+    expect(script.indexOf('node x.js # note')).toBeLessThan(script.indexOf('exit $limitfulCode'));
   });
 
   it('runs cmd with /d /s /c and the line wrapped in quotes, verbatim', () => {
@@ -192,6 +193,27 @@ describe('planProcess: opt-in shell', () => {
       windowsVerbatimArguments: true,
       args: ['/d', '/s', '/v:off', '/c', '"dir "a b" | find "x""'],
     });
+  });
+
+  it('stops Git Bash from rewriting path-like arguments and halving backslashes', () => {
+    const ctx = win(['C:\\Program Files\\Git\\bin\\bash.exe'], {
+      env: { ...WIN_ENV, PATH: 'C:\\Windows\\System32' },
+    });
+    const plan = planProcess(
+      { kind: 'shell', shell: 'bash', commandLine: "echo '\\\\host\\share' a\\b" },
+      ctx,
+    );
+    if (plan.kind !== 'spawn') throw new Error('expected a spawn plan');
+    expect(plan.env).toMatchObject({ MSYS2_ARG_CONV_EXCL: '*', MSYS_NO_PATHCONV: '1' });
+    // A run of n backslashes is sent as 2n-1: MSYS halves them (rounding up) on start.
+    expect(plan.args).toEqual(['-c', "echo '\\\\\\host\\share' a\\b"]);
+    const elsewhere = planProcess(
+      { kind: 'shell', shell: 'bash', commandLine: 'echo a\\\\b' },
+      { platform: 'linux', env: {}, cwd: '/w' },
+    );
+    if (elsewhere.kind !== 'spawn') throw new Error('expected a spawn plan');
+    expect(elsewhere.args).toEqual(['-c', 'echo a\\\\b']);
+    expect(elsewhere.env).not.toHaveProperty('MSYS2_ARG_CONV_EXCL');
   });
 
   it('prefers Git for Windows bash, next to git.exe, over the WSL launcher', () => {
@@ -227,6 +249,20 @@ describe('planProcess: opt-in shell', () => {
     );
     expect(onlyWsl).toMatchObject({ kind: 'error', code: 127 });
     if (onlyWsl.kind === 'error') expect(onlyWsl.message).toMatch(/Git for Windows/);
+  });
+
+  it('refuses a cmd line that is too long, and a .cmd target line that is too long, with 126', () => {
+    const long = 'x'.repeat(8100);
+    expect(planProcess({ kind: 'shell', shell: 'cmd', commandLine: long }, win([]))).toMatchObject({
+      kind: 'error',
+      code: 126,
+    });
+    const batch = planProcess(
+      { kind: 'argv', command: 'npm', args: [long] },
+      win(['C:\\Program Files\\nodejs\\npm.cmd']),
+    );
+    expect(batch).toMatchObject({ kind: 'error', code: 126 });
+    if (batch.kind === 'error') expect(batch.message).toMatch(/too long/);
   });
 
   it('rejects cmd and Windows PowerShell on other systems', () => {

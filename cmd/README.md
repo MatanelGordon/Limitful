@@ -289,6 +289,14 @@ limitful each -j 4 -- npm test '{}' ::: pkg-a pkg-b
 limitful each -j 4 -- npm test {} ::: pkg-a pkg-b
 ```
 
+Some values cannot be passed safely to some Windows programs, and the tool refuses them
+(exit `126`, naming the value) instead of altering them. On Windows, a value containing a
+double quote cannot be passed safely to a `.cmd`/`.bat` program (`npm`, `npx` and most Node tool
+shims) or through `--shell cmd`, because `cmd.exe` reads such arguments twice. Through
+`--shell powershell` (Windows PowerShell 5.1), a double quote or an empty value cannot be passed
+either, because 5.1 drops them before the program starts; use `--shell pwsh`. `.exe` programs,
+`pwsh`, `bash`, and `sh` are unaffected.
+
 (PowerShell needs `'{}'` quoted because it treats a bare `{}` as a script
 block; this is the one documented quirk, and `limitful` also accepts `@@` for
 `{}` and `@@name` for `{name}` so no quoting is ever required.)

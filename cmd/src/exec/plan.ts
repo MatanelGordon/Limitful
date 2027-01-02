@@ -22,6 +22,10 @@ import type {
 const CMD_SWITCHES = ['/d', '/s', '/v:off', '/c'] as const;
 const POWERSHELL_SWITCHES = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'] as const;
 
+const tooLong = (what: string, length: number): string =>
+  `the ${what} command line is too long for cmd.exe (${String(length)} characters; the limit is 8191). ` +
+  'Pass fewer or shorter values, or run an .exe directly';
+
 const fail = (code: 126 | 127, message: string): PlanFailure => ({ kind: 'error', code, message });
 
 function base(ctx: PlanContext, display: string) {
@@ -64,6 +68,9 @@ function planDirect(command: string, args: readonly string[], ctx: PlanContext):
         `cannot run "${command}": ${line.reason}. Pass a simpler value, or choose a shell with --shell.`,
       );
     }
+    if (line.value.length > CMD_LINE_LIMIT) {
+      return fail(126, `cannot run "${command}": ${tooLong('batch file', line.value.length)}`);
+    }
     const cmdFile = getEnv(ctx.env, 'ComSpec', 'win32') ?? 'cmd.exe';
     return viaCmd(line.value, cmdFile, ctx, command);
   }
@@ -73,24 +80,43 @@ function planDirect(command: string, args: readonly string[], ctx: PlanContext):
 /**
  * PowerShell ends `-Command` with exit code 1 whenever the last command failed, whatever code a
  * native program returned (Windows PowerShell 5.1 and PowerShell 7 alike). The wrapper hands the
- * program's own code back, so `retry-on` and the exit-code table mean the same in every shell.
- * `$LASTEXITCODE` is cleared first so only programs run by this command line count.
+ * program's own code back, so `retry-on` and the exit-code table mean the same in every shell:
+ *  - the last statement succeeded: 0 (an earlier program's failure does not count);
+ *  - it failed and PowerShell recorded an error (a failing cmdlet): 1;
+ *  - it failed without an error record, so it was a program: that program's own code.
+ * `$LASTEXITCODE` and `$Error` are cleared first so only this command line counts.
  */
 export function withNativeExitCode(commandLine: string): string {
   return [
     '$global:LASTEXITCODE = $null',
+    '$Error.Clear()',
     commandLine,
     '$limitfulOk = $?',
-    'if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }',
-    'if (-not $limitfulOk) { exit 1 }',
+    '$limitfulCode = $LASTEXITCODE',
+    'if ($limitfulOk) { exit 0 }',
+    'if ($null -ne $limitfulCode -and $limitfulCode -ne 0 -and $Error.Count -eq 0) { exit $limitfulCode }',
+    'exit 1',
   ].join('\n');
 }
 
-function shellArguments(shell: ConcreteShell, commandLine: string): readonly string[] {
+/**
+ * Git for Windows' bash halves every run of backslashes it finds in its own command line
+ * (rounding up: 2 become 1, 3 become 2), except before a double quote. A run of n is therefore
+ * sent as 2n-1, which it turns back into n.
+ */
+export function forMsysCommandLine(commandLine: string): string {
+  return commandLine.replace(/\\+(?!")/g, (run) => '\\'.repeat(2 * run.length - 1));
+}
+
+function shellArguments(
+  shell: ConcreteShell,
+  commandLine: string,
+  windows: boolean,
+): readonly string[] {
   switch (shell) {
     case 'bash':
     case 'sh':
-      return ['-c', commandLine];
+      return ['-c', windows ? forMsysCommandLine(commandLine) : commandLine];
     case 'pwsh':
     case 'powershell':
       return [...POWERSHELL_SWITCHES, withNativeExitCode(commandLine)];
@@ -98,6 +124,12 @@ function shellArguments(shell: ConcreteShell, commandLine: string): readonly str
       return [...CMD_SWITCHES, `"${commandLine}"`];
   }
 }
+
+/** cmd.exe refuses a command line longer than 8191 characters; stay clear of the edge. */
+export const CMD_LINE_LIMIT = 8000;
+
+/** Git Bash rewrites arguments that look like Unix paths (`/c/foo`, `--opt=/x`) unless told not to. */
+const MSYS_NO_CONVERSION = { MSYS2_ARG_CONV_EXCL: '*', MSYS_NO_PATHCONV: '1' } as const;
 
 function planShell(
   requested: Exclude<ProcessSpec & { kind: 'shell' }, never>['shell'],
@@ -108,10 +140,16 @@ function planShell(
   const location = locateShell(shell, ctx);
   if (location.kind === 'missing')
     return fail(127, `cannot run with shell "${shell}": ${location.message}`);
+  if (shell === 'cmd' && commandLine.length > CMD_LINE_LIMIT) {
+    return fail(126, tooLong('cmd', commandLine.length));
+  }
+  const plan = base(ctx, shell);
+  const posixOnWindows = ctx.platform === 'win32' && (shell === 'bash' || shell === 'sh');
   return {
-    ...base(ctx, shell),
+    ...plan,
+    env: posixOnWindows ? { ...plan.env, ...MSYS_NO_CONVERSION } : plan.env,
     file: location.file,
-    args: shellArguments(shell, commandLine),
+    args: shellArguments(shell, commandLine, ctx.platform === 'win32'),
     windowsVerbatimArguments: shell === 'cmd',
   };
 }

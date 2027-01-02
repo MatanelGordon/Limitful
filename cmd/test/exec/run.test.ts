@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
@@ -17,7 +17,12 @@ import {
   waitUntilGone,
 } from './helpers.js';
 
-const posixOnly = process.platform === 'win32' ? it.skip : it;
+const onWindows = process.platform === 'win32';
+/** A POSIX-only test; on Windows it shows as skipped, with the reason in its title. */
+const posixOnly = (title: string, fn: () => Promise<void>) => {
+  if (onWindows) it.skip(`${title} [skipped: POSIX only]`, fn);
+  else it(title, fn);
+};
 
 describe('runProcess: capture mode', () => {
   it.each([0, 1, 42, 255])('passes exit code %i through', async (code) => {
@@ -118,6 +123,27 @@ describe('runProcess: could not start', () => {
       expect(result.message).toContain('definitely-not-a-command-limitful');
   });
 
+  it('reports a missing working directory as such, not as "command not found"', async () => {
+    const missing = path.join(tempDir(), 'no-such-dir');
+    const result = await runProcess(nodePlan('exit.mjs', '0'), { mode: 'capture', cwd: missing });
+    expect(result).toMatchObject({ kind: 'spawn_error', code: 126 });
+    if (result.kind === 'spawn_error') {
+      expect(result.message).toMatch(/working directory/);
+      expect(result.message).toContain(missing);
+      expect(result.message).not.toMatch(/command not found/);
+    }
+  });
+
+  it('reports a file that is not a program as not runnable (126), naming it', async () => {
+    const file = path.join(tempDir(), onWindows ? 'bad.exe' : 'bad');
+    writeFileSync(file, 'this is not a program', { mode: 0o755 });
+    const result = await runProcess(plan({ kind: 'argv', command: file, args: [] }), {
+      mode: 'capture',
+    });
+    expect(result).toMatchObject({ kind: 'spawn_error', code: 126 });
+    if (result.kind === 'spawn_error') expect(result.message).toContain('bad');
+  });
+
   it('never puts environment values into a message', async () => {
     const result = await runProcess(
       plan({ kind: 'argv', command: 'definitely-not-a-command-limitful', args: [] }),
@@ -129,7 +155,7 @@ describe('runProcess: could not start', () => {
   posixOnly('reports 126 for a file that is not executable', async () => {
     const dir = tempDir();
     const file = path.join(dir, 'not-executable');
-    (await import('node:fs')).writeFileSync(file, '#!/bin/sh\necho hi\n', { mode: 0o644 });
+    writeFileSync(file, '#!/bin/sh\necho hi\n', { mode: 0o644 });
     const result = await runProcess(plan({ kind: 'argv', command: file, args: [] }), {
       mode: 'capture',
     });

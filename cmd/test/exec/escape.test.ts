@@ -20,8 +20,15 @@ describe('escapeForShell', () => {
       "'a\u2018\u2018b\u2019\u2019c\u201A\u201Ad\u201B\u201Be'",
     );
     expect(escapeForShell('pwsh', '-Force')).toBe("'-Force'");
-    expect(escapeForShell('powershell', '')).toBe("''");
+    expect(escapeForShell('pwsh', '')).toBe("''");
     expect(escapeForShell('pwsh', '$env:X `n "q"')).toBe('\'$env:X `n "q"\'');
+  });
+
+  it('refuses, for Windows PowerShell 5.1, the values it would corrupt, and says to use pwsh', () => {
+    for (const value of ['', 'say "hi"', '"']) {
+      expect(() => escapeForShell('powershell', value), value).toThrow(/pwsh/);
+    }
+    expect(escapeForShell('pwsh', 'say "hi"')).toBe('\'say "hi"\'');
   });
 
   it('cmd quotes like a .cmd argument and neutralises percent signs', () => {
@@ -33,5 +40,6 @@ describe('escapeForShell', () => {
     expect(() => escapeForShell('bash', 'a\0b')).toThrow(ShellEscapeError);
     expect(() => escapeForShell('pwsh', 'a\0b')).toThrow(/NUL/);
     expect(() => escapeForShell('cmd', 'a\nb')).toThrow(ShellEscapeError);
+    expect(() => escapeForShell('cmd', 'say "hi"')).toThrow(/double quote/);
   });
 });

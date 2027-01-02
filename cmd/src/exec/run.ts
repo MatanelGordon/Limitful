@@ -6,6 +6,7 @@
 // after an abort does not change the verdict.
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import type { Readable } from 'node:stream';
 import { createCapture, DEFAULT_MAX_CAPTURE_BYTES, type Capture } from './capture.js';
@@ -63,7 +64,15 @@ function spawnErrorResult(error: NodeJS.ErrnoException, plan: SpawnPlan): Proces
       interrupted: false,
     };
   }
-  if (code === 'EACCES' || code === 'EPERM' || code === 'EISDIR' || code === 'ENOEXEC') {
+  // UNKNOWN is what Windows reports for a file that is not a valid program.
+  if (
+    code === 'EACCES' ||
+    code === 'EPERM' ||
+    code === 'EISDIR' ||
+    code === 'ENOEXEC' ||
+    code === 'EFTYPE' ||
+    code === 'UNKNOWN'
+  ) {
     return {
       kind: 'spawn_error',
       code: 126,
@@ -77,6 +86,14 @@ function spawnErrorResult(error: NodeJS.ErrnoException, plan: SpawnPlan): Proces
     message: `cannot run "${name}": ${error.message}`,
     interrupted: false,
   };
+}
+
+function isDirectory(candidate: string): boolean {
+  try {
+    return statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 type Outcome = 'exit' | 'timeout' | 'cancelled';
@@ -102,6 +119,15 @@ export function runProcess(plan: ProcessPlan, options: RunOptions): Promise<Proc
       ...emptyCapture(limit, 0),
     });
   }
+  const cwd = options.cwd ?? plan.cwd;
+  if (!isDirectory(cwd)) {
+    return Promise.resolve({
+      kind: 'spawn_error',
+      code: 126,
+      message: `cannot run "${plan.display}": the working directory "${cwd}" does not exist or is not a directory`,
+      interrupted: false,
+    });
+  }
   return new Promise((resolve, reject) => {
     const mode = options.mode;
     const inheritStdin = mode === 'inherit' && options.stdin === undefined;
@@ -116,7 +142,7 @@ export function runProcess(plan: ProcessPlan, options: RunOptions): Promise<Proc
     const groupLeader = plan.platform !== 'win32' && !(inheritStdin && plan.stdinIsTTY);
 
     const spawnOptions: SpawnOptions = {
-      cwd: options.cwd ?? plan.cwd,
+      cwd,
       env: mergeEnv(plan.env, options.env, plan.platform),
       stdio: [
         inheritStdin ? 'inherit' : mode === 'inherit' ? 'pipe' : 'ignore',
@@ -133,12 +159,7 @@ export function runProcess(plan: ProcessPlan, options: RunOptions): Promise<Proc
     try {
       child = spawn(plan.file, [...plan.args], spawnOptions);
     } catch (error) {
-      resolve({
-        kind: 'spawn_error',
-        code: 1,
-        message: `cannot run "${plan.display}": ${(error as Error).message}`,
-        interrupted: false,
-      });
+      resolve(spawnErrorResult(error as NodeJS.ErrnoException, plan));
       return;
     }
 

@@ -1,10 +1,12 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { escapeForShell } from '../../src/exec/escape.js';
 import { planProcess } from '../../src/exec/plan.js';
 import { runProcess } from '../../src/exec/run.js';
 import { locateShell } from '../../src/exec/shells.js';
 import type { ConcreteShell, PlanContext } from '../../src/exec/types.js';
-import { fixture, realContext } from './helpers.js';
+import { fixture, realContext, tempDir } from './helpers.js';
 
 // Opt-in shell mode against the shells that are really installed. A shell that is not installed
 // shows up as a skipped test with the reason in its name: set LIMITFUL_TEST_PWSH or
@@ -21,18 +23,10 @@ function contextFor(): PlanContext {
   return realContext({ shellPaths });
 }
 
-const exitZero: Record<ConcreteShell, string> = {
-  bash: 'exit 0',
-  sh: 'exit 0',
-  pwsh: 'exit 0',
-  powershell: 'exit 0',
-  cmd: 'exit 0',
-};
-
 async function isInstalled(shell: ConcreteShell): Promise<boolean> {
   const ctx = contextFor();
   if (locateShell(shell, ctx).kind === 'missing') return false;
-  const plan = planProcess({ kind: 'shell', shell, commandLine: exitZero[shell] }, ctx);
+  const plan = planProcess({ kind: 'shell', shell, commandLine: 'exit 0' }, ctx);
   const result = await runProcess(plan, { mode: 'capture' });
   return result.kind === 'exit' && result.code === 0;
 }
@@ -67,9 +61,49 @@ const VALUES = [
   '*?[x]',
   '{}',
   '~',
+  'line1\nline2',
+  // Git Bash rewrites arguments that look like Unix paths unless told not to.
+  '/c/foo',
+  '--opt=/x',
+  '/x',
+  '-I/usr',
+  '\\\\host\\share',
+  // Git Bash halves runs of backslashes in the command line it is started with.
+  'two\\\\slashes',
+  'three\\\\\\slashes',
+  'four\\\\\\\\slashes',
 ];
 
-/** A command line in the shell's own syntax that starts node on the argdump fixture. */
+/**
+ * The values each shell cannot carry faithfully, which `escapeForShell` must refuse (never
+ * alter). Windows PowerShell 5.1 strips embedded double quotes and drops an empty string before
+ * the program starts; cmd.exe cannot carry a double quote (it reads batch arguments twice) or a
+ * line break. PowerShell 7 and the POSIX shells carry everything.
+ */
+const REFUSED: Record<ConcreteShell, readonly string[]> = {
+  bash: [],
+  sh: [],
+  pwsh: [],
+  powershell: ['say "hi"', ''],
+  cmd: ['say "hi"', 'line1\nline2'],
+};
+
+/** Each tries to write canary.txt in the working directory if it escapes its quoting. */
+const INJECTIONS = [
+  "x'; echo PWNED > canary.txt; '",
+  'x"; echo PWNED > canary.txt; "',
+  '$(echo PWNED > canary.txt)',
+  '`echo PWNED > canary.txt`',
+  'x & echo PWNED>canary.txt & y',
+  'x | echo PWNED>canary.txt',
+  'x; echo PWNED > canary.txt',
+  '"^&echo PWNED^>canary.txt^&"',
+  'x"^&echo PWNED^>canary.txt^&"y',
+  'x\u2019; echo PWNED > canary.txt; \u2018',
+  '%COMSPEC% /c echo PWNED>canary.txt',
+];
+
+/** A command line in the shell's own syntax that starts node on a fixture script. */
 function commandLine(shell: ConcreteShell, script: string, values: readonly string[]): string {
   const esc = (value: string): string => escapeForShell(shell, value);
   const words = [esc(process.execPath), esc(fixture(script)), ...values.map(esc)].join(' ');
@@ -77,49 +111,60 @@ function commandLine(shell: ConcreteShell, script: string, values: readonly stri
   return shell === 'pwsh' || shell === 'powershell' ? `& ${words}` : words;
 }
 
-/**
- * Values Windows PowerShell 5.1 itself cannot deliver to a native program: it strips embedded
- * double quotes and drops an empty string before the program starts (fixed in PowerShell 7.3+,
- * which `pwsh` covers). The shell's quoting is right; the loss happens after it. Pinned so a
- * change in behavior is noticed; the value is the argument the program actually receives.
- */
-const KNOWN_LIMITS: Partial<Record<ConcreteShell, Partial<Record<string, string[]>>>> = {
-  powershell: { 'say "hi"': ['say hi'], '': [] },
+const refuses = (shell: ConcreteShell, value: string): boolean => {
+  try {
+    escapeForShell(shell, value);
+    return false;
+  } catch {
+    return true;
+  }
 };
 
 describe.each(SHELLS)('shell %s', (shell) => {
   const ready = installed.get(shell) === true;
   const maybe = ready ? it : it.skip;
   const note = ready ? '' : ` [skipped: ${shell} is not installed here]`;
-  const run = async (line: string) =>
+  const run = async (line: string, cwd?: string) =>
     runProcess(planProcess({ kind: 'shell', shell, commandLine: line }, contextFor()), {
       mode: 'capture',
+      ...(cwd === undefined ? {} : { cwd }),
     });
 
-  maybe(`delivers every escaped input as one argument${note}`, async () => {
+  it('refuses exactly the documented set of values, and nothing else', () => {
+    const refused = VALUES.filter((value) => refuses(shell, value));
+    expect(refused).toEqual(VALUES.filter((value) => REFUSED[shell].includes(value)));
+    for (const value of REFUSED[shell]) expect(refuses(shell, value), value).toBe(true);
+  });
+
+  maybe(`delivers every other escaped input as one argument${note}`, async () => {
     const failures: string[] = [];
     for (const value of VALUES) {
-      let line: string;
-      try {
-        line = commandLine(shell, 'argdump.mjs', [value]);
-      } catch {
-        continue; // refused by escapeForShell: covered in cmd specific tests
-      }
-      const result = await run(line);
+      if (REFUSED[shell].includes(value)) continue;
+      const result = await run(commandLine(shell, 'argdump.mjs', [value]));
       if (result.kind !== 'exit') {
         failures.push(`${JSON.stringify(value)} -> ${result.kind}`);
         continue;
       }
       const seen: unknown =
         result.stdout.length > 0 ? JSON.parse(result.stdout.toString('utf8')) : null;
-      const expected = KNOWN_LIMITS[shell]?.[value] ?? [value];
-      if (JSON.stringify(seen ?? []) !== JSON.stringify(expected)) {
+      if (JSON.stringify(seen) !== JSON.stringify([value])) {
         failures.push(
           `${JSON.stringify(value)} -> ${JSON.stringify(seen)} stderr=${result.stderr.toString().slice(0, 120)}`,
         );
       }
     }
     expect(failures).toEqual([]);
+  });
+
+  maybe(`never lets an injection payload run a command${note}`, async () => {
+    const cwd = tempDir();
+    for (const payload of INJECTIONS) {
+      if (refuses(shell, payload)) continue; // refused outright: nothing can run
+      const result = await run(commandLine(shell, 'argdump.mjs', [payload]), cwd);
+      if (result.kind !== 'exit') throw new Error(`${payload} -> ${result.kind}`);
+      expect(JSON.parse(result.stdout.toString('utf8')), payload).toEqual([payload]);
+    }
+    expect(existsSync(path.join(cwd, 'canary.txt'))).toBe(false);
   });
 
   maybe(`passes several escaped inputs in one command${note}`, async () => {
@@ -130,7 +175,7 @@ describe.each(SHELLS)('shell %s', (shell) => {
   });
 
   maybe(`passes the command's exit code through${note}`, async () => {
-    for (const code of [0, 1, 42]) {
+    for (const code of [0, 1, 42, 75]) {
       const result = await run(commandLine(shell, 'exit.mjs', [String(code)]));
       expect(result).toMatchObject({ kind: 'exit', code });
     }
@@ -139,10 +184,43 @@ describe.each(SHELLS)('shell %s', (shell) => {
   maybe(`gives a command with shell syntax the whole string${note}`, async () => {
     // Pipes and && only make sense if the shell, not the tool, reads the string.
     const first = commandLine(shell, 'exit.mjs', ['0']);
-    const joined = shell === 'powershell' ? `${first}; ${first}` : `${first} && ${first}`;
+    const joined =
+      shell === 'powershell' || shell === 'pwsh' ? `${first}; ${first}` : `${first} && ${first}`;
     const result = await run(joined);
     expect(result).toMatchObject({ kind: 'exit', code: 0 });
   });
+});
+
+// PowerShell ends -Command with 1 for any failed last statement. The tool hands back the
+// program's own code, but only when the last thing that ran was that program.
+describe.each(['pwsh', 'powershell'] as const)('shell %s exit codes', (shell) => {
+  const ready = installed.get(shell) === true;
+  const maybe = ready ? it : it.skip;
+  const note = ready ? '' : ` [skipped: ${shell} is not installed here]`;
+  const exitWith = (code: number): string => commandLine(shell, 'exit.mjs', [String(code)]);
+  const failingCmdlet = "Get-Item 'C:\\definitely\\not\\here\\limitful'";
+  const run = (line: string) =>
+    runProcess(planProcess({ kind: 'shell', shell, commandLine: line }, contextFor()), {
+      mode: 'capture',
+    });
+
+  const cases: [string, () => string, number][] = [
+    ['native 0 then a failing cmdlet is 1', () => `${exitWith(0)}; ${failingCmdlet}`, 1],
+    ['native 3 then a succeeding cmdlet is 0', () => `${exitWith(3)}; Write-Output ok`, 0],
+    ['native 3 then a failing cmdlet is 1', () => `${exitWith(3)}; ${failingCmdlet}`, 1],
+    ['native 3 last is 3', () => `Write-Output ok; ${exitWith(3)}`, 3],
+    ['native 75 last is 75 (retry-on 75)', () => exitWith(75), 75],
+    ['native 0 last is 0', () => `${failingCmdlet}; ${exitWith(0)}`, 0],
+    ['an explicit exit wins', () => 'exit 9', 9],
+    ['a failing cmdlet alone is 1', () => failingCmdlet, 1],
+    ['a trailing comment does not swallow the handling', () => `${exitWith(5)} # note`, 5],
+  ];
+  for (const [name, line, code] of cases) {
+    maybe(`${name}${note}`, async () => {
+      const result = await run(line());
+      expect(result).toMatchObject({ kind: 'exit', code });
+    });
+  }
 });
 
 describe('bash on Windows is Git for Windows, not WSL', () => {

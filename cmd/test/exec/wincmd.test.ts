@@ -20,10 +20,9 @@ describe('quoteCmdArg', () => {
     expect(ok('a&b|c<d>e^f(g)')).toBe('"a&b|c<d>e^f(g)"');
   });
 
-  it('escapes quotes and backslashes for the C runtime', () => {
-    expect(ok('say "hi"')).toBe('"say \\"hi\\""');
+  it('escapes backslashes before the closing quote', () => {
     expect(ok('tail\\')).toBe('"tail\\\\"');
-    expect(ok('a\\"b"')).toBe('"a\\\\\\"b\\""');
+    expect(ok('two\\\\')).toBe('"two\\\\\\\\"');
   });
 
   it('neutralises percent signs by stepping out of the quotes with a caret', () => {
@@ -31,16 +30,21 @@ describe('quoteCmdArg', () => {
     expect(ok('%PATH%')).toBe('""^%"PATH"^%""');
   });
 
-  it('refuses a value cmd would see as an unbalanced quote', () => {
-    const r = quoteCmdArg('a"b&c');
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.reason).toMatch(/quote/i);
-  });
-
-  it('refuses a metacharacter that would sit between two embedded quotes', () => {
-    // "a\"b&c\"d" : cmd sees the quotes toggle at each \" so the & is live.
-    const r = quoteCmdArg('a"b&c"d');
-    expect(r.ok).toBe(false);
+  it('refuses every value with a double quote: cmd.exe reads batch arguments twice', () => {
+    // After the first parse a caret is gone, so `^&` between quotes becomes a live `&` when the
+    // batch file forwards %*. No quoting survives that; the value is refused, never changed.
+    for (const value of [
+      'say "hi"',
+      '"',
+      'a"b',
+      '"^&echo PWNED^>canary.txt^&"',
+      'x"^y"',
+      'a\\"b',
+    ]) {
+      const r = quoteCmdArg(value);
+      expect(r.ok, value).toBe(false);
+      if (!r.ok) expect(r.reason).toMatch(/double quote/);
+    }
   });
 
   it('refuses line breaks and NUL, which end a cmd command line', () => {

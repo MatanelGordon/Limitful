@@ -8,9 +8,10 @@
 //    `& | < > ^ ( )` as text.
 //  - `%` is expanded by cmd even inside quotes, so a `%` steps out of the quotes and is escaped
 //    with a caret (`100%` -> `"100"^%""`). Unknown variables are left as text, so `^%` is safe.
-//  - Embedded quotes are the one thing cmd and the C runtime disagree about: cmd toggles its
-//    quote state at every `"` and does not know `\"`. A value is refused (never changed) when
-//    that would leave a metacharacter outside the quotes, or a quote open at the end.
+//  - A value containing a double quote is REFUSED, never altered. cmd reads a batch file's
+//    arguments twice (once for the command line, again when the file forwards `%*` or `%1`):
+//    the first pass consumes carets, so `"^&calc^&"` turns into a live `&` on the second.
+//    Quoting cannot survive that, so there is no safe spelling of an embedded quote.
 //  - Line breaks and NUL end a cmd line; they are refused too.
 
 export type QuoteResult =
@@ -19,7 +20,7 @@ export type QuoteResult =
 /** Characters cmd treats as operators when they are outside quotes. */
 const OPERATORS = new Set(['&', '|', '<', '>', '(', ')', '^']);
 
-/** Inspect a finished command line the way cmd will read it. Returns why it is unsafe, or null. */
+/** Last line of defence: inspect the finished line the way cmd reads it. Returns why it is unsafe. */
 function unsafeReason(line: string): string | null {
   let inQuotes = false;
   for (let i = 0; i < line.length; i += 1) {
@@ -49,6 +50,12 @@ function cRuntimeQuote(value: string): string {
 
 /** Quote one argument for a cmd.exe command line, or say why it cannot be passed safely. */
 export function quoteCmdArg(value: string): QuoteResult {
+  if (value.includes('"')) {
+    return {
+      ok: false,
+      reason: `the value ${JSON.stringify(value)} contains a double quote, which cannot be passed safely through cmd.exe`,
+    };
+  }
   const line = cRuntimeQuote(value).replace(/%/g, '"^%"');
   const reason = unsafeReason(line);
   if (reason !== null) {
