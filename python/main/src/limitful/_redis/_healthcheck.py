@@ -11,12 +11,20 @@ from ._backend import Backend
 from ._membership import Membership
 
 
+def _require_utf8(value: str, name: str) -> None:
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise ValueError(f"{name} must be valid UTF-8, got {value!r}") from None
+
+
 def _require_prefix(key_prefix: object) -> str:
     if not isinstance(key_prefix, str):
         raise TypeError(f"key_prefix must be a string, got {type(key_prefix).__name__}")
     # A brace would change which part of a key Redis Cluster hashes.
     if not key_prefix or "{" in key_prefix or "}" in key_prefix:
         raise ValueError(f"key_prefix must be non-empty and without braces, got {key_prefix!r}")
+    _require_utf8(key_prefix, "key_prefix")
     return key_prefix
 
 
@@ -28,6 +36,7 @@ def _require_instance_id(instance_id: object) -> str:
         raise TypeError(f"instance_id must be a string, got {type(instance_id).__name__}")
     if not instance_id:
         raise ValueError("instance_id must not be empty")
+    _require_utf8(instance_id, "instance_id")
     return instance_id
 
 

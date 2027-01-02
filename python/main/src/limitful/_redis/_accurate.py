@@ -12,10 +12,12 @@ still escapes (a crash, a lost reply) ends with its lease, `stale_after` later.
 
 import asyncio
 from collections.abc import Coroutine, Iterable, Iterator, Sequence
+from dataclasses import replace
 from datetime import timedelta
-from typing import Any, TypeVar, overload
+from typing import Any, Literal, TypeVar, overload
 
 from .._errors import ControllerClosedError
+from .._events import SynchronizationDegraded, SynchronizationRecovered
 from .._synchronization import (
     GROUPED_CAPABILITIES,
     RATE_CAPABILITIES,
@@ -23,17 +25,22 @@ from .._synchronization import (
     ClaimDecision,
     DeniedClaim,
     GrantedClaim,
+    ScopeStatus,
     SynchronizationClaim,
 )
 from .._time import Clock, duration_seconds
 from ._adapter import RedisAdapter
-from ._backend import Backend
+from ._backend import Backend, is_request_error, reason_for
 from ._healthcheck import RedisHealthcheck
 from ._provider import Mode, RedisProvider, RedisScope, refuse_wrong_claim
 from ._scripts import CLAIM, EXTEND, RELEASE, claim_keys, claim_member
 from ._shares import Held, Outage, degraded_share
 
 T = TypeVar("T")
+
+# What became of a claim call: "unknown" may have reached Redis, "unsent" did not
+# write anything there.
+Answer = Literal["granted", "full", "unknown", "unsent"]
 
 _CAPABILITIES: frozenset[Capability] = RATE_CAPABILITIES | GROUPED_CAPABILITIES
 
@@ -72,8 +79,12 @@ class _AccurateScope(RedisScope):
     def __init__(self, name: str, provider: "RedisSynchronization") -> None:
         super().__init__(name, provider)
         self._provider = provider
-        # Members Redis may still hold although their work is over, with their keys.
-        self._removals: dict[str, tuple[str, ...]] = {}
+        # Members Redis may still hold although their work is over: their keys,
+        # and when their lease has ended in any case.
+        self._removals: dict[str, tuple[tuple[str, ...], float]] = {}
+        # Keys that refused a call for a reason of their own, and when they last did.
+        self._faults: dict[tuple[str, ...], float] = {}
+        self._faulty_since = 0.0
         # Claims of cancelled callers that are still being taken back, by claim id.
         self._undoing: dict[str, asyncio.Task[None]] = {}
 
@@ -83,6 +94,42 @@ class _AccurateScope(RedisScope):
 
     def is_busy(self) -> bool:
         return super().is_busy() or bool(self._removals)
+
+    def status(self) -> ScopeStatus:
+        status = super().status()
+        if self._faults and status.state == "healthy":
+            return replace(status, state="degraded")
+        return status
+
+    @property
+    def is_faulty(self) -> bool:
+        return bool(self._faults)
+
+    def failed(self, keys: tuple[str, ...], error: Exception) -> None:
+        """Note a failure that is this scope's own; the other scopes keep asking Redis."""
+        now = self._provider.now()
+        first = not self._faults
+        self._faults[keys] = now
+        if first:
+            self._faulty_since = now
+            live = self._provider.live_instances()
+            self._provider.announce(
+                lambda source, at: SynchronizationDegraded(
+                    source, at, scope=self.name, reason=reason_for(error), live_instances=live
+                )
+            )
+
+    def worked(self, keys: tuple[str, ...]) -> None:
+        if self._faults.pop(keys, None) is not None and not self._faults:
+            self._mended()
+
+    def _mended(self) -> None:
+        if not self._provider.has_faulty_scope():
+            since = self._faulty_since
+            self._provider.announce(
+                lambda source, at: SynchronizationRecovered(source, at, at - since)
+            )
+        self.signal()
 
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         """Take a slot in Redis, or from the local share while Redis is away."""
@@ -106,11 +153,11 @@ class _AccurateScope(RedisScope):
         held = Held(request.group, 1, member, keys)
         if membership.health == "healthy":
             answer = await self._ask(request, claim_id, held)
-            if answer is False:
+            if answer == "full":
                 return self.deny(claim_id, DeniedClaim(retry="at", retry_in=_RECHECK_EVERY))
             # Without an answer, Redis may or may not have taken it.
-            held.written = True
-            if answer:
+            held.written = answer != "unsent"
+            if answer == "granted":
                 self.hold(claim_id, held)
                 return GrantedClaim(identity=request.identity)
         if self.ledger.fits(request, self._share):
@@ -118,6 +165,9 @@ class _AccurateScope(RedisScope):
             return GrantedClaim(identity=request.identity)
         if held.written:
             self._discard(claim_id, held)
+        if self._faults:
+            # A key that is repaired is not announced, so ask again.
+            return self.deny(claim_id, DeniedClaim(retry="at", retry_in=_RECHECK_EVERY))
         return self.deny(claim_id, DeniedClaim(retry="when-signalled"))
 
     async def release(self, claim: GrantedClaim, /) -> None:
@@ -148,7 +198,10 @@ class _AccurateScope(RedisScope):
         await asyncio.wait((provider.spawn(self._send(held.member, held.keys)),))
 
     async def reconcile(self) -> None:
-        """Extend the leases of what runs here and remove what ended; raises on failure."""
+        """Extend the leases of what runs here and remove what ended; raises on failure.
+
+        A key's own failure is noted for the scope and does not stop the rest.
+        """
         await self.remove_pending()
         held = self.ledger.items()
         for _, one in held:
@@ -157,18 +210,50 @@ class _AccurateScope(RedisScope):
         entries = (((claim_id, one.member), one.keys) for claim_id, one in held)
         for keys, chunk in _by_keys(entries):
             members = [member for _, member in chunk]
-            await self._provider.backend.run(EXTEND, keys, [membership.lease_ms, *members])
-            # What ended meanwhile may have been brought back by the extension, so
-            # it is removed again, now that the extension has been answered.
-            ended = [member for claim_id, member in chunk if claim_id not in self.ledger]
-            if ended:
-                for member in ended:
-                    self._pend(member, keys)
-                await self._remove(keys, ended)
+            try:
+                await self._provider.backend.run(EXTEND, keys, [membership.lease_ms, *members])
+                self.worked(keys)
+                # What ended meanwhile may have been brought back by the extension,
+                # so it is removed again, now that the extension has been answered.
+                ended = [member for claim_id, member in chunk if claim_id not in self.ledger]
+                if ended:
+                    for member in ended:
+                        self._pend(member, keys)
+                    await self._remove(keys, ended)
+            except Exception as error:
+                if not is_request_error(error):
+                    raise
+                self.failed(keys, error)
+        self._forget_old_faults()
 
     async def remove_pending(self) -> None:
-        for keys, members in _by_keys(list(self._removals.items())):
-            await self._remove(keys, members)
+        self._drop_ended_removals()
+        pending = ((member, keys) for member, (keys, _) in list(self._removals.items()))
+        for keys, members in _by_keys(pending):
+            try:
+                await self._remove(keys, members)
+            except Exception as error:
+                if not is_request_error(error):
+                    raise
+                self.failed(keys, error)
+
+    def _drop_ended_removals(self) -> None:
+        # A lease that has ended needs no removal, and one that can never be sent
+        # would otherwise be retried for ever.
+        now = self._provider.now()
+        for member, (_, ends) in list(self._removals.items()):
+            if ends <= now:
+                del self._removals[member]
+        self.retain()
+
+    def _forget_old_faults(self) -> None:
+        # After a lease nothing of a key that was never asked again is left.
+        if not self._faults:
+            return
+        oldest = self._provider.now() - self._provider.membership.lease_ms / 1000
+        for keys, at in list(self._faults.items()):
+            if at <= oldest:
+                self.worked(keys)
 
     def abandon(self) -> None:
         """Turn every held claim into a pending removal."""
@@ -186,8 +271,8 @@ class _AccurateScope(RedisScope):
         instances, rank = self._provider.membership.view()
         return degraded_share(limit, instances, rank, self._provider.outage.startup_local_share)
 
-    async def _ask(self, request: SynchronizationClaim, claim_id: str, held: Held) -> bool | None:
-        """Redis's answer, or `None` if the call failed and its outcome is unknown."""
+    async def _ask(self, request: SynchronizationClaim, claim_id: str, held: Held) -> Answer:
+        """Redis's answer, or what is known if there is none."""
         membership = self._provider.membership
         limit, ceiling = request.limit, request.global_limit
         if request.group is None:
@@ -195,7 +280,7 @@ class _AccurateScope(RedisScope):
         else:
             limits = [-1 if ceiling is None else ceiling, limit]
         arguments: list[str | int] = [membership.lease_ms, held.member, *limits]
-        call = self._provider.spawn(self._provider.send_claim(held.keys, arguments))
+        call = self._provider.spawn(self._provider.send_claim(self, held.keys, arguments))
         try:
             await asyncio.wait((call,))
         except asyncio.CancelledError:
@@ -207,7 +292,7 @@ class _AccurateScope(RedisScope):
             raise ControllerClosedError(source=self._provider.name)
         return call.result()
 
-    async def _undo(self, call: "asyncio.Task[bool | None]", claim_id: str, held: Held) -> None:
+    async def _undo(self, call: "asyncio.Task[Answer]", claim_id: str, held: Held) -> None:
         """Take back what a cancelled caller's claim may still get."""
         try:
             await asyncio.wait((call,))
@@ -233,18 +318,23 @@ class _AccurateScope(RedisScope):
         try:
             await self._remove(keys, [member])
         except Exception as error:
-            membership.lost(error, generation)
+            if is_request_error(error):
+                self.failed(keys, error)
+            else:
+                membership.lost(error, generation)
         self.signal()
 
     async def _remove(self, keys: tuple[str, ...], members: Sequence[str]) -> None:
         await self._provider.backend.run(RELEASE, keys, members)
+        self.worked(keys)
         for member in members:
             self._removals.pop(member, None)
         self.retain()
         self.signal()
 
     def _pend(self, member: str, keys: tuple[str, ...]) -> None:
-        self._removals[member] = keys
+        lease = self._provider.membership.lease_ms / 1000
+        self._removals[member] = (keys, self._provider.now() + lease)
         self.retain()
 
 
@@ -338,13 +428,23 @@ class RedisSynchronization(RedisProvider[_AccurateScope]):
         task.add_done_callback(self._working.discard)
         return task
 
-    async def send_claim(self, keys: tuple[str, ...], args: list[str | int]) -> bool | None:
+    def has_faulty_scope(self) -> bool:
+        return any(scope.is_faulty for scope in self.scopes_in_use())
+
+    async def send_claim(
+        self, scope: _AccurateScope, keys: tuple[str, ...], args: list[str | int]
+    ) -> Answer:
         generation = self.membership.generation
         try:
-            return await self.backend.run(CLAIM, keys, args) == 1
+            granted = await self.backend.run(CLAIM, keys, args) == 1
         except Exception as error:
+            if is_request_error(error):
+                scope.failed(keys, error)
+                return "unsent"
             self.membership.lost(error, generation)
-            return None
+            return "unknown"
+        scope.worked(keys)
+        return "granted" if granted else "full"
 
     async def maintain(self) -> None:
         for scopes in _chunks(self.scopes_in_use(), _CONCURRENT):

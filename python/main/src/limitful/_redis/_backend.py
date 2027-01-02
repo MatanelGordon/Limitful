@@ -19,6 +19,11 @@ def reason_for(error: Exception) -> str:
     return f"backend-error: {type(error).__name__}: {error}"[:200]
 
 
+def is_request_error(error: Exception) -> bool:
+    """Whether a failure belongs to the call's own key or names, not to Redis being away."""
+    return isinstance(error, UnicodeError) or "WRONGTYPE" in str(error)
+
+
 def _retrieve(task: "asyncio.Task[object]") -> None:
     if not task.cancelled():
         task.exception()

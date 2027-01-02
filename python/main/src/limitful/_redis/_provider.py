@@ -3,6 +3,7 @@
 import asyncio
 import weakref
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import replace
 from types import CoroutineType
 from typing import Any, Generic, Literal, TypeVar
@@ -182,6 +183,14 @@ class RedisProvider(Resource, Generic[S]):
         if scope is None:
             scope = self._scopes[name] = self._new_scope(name)
         return scope
+
+    def announce(self, event: Callable[[str, float], LimitfulEvent]) -> None:
+        """Emit what `event` builds from this provider's name and the time."""
+        if self._hub.has_listeners:
+            self._hub.emit(event(self.name, self._clock.now()))
+
+    def now(self) -> float:
+        return self._clock.now()
 
     def snapshot(self) -> ProviderSnapshot:
         """Status and the names of the scopes in use."""

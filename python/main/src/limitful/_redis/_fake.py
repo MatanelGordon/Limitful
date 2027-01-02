@@ -53,6 +53,10 @@ class FakeRedisAdapter:
         self, script: str, sha1: str, keys: Sequence[str], args: Sequence[RedisValue], /
     ) -> object:
         """Run the twin of one of Limitful's scripts."""
+        # As redis-py does while it packs the command: strict UTF-8, before anything is sent.
+        for value in (*keys, *args):
+            if isinstance(value, str):
+                value.encode()
         await self._reach()
         handler = self._scripts.get(sha1)
         if handler is None:

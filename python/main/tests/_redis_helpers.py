@@ -7,18 +7,20 @@ its own `Link`, so one instance can lose Redis while its peers keep it.
 import asyncio
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Any
 
 from _synchronization_borrower import Borrower
 
 from limitful import (
     ClaimIdentity,
+    GrantedClaim,
     SlidingWindow,
     SynchronizationClaim,
     SynchronizationScope,
     ThroughputRule,
 )
 from limitful._redis._scripts import SCRIPTS
-from limitful.redis import RedisHealthcheck, RedisValue
+from limitful.redis import Outage, RedisHealthcheck, RedisSynchronization, RedisValue
 from limitful.testing import FakeRedisAdapter, ManualClock, settle
 
 PREFIX = "test:limitful"
@@ -35,7 +37,8 @@ class Link:
 
     `failing` scripts raise, `stalled` ones never answer and never reach the
     server, `losing` ones reach the server but their answer is lost, and a gated
-    script waits for its event. `calls` records every attempt.
+    script waits for its event. A call on a key in `wrong_type` gets the error a
+    real server gives for a key of another type. `calls` records every attempt.
     """
 
     def __init__(self, server: FakeRedisAdapter, *, clock: ManualClock) -> None:
@@ -47,6 +50,13 @@ class Link:
         self.losing: set[str] = set()
         self.gates: dict[str, asyncio.Event] = {}
         self.latency = 0.0
+        self.wrong_type: set[str] = set()
+        # How many claim and release calls may be out at once, as a connection pool.
+        self.pool: int | None = None
+        self.peak = 0
+        self._out = 0
+        # Calls the library gave up on and cancelled.
+        self.cancelled = 0
 
     def down(self) -> None:
         self.failing = set(EVERY_SCRIPT)
@@ -64,8 +74,31 @@ class Link:
     ) -> object:
         name = _NAMES[sha1]
         self.calls.append((name, list(keys), list(args)))
+        if name not in ("claim", "release"):
+            return await self._send(name, script, sha1, keys, args)
+        if self.pool is not None and self._out >= self.pool:
+            raise ConnectionError("Too many connections")
+        self._out += 1
+        self.peak = max(self.peak, self._out)
+        try:
+            return await self._send(name, script, sha1, keys, args)
+        finally:
+            self._out -= 1
+
+    async def _send(
+        self,
+        name: str,
+        script: str,
+        sha1: str,
+        keys: Sequence[str],
+        args: Sequence[RedisValue],
+    ) -> object:
         if name in self.stalled:
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
         gate = self.gates.get(name)
         if gate is not None:
             await gate.wait()
@@ -73,6 +106,8 @@ class Link:
             await self.clock.sleep_until(self.clock.now() + self.latency)
         if name in self.failing:
             raise ConnectionError("link down")
+        if self.wrong_type.intersection(keys):
+            raise RuntimeError("WRONGTYPE Operation against a key holding the wrong kind of value")
         reply = await self.server.evalsha_or_eval(script, sha1, keys, args)
         if name in self.losing:
             await asyncio.Event().wait()
@@ -87,6 +122,12 @@ def entries(server: FakeRedisAdapter, key: str) -> dict[str, float]:
     return server._entries(key)
 
 
+def flush(server: FakeRedisAdapter) -> None:
+    """Lose every key, as a server restarted without its data does."""
+    server._keys.clear()
+    server._expires.clear()
+
+
 def healthcheck(
     adapter: Link | FakeRedisAdapter,
     clock: ManualClock,
@@ -94,12 +135,14 @@ def healthcheck(
     instance_id: str | None = None,
     backend_timeout: float = 0.5,
     key_prefix: str = PREFIX,
+    every: float = HEARTBEAT_EVERY,
+    stale: float = STALE_AFTER,
 ) -> RedisHealthcheck:
     return RedisHealthcheck(
         adapter,
         key_prefix=key_prefix,
-        heartbeat_every=HEARTBEAT_EVERY,
-        stale_after=STALE_AFTER,
+        heartbeat_every=every,
+        stale_after=stale,
         instance_id=instance_id,
         backend_timeout=backend_timeout,
         clock=clock,
@@ -107,7 +150,7 @@ def healthcheck(
 
 
 def request(
-    number: int,
+    number: int | str,
     limit: int,
     *,
     scope: str = "s",
@@ -126,6 +169,92 @@ def request(
     return SynchronizationClaim(
         identity=identity, limit=limit, cost=cost, group=group, global_limit=global_limit
     )
+
+
+class Instance:
+    def __init__(
+        self,
+        server: FakeRedisAdapter,
+        clock: ManualClock,
+        name: str,
+        outage: Outage | None = None,
+        *,
+        every: float = HEARTBEAT_EVERY,
+        stale: float = STALE_AFTER,
+    ) -> None:
+        self.name = name
+        self.link = Link(server, clock=clock)
+        self.health: RedisHealthcheck = healthcheck(
+            self.link, clock, instance_id=name, every=every, stale=stale
+        )
+        self.sync = RedisSynchronization(self.link, healthcheck=self.health, outage=outage)
+        self.scope = self.sync.scope("s")
+        self.held: list[GrantedClaim] = []
+        self._numbers = 0
+
+    async def claim(self, limit: int, **options: Any) -> bool:
+        self._numbers += 1
+        decision = await self.scope.claim(request(self._numbers, limit, owner=self.name, **options))
+        if isinstance(decision, GrantedClaim):
+            self.held.append(decision)
+            return True
+        return False
+
+    async def fill(self, limit: int, **options: Any) -> int:
+        """Claim until denied; return how many more were granted."""
+        count = 0
+        while await self.claim(limit, **options):
+            count += 1
+            assert count <= 1_000, "the share is not finite"
+        return count
+
+    async def release_all(self) -> None:
+        while self.held:
+            await self.scope.release(self.held.pop())
+
+    async def start(self) -> None:
+        await self.health.__aenter__()
+        await self.sync.__aenter__()
+
+    async def close(self) -> None:
+        self.link.up()
+        await self.sync.aclose()
+        await self.health.aclose()
+
+
+class Cluster:
+    """Instances on one server, each with its own link to it."""
+
+    def __init__(
+        self,
+        server: FakeRedisAdapter,
+        clock: ManualClock,
+        *,
+        every: float = HEARTBEAT_EVERY,
+        stale: float = STALE_AFTER,
+    ) -> None:
+        self.every = every
+        self.stale = stale
+        self.server = server
+        self.clock = clock
+        self.instances: list[Instance] = []
+
+    async def join(
+        self, name: str, outage: Outage | None = None, *, down: bool = False
+    ) -> Instance:
+        built = Instance(self.server, self.clock, name, outage, every=self.every, stale=self.stale)
+        self.instances.append(built)
+        if down:
+            built.link.down()
+        await built.start()
+        return built
+
+    async def beat(self) -> None:
+        await self.clock.advance(self.every)
+
+    async def close(self) -> None:
+        for one in self.instances:
+            await one.close()
 
 
 def rate_claim() -> SynchronizationClaim:

@@ -14,6 +14,7 @@ of a dead one run out without anybody having to know which keys it used.
 """
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 
@@ -139,11 +140,21 @@ return removed
 SCRIPTS = (HEARTBEAT, LEAVE, CLAIM, EXTEND, RELEASE)
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _encodable(part: str) -> str:
+    # A lone surrogate has no UTF-8 form, so redis-py could not send the call.
+    # Where this is used, every other "%" is followed by two hex digits, so no
+    # other text reads like "%uD83D".
+    return _SURROGATE.sub(lambda found: f"%u{ord(found[0]):04X}", part)
+
+
 def _escape(part: str) -> str:
     # Braces would move the hash tag, and a colon would let two names share a key.
     for character in "%:{}":
         part = part.replace(character, f"%{ord(character):02X}")
-    return part
+    return _encodable(part)
 
 
 def members_key(prefix: str) -> str:
@@ -161,4 +172,4 @@ def claim_keys(prefix: str, scope: str, group: str | None = None) -> tuple[str, 
 def claim_member(instance_id: str, claim_id: str) -> str:
     """The claim tagged with its owner; no two owners or claims share one."""
     owner = instance_id.replace("%", "%25").replace("|", "%7C")
-    return f"{owner}|{claim_id}"
+    return f"{owner}|{_encodable(claim_id)}"

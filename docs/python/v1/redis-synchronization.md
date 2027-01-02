@@ -40,7 +40,7 @@ async def main() -> None:
                 RedisPyAdapter(redis),
                 key_prefix="maps:limitful",
                 heartbeat_every=10.0,  # required: no default is chosen (D-086)
-                stale_after=45.0,  # required: must exceed heartbeat_every safely
+                stale_after=45.0,  # required: at least 2 x heartbeat_every + backend_timeout
             ) as sync,
             httpx.AsyncClient() as http,
             RateController(20, max_queued=500, synchronization=sync.scope("geocoder")) as geo,
@@ -73,15 +73,67 @@ synchronizers, as in the next recipe.
   Redis time). Any instance prunes stale peers and their claims; there is no
   leader (D-086, D-201).
 - **Outage:** a call that takes longer than `backend_timeout` (500 ms) means
-  Redis is down. Controllers continue on their last known finite share, never
-  fail closed, and reconcile claim ids after recovery (D-199, D-208).
+  Redis is down. The time counts from when the call is sent, not while it waits
+  for `max_concurrent_calls`. Controllers continue on their last known finite
+  share, never fail closed, and reconcile claim ids after recovery (D-199,
+  D-208).
 - **Recovery:** while degraded, the healthcheck keeps heartbeating every
   `heartbeat_every`. The first heartbeat that answers within `backend_timeout`
   starts recovery; claims are reconciled, then the provider emits
   `SynchronizationRecovered` and accurate claims resume. So Redis coming back is
   noticed within one `heartbeat_every`.
+- **After a recovery**, peers may not have recorded their running jobs yet, so
+  for one more `heartbeat_every` (plus two `backend_timeout`) an accurate claim
+  is granted only if Redis says yes **and** it fits this instance's local share.
+  If the loss was long enough for a lease to have ended, or Redis had forgotten
+  the instance, an instance with known peers also starts no more jobs than it
+  was running when it recovered: finished jobs are replaced, none are added. A
+  denied job asks again shortly.
+- **A forgotten instance:** when a heartbeat finds that Redis no longer lists
+  this instance (data lost, or the process was frozen longer than
+  `stale_after`), the provider emits `SynchronizationDegraded` with reason
+  `forgotten-by-backend` and recovers as above.
+- **One bad key:** a failure that belongs to one key or claim (a key of another
+  type under your prefix) is not an outage. That scope answers from the local
+  share and reports `"degraded"`; the others keep asking Redis.
 - **Cluster:** keys touched by one script share a hash tag derived from
   `key_prefix` and the scope; single-key operations are not tagged (D-087).
+
+## What the limit does not cover
+
+The limit is exact while Redis is healthy and every instance reaches it. Outside
+that, these remain:
+
+- **During an outage** each instance keeps what it was running and may start jobs
+  up to its local share, so the total can exceed a limit by a bounded amount
+  (D-199). Each instance cut off reports `"degraded"`.
+- **An instance cut off on its own** keeps its running jobs, but after
+  `stale_after` its leases end and its peers may be granted those slots. It
+  reports `"degraded"`; its jobs are counted again once it reaches Redis.
+- **Lost data** (a flush, a restart or failover without the data) is noticed at
+  the next heartbeat. Claims asked before that are checked against what Redis
+  still holds.
+- **Instances that joined during an outage** start with the startup share, which
+  their peers cannot know about until they are recorded.
+
+## Running it
+
+- **One set of timings per `key_prefix`.** Every instance under one prefix needs
+  the same `heartbeat_every` and `stale_after`: each one prunes its peers by its
+  own `stale_after`. To change them, use a new prefix or restart all instances.
+- **No more instances than the limit, with a loose scope.** With a loose scope,
+  run no more instances than the limit, or those beyond it start nothing: the
+  limit is divided in whole slots, and an instance whose share is 0 waits. The
+  same holds for the local share of an accurate scope after a recovery.
+- **Connections.** An accurate synchronizer has at most `max_concurrent_calls`
+  claim and release calls out at once; releases that wait are sent together. Its
+  upkeep adds up to 16 calls and the healthcheck one. Give the client's pool room
+  for `max_concurrent_calls + 17` on top of your own use: redis-py 8 allows 100
+  by default, and a pool that runs out is read as an outage.
+- **Close in order:** controllers, then synchronizers, then a shared
+  healthcheck. Closing the healthcheck first leaves its synchronizers degraded
+  (`healthcheck-closed`). A synchronizer works on the event loop of its
+  healthcheck only.
 
 Full contract: [Redis synchronization](../../subsystems/redis-synchronization.md).
 
@@ -286,11 +338,12 @@ check(PlainRedisAdapter(Redis(host="localhost", port=6379)))
 | Name | Where | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | adapter (positional) | healthcheck, accurate | `RedisAdapter` | **required** | `RedisPyAdapter(client)` or your own |
-| `key_prefix` | healthcheck; accurate without `healthcheck=` | `str` | **required**: a library default is `Undecided` | Namespaces every key; share or isolate services deliberately |
+| `key_prefix` | healthcheck; accurate without `healthcheck=` | `str` | **required**: a library default is `Undecided` | Namespaces every key; share or isolate services deliberately. No braces, and not ending in `:claims` |
 | `instance_id` | healthcheck; accurate without `healthcheck=` | `str \| None` | a fresh random incarnation id per process start | Override only with a value never reused; a hostname or PID is not one |
 | `heartbeat_every` | healthcheck; accurate without `healthcheck=` | `float \| timedelta` | **required**: no value chosen (D-086) | Liveness refresh; also how soon recovery is noticed |
-| `stale_after` | healthcheck; accurate without `healthcheck=` | `float \| timedelta` | **required**: `Undecided` | Peer pruning threshold; must exceed `heartbeat_every` safely |
+| `stale_after` | healthcheck; accurate without `healthcheck=` | `float \| timedelta` | **required**: `Undecided` | Peer pruning threshold and claim lease; at least `2 x heartbeat_every + backend_timeout` |
 | `backend_timeout` | all | `float \| timedelta` | `0.5` ([D-208](../../decisions.md#d-208-backend-calls-time-out-after-500-ms-and-a-timeout-means-the-backend-is-down)) | Slower means down |
+| `max_concurrent_calls` | accurate | `int` | `32` | Claim and release calls out at once; see [Running it](#running-it) |
 | `healthcheck` | accurate, loose | `RedisHealthcheck` | accurate: owned internally; loose: **required** | Borrowed when passed in |
 | `resample_every` | loose | `float \| timedelta` | `60.0` (about once a minute, D-083) | Instance-count refresh |
 | `outage` | accurate, loose | `Outage \| None` | `None`: frozen membership, the only defined policy; the default policy is `Undecided` (D-084) | Outage behavior |
@@ -300,8 +353,8 @@ check(PlainRedisAdapter(Redis(host="localhost", port=6379)))
 ## Errors and outcomes
 
 Misconfiguration raises `ValueError` in `__init__`, before anything touches
-Redis. A staleness threshold must exceed the heartbeat interval, or every
-instance would prune its live peers:
+Redis. A staleness threshold must leave room for a lost heartbeat, or one slow
+reply would end the leases of running jobs:
 
 ```python
 from redis.asyncio import Redis
@@ -315,9 +368,9 @@ def build_healthcheck(redis: Redis) -> RedisHealthcheck | None:
             RedisPyAdapter(redis),
             key_prefix="billing:limitful",
             heartbeat_every=30.0,
-            stale_after=20.0,  # shorter than a heartbeat: rejected
+            stale_after=45.0,  # less than 2 x 30 + 0.5: rejected
         )
-    except ValueError as exc:  # "stale_after (20.0) must exceed heartbeat_every (30.0)"
+    except ValueError as exc:  # "stale_after (45) must be at least 60.5 (...)"
         print("configuration rejected:", exc)
         return None
 ```
@@ -326,8 +379,8 @@ def build_healthcheck(redis: Redis) -> RedisHealthcheck | None:
   the provider and emit events.
 - `import limitful.redis` without the extra raises
   `ImportError("install limitful[redis]")`.
-- Misconfiguration (`stale_after <= heartbeat_every`, an empty `key_prefix`, a
-  non-positive duration) raises `ValueError` in `__init__`. A scope lacking a
+- Misconfiguration (`stale_after < 2 x heartbeat_every + backend_timeout`, an
+  empty `key_prefix`, a non-positive duration) raises `ValueError` in `__init__`. A scope lacking a
   capability its controller needs fails the controller's construction
   ([synchronization-provider.md](./synchronization-provider.md#errors-and-outcomes)).
 
@@ -458,6 +511,12 @@ asyncio.run(main())
 Events: `SynchronizationDegraded`, `SynchronizationRecovered`, `PeerEvicted`
 (from the provider and the healthcheck). Snapshots expose the coordinated
 member count and whether the provider is degraded.
+
+`SynchronizationDegraded.reason` is a short fixed text, never the client's
+message, which can name hosts: `backend-timeout`, `backend-error: <type>: the
+Redis call failed`, `forgotten-by-backend`, `heartbeat-stopped` (the heartbeat
+task was cancelled from outside; the next use starts it again) or
+`healthcheck-closed`. Its `scope` is `"*"`, or the scope of one bad key.
 
 ## Testing
 
