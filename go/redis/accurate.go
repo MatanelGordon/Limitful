@@ -23,7 +23,12 @@ const (
 // A claim that Redis does not answer within the backend timeout is decided
 // locally, and so are all later ones until Redis is back: each instance then
 // enforces its own part of every limit. Before the whole limit applies again,
-// every instance has had the time to record in Redis what it runs.
+// every instance has had the time to record in Redis what it runs, which takes
+// about one heartbeat interval.
+//
+// If Redis loses data and no instance notices, as after an eviction, a
+// failover that drops writes or a FLUSHALL, a limit can be exceeded until each
+// instance has sent its next heartbeat.
 //
 // A crashed instance's claims lapse after [WithStaleAfter].
 type RedisSynchronization struct { //nolint:revive // the name is the same in every language

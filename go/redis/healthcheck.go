@@ -185,15 +185,14 @@ func (h *RedisHealthcheck) run() {
 func (h *RedisHealthcheck) untilNextBeat() time.Duration {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	retry := min(h.heartbeatEvery, reconnectEvery)
 	switch h.health {
 	case degraded:
-		return retry
+		return min(h.heartbeatEvery, reconnectEvery)
 	case reconciling:
-		// Another instance that lost Redis may have sent a last call in vain. In
-		// this time that one is given up and the next one answered, which records
-		// what the instance runs. So nobody takes capacity that is in use.
-		return retry + 2*h.backend.timeout
+		// Another instance may not have noticed that Redis was away, or that it
+		// came back empty. It records what it runs with its next heartbeat, so a
+		// whole one of those has to pass before anybody gets the whole limit.
+		return h.heartbeatEvery + 2*h.backend.timeout
 	default:
 		return h.heartbeatEvery
 	}
@@ -202,8 +201,8 @@ func (h *RedisHealthcheck) untilNextBeat() time.Duration {
 // beat sends one heartbeat and then lets every participant reconcile.
 //
 // Recovery takes two of them. The first records what runs without Redis, and
-// from then on every start is recorded at once. The second one, a little later,
-// also lifts the local limits.
+// from then on every start is recorded at once. The second one, a heartbeat
+// interval later, also lifts the local limits.
 func (h *RedisHealthcheck) beat() {
 	before, generation, _ := h.state()
 	reply, err := h.backend.run(heartbeatScript, []string{h.keys.members(h.domain)}, h.instance, h.staleAfter.Microseconds())

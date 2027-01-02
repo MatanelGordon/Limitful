@@ -230,7 +230,7 @@ func TestRateWithACeiling(t *testing.T) {
 		r.goDown()
 		pass(time.Minute)
 		r.comeBack()
-		pass(5 * time.Second)
+		pass(recovery)
 		if got := len(r.members(r.key("}:all-claims"))); got != 2 {
 			t.Errorf("%d slots after an outage, want 2", got)
 		}
@@ -256,7 +256,7 @@ func TestStartsOfAnOutageCountByAge(t *testing.T) {
 				}
 				pass(20 * time.Second)
 				r.comeBack()
-				pass(5 * time.Second)
+				pass(recovery)
 				if scope.Snapshot().Degraded {
 					t.Fatal("not recovered")
 				}
