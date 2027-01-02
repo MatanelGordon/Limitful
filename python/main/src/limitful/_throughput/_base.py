@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Generic, NamedTuple, Protocol, TypeVar
 
-from ._protocol import Blocked, Request
+from .._scheduler import Blocked, Request
 
 NS = 1_000_000_000
 T = TypeVar("T")

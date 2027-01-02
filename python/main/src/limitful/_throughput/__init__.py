@@ -20,10 +20,10 @@ and a `now` that does not go backwards. Follow every `commit` with `release` or
 `update` carries it over, and nothing exports it to another one.
 """
 
+from .._scheduler import Blocked, Gate, Request
 from ._bucket import TokenBucketGate
 from ._meter import ThroughputGate, ThroughputReading, build_gate
 from ._pacing import PacingGate
-from ._protocol import Blocked, Gate, Request
 from ._quota import QuotaGate, QuotaSnapshot
 from ._windows import FixedWindowGate, SlidingWindowGate
 
