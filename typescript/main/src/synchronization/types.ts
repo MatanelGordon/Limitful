@@ -239,8 +239,11 @@ export interface SynchronizationProvider {
   snapshot(): SynchronizationProviderSnapshot;
   /** Observes events synchronously and in order. Returns an unsubscribe function. */
   subscribe(listener: (event: SynchronizationEvent) => void): () => void;
-  /** Gives back everything this process still holds and leaves the membership. Safe to repeat. */
-  close(): LimitfulPromise<void, SynchronizationCloseError>;
+  /**
+   * Gives back everything this process still holds and leaves the membership.
+   * Safe to repeat. Any promise of a plain {@link Result} will do as the answer.
+   */
+  close(): PromiseLike<Result<void, SynchronizationCloseError>>;
 }
 
 export type InMemorySynchronizationOptions = Readonly<{
@@ -268,6 +271,7 @@ export interface InMemoryScope extends SynchronizationScope {
 export interface InMemorySynchronization extends SynchronizationProvider {
   readonly mode: "in-process";
   scope(name: string): InMemoryScope;
+  close(): LimitfulPromise<void, SynchronizationCloseError>;
   /**
    * Lets waiting jobs ask again because `share` may now return more. Without
    * it, they only notice when something else happens.

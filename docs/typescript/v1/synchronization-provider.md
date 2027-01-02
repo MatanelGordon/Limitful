@@ -168,7 +168,8 @@ waiting calls ask again.
 
 ## Write a provider
 
-A provider is an object with this shape. There is no base class.
+A provider is an object with this shape. There is no base class. Answers are plain
+results such as `{ ok: true, value: undefined }`, in any kind of promise.
 
 <!-- dx: reference -->
 ```ts
@@ -178,7 +179,7 @@ export interface SynchronizationProvider {
   scope(name: string): SynchronizationScope;
   snapshot(): SynchronizationProviderSnapshot;
   subscribe(listener: (event: SynchronizationEvent) => void): () => void;
-  close(): LimitfulPromise<void, SynchronizationCloseError>;
+  close(): PromiseLike<Result<void, SynchronizationCloseError>>;
 }
 
 export interface SynchronizationScope {

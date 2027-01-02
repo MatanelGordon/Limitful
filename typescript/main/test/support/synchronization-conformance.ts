@@ -532,8 +532,8 @@ export function describeSynchronizationProvider(
       let signals = 0;
       scope.onChange(() => signals++);
       await ask(scope, task(1));
-      await provider.close().orThrow();
-      await provider.close().orThrow();
+      valueOf(await provider.close());
+      valueOf(await provider.close());
       expect(provider.snapshot().state).toBe("closed");
       expect(signals).toBeGreaterThan(0);
       expect(await scope.claim(task(1), { signal })).toMatchObject({
