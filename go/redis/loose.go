@@ -66,10 +66,11 @@ func (p *LooseRedisSynchronization) Capabilities() limitful.Capabilities {
 	return limitful.Capabilities{Mode: "redis-loose", Loose: true, Membership: true, HealthAndDegradation: true}
 }
 
-// Snapshot returns the sampled membership and the health of Redis.
+// Snapshot returns the membership that limits are divided by and the health of
+// Redis.
 func (p *LooseRedisSynchronization) Snapshot() limitful.ProviderSnapshot {
 	s := p.healthcheck.Snapshot()
-	instances := p.sampled()
+	instances := p.members(s)
 	s.LiveInstances, s.LimitDivisor = instances, max(instances, 1)
 	s.Degraded = s.Degraded || p.isClosed()
 	return s
@@ -120,14 +121,19 @@ func (p *LooseRedisSynchronization) notify(e limitful.Event) {
 	}
 }
 
-// sample takes over the last known number of instances.
+// sample takes over the last known number of instances. Before Redis is back, a
+// sample can only make this instance's part smaller.
 func (p *LooseRedisSynchronization) sample() {
-	instances := p.healthcheck.Snapshot().LiveInstances
+	health := p.healthcheck.Snapshot()
+	instances := health.LiveInstances
 	if instances == 0 {
 		return
 	}
 	p.sampling.Lock()
 	defer p.sampling.Unlock()
+	if health.Degraded {
+		instances = max(instances, p.instances)
+	}
 	p.resized = p.resized || instances != p.instances
 	p.instances, p.sampledAt = instances, p.healthcheck.clock.Now()
 }
@@ -136,6 +142,17 @@ func (p *LooseRedisSynchronization) sampled() int {
 	p.sampling.Lock()
 	defer p.sampling.Unlock()
 	return p.instances
+}
+
+// members returns the number of instances to divide by when the healthcheck
+// reports health: the last sample, and while Redis is away no fewer than the
+// healthcheck last counted. A sample can be a whole interval old, and nothing
+// brings a newer one until Redis is back.
+func (p *LooseRedisSynchronization) members(health limitful.ProviderSnapshot) int {
+	if health.Degraded {
+		return max(p.sampled(), health.LiveInstances)
+	}
+	return p.sampled()
 }
 
 // looseScope is one named budget of a [LooseRedisSynchronization].
@@ -168,7 +185,7 @@ func (s *looseScope) Claim(ctx context.Context, claim limitful.SynchronizationCl
 			return limitful.ClaimDecision{}, errClosed
 		}
 	}
-	return s.local.ClaimPart(ctx, claim, p.healthcheck.divisor(claim, p.sampled()))
+	return s.local.ClaimPart(ctx, claim, p.healthcheck.divisor(claim, p.members(p.healthcheck.Snapshot())))
 }
 
 func (s *looseScope) Release(ctx context.Context, grant limitful.GrantedClaim) error {

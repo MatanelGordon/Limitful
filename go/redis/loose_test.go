@@ -165,3 +165,27 @@ func TestLooseDescribesItself(t *testing.T) {
 		}
 	})
 }
+
+// SP-018, D-199: an instance that has not sampled since a newcomer arrived still
+// divides by it when Redis is lost, because its healthcheck has counted it.
+func TestLooseOutageCountsWhatTheHealthcheckKnows(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		const limit = 2
+		a := r.loose()
+		pass(time.Second) // a has sampled: alone
+		b := r.loose()
+		pass(12 * time.Second) // a's heartbeat has counted two, no resample yet
+		r.goDown()
+		pass(5 * time.Minute)
+		if n := a.Snapshot().LimitDivisor; n != 2 {
+			t.Errorf("divides by %d during the outage, want 2", n)
+		}
+		inA := take(t, a.Scope("payments"), 99, slots(limit))
+		inB := take(t, b.Scope("payments"), 99, slots(limit))
+		if got := len(inA) + len(inB); got > limit {
+			t.Errorf("limit %d, outage: %d + %d = %d jobs run at once", limit, len(inA), len(inB), got)
+		}
+		r.comeBack()
+		pass(recovery)
+	})
+}
