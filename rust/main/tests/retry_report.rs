@@ -392,7 +392,7 @@ async fn the_operation_id_is_the_job_id_of_its_attempts() {
     );
 }
 
-// RS-006, R06b-1: a result that was flattened inside the attempt is no rejection either once an
+// RS-006, RD-008: a result that was flattened inside the attempt is no rejection either once an
 // attempt may have run, and flattening a result keeps what ended it
 #[tokio::test(start_paused = true)]
 async fn a_flattened_result_is_no_rejection_once_an_attempt_ran() {

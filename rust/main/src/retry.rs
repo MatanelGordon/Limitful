@@ -272,6 +272,9 @@ impl<E> Retry<E> {
 
     /// [`run`](Self::run) with options for the whole operation.
     ///
+    /// The `id` names the operation in every [`RetryEvent`], as its
+    /// `operation_id`. Without one, as with `run`, a generated id does.
+    ///
     /// The cancellation token ends a wait at once, and with
     /// [`Attempt::job_options`] it reaches the running attempt too. Once it has
     /// fired, a failed attempt is not repeated and `classify` is not asked about

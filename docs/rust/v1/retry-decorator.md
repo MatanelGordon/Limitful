@@ -125,8 +125,8 @@ idempotency key and decide which failures may repeat
     `attempts`, and the budget only refuses the wait that would follow.
   - A controller reports a missed deadline as `TimedOut { stage: QueueWait }`
     wherever the job waited, in the queue or for room in it, like its own
-    `queue_wait_timeout`. (An accumulator still answers `PreAdmission` for an
-    item that waited for room; `Retry` takes both stages for the deadline.) When
+    `queue_wait_timeout`. `Retry` takes a timeout of either waiting stage for
+    it, `PreAdmission` included. When
     that error arrives and the attempt's deadline has passed (the `at` instant,
     or the moment `Retry` called your closure plus `within`), the caller's
     deadline was missed: the operation ends and `classify` is not asked. Before
