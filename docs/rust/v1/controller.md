@@ -385,7 +385,8 @@ impl SettingsService {
   that has already started meets every joining caller's deadline, even one
   that is already past. The shared job's id is the first caller's: when that
   caller is refused for its deadline while others have joined, no
-  `JobRejected` is emitted, because the job goes on under that id.
+  `JobRejected` is emitted, because the job goes on under that id, and
+  `totals.rejected` does not count it.
 - **A token that has already fired** gives `Cancelled { stage: PreAdmission }`
   and one `JobFinished` event under the caller's id, as for a plain call. The
   caller never attaches.
