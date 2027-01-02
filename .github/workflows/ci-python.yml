@@ -100,7 +100,8 @@ jobs:
 
       - name: Run the tests with the coverage gate
         shell: bash
-        run: uv --directory python run --no-sync pytest --cov
+        # A stuck test dumps its stacks; the slowest tests are listed after every run.
+        run: uv --directory python run --no-sync pytest --cov --durations=15 -o faulthandler_timeout=120
 
   redis:
     name: Redis tests
