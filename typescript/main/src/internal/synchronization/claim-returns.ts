@@ -4,6 +4,8 @@ import type { GrantedClaim } from "../../synchronization/types.js";
 /** The pause before a failed release is repeated. It doubles with every failure. */
 const FIRST_PAUSE = 100;
 const LONGEST_PAUSE = 10_000;
+/** So many releases are repeated at a time, so that a recovery does not flood the backend. */
+const REPEATED_AT_ONCE = 8;
 
 type Options = Readonly<{
   clock: Clock;
@@ -41,9 +43,14 @@ export class ClaimReturns {
     return this.#open.size;
   }
 
+  /** The scope owes an answer to a release, so it may be the cause of what happens now. */
+  get isAsking(): boolean {
+    return this.#underWay > 0 || this.#isRepeating;
+  }
+
   /** Every claim has been given back. */
   get isSettled(): boolean {
-    return this.#underWay === 0 && !this.#isRepeating && this.#open.size === 0;
+    return !this.isAsking && this.#open.size === 0;
   }
 
   async giveBack(claim: GrantedClaim): Promise<void> {
@@ -69,7 +76,7 @@ export class ClaimReturns {
    * no answer is missing. `onAnswer` tells when to ask again.
    */
   finish(): boolean {
-    if (this.#underWay > 0 || this.#isRepeating) return false;
+    if (this.isAsking) return false;
     if (this.#open.size === 0 || this.#hadLastTry) return true;
     this.#hadLastTry = true;
     void this.#repeat();
@@ -107,7 +114,12 @@ export class ClaimReturns {
     const before = this.#open.size;
     const works = this.#hadLastTry || (await this.#retry(first));
     if (works) {
-      await Promise.all(Array.from(this.#open, (claim) => this.#retry(claim)));
+      // All workers take their claims from the same iterator.
+      const claims = Array.from(this.#open).values();
+      const work = async (): Promise<void> => {
+        for (const claim of claims) await this.#retry(claim);
+      };
+      await Promise.all(Array.from({ length: REPEATED_AT_ONCE }, work));
     }
     this.#isRepeating = false;
     this.#failures = works ? 0 : this.#failures + 1;

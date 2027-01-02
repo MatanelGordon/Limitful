@@ -166,6 +166,14 @@ export interface SynchronizationScope {
    * Gives a claim back. Repeating it, or releasing a claim that is not held, is
    * harmless. A concurrency claim is released when its task ends. A throughput
    * claim is released only if its job never started, and returns its credits.
+   *
+   * It always settles, as `claim` does. If it fails, the same claim comes again
+   * until it works, except after `synchronization-closed`. A release can arrive
+   * before the answer to its claim, and after the controller has closed.
+   *
+   * `signal` aborts when the controller has closed without waiting any longer
+   * for this release. Nobody needs the answer then, but the claim still has to
+   * be given back if that is possible.
    */
   release(
     claim: GrantedClaim,

@@ -265,8 +265,11 @@ The rules for a scope:
   `jobId` is only for logs, because two jobs may have the same one. The same claim
   again gets the first answer and takes nothing more. Releasing twice, or releasing
   what is not held, changes nothing.
-- **Releases are repeated.** If `release` fails, the same claim comes again. A release
-  may also come before the answer to its claim, and after the controller has closed.
+- **`release` always settles too, and is repeated until it works.** If it fails, the
+  same claim comes again, with longer and longer pauses of up to ten seconds. Only
+  `synchronization-closed` is final. A release may also come before the answer to its
+  claim, and after the controller has closed. Its `signal` aborts when the controller
+  has closed without waiting for it any longer.
 - **Concurrency claims are released when the task ends.** Throughput claims are
   released only if the job never started. Return their credits then, but not those
   that have come back with time already.

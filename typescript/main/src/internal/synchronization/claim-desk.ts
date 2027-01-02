@@ -88,6 +88,8 @@ export class ClaimDesk {
   readonly #local: LocalLimit;
   readonly #returns: ClaimReturns;
   readonly #stopping = new AbortController();
+  /** Aborts when nobody waits any longer for the releases under way. */
+  #releasing = new AbortController();
   /** Claims without an answer. */
   readonly #asked = new Set<SynchronizationClaim>();
   readonly #stopListening: () => void;
@@ -122,7 +124,7 @@ export class ClaimDesk {
     this.#returns = new ClaimReturns({
       clock,
       release: async (claim) => {
-        const { signal } = new AbortController();
+        const { signal } = this.#releasing;
         readRelease(await scope.release(claim, { signal }));
       },
       onFailure: (error) => this.#fail("release", error),
@@ -130,14 +132,21 @@ export class ClaimDesk {
       onAnswer: hooks.onAnswer,
     });
     this.#announcedHealth = this.snapshot().health;
-    const onSignal = (): void => {
-      this.#signals++;
-      this.#announceHealth();
-      this.#returns.hurry();
-      hooks.onCapacity();
-    };
-    this.#local.onChange(onSignal);
-    this.#stopListening = scope.onChange(onSignal);
+    this.#local.onChange(() => this.#onSignal(false));
+    this.#stopListening = scope.onChange(() =>
+      // Scopes also signal because of what this controller gives back. That says
+      // nothing about the backend, and happens all the time.
+      this.#onSignal(!this.#returns.isAsking),
+    );
+  }
+
+  #onSignal(isNews: boolean): void {
+    this.#signals++;
+    const { health } = this.#lastSeen;
+    this.#announceHealth();
+    const isBack = health === "degraded" && this.#lastSeen.health === "healthy";
+    if (isNews || isBack) this.#returns.hurry();
+    this.#hooks.onCapacity();
   }
 
   /** True while the scope owes an answer, or has refused to take a claim back. */
@@ -226,6 +235,9 @@ export class ClaimDesk {
     this.#waitTimer?.cancel();
     this.#returns.stop();
     this.stop();
+    this.#releasing.abort();
+    // What is given back from now on still has to reach the scope.
+    this.#releasing = new AbortController();
     for (const request of this.#asked) {
       this.#release({ request, claim: { request, coordinated: false } });
     }

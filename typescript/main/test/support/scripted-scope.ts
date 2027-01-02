@@ -36,6 +36,7 @@ export class ScriptedScope implements SynchronizationScope {
   readonly claims: SynchronizationClaim[] = [];
   readonly signals: AbortSignal[] = [];
   readonly releases: GrantedClaim[] = [];
+  readonly releaseSignals: AbortSignal[] = [];
   readonly forgotten: string[] = [];
   /** Runs instead of the backend. May throw or return anything. */
   onClaim: ((request: SynchronizationClaim) => unknown) | undefined;
@@ -80,6 +81,7 @@ export class ScriptedScope implements SynchronizationScope {
 
   release: SynchronizationScope["release"] = (claim, options) => {
     this.releases.push(claim);
+    this.releaseSignals.push(options.signal);
     if (this.onRelease !== undefined) return this.onRelease(claim) as never;
     this.#held.delete(claim.request.identity.reservation);
     return this.#backend.release(claim, options);

@@ -118,6 +118,78 @@ describe("a release that fails", () => {
     expect(scope.releases.length).toBeLessThanOrEqual(12);
   });
 
+  it("is not repeated more often because this controller is busy", async () => {
+    const { clock, controller, scope } = setupRate({ concurrency: 2 });
+    scope.instances = 2;
+    scope.onClaim = down;
+    scope.onRelease = down;
+    // The share is one task, so there is always a denied call, and every end
+    // makes the local share signal.
+    const run = controller.wrap(
+      () => new Promise((resolve) => clock.setTimer(() => resolve(1), 50)),
+    );
+    const calls = Array.from({ length: 100 }, () => run({}));
+    await clock.advance(10_000);
+    expect((await Promise.all(calls)).every(({ ok }) => ok)).toBe(true);
+    const released = scope.releases.map((it) => it.request.identity);
+    const repeated = released.length - new Set(released).size;
+    expect(repeated).toBeGreaterThan(3);
+    expect(repeated).toBeLessThan(12);
+  });
+
+  it("is repeated soon when somebody else frees capacity", async () => {
+    const { clock, run, scope, task } = setupRate({ concurrency: 1 });
+    void run(item(1));
+    await settle();
+    scope.onRelease = down;
+    task.succeed(1);
+    await clock.advance(30_000);
+    const before = scope.releases.length;
+    scope.signal();
+    await clock.advance(100);
+    expect(scope.releases.length).toBe(before + 1);
+  });
+
+  it("goes out with a few others at a time", async () => {
+    const { clock, run, scope, task } = setupRate({ concurrency: 100 });
+    for (let id = 0; id < 100; id++) void run(item(id));
+    await settle();
+    scope.onRelease = down;
+    task.succeedAll();
+    await settle();
+    let underWay = 0;
+    let peak = 0;
+    const { release } = scope;
+    scope.onRelease = undefined;
+    scope.release = async (claim, options) => {
+      peak = Math.max(peak, ++underWay);
+      await new Promise<void>((done) => clock.setTimer(done, 5));
+      underWay--;
+      return release(claim, options);
+    };
+    await clock.advance(1_000);
+    expect(scope.held).toBe(0);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(8);
+  });
+
+  // LC-007: the provider has given back everything itself
+  it("is over once the provider has been closed", async () => {
+    const { clock, controller, run, scope, task, types } = setupRate();
+    void run(item(1));
+    await settle();
+    scope.onRelease = () =>
+      Promise.resolve({ ok: false, error: { type: "synchronization-closed" } });
+    task.succeed(1);
+    await clock.advance(60_000);
+    expect(scope.releases).toHaveLength(1);
+    expect(controller.snapshot().synchronization).toMatchObject({
+      health: "healthy",
+    });
+    expect(types()).not.toContain("synchronization-failed");
+    expect(clock.pendingTimers).toBe(0);
+  });
+
   it("is repeated once more before closing", async () => {
     const { clock, controller, run, scope, task } = setupRate();
     void run(item(1));
@@ -166,6 +238,8 @@ describe("a release that fails", () => {
     scope.onClaim = undefined;
     scope.onRelease = undefined;
     await clock.advance(10_000);
+    // A thousand releases, a few at a time.
+    for (let round = 0; round < 50; round++) await settle();
     await work(1);
     expect(scope.claims).toHaveLength(asked + 1);
     expect(types().at(-1)).toBe("slot-released");
@@ -226,6 +300,23 @@ describe("answers that never come", () => {
     await closing.orThrow();
     expect(types().at(-1)).toBe("controller-state-changed");
     expect(clock.pendingTimers).toBe(0);
+    expect(scope.releaseSignals.map((it) => it.aborted)).toEqual([true]);
+  });
+
+  it("do not keep a release from being sent after the close", async () => {
+    const { clock, controller, run, scope } = setupRate();
+    scope.isPaused = true;
+    void run(item(1));
+    await settle();
+    const closing = controller.close({ mode: "cancel-pending" });
+    await clock.advance(2_000);
+    await closing.orThrow();
+    scope.answer();
+    await settle();
+    expect(scope.releaseSignals.map((it) => it.aborted)).toEqual([
+      false,
+      false,
+    ]);
   });
 });
 
