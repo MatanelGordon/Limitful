@@ -1,9 +1,9 @@
 """Frozen point-in-time values of the controllers: counts and configuration only."""
 
 from dataclasses import dataclass
-from typing import Literal
 
 from ._events import ResourceState
+from ._synchronization import ScopeStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,15 +17,6 @@ class JobTotals:
     rejected: int
     cancelled: int
     timed_out: int
-
-
-@dataclass(frozen=True, slots=True)
-class ScopeStatus:
-    """What a scope reports about its coordination right now."""
-
-    mode: Literal["local", "accurate", "loose"]
-    state: Literal["healthy", "degraded", "recovering"]
-    live_instances: int
 
 
 @dataclass(frozen=True, slots=True)
