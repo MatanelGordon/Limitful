@@ -120,7 +120,7 @@ class ThroughputController(QueueController):
     ) -> None:
         if synchronization is not None:
             _require_loose(synchronization)
-            _require_unshared(synchronization)
+            self._require_unshared(synchronization)
             # Each would be held by every instance in full: refuse, never ignore.
             if quota is not None:
                 raise ValueError("quota is not supported with synchronization")
@@ -221,6 +221,17 @@ class ThroughputController(QueueController):
         if synchronization is not None:
             # Last, so that a construction that fails leaves the scope free.
             _borrowers[id(synchronization)] = self
+
+    @staticmethod
+    def _require_unshared(scope: SynchronizationScope) -> None:
+        # Each controller meters the process's whole share, so two would start twice it.
+        holder = _borrowers.get(id(scope))
+        if holder is not None and holder._state != "closed":
+            raise ValueError(
+                f"scope {describe(scope.name)} already has an open ThroughputController "
+                f"({describe(holder.name)}), and a second one would exceed the shared limit: "
+                "use that one for all the work of this scope, or await its aclose() first"
+            )
 
     def _set_effective_limit(self, limit: int) -> None:
         self._allowed = limit
@@ -452,17 +463,6 @@ def _require_loose(scope: SynchronizationScope) -> None:
         raise ValueError(
             "ThroughputController supports only a loose synchronization scope: "
             "shared rate claims are not built yet"
-        )
-
-
-def _require_unshared(scope: SynchronizationScope) -> None:
-    # Each controller meters the process's whole share, so two would start twice it.
-    holder = _borrowers.get(id(scope))
-    if holder is not None and holder._state != "closed":
-        raise ValueError(
-            f"scope {describe(scope.name)} already has an open ThroughputController "
-            f"({describe(holder.name)}), and a second one would exceed the shared limit: "
-            "use that one for all the work of this scope, or await its aclose() first"
         )
 
 
