@@ -208,6 +208,8 @@ where
             let Some(caller) = caller else {
                 return Err(Error::DeadlineUnreachable);
             };
+            // As the engine resolved it when it took the job in.
+            let start_by = job.callers.start_by(caller.number);
             return Ok(Attached::new(caller, cancellation, start_by, &*clock));
         }
         let watch = job.watch.get();

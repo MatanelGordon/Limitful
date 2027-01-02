@@ -41,6 +41,9 @@ impl Engine {
         let start_by = options
             .deadline
             .and_then(|deadline| deadline.resolve(state.now));
+        if let (Some(callers), Some(start_by)) = (&callers, start_by) {
+            callers.submitted(start_by);
+        }
         // A twin that was cancelled or ran out of time will never run, though its
         // caller may not have taken it out yet: it does not hold the key.
         if let Some(&twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {
