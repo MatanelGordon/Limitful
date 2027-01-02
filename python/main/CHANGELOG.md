@@ -13,7 +13,9 @@ Nothing has been released yet. The first version will contain:
 - `Probe`, `ProbeScheduler`, opt-in adaptive capacity, `limitful.sync.LoopThread` and
   `limitful.testing`.
 - `InMemorySynchronization`, and the Redis providers in `limitful[redis]` (concurrency
-  claims only). No controller accepts `synchronization=` yet.
+  claims only).
+- `synchronization=` on `RateController` (any scope) and `ThroughputController` (loose
+  scopes only). The group controllers refuse it.
 - A Prometheus collector in `limitful[prometheus]`.
 
 Not included: `ParallelWorkers`, an OpenTelemetry extra, adaptive limits on group

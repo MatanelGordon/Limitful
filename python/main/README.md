@@ -202,12 +202,10 @@ Limitful installs no signal handler and no `atexit` hook. The guide has a
 - **No adaptive limits on group controllers**, dynamic or static.
 - **No `map` on `GroupedRateController` or `DynamicGroupController`.** Use `wrap`
   with `group_by` and a `TaskGroup`.
-- **No limit shared across processes through a controller.**
-  `InMemorySynchronization` and the `limitful.redis` providers exist, but no
-  controller enforces a limit through them yet. See the
-  [changelog](https://github.com/MatanelGordon/Limitful/blob/master/python/main/CHANGELOG.md)
-  for the current status. The Redis providers coordinate concurrency only; they
-  reject throughput (rate) claims.
+- **Shared limits across processes are partial.** With `synchronization=`,
+  `RateController` takes any scope and `ThroughputController` only a loose one
+  (each process takes its share of the limit); the group controllers refuse it.
+  An exact shared throughput limit is not built.
 - **No persistence.** Queued work lives in memory and is lost if the process dies.
 
 ## License
