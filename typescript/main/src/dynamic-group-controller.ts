@@ -52,7 +52,8 @@ export type DynamicGroupQueueOptions = Omit<QueueOptions, "maxQueued"> &
     /**
      * Moves the limit of this group with the load, never above `limit`. Not
      * together with `synchronization`. A group is kept while its policy holds
-     * the limit below normal, and until the cooldown after an overclock ends.
+     * the limit below normal, until the cooldown after an overclock ends, and
+     * until the policy has seen every throttled or overloaded call.
      * A policy that never returns to normal without work keeps its groups.
      */
     adaptive?: AdaptiveCapacityPolicy | undefined;

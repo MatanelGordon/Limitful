@@ -114,6 +114,9 @@ by their first call.
   budget is as good as new, so a client cannot get a fresh one by waiting for the
   removal. With a `per` or a quota of a day, one call can keep its group for a day.
   Choose `maxActiveGroups` for that.
+- A group with an [adaptive policy](./adaptive-capacity-policy.md) also stays until
+  the policy has seen every `throttled` and `overloaded` outcome. That happens at the
+  next sample.
 - When `maxActiveGroups` exist, a call for a new key first removes a group that has
   been idle long enough. If there is none, the call fails with
   `group-capacity-reached`.
