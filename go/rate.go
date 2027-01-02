@@ -54,7 +54,7 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 		done:   make(chan struct{}),
 	}
 	if c.adaptive != nil {
-		a, err := newAdaptation(c, 1, concurrency, hub, controller)
+		a, err := newAdaptation(c, concurrency, hub, controller)
 		if err != nil {
 			return nil, err
 		}
