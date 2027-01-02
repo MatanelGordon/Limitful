@@ -282,6 +282,29 @@ fn a_sliding_window_counts_the_starts_of_every_earlier_rule() {
     }
 }
 
+// TC-002: updates that keep growing the period do not grow what the window
+// remembers
+#[test]
+fn repeated_updates_do_not_grow_the_log() {
+    let zero = Instant::now();
+    let sliding = ThroughputStrategy::SlidingWindow;
+    let mut credits = credits(rule(9, 10, sliding), zero);
+    credits.spend(1, zero);
+    let now = zero + MS * 20; // The start at 0 is forgotten.
+    credits.roll(now);
+    for step in 0..500 {
+        let mut longer = rule(9, 30, sliding);
+        longer.per += Duration::from_micros(step);
+        credits.rate.update(longer, now);
+        credits.roll(now);
+    }
+    assert!(
+        credits.rate.remembered() <= 2,
+        "{} entries after 500 updates",
+        credits.rate.remembered()
+    );
+}
+
 #[test]
 fn a_switch_is_not_a_fresh_allowance() {
     let now = Instant::now();

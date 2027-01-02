@@ -354,6 +354,13 @@ impl Rate {
         }
     }
 
+    /// How many entries the sliding windows in force and staged hold.
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
+        let staged = self.next.iter().map(|next| next.window.remembered());
+        self.window.remembered() + staged.sum::<usize>()
+    }
+
     /// The longest time one credit takes under any rule in force or staged.
     fn slowest(&self, cost: u32) -> Duration {
         let staged = self.next.iter().map(|next| next.rule);
