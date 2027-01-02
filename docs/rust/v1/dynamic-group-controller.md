@@ -91,12 +91,13 @@ an opaque account id first, and limit on that id.
   panic reaches the caller that triggered it (`run(..).await`, or `spawn`
   itself, which submits at once), nothing is created or evicted, and the
   waiting submissions ask again.
-- `configure_group` may use the groups that exist, and is never asked again
-  from inside itself: there, a submission or shared call for a key that has no
-  group fails with `InvalidGroupConfiguration`, and `can_start_now` and
-  `estimated_start_at` answer `false` and `None`. That holds for the groups of
-  any dynamic controller used there. Do not make it wait for another thread that uses the controller for the same key (a thread it starts
-  and joins, say): that thread waits for the group, and neither ever returns.
+- `configure_group` may use the controller for other keys, and that may create
+  their groups. Work for a key that is still being configured is refused with
+  `InvalidGroupConfiguration` instead of waiting for it. Inside it,
+  `can_start_now` and `estimated_start_at` for a key with no group do not ask it,
+  and answer `false` and `None`. Do not make it wait for another thread that uses
+  the controller for the same key (a thread it starts and joins, say): that
+  thread waits for the group, and neither ever returns.
 - The two constructors return different builder types (`RateGroup`,
   `ThroughputGroup`). A closure whose arms return both needs a common type:
   annotate it `|key: &K| -> GroupPolicy` and end each arm with `.into()`, or

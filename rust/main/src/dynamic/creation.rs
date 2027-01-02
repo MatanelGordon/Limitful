@@ -222,9 +222,6 @@ impl<K: DynamicKey> Owner<K> {
                 return Step::Full;
             }
         }
-        if nested {
-            return Step::Nested;
-        }
         let pending = Arc::new(Pending::default());
         creation.claimed.extend(stands_on.clone());
         let creating = Creating {

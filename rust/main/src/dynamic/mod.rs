@@ -152,14 +152,14 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// submissions for the same key block their thread until it returns, and
     /// then use the group it made.
     ///
-    /// It may use the groups that exist, and is never asked again from inside
-    /// itself: there, a submission or shared call for a key that has no group
-    /// is refused with
-    /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration),
-    /// and [`can_start_now`](DynamicGroup::can_start_now) and
-    /// [`estimated_start_at`](DynamicGroup::estimated_start_at) answer `false`
-    /// and `None`. That holds for the groups of any dynamic controller used
-    /// there. Do not make it wait for another thread that uses the controller
+    /// It may use the controller for other keys, and that may create their
+    /// groups. Work for a key that is still being configured is refused with
+    /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration)
+    /// instead of waiting for it. Inside it,
+    /// [`can_start_now`](DynamicGroup::can_start_now) and
+    /// [`estimated_start_at`](DynamicGroup::estimated_start_at) for a key with no
+    /// group do not ask it, and answer `false` and `None`.
+    /// Do not make it wait for another thread that uses the controller
     /// for the same key (a thread it starts and joins, say): that thread waits
     /// for the group, and neither ever returns.
     ///

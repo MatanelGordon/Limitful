@@ -174,42 +174,40 @@ fn a_query_from_inside_configure_group_asks_nobody() {
     });
 }
 
-// DGC-034, D-230: from inside `configure_group` no call configures another
-// group: a plain or shared call for a key without one is refused, whichever key
-// it is. A key that has a group is served
+// DGC-034: from inside `configure_group`, a plain or shared call for the key
+// being configured is refused, so it is never asked again for it. Another key is
+// served, and a key that has a group too
 #[test]
-fn a_call_from_inside_configure_group_never_asks_it_again() {
+fn a_call_from_inside_configure_group_never_asks_it_again_for_that_key() {
     within(PATIENCE, || {
-        let (asked, refused) = (Log::default(), Log::default());
-        let (asking, noting) = (asked.clone(), refused.clone());
+        let (asked, answers) = (Log::default(), Log::default());
+        let (asking, noting) = (asked.clone(), answers.clone());
         let tiers = reaching(move |key, tiers| {
             asking.push(key);
             if key != "outer" {
                 return;
             }
-            for inner in ["outer", "new"] {
-                let plain = tiers.run(inner, ok()).now_or_never();
+            let own = tiers.run("outer", ok()).now_or_never();
+            noting.push(matches!(
+                own,
+                Some(Err(Error::InvalidGroupConfiguration { .. }))
+            ));
+            for options in [JobOptions::new(), in_a_second()] {
+                let joined = shared(tiers, "outer", options).now_or_never();
                 noting.push(matches!(
-                    plain,
+                    joined,
                     Some(Err(Error::InvalidGroupConfiguration { .. }))
                 ));
-                for options in [JobOptions::new(), in_a_second()] {
-                    let shared = shared(tiers, inner, options).now_or_never();
-                    noting.push(matches!(
-                        shared,
-                        Some(Err(Error::InvalidGroupConfiguration { .. }))
-                    ));
-                }
             }
-            noting.push(tiers.run("old", ok()).now_or_never() == Some(Ok(())));
+            for other in ["new", "old"] {
+                noting.push(tiers.run(other, ok()).now_or_never() == Some(Ok(())));
+            }
         });
         runtime(true).block_on(async {
             tiers.run("old", ok()).await.unwrap();
             tiers.run("outer", ok()).await.unwrap();
-            // Nothing was left half made.
-            tiers.run("new", ok()).await.unwrap();
         });
         assert_eq!(asked.all(), ["old", "outer", "new"]);
-        assert_eq!(refused.all(), [true; 7]);
+        assert_eq!(answers.all(), [true; 5]);
     });
 }
