@@ -85,7 +85,8 @@ func TestWaitingRoom(t *testing.T) {
 	})
 }
 
-// QA-020: an unbounded waiting room takes every caller.
+// QA-020, its first half: an unbounded waiting room takes every caller. That it
+// gives up the bound on memory is said in the documentation, not at run time.
 func TestUnboundedWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newRate(t, 1, limitful.WithMaxQueued(1), limitful.WithOverflow(limitful.UnboundedWait))
@@ -262,8 +263,8 @@ func TestCallerLeavesRunningWork(t *testing.T) {
 		cancel()
 		synctest.Wait()
 		if len(stubborn.outcome) == 0 {
-			t.Error("Do still waits for the function")
 			stubborn.finish(nil)
+			t.Fatal("Do still waits for the function")
 		}
 		wantRefusal(t, <-stubborn.outcome, limitful.ErrCancelled, limitful.Executing)
 		if stubborn.work.Err() == nil {

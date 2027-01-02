@@ -24,7 +24,11 @@ inventory, err := grpc.NewClient("dns:///inventory.example:443",
 gRPC's own. Use separate controllers for the two directions: a handler that calls out
 through the gate whose slot it holds can wait for itself.
 
-- A stream holds its slot until its handler returns.
+- A stream holds its slot until its handler returns. A handler that is blocked in `Recv`
+  notices neither the execution timeout nor the shutdown of the controller, so a silent
+  client can hold the slot for as long as it likes. Receive on a goroutine of its own
+  and return when the stream's context ends, as the example in
+  [example_test.go](example_test.go) does.
 - Outgoing streams are not covered. Run the whole conversation inside the
   controller's `Do`.
 - A full queue becomes `ResourceExhausted`, a shutdown `Unavailable`, a timeout

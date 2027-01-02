@@ -121,8 +121,8 @@ func (g *prepaid) take(now time.Time, cost int) {
 func (g *prepaid) earliest(time.Time, int) time.Time { return g.next }
 func (g *prepaid) left(time.Time) int                { return g.balance }
 
-// Each start announces what it spent before its function runs, and a job that
-// the rate holds back is announced once, however often it is looked at.
+// Each start announces what it spent, and a job that the rate holds back is
+// announced once, however often it is looked at.
 func TestCreditEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
@@ -197,29 +197,41 @@ func TestWakeUpEndsWithTheQueue(t *testing.T) {
 	})
 }
 
-// A job whose timer is late is still not started after its deadline.
+// JO-020: the time limits are checked again at the start, so a job whose timer is
+// late is still not started.
 func TestLateTimerDoesNotStartAnExpiredJob(t *testing.T) {
 	now := time.Unix(0, 0)
-	clock := &stoppedClock{now: now}
-	e := engineFor(t, &slots{limit: 1}, WithClock(clock), WithQueueWaitTimeout(time.Second))
-	release := make(chan struct{})
-	running := e.submit(t.Context(), submission{fn: func(context.Context) error { <-release; return nil }})
-	queued := e.submit(t.Context(), submission{fn: func(context.Context) error {
-		t.Error("an expired job ran")
-		return nil
-	}})
-	e.Lock()
-	clock.now = now.Add(time.Second + 1)
-	e.Unlock()
-	close(release)
-	<-running.done
-	<-queued.done
-	refusal, ok := errors.AsType[*Error](queued.err)
-	if !ok || refusal.Kind != ErrTimedOut || refusal.Stage != QueueWait {
-		t.Errorf("got %v", queued.err)
+	for _, test := range []struct {
+		name    string
+		options []RateOption
+		job     JobOptions
+	}{
+		{"queue-wait timeout", []RateOption{WithQueueWaitTimeout(time.Second)}, JobOptions{}},
+		{"deadline", nil, JobOptions{Deadline: now.Add(time.Second)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := &stoppedClock{now: now}
+			e := engineFor(t, &slots{limit: 1}, append(test.options, WithClock(clock))...)
+			release := make(chan struct{})
+			running := holdJob(t, e, release)
+			queued := e.submit(t.Context(), submission{options: test.job, fn: func(context.Context) error {
+				t.Error("an expired job ran")
+				return nil
+			}})
+			e.Lock()
+			clock.now = now.Add(time.Second + 1)
+			e.Unlock()
+			close(release)
+			<-running.done
+			<-queued.done
+			refusal, ok := errors.AsType[*Error](queued.err)
+			if !ok || refusal.Kind != ErrTimedOut || refusal.Stage != QueueWait {
+				t.Errorf("got %v", queued.err)
+			}
+			e.shut(Drain)
+			e.wait()
+		})
 	}
-	e.shut(Drain)
-	e.wait()
 }
 
 // stoppedClock never fires a timer.
@@ -260,7 +272,12 @@ func TestLaunchedFunctionIsAlwaysCalled(t *testing.T) {
 			// Applying the effects later is a goroutine that is slow to start.
 			launch, _ := e.admit(j, nil)
 			test.stop(e, j)
-			<-j.done
+			select {
+			case <-j.done:
+			default:
+				launch.apply()
+				t.Fatal("the caller still waits for the function")
+			}
 			refusal, ok := errors.AsType[*Error](j.err)
 			if !ok || refusal.Kind != ErrCancelled || refusal.Stage != Executing {
 				t.Errorf("got %v", j.err)

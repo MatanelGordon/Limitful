@@ -32,24 +32,20 @@ var refusals = [...]struct {
 	{limitful.ErrInvalidWeight, "invalid_weight"},
 }
 
-// classify names the outcome of a job. It looks only at the outermost error:
-// whatever a function returned, such as the refusal of another controller that
-// it used, is this job's failure.
-func classify(err error) result {
+// classify names the outcome of a job from its error and the stage of its event.
+// It looks only at the outermost error: whatever a function returned, such as
+// the refusal of another controller that it used, is this job's failure.
+func classify(err error, stage limitful.Stage) result {
 	switch e := err.(type) { //nolint:errorlint // the outermost error is the outcome, its causes are not
 	case nil:
 		return result{outcome: "succeeded", ran: true}
 	case *limitful.TaskError:
-		switch cause := e.Err.(type) { //nolint:errorlint // as above
-		case *limitful.PanicError:
+		if _, ok := e.Err.(*limitful.PanicError); ok { //nolint:errorlint // as above
 			return result{outcome: "panicked", ran: true}
-		case *limitful.Error:
-			// An accumulator's batch that its controller never started fails like
-			// this too, and the event does not tell them apart. No running time is
-			// better than one that was spent in a queue.
-			return result{outcome: "failed", ran: !neverStarted(cause)}
 		}
-		return result{outcome: "failed", ran: true}
+		// An accumulator's item also fails like this when the controller of its
+		// batch never started the batch. Only the stage tells.
+		return result{outcome: "failed", ran: !beforeStart(stage)}
 	case *limitful.Error:
 		ran := e.Stage == limitful.Executing || e.Stage == limitful.Execution
 		switch {
@@ -65,13 +61,13 @@ func classify(err error) result {
 	return result{outcome: "failed"}
 }
 
-// neverStarted reports whether e ended its job before the work started.
-func neverStarted(e *limitful.Error) bool {
-	switch e.Stage {
+// beforeStart reports whether work that ended at this stage never started.
+func beforeStart(stage limitful.Stage) bool {
+	switch stage {
 	case limitful.PreAdmission, limitful.QueueWait, limitful.Queued:
 		return true
 	}
-	return reasonOf(e) != ""
+	return false
 }
 
 // reasonOf returns why e refused its job, or nothing if it did not.
