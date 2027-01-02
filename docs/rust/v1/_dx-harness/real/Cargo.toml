@@ -1,0 +1,53 @@
+# The v1 pages checked against the crates in `rust/`: `check.sh --real`.
+[workspace]
+resolver = "3"
+
+[package]
+name = "dx-real"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+limitful = { path = "../../../../../rust/main" }
+limitful-opentelemetry = { path = "../../../../../rust/opentelemetry" }
+limitful-telemetry = { path = "../../../../../rust/telemetry", features = ["tracing", "metrics"] }
+limitful-tower = { path = "../../../../../rust/tower" }
+anyhow = "1"
+# Private to Limitful core (RS-020); here only so building-blocks.md and RS-020 compile.
+asyncband = { version = "0.8.1", features = ["semaphore", "shutdown", "completion", "oneshot", "latch"] }
+axum = "0.8"
+backon = "1.7"
+deadpool-redis = "0.23"
+futures = "0.3"
+metrics = "0.25"
+opentelemetry = "0.33"
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+tokio-postgres = "0.7"
+tokio-stream = { version = "0.1", features = ["time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tower = { version = "0.5", features = ["timeout", "util"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[[example]]
+name = "round2_http"
+path = "../newcomer/round2/http.rs"
+
+[[example]]
+name = "round2_inserts"
+path = "../newcomer/round2/inserts.rs"
+
+[[example]]
+name = "round2_tenants"
+path = "../newcomer/round2/tenants.rs"
+
+[profile.dev]
+debug = 0
+incremental = false

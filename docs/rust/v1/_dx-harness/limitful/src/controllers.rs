@@ -4,7 +4,19 @@ use std::hash::Hash;
 /// What a `concurrency_sampler` sees at each sample.
 pub struct SampleContext {
     pub concurrency: usize,
+    pub effective_concurrency: usize,
+    pub in_flight: usize,
+    pub queued: usize,
     pub completed_since_last_sample: u64,
+}
+
+/// The work of one call of a wrapped function.
+pub struct Call<I, F, Fut>(PhantomData<(I, F, Fut)>);
+impl<I, F: Fn(I) -> Fut, Fut: Future> Future for Call<I, F, Fut> {
+    type Output = Fut::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        todo!()
+    }
 }
 
 #[must_use]
@@ -28,9 +40,9 @@ impl<T, E> JobHandle<T, E> {
     }
 }
 
-/// Duplicate-policy marker: no `deduplicate_by` yet, so `coalesce_by` is available.
+/// Duplicate-policy marker: no `deduplicate_by` yet, so `share_job_by` is available.
 pub struct Plain;
-/// Duplicate-policy marker: `deduplicate_by` was set, so `coalesce_by` is not (D-244).
+/// Duplicate-policy marker: `deduplicate_by` was set, so `share_job_by` is not (D-244).
 pub struct Deduplicating;
 
 pub struct Controlled<I, F, D = Plain>(PhantomData<(fn(I), D)>, Arc<F>);
@@ -53,7 +65,7 @@ where
     }
     /// Attaches a duplicate to the queued or running job (D-244). The shared job
     /// runs as a task, so the function, its future, and the value must be shareable.
-    pub fn coalesce_by(self, key: impl Fn(&I) -> String + Send + Sync + 'static) -> Coalesced<I, F>
+    pub fn share_job_by(self, key: impl Fn(&I) -> String + Send + Sync + 'static) -> Coalesced<I, F>
     where
         F: Send + Sync + 'static,
         I: Send + 'static,
@@ -71,14 +83,16 @@ where
 {
     options!(name: impl Into<Arc<str>>,
         classify: impl Fn(&Result<T, E>) -> OutcomeClass + Send + Sync + 'static);
-    pub fn call(&self, input: I) -> Run<Fut> {
+    pub fn call(&self, input: I) -> Run<Call<I, F, Fut>> {
         todo!()
     }
-    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Fut> {
+    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Call<I, F, Fut>> {
         todo!()
     }
     pub fn spawn(&self, input: I) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
@@ -87,6 +101,8 @@ where
     }
     pub fn spawn_with(&self, input: I, options: JobOptions) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
@@ -115,8 +131,8 @@ where
     pub fn call(&self, input: I) -> CoalescedCall<T, E> {
         todo!()
     }
-    /// Accepts only `cancellation` until D-244's open item is decided; any other
-    /// field resolves to `Err(Error::InvalidJobOptions { .. })`.
+    /// `deadline`, `id` and `cancellation` belong to this caller (D-252);
+    /// `priority` and `cost` resolve to `Err(Error::InvalidJobOptions { .. })`.
     pub fn call_with(&self, input: I, options: JobOptions) -> CoalescedCall<T, E> {
         todo!()
     }
@@ -153,13 +169,14 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
     admission!(fn);
 }
 macro_rules! queue {
-    () => { options!(max_queued: usize, overflow: Overflow, pre_admission_timeout: Duration,
+    () => { options!(overflow: Overflow, pre_admission_timeout: Duration,
         queue_wait_timeout: Duration, execution_timeout: Duration); };
 }
 macro_rules! policy {
     () => {
         queue!();
-        options!(adaptive: AdaptiveCapacityPolicy, clock: impl Clock, synchronization: SynchronizationScope);
+        options!(graceful_shutdown_period: Duration, adaptive: AdaptiveCapacityPolicy, clock: impl Clock,
+            synchronization: SynchronizationScope);
     };
 }
 macro_rules! identity {
@@ -183,6 +200,7 @@ impl RateController {
 }
 pub struct RateBuilder(());
 impl RateBuilder {
+    options!(max_queued: usize);
     policy!();
     identity!();
     options!(concurrency_sampler: impl Fn(&SampleContext) -> Option<usize> + Send + Sync + 'static,
@@ -206,6 +224,7 @@ impl ThroughputController {
 }
 pub struct ThroughputBuilder(());
 impl ThroughputBuilder {
+    options!(max_queued: usize);
     policy!();
     identity!();
     throughput_options!();
@@ -254,11 +273,19 @@ impl<K: DynamicKey> DynamicGroupController<K> {
         todo!()
     }
 }
-pub struct DynamicBuilder<K>(PhantomData<K>);
-impl<K: DynamicKey> DynamicBuilder<K> {
+/// `build()` exists only once both required options are set (D-254).
+pub struct DynamicBuilder<K, Ttl = Unset, Max = Unset>(PhantomData<(K, Ttl, Max)>);
+impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     identity!();
-    // idle_time_to_live and max_active_groups are required: build() returns ConfigError::Missing.
-    options!(idle_time_to_live: Duration, max_active_groups: usize, global_concurrency: usize, clock: impl Clock);
+    options!(global_concurrency: usize, clock: impl Clock);
+    pub fn idle_time_to_live(self, value: Duration) -> DynamicBuilder<K, Set, Max> {
+        todo!()
+    }
+    pub fn max_active_groups(self, value: usize) -> DynamicBuilder<K, Ttl, Set> {
+        todo!()
+    }
+}
+impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
     pub fn build(self) -> Result<DynamicGroupController<K>, ConfigError> {
         todo!()
     }
@@ -276,28 +303,39 @@ impl GroupPolicy {
         todo!()
     }
 }
-pub struct RateGroup(());
-impl RateGroup {
+/// A group policy converts and builds only after `max_queued` (D-246).
+pub struct RateGroup<Queue = Unset>(PhantomData<Queue>);
+impl<Queue> RateGroup<Queue> {
     policy!();
+    pub fn max_queued(self, value: usize) -> RateGroup<Set> {
+        todo!()
+    }
+}
+impl RateGroup<Set> {
     pub fn build(self) -> Result<GroupPolicy, ConfigError> {
         todo!()
     }
 }
-impl From<RateGroup> for GroupPolicy {
-    fn from(group: RateGroup) -> Self {
+impl From<RateGroup<Set>> for GroupPolicy {
+    fn from(group: RateGroup<Set>) -> Self {
         todo!()
     }
 }
-pub struct ThroughputGroup(());
-impl ThroughputGroup {
+pub struct ThroughputGroup<Queue = Unset>(PhantomData<Queue>);
+impl<Queue> ThroughputGroup<Queue> {
     policy!();
     throughput_options!();
+    pub fn max_queued(self, value: usize) -> ThroughputGroup<Set> {
+        todo!()
+    }
+}
+impl ThroughputGroup<Set> {
     pub fn build(self) -> Result<GroupPolicy, ConfigError> {
         todo!()
     }
 }
-impl From<ThroughputGroup> for GroupPolicy {
-    fn from(group: ThroughputGroup) -> Self {
+impl From<ThroughputGroup<Set>> for GroupPolicy {
+    fn from(group: ThroughputGroup<Set>) -> Self {
         todo!()
     }
 }

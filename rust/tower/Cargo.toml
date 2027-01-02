@@ -1,0 +1,25 @@
+[package]
+name = "limitful-tower"
+version = "0.0.0"
+description = "A tower Layer that puts a Limitful controller in front of a Service"
+edition.workspace = true
+rust-version = "1.86"
+license.workspace = true
+publish = ["crates-io"]
+repository.workspace = true
+keywords = ["tower", "rate-limiting", "concurrency", "middleware", "async"]
+categories = ["asynchronous", "concurrency", "web-programming"]
+readme = "README.md"
+
+[dependencies]
+limitful.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false }
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tower = { workspace = true, features = ["buffer", "limit", "load-shed", "timeout", "util"] }
+
+[lints]
+workspace = true

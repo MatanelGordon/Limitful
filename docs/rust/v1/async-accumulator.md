@@ -61,7 +61,21 @@ impl Db {
   shutdown ([D-131](../../decisions.md#d-131-batches-flush-on-size-weight-interval-manual-request-or-shutdown)).
   The window starts when the first item arrives after idle, so a lone item is
   never held waiting to fill a batch ([D-047](../../decisions.md#d-047-the-accumulation-window-starts-when-the-first-item-arrives-after-idle)).
-  While a backlog remains, batches start back to back.
+  While a backlog remains, batches start back to back: items that were queued
+  while every batching slot was busy start as soon as a slot is free, as a
+  partial batch too, without a window of their own
+  ([D-046](../../decisions.md#d-046-batching-runs-on-parallelworkers-with-no-fixed-cadence)).
+  Their `BatchStarted` event carries `BatchReason::Backlog`. Items that arrive
+  beside a free slot wait for their window as usual.
+- With `Overflow::Wait` or `UnboundedWait`, waiting callers enter the queue in
+  arrival order, in the same step that makes room: a batch leaves, or an item is
+  cancelled, dropped or times out
+  ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)).
+  One that was waiting while every batching slot was busy is part of the
+  backlog. An item's accumulation window counts from the moment it is handed
+  over, also when it has to wait for room first: after a whole window it goes
+  with the next free slot. So every waiting caller keeps its own window, and a
+  caller that is polled is served although the ones ahead of it are not.
 - Outcomes are positional by default: the `Vec` must have exactly one result
   per item, in order; anything else fails the batch with
   `Error::ContractViolation` ([D-181](../../decisions.md#d-181-batch-correlation-mismatches-fail-the-whole-batch-by-default)).
@@ -69,10 +83,37 @@ impl Db {
   decided — on the first poll of the returned `Submit` future. The queue is
   bounded; a full queue rejects with `QueueFull` unless `Overflow::Wait` is set.
 - No task runs until the first `submit`, which must happen inside a tokio
-  runtime; batches then run on tokio tasks the accumulator owns. That is why
+  runtime with a time driver (`enable_time`); outside one the submission is
+  refused with `InvalidJobOptions`. Batches then run on tokio tasks the
+  accumulator owns. That is why
   the batch closure is `Fn(Batch<I>) -> Fut + Send + Sync + 'static` with
   `Fut: Send + 'static`, `I` and `T` are `Send + 'static`, and `E` is
   `Send + Sync + 'static` (it may be shared by several callers' tasks).
+- **Each `Submit` keeps its own item's time**, on the runtime that polls it:
+  the accumulation window, the stage timeouts, the start deadline and the
+  timeouts of its batch. The accumulator has no timer task. Await the future,
+  spawn it, or hold it in `join_all`, a `JoinSet` or `select!`: anything that
+  polls it when it asks. A `Submit` that is polled once and then left alone
+  keeps no time; nothing is lost, and it is caught up by the next poll of any
+  caller, or by its own.
+- **Several runtimes.** Handles to one accumulator may be used from several
+  tokio runtimes. A batch runs as one task, on a runtime that is being driven
+  when the batch becomes due (the runtime of the caller whose poll ended the
+  window, or of the batch that just finished), or else on the runtime of its
+  first item.
+  - An item that is only queued is not lost when its runtime shuts down: its
+    batch runs on the runtime of another caller, and a batch task that has not
+    called the batch function yet moves there too. Only when a batch is due
+    and no runtime of any of its callers is left do those callers get
+    `Cancelled { stage: Queued }`.
+  - A batch whose function was running when its runtime shut down cannot be
+    resumed: its callers get `Cancelled { stage: Executing }`, and with
+    `compensate` configured a `CompensationFailed` event says the compensation
+    could not run.
+  - A runtime that is alive but not driven (a `current_thread` runtime between
+    two `block_on` calls) runs nothing. A batch placed there keeps its
+    batching slot until that runtime runs again. Callers on other runtimes
+    still get their own timeouts on time, and their windows still end on time.
 - The handle is a cheap `Clone + Send + Sync` value. Cloning it shares the
   same queue and never requires `I: Clone` or `T: Clone`.
 
@@ -241,9 +282,14 @@ impl Search {
 }
 ```
 
-A caller whose key is missing from the results receives
-`Error::ContractViolation` by default; duplicate and unknown returned keys
-are an [open item](../../utilities/async-accumulator.md#open-items).
+A missing key fails the whole batch: every caller in it receives
+`Error::ContractViolation`
+([D-181](../../decisions.md#d-181-batch-correlation-mismatches-fail-the-whole-batch-by-default)).
+Duplicate and unknown returned keys are an
+[open item](../../utilities/async-accumulator.md#open-items) in the shared
+design. Until it is decided, this binding matches inputs with equal keys to
+the results with that key one to one, in returned order, and treats a result
+that matches no input as a contract violation for the whole batch.
 
 ### Share a database budget between batches and ordinary queries
 
@@ -318,6 +364,45 @@ uses the controller but never closes it, so close it yourself after the
 accumulator has drained. Do not combine `.controller(..)` with a retry inside
 the batch function ([Composition](#composition)).
 
+The controller sees how each batch call ended: a batch function that returns
+`Err` is a failed job of the controller, and one that panics a panicked job. A
+per-item `Err` in an `Ok` batch is not a failure of the call.
+
+A batch is formed when the controller admits it, and one batch asks the
+controller at a time. While the controller makes
+a batch wait, its items are still queued: they count toward `max_queued`, and
+a token, a deadline, `queue_wait_timeout` or a dropped `Submit` still removes
+them. Two things follow from the controller being yours to close:
+
+- If the controller **refuses** a batch (it is closed, its queue is full, or
+  its own timeout or cancellation ends the wait), the items that batch would
+  have held fail with the controller's refusal, for example `Error::Closed`.
+  The batch function is not called. This includes a controller that is only
+  busy: its `QueueFull` or `WaitingRoomFull` reaches items that the
+  accumulator had accepted, also during a drain. Give a shared controller a
+  queue (or `Overflow::Wait`) that has room for one waiting batch next to its
+  other work. The refusal does not fail items in no due batch. Every batch that is already due still asks in turn, so
+  while the controller goes on refusing, each full batch in a long queue fails
+  too, as does what a `flush` or a drain covers. A refusal also ends a
+  backlog, and gives everything still queued or waiting one fresh accumulation
+  window before it is asked for again, so that one busy moment of the
+  controller does not run through the waiting room. A controller that still
+  refuses when that window ends fails them; one that has admitted a batch since
+  the last refusal gives the room a fresh window again. A panic in a function
+  behind the controller does the same.
+- When every queued item leaves while its batch waits for the controller, the
+  wait is withdrawn: no credit is spent, and a drain does not wait for it. The
+  controller reports it as a job that was cancelled while queued
+  (`JobFinished` with `Cancelled`).
+- If the controller **stops a running batch** (its `execution_timeout`, or
+  `close(Shutdown::CancelPending)` on the controller), the controller drops
+  the batch future. Every caller still waiting gets the controller's error
+  (`TimedOut { stage: Execution }` or `Cancelled { stage: Executing }`), and
+  `compensate` receives those items with `ItemOutcome::NoResult`.
+
+Nothing is lost silently in either case. To avoid both, close the accumulator
+first and the controller after `closed()` resolves.
+
 ### End of input: flush the partial batch now
 
 ```rust
@@ -364,7 +449,9 @@ impl Db {
 
 `flush` is `async fn flush(&self)`. It closes the accumulating batch now —
 and as many full batches as the bounds need — and resolves once those batches
-have finished, so it works as a barrier (D-131). It never fails: on an empty
+have finished, so it works as a barrier (D-131). It covers callers that still
+wait for queue room, and a batch that already runs with items handed over
+before the flush is waited for too, also during a drain. It never fails: on an empty
 or closed accumulator it returns at once, and concurrent flushes coalesce into
 one boundary. It does **not** stop intake; `close(Shutdown::Drain)` is the
 final flush that also refuses new items.
@@ -442,6 +529,15 @@ impl Inventory {
   started, or every item of a batch that timed out or was cancelled with the
   instance (`comp.reason` says which). Callers who received their result never
   appear.
+- A result counts as received when its `Submit` future returned it. If the
+  result had arrived and the future is dropped before it is polled again (an
+  aborted task, or a `select!` that took another branch), nobody read it:
+  `compensate` is called for that item alone, with `CallersGaveUp`. So one
+  batch is named by one call for the callers that had left when it ended, and
+  by one more call for each result that was left unread afterwards.
+- A compensation call is a task on a tokio runtime. If that runtime shuts down
+  before the call has finished, or a batch is lost with its runtime while its
+  function ran, `CompensationFailed` says that the compensation was lost.
 - Each `Affected` carries the item's `job_id`, its `input`, and an
   `ItemOutcome`: `Completed(result)` when the batch returned a result for it,
   `BatchFailed(error)` — the same `Arc<E>` its caller received — when the whole
@@ -453,29 +549,33 @@ impl Inventory {
 - The callback is `Fn(Compensation<I, T, E>) -> Fut + Send + Sync + 'static`
   with `Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static`,
   so `?` converts any `std::error::Error + Send + Sync + 'static`.
-- A compensation failure emits `AccumulatorEvent::CompensationFailed` only; it
+- A compensation failure (an `Err` or a panic) emits
+  `AccumulatorEvent::CompensationFailed { batch_id, job_ids, error }` only; it
   is never retried and never changes an outcome already delivered. Disposal
   (`closed()`) waits for pending compensation
   ([D-188](../../decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch)).
+  One call can still start afterwards: a result that reached its `Submit` is
+  compensated when that future is dropped without having read it, also after
+  `closed()` resolved. Finish or drop every `Submit` before the process ends.
 
 ## Options and defaults
 
 | Option | Type | Default | When omitted | Meaning |
 | --- | --- | --- | --- | --- |
 | batch function | `Fn(Batch<I>) -> Fut + Send + Sync + 'static` (`builder` argument) | **required** | — | `Fut: Future<Output = Result<Vec<Result<T, E>>, E>> + Send + 'static`; `I`, `T: Send + 'static`; `E: Send + Sync + 'static` (no `Clone`) |
-| `max_batch_size` | `usize` | `Undecided` | `build()` returns `ConfigError::Missing`, unless `weigh_by` is set: then unset means weight only | Items per batch |
+| `max_batch_size` | `usize` | none | `build()` does not compile unless this or `weigh_by` is set ([D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time)). With `weigh_by` alone, batches close on weight, not count | Items per batch |
 | `weigh_by` | `(Fn(&I) -> u32, u32, OverMaxPolicy)` | none: batches close on size and time only | Unweighted | Weight function, budget per batch, and over-max policy, given together ([weighted batching](./weighted-async-accumulator.md)) |
-| `accumulation_interval` | `Duration` | `Undecided` | `build()` returns `ConfigError::Missing` | Window after the first item |
-| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound |
-| `max_concurrent_batches` | `usize` | `Undecided` (spec candidate: 1) | One batch at a time — the spec's candidate and the most conservative choice | Batching slots: batches running at once |
+| `accumulation_interval` | `Duration` | none | `build()` does not compile without it | Window after the first item |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound. Zero is refused by `build()`, unlike a controller's. A bound below `max_batch_size` is a `ConfigError` too, because no batch could fill: a `max_batch_size` above 1,024 needs its own `max_queued` |
+| `max_concurrent_batches` | `usize` | 1, the spec's candidate: the spec itself leaves the default `Undecided` | One batch at a time, the most conservative choice | Batching slots: batches running at once. Zero is refused by `build()` |
 | `overflow` | `Overflow` | `Reject` | `QueueFull` at once | Queue-full behavior |
-| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | No time limit before a batch | Stage timeouts before a batch |
-| `item_execution_timeout` | `Duration` | not configured | A caller waits for its batch | Settles one caller; never stops the batch |
-| `batch_execution_timeout` | `Duration` | not configured | Callers wait for the batch function | Settles every pending caller; the batch function keeps running and keeps its slot |
+| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | No time limit before a batch | Stage timeouts before a batch. `pre_admission_timeout` is a `ConfigError` with `Overflow::Reject`, under which nobody waits |
+| `item_execution_timeout` | `Duration` | not configured | A caller waits for its batch | Settles one caller; never stops the batch. Counts from the start of the item's batch. Use it to bound how long a caller waits for a result; compensation then sees `CallersGaveUp` for the callers that left |
+| `batch_execution_timeout` | `Duration` | not configured | Callers wait for the batch function | Settles every pending caller; the batch function keeps running and keeps its slot. Use it when the batch as a whole has a time budget: compensation then sees `BatchTimedOut` with every item still waiting. Set both only with the item timeout shorter |
 | `correlation` | `Correlation` | `positional()` | Positional | `positional_lenient()` fails only the missing tail; `keyed(input_key, output_key)` |
 | `compensate` | `Fn(Compensation<I, T, E>) -> Fut` | none | Nothing is undone | Once per affected batch; requires `I: Clone` |
 | `controller` | `impl Controller` (moved in) | none ([D-180](../../decisions.md#d-180-accumulators-accept-an-optional-controller)) | Batches are gated only by `max_concurrent_batches` | Gates each batch call; never closed by the accumulator |
-| `clock`, `synchronization`, `name` | — | `TokioClock`, none, generated | As elsewhere | As elsewhere |
+| `clock`, `name` | — | `TokioClock`, generated | As elsewhere | As elsewhere |
 | `on_event` | `Fn(&AccumulatorEvent) + Send + Sync + 'static` | none | No listener | Runs synchronously when a batch or item changes state, on the submitting or batching task: keep it cheap and hand slow work to a channel |
 | `flush()` | `async fn(&self)` | — | — | Close the current batch now and await it (D-131) |
 
@@ -549,6 +649,15 @@ pub async fn lookup(
 pub struct GeoError;
 ```
 
+A start deadline, like `queue_wait_timeout`, ends an item that has not started
+by then with `TimedOut { stage: QueueWait }`, also while its caller still
+waits for room under `Overflow::Wait`; only `pre_admission_timeout` reports
+`PreAdmission`. An item whose deadline is the very moment its batch starts
+runs in that batch.
+
+An accumulator has no `graceful_shutdown_period`: `close(CancelPending)` fires
+the batch's token at once, and the library does not drop the batch function.
+
 A batch function that should stop early on `CancelPending` passes
 `batch.cancellation()` into its own code, which decides where stopping is safe:
 
@@ -603,8 +712,7 @@ pub async fn resilient_score(
     scores: &AsyncAccumulator<u64, Score, MlError>,
     id: u64,
 ) -> Result<Score, Error<MlError>> {
-    Retry::attempts(3)
-        .delay(Duration::from_millis(50))
+    Retry::with_delay(Duration::from_millis(50))
         .run(|| scores.submit(id))
         .await
 }
@@ -618,7 +726,7 @@ pub fn scorer(
         let (model, model_api) = (model.clone(), model_api.clone());
         async move {
             let ids = ids.into_vec();
-            let retry = Retry::attempts(3).delay(Duration::from_millis(200));
+            let retry = Retry::with_delay(Duration::from_millis(200));
             // Each attempt takes one model-API permit and gives it back before the backoff (INV-6).
             match retry.run(|| model_api.run(model.score_many(&ids))).await {
                 Ok(scores) => Ok(scores),
@@ -652,6 +760,9 @@ impl Model {
 }
 ```
 
+- Retrying `submit` repeats that item's own failure. A whole-batch failure
+  (`BatchFailed`) is not retried unless `classify` says so
+  ([D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)).
 - A **batching slot** (`max_concurrent_batches`) is the accumulator's own
   pipeline depth. A batch holds it until the batch function returns, retries
   included, because that batch is still running.
@@ -686,9 +797,15 @@ pub fn watch_batches(acc: &AsyncAccumulator<u64, Vec<u8>, BlobError>) -> limitfu
     })
 }
 
-pub fn depth(acc: &AsyncAccumulator<u64, Vec<u8>, BlobError>) -> (usize, usize, usize) {
+pub fn depth(acc: &AsyncAccumulator<u64, Vec<u8>, BlobError>) -> (usize, usize, usize, usize) {
     let s = acc.snapshot();
-    (s.queued, s.current_batch_size, s.in_flight_batches)
+    // Waiting for queue room, queued, in the batch that is forming, batches not yet returned.
+    (
+        s.waiting,
+        s.queued,
+        s.current_batch_size,
+        s.in_flight_batches,
+    )
 }
 
 // --- application types assumed by this example ---

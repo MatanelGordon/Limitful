@@ -84,6 +84,12 @@ impl Embeddings {
 - Peek, read weight, check budget, commit, and remove happen as one atomic
   step under the accumulator's lock, outside any user code
   ([D-053](../../decisions.md#d-053-the-weighted-admission-sequence-must-be-atomic)).
+  The size and weight of the batch that is forming are kept up to date as
+  items come and go, so handing an item over costs the same however many are
+  queued.
+- With a `max_batch_size` next to the weight budget, `max_queued` must be at
+  least that size, as for an unweighted accumulator. A weight budget alone is
+  not compared with `max_queued`: how many items fit depends on their weights.
 
 ## Recipes
 
@@ -284,11 +290,12 @@ burst-capable bucket or a rolling minute
 | `weigh_by` `weight` | `Fn(&I) -> u32 + Send + Sync + 'static` | **required** with `weigh_by` | Called once per item at submit; `Batch::total_weight()` sums the stored values |
 | `weigh_by` `max_batch_weight` | `u32` | **required** with `weigh_by` | Budget per batch |
 | `weigh_by` `over_max` | `OverMaxPolicy` (`Debug + Clone + Copy + PartialEq + Eq`) | `Undecided` ([open item](../../utilities/weighted-async-accumulator.md#open-items)), so **required** with `weigh_by` | `Reject` (strict: a hard bound) or `RunAlone` (flexible: one over-max item may exceed it alone) |
-| `max_batch_size` | `usize` | `Undecided`; unset means weight only | Optional count bound |
+| `max_batch_size` | `usize` | none; unset means weight only | Optional count bound |
 | Zero weight | — | `Undecided`; this proposal rejects with `InvalidJobOptions` at submit, as the TypeScript draft does | — |
+| Panicking weight function | — | `Undecided`; this proposal lets the panic reach the submitter, whose item is not queued | — |
 | Carried-over item priority | — | `Undecided`; this proposal keeps it first | — |
 | `on_event` | `Fn(&AccumulatorEvent) + Send + Sync + 'static` | none | Runs synchronously on the submitting or batching task: keep it cheap and hand slow work to a channel |
-| Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `accumulation_interval` is required at `build()`; `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
+| Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `build()` does not compile without `accumulation_interval`; `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 
 ## Errors and outcomes
 
@@ -364,8 +371,7 @@ pub async fn index(
     doc: String,
 ) -> Result<(), Error<IndexError>> {
     // Retry one document: it is re-weighed and may join a different batch.
-    Retry::attempts(3)
-        .delay(Duration::from_millis(100))
+    Retry::with_delay(Duration::from_millis(100))
         .run(|| idx.submit(doc.clone()))
         .await
 }
@@ -409,6 +415,12 @@ pub fn current_weight(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> O
     acc.snapshot().current_batch_weight
 }
 
+/// Queued items and their summed weight. The weight is `None` without `weigh_by`.
+pub fn backlog(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> (usize, Option<u64>) {
+    let now = acc.snapshot();
+    (now.queued, now.queued_weight)
+}
+
 // --- application types assumed by this example ---
 #[derive(Debug, thiserror::Error)]
 #[error("embed error")]
@@ -444,7 +456,8 @@ async fn batches_fill_up_to_the_weight_budget_and_never_past_it() -> anyhow::Res
     let results = futures::future::join_all([4, 4, 4, 6, 2].map(|w| acc.submit(w))).await;
     assert!(results.iter().all(Result::is_ok));
     // 4+4 closes when the third 4 does not fit (it leads the next batch); 4+6 fills the budget
-    // exactly; the lone 2 goes when the 5 ms window ends. Proves batching *and* the bound (INV-9).
+    // exactly; the lone 2 waited for the one batching slot, so it follows at once (D-046,
+    // `BatchReason::Backlog`) and not after a 5 ms window. Proves batching *and* the bound (INV-9).
     assert_eq!(*batches.lock().unwrap(), vec![8, 10, 2]);
     Ok(())
 }

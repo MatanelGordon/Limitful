@@ -38,24 +38,51 @@ pub fn later(limit: &RateController) {
 }
 ```
 
+`on_event` may be called several times: every listener stays attached, and
+they are called in the order they were added. The same holds for
+`Retry::on_event`.
+
 ## Delivery guarantees
 
-- **Commit order, one listener call at a time, per utility.** Each state
-  change appends its events to the utility's delivery queue while the change
-  is committed, so queue order is commit order. The thread that committed then
-  delivers the queue **after** releasing every internal lock — unless another
-  thread is already delivering for that utility, in which case that thread
-  delivers these events too, in order. Listeners of one utility therefore
-  never run concurrently with each other, and there is no order across
-  utilities.
+- **Each thread delivers what it did.** A state change queues its events for
+  the thread that made it, and that thread calls your listeners **after**
+  releasing every internal lock, before its call returns. Nobody delivers for
+  another thread, so a slow listener holds only the threads whose events it is
+  given, and no queue grows behind it.
+- **Timer tasks call listeners too.** A controller calls them on its own
+  [timer tasks](./controller.md#timeouts-and-deadlines) for what a task did: a
+  timed start, a timeout, a sample. While a listener runs there, that task
+  times nothing. Other jobs' timed starts and timeouts on that runtime are then
+  late, until the listener returns or another submission, completion or
+  departure applies them. A slow listener on a timer task also occupies a
+  runtime worker.
+- **No ordering promise, and concurrent calls.** Listeners of one utility may
+  run on several threads at once, and events can arrive out of order, also two
+  events of one job. Write listeners that tolerate both: count, do not assume
+  that `JobQueued` came before `JobStarted`, and order by what an event says,
+  not by when it arrives. TypeScript differs: there calls never overlap and
+  follow commit order
+  ([D-268](../../decisions.md#d-268-rust-calls-listeners-on-the-thread-that-committed-the-event)).
+  On a `current_thread` runtime with no other threads (every `#[tokio::test]`)
+  nothing runs concurrently.
+- **A start is announced before the job runs.** A job that had to wait, in the
+  queue or for room outside it, runs only after its own start has been
+  announced, also when something polls it before. It is woken as soon as that
+  has happened, before the other events of the same change, so a slow listener
+  of the job before it does not keep it asleep. When one change lets several
+  jobs start, each also waits for the start announcements ahead of its own. A
+  job that is admitted at once never waited: its `JobStarted` is delivered
+  before the submitting call returns. Only a submission made inside a listener
+  returns first, and its job may run before the events of that call are
+  delivered. The job counts as running from its start, so the time the
+  listeners take counts against `execution_timeout`: one that outlasts it ends
+  the job as `TimedOut { stage: Execution }` before its work was ever polled.
 - **Re-entrant calls are safe.** A listener may call back into the utility —
   `snapshot()`, `run`, `close` — without deadlock: no lock is held while it
-  runs, and the events its own call produces are queued and delivered after
-  it returns, never recursively.
-- **Synchronous, but not always on your thread.** Unless another thread was
-  mid-delivery, the call that committed a change has delivered its events
-  before it returns; on a `current_thread` runtime (every `#[tokio::test]`)
-  that is always the case.
+  runs, and the events its own call produces are delivered after it returns,
+  never recursively. Do not block inside a listener until something that your
+  own call set off in the same utility has happened (a job it let start,
+  `closed()`): that waits for the listener to return.
 - **Payloads.** Controller, accumulator, probe, and synchronization
   events are owned `'static` values (`Clone`): nothing in them is a live view
   of internal state, and you can send them to another task as they are.
@@ -65,11 +92,24 @@ pub fn later(limit: &RateController) {
   ([retry-decorator.md](./retry-decorator.md#observability)).
 - **Panics.** Each listener call runs under `catch_unwind`: with the default
   `panic = "unwind"`, a panicking listener never affects the job, the utility,
-  or other listeners, and is counted in `snapshot().listener_panics`. With
-  `panic = "abort"` in your profile, a listener panic aborts the process, as
-  any panic does.
-- Keep listeners cheap and non-blocking: a slow listener delays every later
-  event of that utility. Hand slow work to a channel
+  or other listeners, and is counted in `snapshot().listener_panics`. That
+  also holds when the value it panicked with panics again while it is dropped.
+  With `panic = "abort"` in your profile, a listener panic aborts the process,
+  as any panic does.
+- **Detaching.** Once its `Subscription` is dropped a listener is not called
+  again, also not for events committed earlier that are still waiting for
+  delivery. Only a call that another thread has already begun, or is just
+  beginning, still completes.
+- **Shutdown.** `closed()` resolves after every listener has been called for
+  every event up to the `Closed` state change, whichever thread delivers
+  them, so a `main` that returns after `closed().await` has lost nothing. A
+  listener must therefore never block on `closed()` itself.
+- **Ownership.** A listener that owns a handle to its own utility keeps that
+  utility alive, and the utility keeps the listener, also after `close`: the
+  two are never freed. Drop the `Subscription` when you are done, or let the
+  listener own a channel or a `Weak` of your own state instead of the handle.
+- Keep listeners cheap and non-blocking: a slow listener holds up the calls
+  whose events it is given, and on a timer task the controller's timers. Hand slow work to a channel
   ([below](#forward-events-to-an-async-consumer)).
 - With no listeners, no event payload is built.
 - Events never replace a caller's result.
@@ -78,7 +118,9 @@ pub fn later(limit: &RateController) {
 
 All three controllers, and a dynamic group's children, emit `ControllerEvent` (`#[non_exhaustive]`). Every
 `ControllerEvent` variant carries `controller_id` (the builder `name`) and
-`occurred_at` (the controller clock's `tokio::time::Instant`); `ProbeEvent`
+`occurred_at` (the controller clock's `tokio::time::Instant`), and the methods
+`event.controller_id()` and `event.occurred_at()` read them from any variant,
+also from one a later version adds; `ProbeEvent`
 carries `probe_id` and `occurred_at` too, while accumulator and
 synchronization events carry only their own fields. `occurred_at` is
 monotonic and follows paused test time; an exporter that needs wall-clock time
@@ -93,22 +135,23 @@ stamps `SystemTime::now()` in its listener, which runs right after the commit. F
 | `JobStarted` | A job was admitted and started | `queued_for` |
 | `JobFinished` | A job reached its terminal outcome | `outcome: JobOutcome`, `duration` |
 | `JobRejected` | Admission failed; nothing ran | `reason: RejectReason` |
-| `CallCoalesced` | A [coalesced call](./controller.md#coalesce-concurrent-identical-calls) attached to a queued or running job instead of starting one ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | `task_name`, `group`, `job_id` of the shared job |
-| `CreditsSpent` | Throughput: cost spent at launch | `cost`, `remaining` |
-| `EligibilityDelayed` | Throughput: the next start must wait | `until` |
+| `CallCoalesced` | A [coalesced call](./controller.md#coalesce-concurrent-identical-calls) attached to a queued or running job instead of starting one ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | `task_name`, `group`, `job_id` of the shared job, `caller_id` of the joining caller |
+| `CreditsSpent` | Throughput: cost spent at launch | `group` (for a throughput group of a `DynamicGroupController`), `cost`, `remaining` |
+| `EligibilityDelayed` | Throughput: the next start must wait | `group` (likewise), `until` |
 | `QuotaAdjusted`, `ConfigurationUpdated` | Throughput: quota or live update | `balance`; generations |
-| `EffectiveConcurrencyChanged` | A sampler or adaptive policy moved capacity | `from`, `to`, `reason` |
+| `EffectiveConcurrencyChanged` | The sampler moved capacity | `from`, `to`, `reason` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | Dynamic groups | `group`, `policy`, `idle_for`, `active_groups` |
 | `ControllerStateChanged` | Lifecycle: `Created → Running → Draining/Cancelling → Closed`; `Draining → Cancelling` when `CancelPending` escalates a drain ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)) | `from`, `to` |
 | `Sample` | Periodic sample (when sampling is configured) | `queued`, `in_flight` |
 
 `JobOutcome` is `Succeeded`, `Failed`, `Cancelled { stage, cause }`,
 `TimedOut { stage }`, or `Panicked`; `cause` tells a caller's cancellation
-from a `CancelPending` shutdown.
+(`CancelCause::Caller`) from a shutdown (`CancelCause::Shutdown`, from either
+mode).
 
 | Utility | Event enum | Delivered via |
 | --- | --- | --- |
-| `AsyncAccumulator` | `AccumulatorEvent` (`BatchStarted`, `BatchFinished`, `BatchExceeded`, `MaxBatch`, `ItemFinished`, `ItemRejected`, `CompensationFailed`, `Sample`) | `on_event`, `subscribe` |
+| `AsyncAccumulator` | `AccumulatorEvent` (`BatchStarted`, `BatchFinished`, `BatchExceeded`, `MaxBatch`, `ItemFinished`, `ItemRejected`, `CompensationFailed`). There is no periodic `Sample` in v1: the spec's sample interval is [not decided](../../subsystems/observability.md#open-items), so read `snapshot()` on your own schedule | `on_event`, `subscribe` |
 | `Retry` | `RetryEvent<'_, E>` (`AttemptFailed`, `Succeeded`, `Exhausted`, `Stopped`) — borrows the error | `on_event` |
 | `Probe` (after v1) | `ProbeEvent` (`Refreshed`, `RefreshFailed`, `BecameStale`) | `on_event` (builder), `subscribe` (live handle) |
 | Synchronization providers (v1.1) | `SynchronizationEvent` (`Degraded`, `Recovered`, `MembershipChanged`, `PeerEvicted`) | `subscribe` on the provider |
@@ -130,10 +173,11 @@ pub fn readiness(limit: &RateController) -> bool {
 
 | Snapshot | Highlights |
 | --- | --- |
-| `RateSnapshot` | `state`, `concurrency`, `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`, `totals`, `synchronization`, `listener_panics` |
-| `ThroughputSnapshot` | `limit`, `per`, `strategy`, `effective_limit`, `credits_available`, `quota_balance`, `next_eligible_in`, `queued`, `generation` |
-| `DynamicSnapshot` | `active_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure` — never a list of keys |
-| `AccumulatorSnapshot` | `queued`, `current_batch_size`, `current_batch_weight: Option<u32>`, `in_flight_batches` |
+| `RateSnapshot` | `state`, `concurrency`, `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`, `totals`, `listener_panics`, `sampler_panics` |
+| `ThroughputSnapshot` | `state`, `limit`, `per`, `strategy`, `credits_available`, `quota_balance: Option<u32>`, `next_eligible_in: Option<Duration>`, `in_flight`, `queued`, `waiting_for_queue`, `generation`, `totals`, `listener_panics` |
+| `DynamicSnapshot` | `state`, `active_groups`, `rate_groups`, `throughput_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure`, `listener_panics` — never a list of keys |
+| `GroupSnapshot` | `concurrency: Option<usize>` (`None` for a throughput group or a key with no group), `in_flight`, `queued`, `waiting_for_queue`, `listener_panics` (of the whole controller) |
+| `AccumulatorSnapshot` | `waiting` (callers waiting for queue room), `queued`, `queued_weight: Option<u64>`, `current_batch_size`, `current_batch_weight: Option<u32>` (both weights are `None` without `weigh_by`), `in_flight_batches`, `listener_panics` |
 | `ProbeSnapshot<T>` (after v1) | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
 
 ## tracing
@@ -180,9 +224,21 @@ Creating `db.query` outside the job (`limit.run(fut.instrument(span))`) would
 start its clock before admission and include queueing.
 
 `limitful-telemetry` with its `tracing` feature turns **controller** events into
-`tracing` events under the `limitful` target (`queued_for`, `duration`,
-`outcome`, `reason` as fields); you install the subscriber. Accumulator, probe,
+`tracing` events under the `limitful` target (`queued_for_seconds`,
+`duration_seconds`, `outcome`, `reason` as fields); you install the subscriber.
+The group events of a `DynamicGroupController` are covered too. Accumulator, probe,
 and synchronization events have no adapter entry point yet: write the listener yourself, as below.
+
+- **Durations are numbers.** Every duration is an `f64` of seconds in a field
+  whose name ends in `_seconds`, so a log backend can compare and average it.
+- **Every event is a root event**, recorded outside any span. An event is
+  delivered on the thread that caused it
+  ([delivery guarantees](#delivery-guarantees)), which is often another job's
+  task: when one request's job ends and admits the next, the ending request
+  delivers the other job's `job started`. Recorded in the current span, it
+  would land in the wrong request's trace
+  ([D-092](../../decisions.md#d-092-user-traces-pass-through-cleanly-library-spans-are-targeted)).
+  Find a job's events by `job_id`.
 
 ```rust
 use limitful::{ControllerEvent, RateController};
@@ -192,14 +248,15 @@ pub fn trace_events(limit: &RateController) {
         .subscribe(limitful_telemetry::tracing::controller_listener())
         .detach();
 
-    // The same idea by hand, for the fields you care about:
+    // The same idea by hand, for the fields you care about. `parent: None` makes a root event:
+    // the span entered here may belong to another request.
     limit
         .subscribe(|event| match event {
             ControllerEvent::JobStarted { controller_id, job_id, queued_for, .. } => {
-                tracing::debug!(target: "limitful", %controller_id, %job_id, queued_ms = queued_for.as_millis() as u64, "job started");
+                tracing::debug!(target: "limitful", parent: None, %controller_id, %job_id, queued_for_seconds = queued_for.as_secs_f64(), "job started");
             }
             ControllerEvent::JobRejected { controller_id, reason, .. } => {
-                tracing::warn!(target: "limitful", %controller_id, ?reason, "job rejected");
+                tracing::warn!(target: "limitful", parent: None, %controller_id, ?reason, "job rejected");
             }
             _ => {}
         })
@@ -226,10 +283,12 @@ pub fn export(limit: RateController) -> tokio::task::JoinHandle<()> {
         tokio::pin!(closed);
         loop {
             tokio::select! {
-                () = &mut closed => break, // the loop never keeps a closed controller alive
+                () = &mut closed => break, // the loop ends once the controller has closed
                 _ = every.tick() => limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot()),
             }
         }
+        // A gauge keeps its last value: leave the closed controller's, not what the last tick saw.
+        limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot());
     })
 }
 
@@ -250,7 +309,23 @@ pub fn by_hand(limit: &RateController) -> limitful::Subscription {
 `limitful_jobs_rejected_total{reason}`, `limitful_queue_wait_seconds`,
 `limitful_job_seconds`, gauges `limitful_in_flight`, `limitful_queued`,
 `limitful_effective_concurrency`, each with a `component` label. They cover
-controllers (events) and `RateSnapshot` (gauges) only. Hand-written listeners
+controllers (events) and `RateSnapshot` (gauges) only. A `metrics` gauge keeps
+the value it was last set to, which is why the loop above records once more
+after the controller has closed: `limitful_in_flight` and `limitful_queued` end
+at 0, and `limitful_effective_concurrency` keeps the capacity the controller
+had.
+
+The loop owns a handle, and a handle keeps a controller alive. It ends when the
+controller has closed, not when you drop your own handles: a controller that
+is dropped and never closed lives on in the loop, which goes on recording it.
+Close the controller, or abort the returned `JoinHandle`.
+
+A gauge holds one value for each `component`, so the last snapshot recorded
+under a `component` wins. Two controllers that share one would overwrite each
+other's gauges, while their counters and histograms, which come from events,
+add up. Give each controller a `component` of its own.
+
+Hand-written listeners
 on these pages use your application's own names (`payments.queue_wait_seconds`);
 the `metrics` Prometheus exporter renders the dots as underscores. Portable
 naming conventions are an [open item](../../subsystems/observability.md#open-items).
@@ -259,14 +334,18 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 
 | Function | Signature | What it does |
 | --- | --- | --- |
-| `limitful_telemetry::tracing::controller_listener()` | `-> impl Fn(&ControllerEvent) + Send + Sync + 'static` | One `tracing` event per controller event, target `limitful` |
+| `limitful_telemetry::tracing::controller_listener()` | `-> impl Fn(&ControllerEvent) + Send + Sync + 'static` | One root `tracing` event per controller event, target `limitful` |
 | `limitful_telemetry::metrics::controller_listener(component)` | `(component: &str) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Counters and histograms labelled `component`; the closure owns the label |
 | `limitful_telemetry::metrics::record_rate_snapshot(component, snapshot)` | `(component: &str, snapshot: &RateSnapshot)` | Sets the gauges once; call it on your own schedule |
 | `ControllerMetrics::new(meter)` | `(meter: &opentelemetry::metrics::Meter) -> ControllerMetrics`, then `.attributes(..)`, `.allow_task_names(..)` | Creates the instruments once |
 | `ControllerMetrics::listener()` | `(&self) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Records counters and histograms; captures the meter, attributes, and allow-list |
-| `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Registers observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` unregisters them |
+| `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Adds the controller to observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` takes it out again |
 
-Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`.
+Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`;
+both adapters can be attached to one controller. An adapter of your own that
+registers something besides a listener returns `Subscription::new(on_drop)`:
+`on_drop` runs once when the `Subscription` is dropped, and never after
+`detach()`.
 
 ## OpenTelemetry
 
@@ -282,12 +361,54 @@ pub fn instrument(limit: &RateController) {
         .allow_task_names(["charge", "refund"]); // only these wrapper names become attribute values
 
     limit.subscribe(metrics.listener()).detach(); // counters and histograms
-    metrics.observe_rate(limit).detach(); // observable gauges read snapshot() on collection
+    // Observable gauges read snapshot() on collection. Detached, they keep `limit` alive at least until it
+    // has closed.
+    metrics.observe_rate(limit).detach();
 }
 ```
 
 You configure the OpenTelemetry SDK and exporter; the adapter only records.
-Removing it changes no queue, timer, cancellation, or retry behavior.
+Removing it changes no queue, timer, cancellation, or retry behavior, with one
+exception: an observation holds its controller, so a controller that you drop
+without closing it lives on while it is observed, and a concurrency sampler
+that it has keeps being called.
+
+In Rust v1 the crate records metrics only. The targeted library spans of
+[D-092](../../decisions.md#d-092-user-traces-pass-through-cleanly-library-spans-are-targeted)
+(admission wait, batch, backoff wait) are not shipped: to see the admission
+wait in a trace, create the span yourself, as under [tracing](#tracing).
+
+- **One set, several controllers.** Counters and histograms add up, and each
+  gauge reports the sum over the controllers the set observes. Each gauge is
+  read on its own, so the three values of one collection are not one instant.
+  To tell controllers apart, give each its own set with its own
+  `attributes`. Sets made by separate `ControllerMetrics::new` calls with equal
+  attributes are not added up: clone one set instead.
+- **Observe each controller once through a set.** A set cannot tell two handles
+  of one controller apart: a controller observed twice through one set or its
+  clones is in every gauge twice, for as long as both observations last.
+- **An observation holds its controller.** `observe_rate` keeps a handle, and a
+  handle keeps a controller alive, so dropping your own handles does not end a
+  controller that is observed. Dropping the `Subscription` ends the
+  observation. A detached observation ends at the first collection after the
+  controller has closed; for a controller that you end by dropping it instead
+  of closing it, keep the `Subscription` and drop it too.
+- **A collection never drops a controller.** The SDK collects under a lock of
+  its own, and a controller's last handle drops what your listeners and
+  sampler captured. So the collection that finds a controller closed only
+  takes it out of the gauges. Its handle is dropped by the next of these calls
+  of yours, on your thread: `observe_rate` on that set or a clone of it, the
+  drop of a `Subscription` of that set, or the drop of the set or a clone. A
+  panic in a `Drop` of yours is caught there. Nothing runs in the background:
+  if no such call comes, as for a set that was dropped before its controller
+  closed (`instrument` above makes such a set), the handle stays until the SDK
+  drops the gauges' callbacks, which is not before the meter provider is gone.
+  To choose the moment, keep the `Subscription` and drop it after the close.
+- **Several readers.** With more than one reader on the meter provider, the
+  SDK hands a gauge's value to every reader whenever one collects, so a reader
+  can export, once, the last values of a controller that has closed since.
+- **Histograms** record seconds, with bucket boundaries from a millisecond to
+  ten minutes; a view on your meter provider replaces them.
 
 ## Forward events to an async consumer
 

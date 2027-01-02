@@ -1,0 +1,23 @@
+[package]
+name = "limitful-opentelemetry"
+version = "0.0.0"
+description = "OpenTelemetry metric instruments for Limitful controllers"
+edition.workspace = true
+rust-version = "1.86"
+license.workspace = true
+publish = ["crates-io"]
+repository.workspace = true
+keywords = ["rate-limiting", "opentelemetry", "metrics", "observability", "async"]
+categories = ["asynchronous", "development-tools::debugging", "development-tools::profiling"]
+readme = "README.md"
+
+[dependencies]
+limitful.workspace = true
+opentelemetry = { workspace = true, features = ["metrics"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "testing"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

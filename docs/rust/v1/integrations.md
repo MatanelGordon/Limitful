@@ -131,7 +131,7 @@ pub fn exports() -> Result<Router, limitful::ConfigError> {
         .route_layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(rejected)) // outermost: turns Limitful errors into responses
-                .layer(ControllerLayer::new(pace)), // admission happens in call(), poll_ready is always ready
+                .layer(ControllerLayer::new(pace)), // admission happens in the response future, at its first poll; poll_ready is always ready
         ))
 }
 
@@ -217,10 +217,51 @@ impl Store {
 ```
 
 Limiting inside the method keeps errors typed and lets you map each category
-to the right gRPC code. A whole-server limit uses
-`Server::builder().layer(ControllerLayer::new(..))`; tonic then converts the
-error into `Status::internal`, which is why the method-level form is
-preferred.
+to the right gRPC code, which is why the method-level form is preferred.
+
+A whole-server limit is a layer, given to `Server::builder().layer(..)`. tonic
+turns a layer's error into a gRPC status only when the error is a `Status`, or
+has one as a source. The error of a bare `ControllerLayer`, `Error<Infallible>`,
+is neither: tonic then resets the HTTP/2 stream, and the client sees no status
+and no message. So map the error to a `Status` directly outside the
+`ControllerLayer`:
+
+```rust
+use limitful::{Error, RateController};
+use limitful_tower::ControllerLayer;
+use std::convert::Infallible;
+use tonic::Status;
+use tower::{Service, ServiceBuilder};
+
+/// Puts every method of a server behind one controller. `routes` stands for
+/// what tonic serves, which cannot fail: every error is the controller's.
+pub fn limited<S, R>(
+    limit: RateController,
+    routes: S,
+) -> impl Service<R, Response = S::Response, Error = Status>
+where
+    S: Service<R, Error = Infallible> + Clone,
+{
+    ServiceBuilder::new()
+        .map_err(refused) // outside the controller: the client gets this status
+        .layer(ControllerLayer::new(limit))
+        .service(routes)
+}
+
+fn refused(error: Error<Infallible>) -> Status {
+    match error {
+        Error::QueueFull | Error::WaitingRoomFull | Error::DeadlineUnreachable => {
+            Status::resource_exhausted("server busy")
+        }
+        Error::TimedOut { .. } => Status::deadline_exceeded("timed out"),
+        Error::Cancelled { .. } => Status::cancelled("cancelled"),
+        other => Status::unavailable(other.to_string()),
+    }
+}
+```
+
+For tonic's server, the same two layers are one argument:
+`Server::builder().layer(ServiceBuilder::new().map_err(refused).layer(ControllerLayer::new(limit)).into_inner())`.
 
 ## tower
 
@@ -264,6 +305,44 @@ also counts time spent queued. Prefer the controller's own
 expired. tower's `retry` layer keeps only the last error; retry outside with
 [`Retry`](./retry-decorator.md) when you need every attempt's error.
 
+tower's `timeout`, `buffer`, and `load_shed` box the error of the service they
+wrap, so that error must convert into a `BoxError`. `Error<E>` does while `E`
+is an error type of yours or `Infallible`. With one of those layers inside the
+controller as well, `E` is itself a `BoxError`, and `Error<BoxError>` is not a
+`std::error::Error`. Convert it directly outside the `ControllerLayer` with
+`limitful_tower::ControllerError`, which keeps the controller's error whole:
+
+```rust
+use limitful::{Error, RateController};
+use limitful_tower::{ControllerError, ControllerLayer};
+use std::{convert::Infallible, time::Duration};
+use tower::{BoxError, ServiceBuilder, ServiceExt};
+
+pub async fn measure(limit: RateController, address: String) -> Result<usize, String> {
+    let service = ServiceBuilder::new()
+        .timeout(Duration::from_secs(5)) // outside: queueing and running together
+        .map_err(ControllerError::from) // Error<BoxError> becomes a std error
+        .layer(ControllerLayer::new(limit))
+        .timeout(Duration::from_secs(2)) // inside: running only; its error is a BoxError
+        .service_fn(|address: String| async move { Ok::<_, Infallible>(address.len()) });
+
+    let outcome: Result<usize, BoxError> = service.oneshot(address).await;
+    outcome.map_err(|error| match error.downcast::<ControllerError>() {
+        // The controller's outcome is still there, with its variant.
+        Ok(error) => match error.into_inner() {
+            Error::QueueFull => "busy, try again later".to_owned(),
+            Error::Task(inner) => format!("the lookup failed: {inner}"),
+            other => format!("not done: {other}"),
+        },
+        // An outer layer's own error, such as the outer timeout's `Elapsed`.
+        Err(other) => format!("gave up: {other}"),
+    })
+}
+```
+
+An outer `load_shed` has nothing to shed, because `poll_ready` is always ready:
+the controller's bounded queue does that work and fails with `Error::QueueFull`.
+
 ## reqwest
 
 ### Directly (preferred)
@@ -296,6 +375,7 @@ pub async fn get_json(
 > **Not in Rust v1.** `limitful-reqwest` ships after v1 ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). Until then,
 > run the request directly, as above. The design below stands for when it ships.
 
+<!-- dx: after-v1 -->
 ```rust
 use limitful::{Error, RateController};
 use limitful_reqwest::{ControllerMiddleware, Rejected};
@@ -405,6 +485,14 @@ impl PricingApi {
 - Results arrive in completion order. `buffered(n)` keeps input order at the
   cost of head-of-line waiting; carrying the input (`(sku, result)`) is usually
   enough.
+- The stream polls its futures only while you poll the stream. Limitful counts
+  a start when it grants it, and the work of `run` begins at the next poll. So
+  if the consumer is busy between items, jobs that a `ThroughputController`
+  granted one by one begin together when the stream is polled again, and the
+  downstream service sees a burst. A `RateController` is not affected: its
+  slots stay held. When a limit on starts per period must hold at the moment
+  the work begins, map to `controller.spawn(work(x))` instead of `run`, or
+  drive the stream from a task of its own and send the results over a channel.
 - `collect()` waits for every item before the loop starts, so nothing is in
   flight by then. If you consume the stream as it goes instead
   (`while let Some((sku, result)) = results.next().await`), returning early
@@ -505,8 +593,8 @@ these pages additionally use:
 | Redis commands; `limitful-redis` (v1.1) | `redis = { version = "1", features = ["tokio-comp", "connection-manager"] }` |
 | deadpool | `deadpool-redis = "0.23"` |
 | tonic | `tonic = "0.14"` |
-| Controller events as `tracing` events | `limitful-telemetry = { version = "1", features = ["tracing"] }`, `tracing = "0.1"` ([observability](./observability.md#tracing)) |
-| `metrics` counters, histograms, gauges | `limitful-telemetry = { version = "1", features = ["metrics"] }`, `metrics = "0.25"` plus your exporter ([observability](./observability.md#metrics)) |
+| Controller events as `tracing` events | `limitful-telemetry = { version = "0.1", features = ["tracing"] }`, `tracing = "0.1"` ([observability](./observability.md#tracing)) |
+| `metrics` counters, histograms, gauges | `limitful-telemetry = { version = "0.1", features = ["metrics"] }`, `metrics = "0.25"` plus your exporter ([observability](./observability.md#metrics)) |
 | OpenTelemetry instruments | `limitful-opentelemetry`, `opentelemetry = "0.33"` plus your SDK ([observability](./observability.md#opentelemetry)) |
 
 `redis` 1.x, `deadpool-redis` 0.23, and `tonic` 0.14 need Rust 1.88 or newer;

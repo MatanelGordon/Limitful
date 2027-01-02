@@ -74,6 +74,11 @@ pub use retry::*;
 pub use sync::*;
 pub use throughput::*;
 
+/// Type-state marker: a required builder option has not been set (D-254).
+pub struct Unset;
+/// Type-state marker: a required builder option has been set.
+pub struct Set;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;
@@ -135,7 +140,7 @@ pub enum Error<E> {
     InvalidGroupConfiguration { group: String, reason: String },
     /// Accumulators only: the whole batch failed; every caller in it gets the same error.
     BatchFailed { batch_id: String, error: Arc<E> },
-    RetryExhausted { errors: Vec<Error<E>> },
+    RetryExhausted { errors: Vec<Error<E>>, ended_by: Option<Box<Error<E>>> },
     Task(E),
 }
 impl<E> Error<E> {
@@ -238,6 +243,9 @@ impl StartEstimate {
 #[must_use]
 pub struct Subscription(());
 impl Subscription {
+    pub fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        todo!()
+    }
     pub fn detach(self) {
         todo!()
     }

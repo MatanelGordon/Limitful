@@ -1,10 +1,11 @@
 [package]
 name = "limitful"
 version = "0.0.0"
+description = "Bounded job queues, rate limits, batching, and retry for async Rust"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = ["crates-io"]
-description.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -12,6 +13,16 @@ readme = "README.md"
 
 [features]
 default = []
+
+[dependencies]
+asyncband = { workspace = true, features = ["completion"] }
+pin-project-lite.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

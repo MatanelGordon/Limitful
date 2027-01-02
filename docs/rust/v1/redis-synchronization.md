@@ -12,8 +12,8 @@ crate borrows a connection through a small adapter. Semantics:
 
 ```toml
 [dependencies]
-limitful = "1"
-limitful-redis = "1"   # redis-rs adapter by default; features = ["fred"] for fred
+limitful = "0.1"
+limitful-redis = "0.1"   # redis-rs adapter by default; features = ["fred"] for fred
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 ```
 
@@ -94,7 +94,9 @@ reconnects in the background) rather than `client.init().await`.
 ### Accurate for payments, loose for analytics, one healthcheck
 
 ```rust
-use limitful::{ConfigError, RateController, Shutdown, ThroughputController, ThroughputStrategy};
+use limitful::{
+    ConfigError, RateController, Shutdown, Start, ThroughputController, ThroughputStrategy,
+};
 use limitful_redis::{LooseRedisSynchronization, RedisHealthcheck, RedisSynchronization};
 use std::time::Duration;
 
@@ -135,7 +137,7 @@ pub fn limits(
         analytics: ThroughputController::builder(
             20_000,
             Duration::from_secs(60),
-            ThroughputStrategy::token_bucket(2_000).with_initial_tokens(2_000),
+            ThroughputStrategy::token_bucket(2_000, Start::Full),
         )
         .max_queued(20_000)
         .synchronization(loose.scope("analytics")) // no Redis round trip per event
@@ -231,7 +233,7 @@ first — create it lazily, as above.
 ### Keep raw API keys out of Redis and telemetry
 
 ```rust
-use limitful::{ConfigError, DynamicGroupController, GroupPolicy, ThroughputStrategy};
+use limitful::{ConfigError, DynamicGroupController, GroupPolicy, Start, ThroughputStrategy};
 use limitful_redis::RedisSynchronization;
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
@@ -267,7 +269,7 @@ pub fn per_account(
         GroupPolicy::throughput(
             plan.per_second,
             Duration::from_secs(1),
-            ThroughputStrategy::token_bucket(plan.burst).with_initial_tokens(plan.burst),
+            ThroughputStrategy::token_bucket(plan.burst, Start::Full),
         ) // a new account starts with its full burst
         .max_queued(500)
         .synchronization(sync.scope(format!("account:{account}")))
@@ -465,11 +467,15 @@ answer is unknown keeps its claim id and is reconciled after recovery, so
 retrying it cannot double-count. A cancelled or expired queued job never sends
 a claim.
 
-Shutdown releases claims only after the work that holds them has finished.
-`CancelPending` removes queued jobs, but **running jobs keep running** (and
-keep their claims) until they return. Releasing claims or leaving membership
-while they run would let another instance start in their place — the global
-limit would be exceeded by exactly the jobs still running here.
+Shutdown releases claims only after the work that holds them has ended.
+`CancelPending` removes queued jobs. Running jobs keep their claims until they
+return, or until `graceful_shutdown_period` ends and they are dropped; with no
+period they are dropped at once
+([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+Releasing claims or leaving membership while they run would let another
+instance start in their place — the global limit would be exceeded by exactly
+the jobs still running here. Work a dropped job had already handed elsewhere is
+outside the limit.
 
 ```rust
 use limitful::{RateController, Shutdown};
@@ -480,7 +486,7 @@ use std::time::Duration;
 #[error("jobs were still running after {0:?}; claims and membership were kept")]
 pub struct StillRunning(pub Duration);
 
-/// Releases claims and membership only once every job has finished.
+/// Releases claims and membership only once every job has ended.
 pub async fn shutdown(
     limits: &[RateController],
     sync: &RedisSynchronization,
@@ -488,7 +494,7 @@ pub async fn shutdown(
     grace: Duration,
 ) -> Result<(), StillRunning> {
     for limit in limits {
-        limit.close(Shutdown::CancelPending); // queued jobs end now; running jobs finish
+        limit.close(Shutdown::CancelPending); // queued jobs end now; running jobs get their period
     }
     let finished = futures::future::join_all(limits.iter().map(RateController::closed));
     if tokio::time::timeout(grace, finished).await.is_err() {
@@ -529,8 +535,7 @@ pub async fn call_partner(
     partner: &Partner,
 ) -> Result<(), Error<PartnerError>> {
     // Each attempt takes a fresh global claim; the backoff holds none, here or in Redis.
-    Retry::attempts(3)
-        .delay(Duration::from_millis(250))
+    Retry::with_delay(Duration::from_millis(250))
         .run(|| limit.run(partner.call()))
         .await
 }

@@ -7,17 +7,20 @@ outage. You hand it a future; it decides when that future may run. Controllers
 are cheap `Clone` handles, work runs inline in your task (borrowing works, no
 `'static`), and every outcome is a `Result<T, limitful::Error<E>>`.
 
-> **Status:** v1 API proposal. Nothing is implemented in Rust yet; these pages
-> define the surface. Behavior is owned by the language-neutral
-> [specification](../../README.md). Rust-specific choices are recorded in
-> [decisions.md](./decisions.md) (`RS-nnn`), backed by [research.md](./research.md),
-> and reviewed in [dx-review.md](./dx-review.md).
+> **Status:** v1 is implemented in the [`limitful` crate](../../../rust/main/README.md)
+> and its adapter crates under [`rust/`](../../../rust). These pages describe that
+> API, and their Rust examples are compiled against the crates
+> ([`_dx-harness/check.sh --real`](./_dx-harness/README.md)). Pages marked
+> *v1.1* or *after v1* are designs for later releases. Behavior is owned by the
+> language-neutral [specification](../../README.md). Rust-specific choices are
+> recorded in [decisions.md](./decisions.md) (`RS-nnn`), backed by
+> [research.md](./research.md), and reviewed in [dx-review.md](./dx-review.md).
 
 ## Install
 
 ```toml
 [dependencies]
-limitful = "1"
+limitful = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -31,9 +34,9 @@ reqwest = "0.13"
 thiserror = "2"
 ```
 
-Core needs Rust 1.86 or newer (edition 2024) and tokio 1.x
+Core needs Rust 1.86 or newer (edition 2024) and tokio 1.49 or newer
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
-Core is built on [Apache Asyncband](./building-blocks.md) internally; you never
+Core uses [Apache Asyncband](./building-blocks.md) internally; you never
 name an Asyncband type, and you do not add it yourself ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 Integration crates follow their dependencies' MSRVs: `redis` 1.x,
 `deadpool-redis` 0.23, and `tonic` 0.14 need Rust 1.88, so the integration
@@ -99,7 +102,7 @@ Set it to the backlog your service can afford.
 | At most N starts per period (100 requests per second) | [`ThroughputController`](./throughput-controller.md) |
 | A limit per runtime key (tenant, API key, IP) | [`DynamicGroupController`](./dynamic-group-controller.md) |
 | A limit per known class (plan tier, endpoint family) | [`DynamicGroupController` keyed by an enum](./dynamic-group-controller.md#static-groups) |
-| Identical concurrent calls answered by one call | [`wrap(f).coalesce_by(key)`](./controller.md#coalesce-concurrent-identical-calls) |
+| Identical concurrent calls answered by one call | [`wrap(f).share_job_by(key)`](./controller.md#coalesce-concurrent-identical-calls) |
 | Many callers' items turned into one bulk call | [`AsyncAccumulator`](./async-accumulator.md), with [`weigh_by`](./weighted-async-accumulator.md) to close batches by tokens or bytes |
 | Retry with backoff, without holding a slot while waiting | [`Retry`](./retry-decorator.md) |
 | Recurring background loops | A `JoinSet` of tokio tasks over one controller ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)) |
@@ -112,6 +115,13 @@ throughput is not a concurrency bound. Combine both when you need both
 ([controller.md](./controller.md#compose-two-controllers)). A bare ceiling with
 no queue, timeouts, or events is just a `tokio::sync::Semaphore`.
 
+Limitful counts a start when it grants it, and the work of `run` begins when
+its future is next polled. A `buffer_unordered` stream whose consumer is busy
+between items does not poll, so jobs a `ThroughputController` granted one by
+one begin together later. When the downstream limit must hold at the moment the
+work begins, use `spawn`, or drive the stream from a task of its own
+([streams](./integrations.md#streams)).
+
 ## What ships in v1
 
 Limitful's value in Rust is admission: a bounded queue with timeouts by stage,
@@ -122,7 +132,7 @@ and leaves the rest to crates you already use ([RS-022](./decisions.md#rs-022-wh
 | Ships in v1 | Comes later | Not in Rust: use instead |
 | --- | --- | --- |
 | `RateController`, `ThroughputController`, `DynamicGroupController` | v1.1: `SynchronizationProvider`, `limitful-redis` | `ParallelWorkers`: a `JoinSet` of tokio tasks over a controller |
-| Call coalescing: `wrap(f).coalesce_by(key)` ([RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)) | After v1: `AdaptiveCapacityPolicy`, `Probe`, `limitful-reqwest` | `GroupedRateController`: `DynamicGroupController` with an enum key |
+| Call coalescing: `wrap(f).share_job_by(key)` ([RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)) | After v1: `AdaptiveCapacityPolicy`, `Probe`, `limitful-reqwest` | `GroupedRateController`: `DynamicGroupController` with an enum key |
 | `AsyncAccumulator`, with `weigh_by` for weighted batches | | `DeferredRetryQueue`: `tokio::spawn` around `Retry` |
 | `Retry`, events, snapshots | | |
 | `limitful-tower`, `limitful-telemetry`, `limitful-opentelemetry` | | |
@@ -191,6 +201,7 @@ pub async fn run_payments(
         .overflow(Overflow::Wait { max_waiting: 500 }) // callers wait outside a full queue, bounded
         .queue_wait_timeout(Duration::from_secs(2))
         .execution_timeout(Duration::from_secs(10))
+        .graceful_shutdown_period(Duration::from_secs(20)) // running charges get this long at shutdown
         .on_event(|event| {
             if let ControllerEvent::JobRejected { reason, .. } = event {
                 eprintln!("payment rejected: {reason:?}");
@@ -208,8 +219,7 @@ pub async fn run_payments(
         .deduplicate_by(|order| order.idempotency_key.clone());
 
     // Retry only what is safe to repeat. Anything whose outcome is unknown is not retried.
-    let retry = Retry::attempts(3)
-        .delay(Duration::from_millis(200))
+    let retry = Retry::with_delay(Duration::from_millis(200)) // 3 attempts in total
         .classify(|error| match error {
             Error::Task(GatewayError::Unavailable) | Error::QueueFull | Error::WaitingRoomFull => {
                 OutcomeClass::TransientFailure
@@ -225,33 +235,56 @@ pub async fn run_payments(
         .deadline(StartDeadline::at(
             Instant::now() + Duration::from_millis(500),
         )) // one start budget for all attempts
-        .cancellation(shutdown.child_token()); // ends backoff at once; a started charge still finishes (D-182)
+        .cancellation(shutdown.child_token()); // ends backoff at once; drops a running charge
     let outcome = retry
         .run_with(options, |attempt| {
             charge.call_with(order.clone(), attempt.job_options())
         })
         .await;
-    match outcome {
+    match &outcome {
         Ok(receipt) => println!("charged: {}", receipt.id),
-        Err(Error::Task(GatewayError::Declined)) => println!("card declined"),
-        // The charge started and its answer was lost or discarded: it may have succeeded.
-        Err(
-            Error::TimedOut {
-                stage: TimeoutStage::Execution,
-            }
-            | Error::Cancelled {
-                stage: CancelStage::Executing,
-            },
-        ) => {
+        // A retried call is a rejection only if no attempt started.
+        Err(error) if error.is_rejection() => eprintln!("not sent to the gateway: {error}"),
+        // A charge started and its answer never arrived: it may have succeeded.
+        Err(error) if may_have_charged(error) => {
             reconcile.push(order.idempotency_key.clone()); // look it up by key; never charge again blindly
         }
-        Err(error) if error.is_rejection() => eprintln!("not sent to the gateway: {error}"),
-        Err(error) => eprintln!("charge failed: {error}"),
+        Err(error) => match last_failure(error) {
+            Error::Task(GatewayError::Declined) => println!("card declined"),
+            // What went wrong last, also when a deadline ended the retrying after it.
+            last => eprintln!("charge failed: {last}"),
+        },
     }
 
     limit.close(Shutdown::Drain);
     limit.closed().await;
     Ok(())
+}
+
+/// True when some attempt started and its answer never arrived. The failures of a retried call
+/// arrive together in `RetryExhausted`, and a cancellation after a charge ran is `Executing`.
+fn may_have_charged<E>(error: &Error<E>) -> bool {
+    match error {
+        Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        }
+        | Error::Cancelled {
+            stage: CancelStage::Executing,
+        } => true,
+        // What ended a retry early (`ended_by`) never started, so only the attempts count.
+        Error::RetryExhausted { errors, .. } => errors.iter().any(may_have_charged),
+        _ => false,
+    }
+}
+
+/// The failure of the last attempt of a retried call: the error itself, or the last of the
+/// `errors` of `RetryExhausted`. A deadline or a closed controller that cut the retrying short is
+/// not an attempt: it is in `ended_by`.
+fn last_failure<E>(error: &Error<E>) -> &Error<E> {
+    match error {
+        Error::RetryExhausted { errors, .. } => errors.last().unwrap_or(error),
+        other => other,
+    }
 }
 
 // --- application types assumed by this example ---
@@ -283,10 +316,10 @@ explicit steps:
 
 | You add | The call becomes |
 | --- | --- |
-| Builder options (queue, timeouts, overflow, events, synchronization) | `limit.run(fut)` — unchanged |
+| Builder options (queue, timeouts, overflow, shutdown period, events) | `limit.run(fut)` — unchanged |
 | An id, priority, cost, deadline, or cancellation for one call | `limit.run_with(JobOptions, fut)` |
-| A name, deduplication, or outcome classification | `let op = limit.wrap(f).name(..)`, then `op.call(input)` / `op.call_with(input, JobOptions)` |
-| Retry | `Retry::attempts(n).delay(d).run(\|\| limit.run(..))`, or `.run_with(JobOptions, \|attempt\| ..)` for a cancellable retry |
+| A name or deduplication | `let op = limit.wrap(f).name(..)`, then `op.call(input)` / `op.call_with(input, JobOptions)` |
+| Retry | `Retry::new().run(\|\| limit.run(..))`, or `.run_with(JobOptions, \|attempt\| ..)` for a cancellable retry |
 
 ## Runtime model
 
@@ -308,42 +341,47 @@ explicit steps:
   whatever tasks call them. CPU-bound work belongs in
   `tokio::task::spawn_blocking` or rayon, awaited inside a controller job if
   it needs a bound.
-- **Cancellation has two forms** ([RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182), *needs owner decision*):
-  - *Signal* — `JobOptions::cancellation(token)`. Queued: removed, never runs,
-    `Err(Cancelled { stage: Queued })`. Running: Limitful keeps polling the
-    work to completion, then the caller gets `Err(Cancelled { stage: Executing })`
-    and the value is discarded (D-182). With `spawn`, the handle resolves to
-    `Cancelled` **at once** while the task finishes in the background. So the
-    same token reports `Cancelled { stage: Executing }` *when the work ends* on
-    `run`, but *immediately* on `spawn`: moving a call from one to the other
-    changes when that outcome arrives, not whether the work completes.
-  - *Drop* — dropping a `run` future (a `select!`, a `timeout`, an axum client
-    disconnect). Queued: removed, never polled. Running: never polled again,
-    and its slot is released. Whatever the work already started outside its
-    own future may still complete. Use the signal, or `spawn`, when work must
-    finish even if the caller leaves; reserve dropping for cancellation-safe
-    work such as reads.
+- **Cancelling stops the work**
+  ([RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182),
+  [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+  A fired `JobOptions::cancellation(token)`, `JobHandle::cancel()`, and
+  dropping a `run` future (a `select!`, a `timeout`, an axum client
+  disconnect) all do the same: queued work is removed; running work is dropped,
+  never polled again, and its slot is released. A token or `cancel()` also
+  answers `Err(Cancelled { stage })` at once. To let work finish when the
+  caller leaves, `spawn` it and detach the handle. Whatever the work already
+  handed elsewhere (a spawned task, `spawn_blocking`, a request already sent)
+  can still complete.
+- **Shutdown** can give running work time first:
+  `graceful_shutdown_period(d)` on a builder
+  ([lifecycle](./controller.md#lifecycle-and-shutdown)).
 - **Timers follow tokio time** (`TokioClock`), so `#[tokio::test(start_paused = true)]`
   makes every timeout virtual. A late timer delays a start; it never starts
   early or bursts to catch up.
+- **A job's timeouts run where the job runs.** A timer task on the runtime
+  that awaits or spawned the job applies its deadline and stage timeouts.
+  Another runtime that is idle, blocked or gone delays no timeout of it, so one
+  controller can serve several runtimes; a job on an idle runtime does keep the
+  slot it was granted. A job that needs a timer must be submitted from inside a
+  runtime ([timers](./building-blocks.md#timers)).
 - **Nothing runs before first use.** Builders spawn nothing. `Probe` and
   `RedisHealthcheck`, which come after v1, say `.spawn()` because they start tasks.
-- **Synchronization comes from Asyncband, privately.** Slots, shutdown, and
-  shared outcomes use [Apache Asyncband](./building-blocks.md)'s primitives; the
-  queue, deadlines, and timeouts are Limitful's own. No Asyncband type appears
+- **Asyncband is used privately.** Shared outcomes and `closed()` use
+  [Apache Asyncband](./building-blocks.md)'s `completion`; slots, the queue,
+  deadlines, timeouts, and shutdown are Limitful's own. No Asyncband type appears
   in the API, so its releases never break your code ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 
 ## Conventions
 
 | Topic | Rust convention | Decision |
 | --- | --- | --- |
-| Construction | `Type::builder(what defines it)` — the ceiling, the rate, or the work function, never two values you could swap — then named options, then a fallible `build()` → `Result<_, ConfigError>`; `.spawn()` for task-owning utilities. Bounds are always named (`.max_queued(n)`, `.max_active_groups(n)`, `.idle_time_to_live(d)`). `max_queued` defaults to 1,024, and to 32 for a dynamic group's child; an unset `execution_timeout` means none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)). A capacity whose portable default is still `Undecided` (accumulator bounds, retry delay) is **required**: omitting it is `ConfigError::Missing`, until the owner picks a default. Other `Undecided` options have a safe meaning when omitted or use the spec's candidate; each options table says which | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
-| Errors and outcomes | `Result<T, limitful::Error<E>>`; your error is `Error::Task(E)`; match on `QueueFull`, `TimedOut { stage }`, `Cancelled { stage }`, … `Error<E>` works with `?` and `anyhow` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Cancellation | `CancellationToken` in `JobOptions` (D-182: running work finishes), or drop the future (no further polls) | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Construction | `Type::builder(what defines it)` — the ceiling, the rate, or the work function, never two values you could swap — then named options, then a fallible `build()` → `Result<_, ConfigError>`; `.spawn()` for task-owning utilities. Bounds are always named (`.max_queued(n)`, `.max_active_groups(n)`, `.idle_time_to_live(d)`). `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)), except that every dynamic group child policy states its own ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)); an unset `execution_timeout` means none. An option a utility cannot work without is required by the type: `build()` does not compile until it is set ([D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time)). An `Undecided` option has a safe meaning when omitted or uses the spec's candidate; each options table says which | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
+| Errors and outcomes | `Result<T, limitful::Error<E>>`; your error is `Error::Task(E)`; match on `QueueFull`, `TimedOut { stage }`, `Cancelled { stage }`, … `?` converts `Error<E>` into `anyhow::Error` or `Box<dyn Error>` when `E` is a `std::error::Error`; a boxed or `anyhow` `E` needs [a small function of your own](./controller.md#when-your-error-is-boxed-or-anyhowerror) | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
+| Cancellation | `CancellationToken` in `JobOptions`, or drop the future: queued work is removed, running work is dropped (D-248); `spawn` and detach to let it finish | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Deadlines | `JobOptions::deadline(StartDeadline::within(d) \| ::at(instant))` bounds the *start*; `within` is measured from each submission, `at` is one absolute instant; controller stage timeouts are builder options, never a bare `timeout` | [controller.md](./controller.md#cancellation-and-deadlines) |
-| Lifecycle | `close(Shutdown::Drain \| Shutdown::CancelPending)` is sync; repeating a mode is harmless, and a later `CancelPending` escalates a drain ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)); `closed().await` waits; bound it with `tokio::time::timeout` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
+| Lifecycle | `close(Shutdown::Drain \| Shutdown::CancelPending)` is sync; repeating a mode is harmless, and a later `CancelPending` escalates a drain ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)); `closed().await` waits; `graceful_shutdown_period` bounds running work; bound the wait with `tokio::time::timeout` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
 | Time | `Clock` trait; `TokioClock` default; `ManualClock` for exact stepping | [RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested) |
-| Events | Typed `#[non_exhaustive]` enums to `Fn(&Event)` listeners: `on_event` on the builder, `subscribe` → RAII `Subscription`; delivered in commit order, one listener call at a time per utility; listener panics are isolated. Field names are the TypeScript names in `snake_case`: controller events carry `controller_id`, `job_id`, and a monotonic `occurred_at`; durations are `Duration`, so `queuedForMs` is `queued_for` | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
+| Events | Typed `#[non_exhaustive]` enums to `Fn(&Event)` listeners: `on_event` on the builder, `subscribe` → RAII `Subscription`; each thread calls the listeners for what it did, so calls may overlap and events may arrive out of order ([D-268](../../decisions.md#d-268-rust-calls-listeners-on-the-thread-that-committed-the-event)); listener panics are isolated. Field names are the TypeScript names in `snake_case`: controller events carry `controller_id`, `job_id`, and a monotonic `occurred_at`; durations are `Duration`, so `queuedForMs` is `queued_for` | [RS-010](./decisions.md#rs-010-how-are-events-delivered) |
 | Composition | Retry outside, controllers inside, by plain nesting; order is visible in code | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Adapters | Separate `limitful-*` crates over the public API | [RS-014](./decisions.md#rs-014-how-are-adapters-packaged) |
 | Building blocks | Asyncband inside core only; the public API names its own types and tokio-util's `CancellationToken` | [RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block) |
@@ -355,7 +393,7 @@ explicit steps:
 | --- | --- |
 | [controller.md](./controller.md) | `run(future)` inline, `wrap` for reuse, `spawn` for detached work, one sealed `Controller` trait |
 | [rate-controller.md](./rate-controller.md) | A bounded queue in front of N in-flight futures |
-| [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer, lazy credit math |
+| [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer per runtime in use, lazy credit math |
 | [dynamic-group-controller.md](./dynamic-group-controller.md) | Runtime keys, bounded children, `GroupPolicy::rate`/`throughput`; an enum key for fixed classes |
 | [retry-decorator.md](./retry-decorator.md) | A reusable `Retry` policy runs a closure outside the controller |
 | [async-accumulator.md](./async-accumulator.md) | `submit(item).await` from any task; one batch call per batch |
@@ -365,7 +403,7 @@ explicit steps:
 | [synchronization-provider.md](./synchronization-provider.md) | *v1.1.* A `dyn`-compatible trait (`mode`, `capabilities(scope)`, `claim`, `release`, `health`); `scope(name)` on Limitful's providers, `SynchronizationScope::new` for your own |
 | [redis-synchronization.md](./redis-synchronization.md) | *v1.1.* `limitful-redis` over your `ConnectionManager` |
 | [observability.md](./observability.md) | Events, snapshots, `limitful-telemetry` and OpenTelemetry crates |
-| [building-blocks.md](./building-blocks.md) | For contributors: which Asyncband primitive carries which guarantee, and what stays Limitful's own |
+| [building-blocks.md](./building-blocks.md) | For contributors: what carries each guarantee in the crate, and where Asyncband is used |
 | [integrations.md](./integrations.md) | axum, tonic, tower, streams, deadpool, metrics, tracing, OpenTelemetry; reqwest and redis after v1 |
 | [testing.md](./testing.md) | Paused tokio time, `ManualClock`, latches instead of sleeps |
 | [decisions.md](./decisions.md) · [research.md](./research.md) · [dx-review.md](./dx-review.md) | Why it looks like this |
@@ -383,11 +421,11 @@ name is used as is.
 | Smooth pacing | `smooth: true` | — | `pacing(Pacing::Smooth)` (booleans become enums) | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Submit one job | — (call the wrapper) | `RunAsync(input, ct)` | `controller.run(future)` | [RS-001](./decisions.md#rs-001-what-is-the-primary-entry-point-and-which-shapes-are-adapters) |
 | Bind a function | `controller.wrap(task, { name, deduplicateBy })` | `limiter.Wrap(fn, name)` | `controller.wrap(f).name(..).deduplicate_by(..)` → `Controlled`, then `.call(input)` | [RS-003](./decisions.md#rs-003-how-does-work-receive-its-input) |
-| Coalesce identical calls | — (D-244, not yet in this binding) | — (D-244, not yet in this binding) | `controller.wrap(f).coalesce_by(key)` → `Coalesced`; `.call(input)` → `Result<T, Error<Arc<E>>>` | [RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing) |
+| Coalesce identical calls | — (D-244, not yet in this binding) | — (D-244, not yet in this binding) | `controller.wrap(f).share_job_by(key)` → `Coalesced`; `.call(input)` → `Result<T, Error<Arc<E>>>` | [RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing) |
 | Detached job (Rust only) | — | — | `controller.spawn(future)` → `JobHandle` | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Application input | One readonly object | One reference-type input | Captured by the future; `wrap` takes one `I` (a tuple or struct for several) | [RS-003](./decisions.md#rs-003-how-does-work-receive-its-input) |
 | Per-call envelope | `CallOptions` (second argument) | `JobOptions` | `JobOptions` (`id`, `priority`, `cost`, `deadline`, `cancellation`) via `run_with(options, future)` | — |
-| Caller cancellation | `signal: AbortSignal` | `CancellationToken` | `JobOptions::cancellation(CancellationToken)`; dropping the future stops further polls | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
+| Caller cancellation | `signal: AbortSignal` | `CancellationToken` | `JobOptions::cancellation(CancellationToken)`, or drop the future; running work is dropped | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |
 | Latest start (deadline) | `startDeadline` | `Deadline = StartDeadline.Within(..)` | `JobOptions::deadline(StartDeadline::within(d))` or `::at(instant)` | — |
 | Queue full | `queue-full` | `QueueFullError` | `Error::QueueFull` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Waiting room full | `waiting-room-full` | `WaitingRoomFullError` | `Error::WaitingRoomFull` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
@@ -398,7 +436,7 @@ name is used as is.
 | Invalid job options | `invalid-call-options` | `InvalidJobOptionsError` | `Error::InvalidJobOptions { reason }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Closed | `controller-closed` | `CancelledError(Shutdown)` | `Error::Closed` (the contract's `Closed` spelling, used everywhere) | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Task failure | `task-threw` with `cause` | `TaskFailedError(Cause)` | `Error::Task(E)` — your error, typed | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Retry exhausted | `RetryExhaustedError` | aggregated error | `Error::RetryExhausted { errors: Vec<Error<E>> }`, oldest first | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
+| Retry exhausted | `RetryExhaustedError` | aggregated error | `Error::RetryExhausted { errors, ended_by }`: one error per attempt, oldest first, and what ended it early | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Whole-batch failure (accumulators) | — | — | `Error::BatchFailed { batch_id, error: Arc<E> }`; a per-item failure stays `Task(E)` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Overflow | `{ type: "reject" }`, `{ type: "wait", maxWaiting }` | `Overflow` | `Overflow::Reject` (default), `Overflow::Wait { max_waiting }`, `Overflow::UnboundedWait` | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Shutdown modes | `close({ mode: "drain" \| "cancel-pending" })` | `StopAsync(mode)`, `DisposeAsync()` | `close(Shutdown::Drain \| Shutdown::CancelPending)`, then `closed().await` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
@@ -411,7 +449,7 @@ name is used as is.
 | Unmatched static group | `unmatched: { type: "use-group" }` | default group | None: an enum key has no unmatched value, so it is a compile error | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Global ceiling | `globalConcurrency` | `GlobalConcurrency` | `global_concurrency(n)` | — |
 | Dynamic group policy | `configureGroup` → `{ limit, per? }`; `unknownGroup: { type: "reject" }` | `RateGroupOptions` / `ThroughputGroupOptions` | `DynamicGroupController::builder(configure_group).idle_time_to_live(d).max_active_groups(n)`; `configure_group` → `GroupPolicy::rate(concurrency)`, `GroupPolicy::throughput(limit, per, strategy)`, or `GroupPolicy::reject()` | [RS-017](./decisions.md#rs-017-how-does-work-choose-a-group) |
-| Awaited retry | `withRetry(fn, { attempts, delay })` | RetryDecorator | `Retry::attempts(n).delay(d).run(\|\| ..)`; `run_with(JobOptions, \|attempt\| ..)` for a cancellable retry | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
+| Awaited retry | `withRetry(fn, { attempts, delay })` | RetryDecorator | `Retry::new().attempts(n).run(\|\| ..)`; `run_with(JobOptions, \|attempt\| ..)` for a cancellable retry | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Deferred retry | `createDeferredRetryQueue` | — | None: `tokio::spawn` around `Retry::run` | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Accumulator | `createAsyncAccumulator`, `createWeightedAsyncAccumulator` | — | `AsyncAccumulator::builder(batch)`; weighted: `.weigh_by(weight, max_batch_weight, over_max)` on the same builder | [RS-012](./decisions.md#rs-012-do-the-accumulators-survive-stream-combinators), [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | Accumulator submit | `submit(item)` | — | `submit(item)` / `submit_with(item, JobOptions)` → `Submit<T, E>` future | — |
@@ -439,7 +477,7 @@ identical, only the spelling is native.
 | Wrap a function | `limit.wrap(f).name("charge")`, then `.call(input)` | `limitful.Wrap(limitful.Named(c, "charge"), fn)` | `controller.wrap(fn, name="charge")` or `@controller.wrap(...)` |
 | Per-call job options | `limit.run_with(JobOptions::new().priority(5).deadline(StartDeadline::within(d)), fut)` | `c.DoWith(ctx, limitful.JobOptions{Priority: 5, Deadline: t}, fn)`; `CallWith` for a value | `await controller.run(fn, x, priority=5, deadline=0.5)` |
 | Match an error | `match` on `Err(Error::QueueFull)`, `Err(Error::Task(e))`, … | `errors.Is(err, limitful.ErrQueueFull)`; `errors.AsType[*limitful.TaskError](err)` | `except QueueFullError:`, or `match await capture(...)` |
-| Retry | `Retry::attempts(3).delay(d).run(\|\| limit.run(..))` | `limitful.Retry(ctx, fn, limitful.WithAttempts(3), limitful.WithDelay(d))` | `@limitful.retry(attempts=3, delay=0.2)` above `wrap` |
+| Retry | `Retry::with_delay(d).attempts(3).run(\|\| limit.run(..))` | `limitful.Retry(ctx, fn, limitful.WithAttempts(3), limitful.WithDelay(d))` | `@limitful.retry(attempts=3, delay=0.2)` above `wrap` |
 | Close | `limit.close(Shutdown::Drain)` (returns at once), then `limit.closed().await` to wait | `c.Close(limitful.Drain)` (blocks until drained); `<-c.Done()` for other goroutines | `await controller.aclose(mode="drain")` (waits), or `async with` |
 | Subscribe to events | `limit.subscribe(\|event\| ..)` → `Subscription` | `sub := c.Subscribe(64)`; `defer sub.Stop()`, or `limitful.WithObserver(fn)` | `with controller.subscribe(listener):` |
 | Snapshot | `limit.snapshot()` | `c.Snapshot()` | `controller.snapshot()` |

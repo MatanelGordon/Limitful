@@ -1,0 +1,37 @@
+[package]
+name = "limitful-telemetry"
+version = "0.0.0"
+description = "Limitful events as tracing events and as metrics counters, histograms and gauges"
+edition.workspace = true
+rust-version = "1.86"
+license.workspace = true
+publish = ["crates-io"]
+repository.workspace = true
+keywords = ["rate-limiting", "tracing", "metrics", "observability", "async"]
+categories = ["asynchronous", "development-tools::debugging"]
+readme = "README.md"
+
+[features]
+default = []
+# Controller events as `tracing` events.
+tracing = ["dep:limitful", "dep:tracing"]
+# Counters, histograms and gauges through the `metrics` facade.
+metrics = ["dep:limitful", "dep:metrics"]
+
+# Every dependency belongs to a feature: with none on, nothing is pulled in.
+[dependencies]
+limitful = { workspace = true, optional = true }
+metrics = { workspace = true, optional = true }
+tracing = { workspace = true, features = ["std"], optional = true }
+
+[dev-dependencies]
+limitful.workspace = true
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tracing = { workspace = true, features = ["std"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

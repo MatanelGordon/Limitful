@@ -1,0 +1,120 @@
+name: ci-rust
+
+on:
+  push:
+    branches: [master]
+    paths: ["rust/**", "docs/rust/**", ".github/workflows/ci-rust.yml"]
+  pull_request:
+    paths: ["rust/**", "docs/rust/**", ".github/workflows/ci-rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The stable toolchain that lints, tests and rustdoc run on. It is pinned because `-D warnings` with
+  # whatever stable is that day fails the build when a new lint arrives. Raise it here and in
+  # rust/GATES.md together.
+  RUST_STABLE: "1.101.0"
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy,rustfmt && rustup default "$RUST_STABLE"
+      - run: cargo fmt --all --check
+      # The workspace is `limitful` and its adapters: limitful-tower, limitful-telemetry, limitful-opentelemetry.
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - name: limitful-telemetry with no feature, and with each feature alone
+        run: |
+          for features in "" "--features tracing" "--features metrics"; do
+            cargo clippy -p limitful-telemetry --all-targets --no-default-features $features --locked -- -D warnings
+            cargo test -p limitful-telemetry --no-default-features $features --locked
+          done
+      - name: Core has no telemetry or framework dependency, and limitful-telemetry none without a feature
+        run: |
+          # Each tree is read into a variable before it is searched. A `cargo tree` that fails then
+          # fails the step; piped straight into `grep` it would give nothing to find, and pass.
+          set -euo pipefail
+          allowed="asyncband pin-project-lite tokio tokio-util"
+          direct=$(cargo tree -p limitful -e normal,build --depth 1 --prefix none --locked)
+          direct=$(printf '%s\n' "$direct" | sed 1d | cut -d' ' -f1 | LC_ALL=C sort -u | xargs)
+          if [ "$direct" != "$allowed" ]; then
+            echo "::error::limitful depends directly on [$direct]; only [$allowed] are allowed. Change this list only when core is meant to gain or lose a dependency."
+            exit 1
+          fi
+          tree=$(cargo tree -p limitful -e normal,build --prefix none --locked)
+          if printf '%s\n' "$tree" | grep -E '^(tower|tracing|metrics|opentelemetry|prometheus|redis|log|slog)([-_ ]|$)'; then
+            echo "::error::limitful must not pull in tower, a telemetry or logging library, or a Redis client, even through another crate"
+            exit 1
+          fi
+          telemetry=$(cargo tree -p limitful-telemetry -e normal,build --no-default-features --prefix none --locked)
+          case "$telemetry" in
+            "limitful-telemetry "*) ;;
+            *) echo "::error::cargo tree did not describe limitful-telemetry"; exit 1 ;;
+          esac
+          if printf '%s\n' "$telemetry" | grep -v '^limitful-telemetry '; then
+            echo "::error::limitful-telemetry must pull in no dependency unless a feature is on"
+            exit 1
+          fi
+      - run: cargo doc --workspace --all-features --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo publish -p limitful --dry-run --locked
+      # An adapter cannot be dry-run alone while `limitful` is not on crates.io. Publishing the workspace
+      # together (Cargo 1.90 or newer) verifies each adapter against the packaged core.
+      - run: cargo publish --workspace --dry-run --locked
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check each crate with the Rust version its manifest states
+        run: |
+          for crate in limitful limitful-tower limitful-telemetry limitful-opentelemetry; do
+            version=$(cargo metadata --no-deps --format-version 1 --locked \
+              | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .rust_version')
+            echo "::group::$crate on Rust $version"
+            rustup toolchain install "$version" --profile minimal
+            cargo "+$version" check -p "$crate" --all-features --locked
+            echo "::endgroup::"
+          done
+
+  minimal-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUST_STABLE" --profile minimal && rustup default "$RUST_STABLE"
+      - run: rustup toolchain install nightly --profile minimal
+      # Every manifest states the oldest version of each direct dependency that its crate builds with.
+      # Cargo accepts any newer one, so a user with an older lock file gets exactly these. Only nightly
+      # Cargo can select them; the build itself runs on the pinned stable toolchain.
+      - run: cargo +nightly update -Z direct-minimal-versions
+      - run: cargo check --workspace --all-targets --all-features --locked
+
+  docs-examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt && rustup default "$RUST_STABLE"
+      # The harness's own tests: what it extracts, and that a bad example or a failing page test fails it.
+      - run: python3 -m unittest -v test_check
+        working-directory: docs/rust/v1/_dx-harness
+      # Every Rust example on the v1 pages is compiled against the crates in rust/ and checked with rustfmt,
+      # and the tests on those pages are run.
+      - run: ../docs/rust/v1/_dx-harness/check.sh --real
