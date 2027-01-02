@@ -50,6 +50,9 @@ asyncio.run(main())
 - When groups contend for the global ceiling, the **longest-waiting eligible**
   job goes next, regardless of group; a job whose own group is full is skipped
   until that group has room ([D-186](../../decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention)).
+- A job's `priority` orders it among the jobs of its own group. It does not move
+  the group ahead of or behind the others: groups take their turns by how long
+  their work has been queued.
 - Without `global_concurrency`, total concurrency can reach the sum of group
   limits.
 - A name that is not a group goes to `default_group`, or raises
@@ -331,6 +334,7 @@ async def main() -> None:
         groups={"batch": Group(concurrency=1, max_queued=10)}
     ) as limits:
         first = asyncio.create_task(limits.run(backfill, "2026-12-01", group="batch"))
+        await asyncio.sleep(0)  # a new task has not run yet: let it take the only slot
         try:
             # The only slot is busy for 0.5 s, so a 0.1 s latest start expires in the queue.
             await limits.run(backfill, "2026-12-02", group="batch", deadline=0.1)
