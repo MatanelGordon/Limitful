@@ -27,6 +27,11 @@ accurate provider atomically claims each launch while healthy. A loose one
 applies a finite local allocation and can temporarily overshoot as membership
 changes. Neither is a durable broker.
 
+A job waits for the scope's answer before it starts, and counts as queued
+meanwhile. Queues, priorities and timeouts stay local to each instance. The
+advisory reads change too: `CanStartNow` knows only this instance's side, and
+`EstimatedStartAt` reports nothing, because another instance may take the slot.
+
 The public `SynchronizationProvider` interface has these methods:
 
 | Method | Result | Use |
@@ -38,15 +43,22 @@ The public `SynchronizationProvider` interface has these methods:
 | `Close()` | none | Join after controllers stop |
 | `Done()` | `<-chan struct{}` | Completion broadcast |
 
-`SynchronizationScope` is an interface with `Name() string`, `Capabilities() Capabilities`,
-`Claim(context.Context, SynchronizationClaim) (ClaimDecision, error)` and
-`Release(context.Context, GrantedClaim) error`. Controllers call these, not
-application jobs. A claim carries stable `ID`, `InstanceID`, `Group` strings,
-`Limit`, `GlobalConcurrency`, `Cost` ints, `Per time.Duration`, `Strategy ThroughputStrategy`
-and `Epoch uint64` as applicable. A decision has `Granted *GrantedClaim`
-or denial with `RetryAt time.Time` (zero: wait for a signal). A grant has
-`ID string` and `ExpiresAt time.Time`. Use coordination time, not a local
-monotonic timestamp. Release concurrency claims only; never refund a start.
+`SynchronizationScope` is an interface too. Controllers call it, not
+application jobs. Besides `Name()`, `Capabilities()` and `Snapshot()` it has:
+
+| Method | Use |
+| --- | --- |
+| `Claim(ctx, SynchronizationClaim) (ClaimDecision, error)` | Ask whether one job may start, without waiting for capacity |
+| `Release(ctx, GrantedClaim) error` | The job has ended: give back its slot. Spent credits stay spent |
+| `Withdraw(ctx, GrantedClaim) error` | The job never started: give back everything, credits included |
+| `Notify(changed func()) (stop func())` | Hear when a denied claim may succeed now, or the health has changed |
+
+A claim carries `ID` and `Group` strings, `Limit`, `GlobalConcurrency` and
+`Cost` ints, `Per time.Duration`, `Strategy ThroughputStrategy` and
+`Epoch uint64` as applicable. A decision has `Granted *GrantedClaim`, or a
+denial with `RetryAfter time.Duration`: a wait on the backend's clock, because
+instants of two machines cannot be compared. Zero promises a notification
+instead. A grant does not expire; the provider keeps it alive.
 
 ## Recipes
 
@@ -73,8 +85,9 @@ func search(p limitful.SynchronizationProvider) (*limitful.ThroughputController,
 ### Exercise the same path in one process
 
 `InMemorySynchronization` is explicit, not the default. This local rehearsal
-cannot coordinate other processes. Reverse defer order keeps the provider
-alive while accepted work drains.
+cannot coordinate other processes. To rehearse several replicas, `p.Join()`
+returns the provider of one more instance with the same limits. Reverse defer
+order keeps the provider alive while accepted work drains.
 
 ```go
 package examples
@@ -99,11 +112,12 @@ func rehearse(serve func(limitful.Controller) error) error {
 }
 ```
 
-### Check for atomic grouped claims
+### Insist on an exact shared limit
 
-Ask for an accurate grouped provider when financial lanes require exact
-joint admission. This application-level check does not replace construction
-validation of leases, identities and health.
+The constructor accepts a loose scope, whose instances can briefly exceed the
+limit together. When that is not acceptable, as in these financial lanes,
+refuse it yourself. What an accurate scope must be able to do is checked by the
+constructor.
 
 ```go
 package examples
@@ -115,15 +129,56 @@ import (
 )
 
 func bank(p limitful.SynchronizationProvider) (*limitful.GroupedRateController[string], error) {
-	caps := p.Capabilities()
-	if !caps.AtomicGroupedClaim {
-		return nil, errors.New("bank requires joint atomic claims")
+	if p.Capabilities().Loose {
+		return nil, errors.New("bank needs an exact shared limit")
 	}
 	return limitful.NewGroupedRateController([]limitful.Group[string]{
 		limitful.NewGroup("wire", 4, func(s string) bool { return s == "wire" }, limitful.MaxQueued(40)),
 	}, limitful.WithGlobalConcurrency(4), limitful.WithSynchronization(p.Scope("bank")))
 }
 ```
+
+### Write your own provider
+
+`limitfultest/providertest` checks a provider against the contract. It runs the
+cases that your `Subject` has controls for: `Join` for several instances,
+`Crash` for one that dies, and `Outage` for a lost backend. Without a control
+its cases are skipped.
+
+```go
+package examples
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/MatanelGordon/Limitful/go"
+	"github.com/MatanelGordon/Limitful/go/limitfultest/providertest"
+)
+
+func TestProvider(t *testing.T) {
+	providertest.TestIn(t, synctest.Test, func(t *testing.T) providertest.Subject {
+		p, err := limitful.NewInMemorySynchronization() // yours here
+		if err != nil {
+			t.Fatal(err)
+		}
+		return providertest.Subject{
+			Provider: p,
+			Advance: func(d time.Duration) {
+				<-time.After(d)
+				synctest.Wait()
+			},
+		}
+	})
+}
+```
+
+Two building blocks save work. `NewEventSource(id, clock)` implements
+`Subscribe`. An `InMemoryScope`, which `InMemorySynchronization.Scope` returns,
+enforces this instance's part of a limit during an outage: hand it each claim
+with `Divisor` set to the number of instances, and `Adopt` the claims your
+backend has granted.
 
 ## Options and defaults
 
@@ -132,13 +187,19 @@ func bank(p limitful.SynchronizationProvider) (*limitful.GroupedRateController[s
 | `WithSynchronization` | `SynchronizationScope` | nil | No provider, no membership traffic |
 | `NewInMemorySynchronization` options | `...SynchronizationOption` | none | Optional clock |
 | Scope name | `string` | required when binding | Shared domain across replicas |
-| `Capabilities` | bool fields plus `Mode string` | provider-declared | `Membership`, `HealthAndDegradation`, `AtomicConcurrencyClaim`, `AtomicGroupedClaim`, `AtomicThroughputReservation`, `Leases`, `IdempotentIdentities`, `AuthoritativeTime`, `ConfigurationEpoch` |
+| `Capabilities` | bool fields plus `Mode string` | provider-declared | `Loose`, `Membership`, `HealthAndDegradation`, `AtomicConcurrencyClaim`, `AtomicGroupedClaim`, `AtomicThroughputReservation`, `Leases`, `IdempotentIdentities`, `AuthoritativeTime`, `ConfigurationEpoch` |
 | Backend timeout | `time.Duration` | 500 ms | Timeout means outage, not ordinary denial |
 | `WithClock` | `Clock` | system | Local scheduling only |
 
-Accurate rate requires atomic concurrency, stable identity sets and leases.
-Workers coordinate allocation, not individual payloads. Dynamic children need
-their own policy capabilities. Batch coordination covers ownership only.
+A loose scope needs only `Membership` and `HealthAndDegradation`. An accurate
+one also needs what the utility uses, for a rate controller
+`AtomicConcurrencyClaim`, `Leases` and `IdempotentIdentities`.
+
+A claim carries a limit or a rate and nothing else, so these are refused with
+`ErrInvalidConfig` together with `WithSynchronization`: `WithQuota`,
+`WithMinimumStartSpacing`, `WithSmooth` and `WithAdaptive`. Workers and
+accumulators refuse `WithSynchronization` itself; give an accumulator a
+synchronized controller through [`WithController`](async-accumulator.md#composition).
 See the [requirement matrix](../../utilities/synchronization-provider.md#requirement-matrix).
 
 ## Errors and outcomes
@@ -162,7 +223,7 @@ func inspect(log *slog.Logger, p limitful.SynchronizationProvider, err error) er
 		log.Error("check provider capabilities", "cause", err)
 	}
 	if s := p.Snapshot(); s.Degraded {
-		log.Warn("local enforcement", "share", s.LocalShare)
+		log.Warn("local enforcement", "limit_divided_by", s.LimitDivisor)
 	}
 	return err
 }
@@ -210,9 +271,11 @@ func readLedger(ctx context.Context, p limitful.SynchronizationProvider, get fun
 
 ## Observability
 
-`Snapshot().LiveInstances`, `.Degraded`, `.LocalShare` and `.Reconciling`
-distinguish local continuation from restored coordination. Observe
-`Degraded`, `Reconciling` and `Recovered` transitions.
+`Snapshot().LiveInstances`, `.Degraded`, `.LimitDivisor` and `.Reconciling`
+distinguish local continuation from restored coordination. `LimitDivisor` is
+what this instance divides every limit by now: one while each claim is checked
+against the whole limit. Observe `Degraded`, `Reconciling` and `Recovered`
+transitions, and `Failed` for errors that no caller receives.
 
 ## Testing
 

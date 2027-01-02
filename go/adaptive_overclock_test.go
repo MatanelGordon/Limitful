@@ -41,6 +41,10 @@ func TestDefaultOverclockPolicyProposes(t *testing.T) {
 			o.Maximum = 80
 			o.Throttled = 1
 		}), 80, "throttled"},
+		"minimum above nominal": {observe(150, 60, func(o *limitful.Observation) {
+			o.Nominal, o.Minimum, o.Maximum, o.Queued = 150, 150, 200, 0
+		}), 150, "steady"},
+		"nominal of another": {observe(120, 120, func(o *limitful.Observation) { o.Nominal = 120 }), 100, "steady"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := limitful.DefaultOverclockPolicy(100).Propose(test.observation)

@@ -24,11 +24,16 @@ func lanes() (*limitful.GroupedRateController[string], error) {
 
 ## How it behaves
 
-`For(input)` returns a borrowed `*GroupGate` with `Do` and `DoWith`. Routing
-is evaluated at submission. Use disjoint predicates: overlap precedence is
-[Undecided](../../utilities/grouped-rate-controller.md#open-items). With a
-global ceiling the longest-waiting **eligible** job wins; a full group
-doesn't block an eligible sibling. Acquire group and global slots together.
+`For(input)` returns a borrowed `*GroupGate` with `Do` and `DoWith`. It routes
+every job anew, at submission: the first group in your order whose predicate
+accepts the input takes it. The shared design still leaves that order
+[open](../../utilities/grouped-rate-controller.md#open-items), so prefer
+disjoint predicates.
+
+Every group has a queue of its own. Under a global ceiling, free room goes to the
+job that was queued first among those whose group has a free slot, so a full
+group doesn't block its siblings. A job takes its group slot and its global slot
+together.
 
 ## Recipes
 
@@ -112,12 +117,11 @@ func previews() (*limitful.GroupedRateController[bool], error) {
 | `MaxQueued(n)` on `NewGroup` | `QueueBound` | 1024 | Finite backlog for that group |
 | Other `GroupOption`s | on `NewGroup` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers and sampling; clock, observation, coordination and shutdown belong to the owner |
 | Constructor options | `...GroupedOption` | none | Owner settings below |
-| `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares |
+| `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares. A group limit above it can never be used in full: `New` accepts that, and `Warnings() []ConfigWarning` names the group |
 | `WithDefaultGroup` | `string` | absent | Name of an existing fallback group |
 | `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every group, counted from the first [`Close`](controller.md#shutdown) |
 | `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Shared time and joint claims |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
-| Queue scope | implementation | [Undecided](../../utilities/grouped-rate-controller.md#defaults) | One finite queue per group, rejection by default |
 
 ## Errors and outcomes
 
@@ -181,8 +185,9 @@ func reconcile(ctx context.Context, c *limitful.GroupedRateController[string], r
 
 ## Observability
 
-`Snapshot().InFlight` is global; `Snapshot().Groups[name].InFlight` and
-`.Allocation` are detached group counters. `ItemComplete` includes `Group`.
+`Snapshot().InFlight` and `.Queued` count all groups together.
+`Snapshot().Groups[name]` has the same counters for one group, and its
+`Allocation`: the jobs it may run at once now. `ItemComplete` includes `Group`.
 
 ## Testing
 
