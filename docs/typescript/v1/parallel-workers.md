@@ -1,9 +1,7 @@
 # No ParallelWorkers in TypeScript
 
-The TypeScript package has no `ParallelWorkers`
-([D-216](../../decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
-Promises share one thread, so several "workers" in one process would not run CPU
-work in parallel.
+The TypeScript package has no `ParallelWorkers`. Promises share one thread, so
+several "workers" in one process would not run CPU work in parallel.
 
 Use what fits the need:
 

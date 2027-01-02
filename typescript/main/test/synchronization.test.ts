@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createInMemorySynchronization,
   type Duration,
+  milliseconds,
   seconds,
   startWithin,
 } from "../src/index.js";
@@ -492,6 +493,33 @@ describe("claims", () => {
     cancel.abort();
     await settle();
     expect(task.started).toEqual([2]);
+  });
+});
+
+describe("denials and the fair turn", () => {
+  // JO-011: a turn that is denied must come again
+  it("do not starve a low priority", async () => {
+    const { clock, run, scope, task } = setupRate({ concurrency: 1 });
+    let asked = 0;
+    scope.onClaim = (request) =>
+      answerOf(
+        ++asked % 2 === 1
+          ? { type: "granted", claim: { request, coordinated: true } }
+          : {
+              type: "denied",
+              retry: { type: "after", delay: milliseconds(1) },
+            },
+      );
+    void run(item(0));
+    void run(item(1), { priority: -5 });
+    for (let id = 2; id < 60; id++) void run(item(id), { priority: 5 });
+    for (let turn = 0; turn < 30; turn++) {
+      await clock.advance(1);
+      task.succeedAll();
+      await settle();
+    }
+    expect(task.started.length).toBeGreaterThan(20);
+    expect(task.started).toContain(1);
   });
 });
 

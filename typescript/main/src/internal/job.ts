@@ -64,6 +64,8 @@ export class Job {
   stage: JobStage = "submitted";
   /** The caller has its outcome. */
   settled = false;
+  /** It starts because the turn of the oldest job has come. */
+  hasFairTurn = false;
   startedAt: number | undefined;
   timer: TimeEntry | undefined;
   /** Its time to start was over when it was queued, so its first claim decides. */
@@ -71,7 +73,6 @@ export class Job {
   reservedAt = 0;
   /** What a synchronization scope granted, until it is given back. */
   grant: Grant | undefined;
-  onAbort: (() => void) | undefined;
   previous: Job | undefined;
   next: Job | undefined;
   list: JobList | undefined;

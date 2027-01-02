@@ -10,15 +10,15 @@ import type {
   ControllerEvent,
   ControllerSnapshot,
 } from "./controller.js";
+import { limitConcurrency } from "./internal/concurrency-limit.js";
+import { readConnection } from "./internal/connection.js";
 import { createScheduledController } from "./internal/controller-base.js";
-import type { Gate } from "./internal/gate.js";
 import {
   queueWarnings,
   readOwnerOptions,
   readQueueOptions,
 } from "./internal/options.js";
-import { readScope } from "./internal/synchronization/read-scope.js";
-import { refuseSharedAdaptive, requireInteger } from "./internal/validate.js";
+import { requireInteger } from "./internal/validate.js";
 
 export type RateControllerOptions = CommonControllerOptions &
   Readonly<{
@@ -71,10 +71,12 @@ export function createRateController(
   options: RateControllerOptions,
 ): RateController {
   const concurrency = requireInteger("concurrency", options.concurrency);
-  refuseSharedAdaptive(options);
-  const scope = readScope("RateController", options.synchronization);
+  const connection = readConnection(options, concurrency, {
+    name: "RateController",
+    limit: "rate",
+  });
   const lane = readQueueOptions(options);
-  const gate = new ConcurrencyGate(concurrency);
+  const limit = limitConcurrency(concurrency, connection);
   const { adaptation, controller, scheduler } = createScheduledController<
     RateControllerEvent,
     ConcurrencyCallOptions
@@ -83,26 +85,7 @@ export function createRateController(
     owner: readOwnerOptions(options),
     warnings: queueWarnings(lane),
     lanes: [lane],
-    gate,
-    claims: scope && {
-      scope,
-      heldWhileRunning: true,
-      describe: (identity) => ({
-        type: "concurrency",
-        identity,
-        limit: concurrency,
-      }),
-    },
-    announces: "slots",
-    adaptive: options.adaptive && {
-      policy: options.adaptive,
-      ceiling: concurrency,
-      setCapacity: (capacity) => {
-        gate.limit = capacity;
-      },
-      used: () => gate.inFlight,
-      holdsBack: () => gate.inFlight >= gate.limit,
-    },
+    limit,
   });
   return Object.freeze({
     ...controller,
@@ -111,37 +94,8 @@ export function createRateController(
       Object.freeze({
         ...scheduler.snapshot(),
         concurrency,
-        effectiveConcurrency: gate.limit,
+        effectiveConcurrency: limit.gate.limit,
         ...(adaptation && { adaptive: adaptation.snapshot() }),
       }),
   });
-}
-
-/** Counts running tasks. Time never makes a start possible here, only a release does. */
-export class ConcurrencyGate implements Gate {
-  /** May be lowered below the tasks that run already. They keep their slots. */
-  limit: number;
-  inFlight = 0;
-
-  constructor(limit: number) {
-    this.limit = limit;
-  }
-
-  eligibleAt(): number {
-    return this.inFlight < this.limit ? -Infinity : Infinity;
-  }
-
-  reserve(): void {
-    this.inFlight++;
-  }
-
-  confirm(): void {}
-
-  rollback(): void {
-    this.inFlight--;
-  }
-
-  release(): void {
-    this.inFlight--;
-  }
 }

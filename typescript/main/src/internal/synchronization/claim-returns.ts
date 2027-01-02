@@ -41,6 +41,11 @@ export class ClaimReturns {
     return this.#open.size;
   }
 
+  /** Every claim has been given back. */
+  get isSettled(): boolean {
+    return this.#underWay === 0 && !this.#isRepeating && this.#open.size === 0;
+  }
+
   async giveBack(claim: GrantedClaim): Promise<void> {
     this.#underWay++;
     const isConfirmed = await this.#try(claim);

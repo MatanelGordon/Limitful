@@ -13,11 +13,12 @@ import type {
 } from "../../dynamic-group-controller.js";
 import { type CloseError, libraryError } from "../../errors.js";
 import { deferResult, type LimitfulPromise, succeed } from "../../result.js";
+import type { SynchronizationSnapshot } from "../../synchronization/types.js";
 import { invalidCallOptions } from "../call-options.js";
 import { readCloseMode, waitUnlessAborted } from "../closing.js";
 import { Effects } from "../effects.js";
 import { EventHub } from "../event-hub.js";
-import { createId } from "../identity.js";
+import { createCounter, createId } from "../identity.js";
 import type { CallError } from "../job.js";
 import type { Owner } from "../options.js";
 import { type CallIdentity, type EventBody, Reporter } from "../reporter.js";
@@ -26,6 +27,7 @@ import type { Destination, Refusal, Route } from "../wrap.js";
 import { GlobalLimit } from "./global-limit.js";
 import { Group, shareClock } from "./group.js";
 import type { GroupPolicy, PolicySource } from "./group-policy.js";
+import { combineSynchronization } from "./synchronization-summary.js";
 
 export type DynamicGroupsOptions = Readonly<{
   owner: Owner;
@@ -61,8 +63,11 @@ export class DynamicGroups {
   readonly #expiries: TimeQueue;
   /** The timers of all groups that use the owner's clock. */
   readonly #timers: TimeQueue;
-  /** Keys whose configuration is being resolved right now. */
+  /** The same for work that must not keep a process running. */
+  readonly #backgroundTimers: TimeQueue;
+  /** Keys whose group is being configured and built right now. */
   readonly #resolving = new Set<string>();
+  readonly #nextGroupNumber = createCounter();
   readonly #announcedWarnings = new Set<string>();
   readonly #closingListeners = new Set<() => void>();
   readonly #closed = deferResult<void, never>();
@@ -94,6 +99,11 @@ export class DynamicGroups {
       background: true,
     });
     this.#timers = new TimeQueue(clock, () => this.#timers.runDue());
+    this.#backgroundTimers = new TimeQueue(
+      clock,
+      () => this.#backgroundTimers.runDue(),
+      { background: true },
+    );
   }
 
   get accepting(): boolean {
@@ -142,12 +152,13 @@ export class DynamicGroups {
   }
 
   estimateStart(call: DynamicGroupAdmission<string>): StartEstimate {
-    if (this.canStartNow(call)) return { type: "now" };
     const group = this.#active.get(call.group);
-    return group === undefined ||
-      invalidCallOptions(call, group.destination) !== undefined
-      ? { type: "unknown" }
-      : group.scheduler.estimateStart(0, call);
+    if (group === undefined) {
+      return { type: this.canStartNow(call) ? "now" : "unknown" };
+    }
+    return invalidCallOptions(call, group.destination) === undefined
+      ? group.scheduler.estimateStart(0, call)
+      : { type: "unknown" };
   }
 
   snapshot(): DynamicGroupSnapshot {
@@ -156,12 +167,17 @@ export class DynamicGroups {
     let queued = 0;
     let waitingForQueue = 0;
     let totals = addTotals(this.#pastTotals, this.#reporter.totals());
+    let synchronization: SynchronizationSnapshot = { type: "none" };
     for (const { scheduler } of this.#open) {
       const child = scheduler.snapshot();
       inFlight += child.inFlight;
       queued += child.queued;
       waitingForQueue += child.waitingForQueue;
       totals = addTotals(totals, child.totals);
+      synchronization = combineSynchronization(
+        synchronization,
+        child.synchronization,
+      );
     }
     const snapshot: DynamicGroupSnapshot = {
       state: this.#state,
@@ -169,7 +185,7 @@ export class DynamicGroups {
       queued,
       waitingForQueue,
       totals: Object.freeze(totals),
-      synchronization: { type: "none" },
+      synchronization,
       activeGroups: this.#active.size,
       maxActiveGroups,
       peakActiveGroups: this.#peak,
@@ -222,19 +238,20 @@ export class DynamicGroups {
       return found.destination;
     }
     if (!this.#makeRoom()) return this.#refuseGroup(key, jobId);
-    let policy: GroupPolicy;
+    let group: Group;
     try {
-      policy = this.#resolve(key);
+      group = this.#build(key);
     } catch (cause) {
       return this.unresolved(jobId, cause);
     }
-    if (!this.accepting) return refuse({ type: "controller-closed", jobId });
-    // The resolver, or a listener, may have made calls of its own.
-    if (!this.#active.has(key)) {
-      if (this.#active.size >= this.#options.maxActiveGroups) {
-        return this.#refuseGroup(key, jobId);
-      }
-      this.#create(key, policy);
+    // The resolver, a scope or a listener may have made calls of its own.
+    if (!this.accepting || this.#active.has(key)) {
+      void group.close("drain");
+    } else if (this.#active.size >= this.#options.maxActiveGroups) {
+      void group.close("drain");
+      return this.#refuseGroup(key, jobId);
+    } else {
+      this.#add(group);
     }
     // A listener that closed the controller leaves no group behind.
     return (
@@ -262,7 +279,8 @@ export class DynamicGroups {
     return refuse({ type: "group-capacity-reached", jobId, group });
   }
 
-  #resolve(key: string): GroupPolicy {
+  /** Runs user code: the resolver, the check of a policy, and a scope. */
+  #build(key: string): Group {
     if (this.#resolving.has(key)) {
       throw new Error(
         `configureGroup made a call to the group it is configuring, "${key}".`,
@@ -273,7 +291,17 @@ export class DynamicGroups {
       const policy = this.#options.source.policyOf(key);
       // Those of a table have been announced. One of each kind is enough for the rest.
       if (this.#options.source.warnings.length === 0) this.#warn(policy);
-      return policy;
+      const { owner } = this.#options;
+      return new Group({
+        controllerId: this.id,
+        key,
+        policy,
+        owner,
+        clock: shareClock(owner.clock, this.#timers, this.#backgroundTimers),
+        events: this.events,
+        globalLimit: this.#globalLimit,
+        claimantId: `${this.id}/${this.#nextGroupNumber()}`,
+      });
     } finally {
       this.#resolving.delete(key);
     }
@@ -287,26 +315,16 @@ export class DynamicGroups {
     }
   }
 
-  #create(key: string, policy: GroupPolicy): void {
-    const { owner } = this.#options;
-    const group = new Group({
-      controllerId: this.id,
-      key,
-      policy,
-      owner,
-      clock: shareClock(owner.clock, this.#timers),
-      events: this.events,
-      globalLimit: this.#globalLimit,
-    });
-    this.#active.set(key, group);
+  #add(group: Group): void {
+    this.#active.set(group.key, group);
     this.#open.add(group);
     this.#peak = Math.max(this.#peak, this.#active.size);
     this.#count(group, 1);
     this.#expireLater(group);
     this.#announce(() => ({
       type: "group-created",
-      group: key,
-      policy: policy.limit.type,
+      group: group.key,
+      policy: group.policy.limit.type,
     }));
   }
 
@@ -394,6 +412,7 @@ export class DynamicGroups {
       return;
     }
     this.#timers.clear();
+    this.#backgroundTimers.clear();
     this.#enter("closed");
     this.#closed.settle(succeed(undefined));
   }

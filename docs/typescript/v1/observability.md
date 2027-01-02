@@ -44,7 +44,8 @@ on grouped controllers.
 | `job-rejected` | `reason` | The call was refused |
 | `call-coalesced` | `callId` | A call joined the job `jobId` through `shareJobBy` |
 | `controller-state-changed` | `from`, `to` | Closing begins or ends |
-| `synchronization-failed` | `operation`, `error` | A synchronization scope broke its contract |
+| `synchronization-degraded`, `synchronization-recovered` | `instances` | A shared limit became a [local share](./synchronization-provider.md#when-the-backend-is-lost), or is shared again |
+| `synchronization-failed` | `operation`, `error` | A synchronization scope broke its contract. `operation` is `claim`, `release`, `forget-rule` or `disconnect` |
 
 `job-finished` is about the **caller**. A task that timed out or was cancelled may
 still run. `durationMs` is 0 if the task never started.
@@ -66,8 +67,28 @@ Throughput controllers add:
 | `quota-adjusted` | `balance`, `previousBalance` | `adjustQuota()` succeeded |
 | `configuration-updated` | `generation`, `previousGeneration` | `update()` succeeded |
 
-Events of the [accumulator](./async-accumulator.md#snapshot-and-events) and of
-[retries](./retry-decorator.md) are on their own pages.
+Controllers with an [adaptive policy](./adaptive-capacity-policy.md#see-what-it-does)
+add:
+
+| Event | Extra fields | When |
+| --- | --- | --- |
+| `capacity-changed` | `previousCapacity`, `effectiveCapacity`, `nominalCapacity`, `phase`, `reason`, `proposedCapacity?`, `error?` | The limit in force changed |
+| `adaptation-rejected` | `effectiveCapacity`, `reason`, `proposedCapacity?`, `error?` | A proposal had no effect, or the policy failed |
+
+Dynamic group controllers add:
+
+| Event | Extra fields | When |
+| --- | --- | --- |
+| `group-created` | `group`, `policy` | The first call for a key |
+| `group-evicted` | `group`, `policy`, `idleForMs` | An idle group was removed |
+| `group-capacity-reached` | `group`, `jobId`, `maxActiveGroups` | A call needed a group while all were in use |
+
+Their groups also emit the slot events or the `credits-spent` and
+`eligibility-delayed` events, depending on their kind of limit.
+
+Events of the [accumulator](./async-accumulator.md#snapshot-and-events), of
+[probes](./probe.md#events-and-snapshot) and of [retries](./retry-decorator.md) are on
+their own pages.
 
 ## Snapshots
 
@@ -83,7 +104,13 @@ Every controller snapshot has these fields:
 | `synchronization` | How the limit is shared. `{ type: "none" }` for one process |
 
 The pages of the controllers list what they add. Snapshots and events are
-read-only. They never contain the input of a call.
+read-only.
+
+The library does not put the input of a call into them, with one exception: the
+`retry-finished` event of a [deferred retry queue](./retry-decorator.md#retry-in-the-background)
+has the `input` of its job. An `error` holds whatever your task threw, and the
+events of a [probe](./probe.md#events-and-snapshot) hold its values. Look at both
+before you send events elsewhere.
 
 ## What listeners can rely on
 
@@ -96,12 +123,13 @@ read-only. They never contain the input of a call.
 - Without subscribers, no event objects are created.
 
 Do not use `jobId` as a metric label. It has too many different values. `type`,
-`reason`, `outcome` and your own `taskName` are safe.
+`reason`, `outcome` and your own `taskName` are safe. The `group` of a
+[DynamicGroupController](./dynamic-group-controller.md) is not.
 
 ## Forward to OpenTelemetry
 
-`limitful` does not depend on OpenTelemetry, and v1 has no package for it. Pass
-the events to your own instruments:
+`limitful` does not depend on OpenTelemetry. A package for it is not available yet.
+Pass the events to your own instruments:
 
 ```ts
 const controller = createRateController({ concurrency: 8 });

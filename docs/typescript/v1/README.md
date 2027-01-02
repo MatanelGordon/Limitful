@@ -58,18 +58,15 @@ create the controller. See [results and promises](./controller.md#results-and-pr
 | A concurrency limit per plan tier | [GroupedRateController](./grouped-rate-controller.md) |
 | A limit per tenant or API key | [DynamicGroupController](./dynamic-group-controller.md) |
 | Another attempt after a failure | [`withRetry`](./retry-decorator.md) |
-| Retries in the background | [Deferred retry queue](./retry-decorator.md#deferred-retries-are-a-resource) |
+| Retries in the background | [Deferred retry queue](./retry-decorator.md#retry-in-the-background) |
 | One bulk call for many single items | [AsyncAccumulator](./async-accumulator.md) |
 | A cached value that refreshes itself | [Probe](./probe.md) |
 | One limit shared by several processes | [Synchronization](./synchronization-provider.md), for example with [Redis](./redis-synchronization.md) |
-| A limit that follows the load | [AdaptiveCapacityPolicy](./adaptive-capacity-policy.md) |
+| A limit that follows the load | [Adaptive capacity](./adaptive-capacity-policy.md) |
 | Metrics | [Events and snapshots](./observability.md) |
 
 What all controllers have in common is in [Controllers](./controller.md): call
 options, queues, timeouts, cancellation, errors and shutdown.
-
-`DynamicGroupController`, `Probe`, synchronization, Redis and adaptive capacity
-are not in the package yet. Their pages describe the design.
 
 There is no [`ParallelWorkers`](./parallel-workers.md) in TypeScript.
 
@@ -137,14 +134,14 @@ Limitful decides when your function may **start**. It does not create threads.
 
 | Package | Contents |
 | --- | --- |
-| `limitful` | Controllers, retry, accumulators, probes, results, events |
+| `limitful` | Controllers, retry, accumulators, probes, adaptive limits, in-memory synchronization, results, events |
+| `@limitful/neverthrow` | Conversion to and from neverthrow results: `asResultAsync`, `asResult` and `fromResult` |
+| `@limitful/node` | [Closes controllers on process signals](../../../typescript/node/README.md) in Node.js |
 | `@limitful/redis` | Synchronization through Redis |
-| `@limitful/neverthrow` | Conversion to and from neverthrow results |
 
-The neverthrow package is not available yet.
-
-An OpenTelemetry package is not part of v1. [Forward the events](./observability.md#forward-to-opentelemetry)
-to your own instruments instead.
+An OpenTelemetry package is not available yet. Until then,
+[forward the events](./observability.md#forward-to-opentelemetry) to your own
+instruments.
 
 ## Coming from the C# package
 
@@ -152,11 +149,4 @@ to your own instruments instead.
 | --- | --- |
 | `RateController` for one operation, `RateLimiter` for several | One `RateController` for both |
 | `AsyncAccumulator` and `WeightedAsyncAccumulator` | One `createAsyncAccumulator` with an optional `weight` |
-| `ParallelWorkers` | None |
-
-## Checking these pages
-
-`docs/typescript/v1/_dx-harness/check.sh` compiles the examples against the
-package and runs the example that reads one call twice. It needs only
-`npm --prefix typescript ci`. The list at the top of
-[`check.mjs`](./_dx-harness/check.mjs) names the pages it leaves out.
+| `ParallelWorkers` | [None](./parallel-workers.md) |

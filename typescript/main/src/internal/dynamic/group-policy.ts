@@ -6,6 +6,7 @@ import type {
   DynamicGroupControllerOptions,
 } from "../../dynamic-group-controller.js";
 import type { ThroughputRule } from "../../throughput-rule.js";
+import { type Connection, readConnection } from "../connection.js";
 import type { LaneOptions } from "../lane.js";
 import { queueWarnings, readQueueOptions } from "../options.js";
 import { readThroughputRule } from "../throughput/read-rule.js";
@@ -21,6 +22,7 @@ export type GroupPolicy = Readonly<{
   limit:
     | Readonly<{ type: "rate"; concurrency: number }>
     | Readonly<{ type: "throughput"; rule: ThroughputRule }>;
+  connection: Connection;
   lane: Omit<LaneOptions, "group">;
   /** Undefined uses the owner's. */
   clock: Clock | undefined;
@@ -98,8 +100,6 @@ export function readPolicySource<Input extends object, Key extends string>(
 const MISPLACED = [
   ["onListenerError", "belongs to the dynamic group controller itself"],
   ["onWarning", "belongs to the dynamic group controller itself"],
-  ["adaptive", "is not supported yet"],
-  ["synchronization", "is not supported yet"],
 ] as const;
 
 const THROUGHPUT_ONLY = [
@@ -137,8 +137,14 @@ function readGroupPolicy(
   }
   const lane = readQueueOptions(config, path);
   const limit = readLimit(config, path, has);
+  const connection = readConnection(
+    config,
+    limit.type === "rate" ? limit.concurrency : limit.rule.limit,
+    { name: "DynamicGroupController", limit: limit.type, path },
+  );
   return {
     limit,
+    connection,
     lane,
     clock,
     gracefulShutdownPeriod: optionalDuration(
@@ -147,6 +153,7 @@ function readGroupPolicy(
     ),
     warnings: [
       ...queueWarnings(lane, path),
+      ...(connection.policy?.warnings ?? []),
       ...(limit.type === "rate" && limit.concurrency > globalConcurrency
         ? [
             {

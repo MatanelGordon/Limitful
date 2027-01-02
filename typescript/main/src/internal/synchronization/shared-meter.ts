@@ -1,4 +1,4 @@
-import type { Quota, ThroughputRule } from "../../throughput-rule.js";
+import type { ThroughputRule } from "../../throughput-rule.js";
 import { maxCostOf, ThroughputMeter } from "../throughput/meter.js";
 import { isStricter } from "./strictness.js";
 
@@ -102,14 +102,9 @@ export class SharedMeter {
     if (credits > 0) this.#meter.refund(credits, at);
   }
 
-  /** True if a new meter would allow no more than this one does. */
-  isIdle(now: number): boolean {
-    const { quota, rule } = this.#meter;
-    return (
-      this.#heldUntil <= now &&
-      this.#meter.eligibleAt(this.#mostAtOnce, now) <= now &&
-      (quota === undefined || quota.balance(now) >= startingBalance(rule.quota))
-    );
+  /** When a new meter would allow nothing that this one does not. */
+  freshAt(now: number): number {
+    return Math.max(this.#heldUntil, this.#meter.freshAt(now));
   }
 
   get #mostAtOnce(): number {
@@ -120,13 +115,6 @@ export class SharedMeter {
     );
   }
 }
-
-const startingBalance = (quota: Quota | undefined): number =>
-  quota === undefined
-    ? 0
-    : quota.type === "reset"
-      ? quota.credits
-      : quota.initialCredits;
 
 function timeToEarn(
   credits: number,

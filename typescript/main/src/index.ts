@@ -37,6 +37,7 @@ export type {
   BatchController,
   BatchError,
   BatchFunction,
+  BatchStoppedError,
   BatchTrigger,
   CompensationContext,
   Correlation,
@@ -140,10 +141,12 @@ export type {
 export type {
   Probe,
   ProbeAttemptContext,
+  ProbeClosedError,
   ProbeContext,
   ProbeCurrent,
   ProbeError,
   ProbeEvent,
+  ProbeFailure,
   ProbeOptions,
   ProbeReadError,
   ProbeSample,
@@ -151,6 +154,7 @@ export type {
   ProbeSchedulerOptions,
   ProbeSnapshot,
   ProbeUpdateError,
+  ProbeValue,
 } from "./probe.js";
 export { createProbe, createProbeScheduler } from "./probe.js";
 export type {

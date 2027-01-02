@@ -1,4 +1,8 @@
 import type {
+  AdaptiveCapacityPolicy,
+  AdaptiveEvent,
+} from "./adaptive-capacity.js";
+import type {
   CallOptions,
   Controller,
   ControllerEvent,
@@ -23,7 +27,10 @@ import {
 } from "./internal/validate.js";
 import { type Host, wrapResultTask, wrapTask } from "./internal/wrap.js";
 import type { SlotEvent } from "./rate-controller.js";
-import type { SynchronizationScope } from "./synchronization/types.js";
+import type {
+  SynchronizationScope,
+  SynchronizationSnapshot,
+} from "./synchronization/types.js";
 import type { ThroughputOnlyEvent } from "./throughput-controller.js";
 import type { Quota, ThroughputRule } from "./throughput-rule.js";
 
@@ -36,8 +43,19 @@ export type DynamicGroupQueueOptions = Omit<QueueOptions, "maxQueued"> &
      * default, because the total is this number times `maxActiveGroups`.
      */
     maxQueued: number;
-    /** Shares the limit of this group with other processes. */
+    /**
+     * Shares the limit of this group with other processes. Use a scope of its
+     * own for each group, or their limits are one. `globalConcurrency` is never
+     * shared: it counts the tasks of this controller.
+     */
     synchronization?: SynchronizationScope | undefined;
+    /**
+     * Moves the limit of this group with the load, never above `limit`. Not
+     * together with `synchronization`. A group is kept while its policy holds
+     * the limit below normal, and until the cooldown after an overclock ends.
+     * A policy that never returns to normal without work keeps its groups.
+     */
+    adaptive?: AdaptiveCapacityPolicy | undefined;
   }>;
 
 /** A group that limits how many tasks run at the same time. */
@@ -121,6 +139,12 @@ export type DynamicGroupSnapshot = ControllerSnapshot &
     refusedCalls: number;
     globalConcurrency: number | undefined;
     maxConcurrency: MaxConcurrency;
+    /**
+     * What holds for every group that exists now and has a scope: the weakest
+     * mode, `degraded` if any of them is, and `instances` if they all agree.
+     * `none` if no group has a scope. Events name the group that changed.
+     */
+    synchronization: SynchronizationSnapshot;
   }>;
 
 type GroupEnvelope = Readonly<{
@@ -155,6 +179,7 @@ export type DynamicGroupEvent =
   | ((
       | ControllerEvent
       | SlotEvent
+      | AdaptiveEvent
       | Extract<
           ThroughputOnlyEvent,
           Readonly<{ type: "credits-spent" | "eligibility-delayed" }>
@@ -192,9 +217,9 @@ export interface DynamicGroupController<
  * A group is created by its first call and removed once it has been idle for
  * `idleTimeToLive`. A group with queued or running work is never removed.
  *
- * With `globalConcurrency`, all groups also share one limit. The call that has
- * waited longest then goes first, and a group that is full does not hold up the
- * others.
+ * With `globalConcurrency`, all groups also share one limit. The call with the
+ * highest priority then goes first, and among equals the one that has waited
+ * longest. A group that is full does not hold up the others.
  *
  * `canStartNow` and `estimateStart` create no group. For one that does not exist
  * yet, they assume that its first call may start.

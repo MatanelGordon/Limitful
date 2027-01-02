@@ -10,10 +10,12 @@ import {
   requireFunction,
   requireInteger,
   requireMethod,
+  requireObject,
 } from "../validate.js";
 
 /** Everything that depends on the interval, which can change later. */
 export type Timing = Readonly<{
+  every: Duration;
   freshFor: Duration;
   timeout: Duration;
   /** The wait after a refresh, without jitter. */
@@ -33,6 +35,19 @@ export type ProbeConfig = Readonly<{
   singleAttempt: RetryPolicy;
   onListenerError: ((error: unknown) => void) | undefined;
 }>;
+
+export const requireProbeOptions = (options: unknown): void =>
+  requireObject(
+    "The probe options",
+    options,
+    " with at least `every`, such as { every: seconds(5) }",
+  );
+
+/** The most reads at the same time. Infinity means no limit. */
+export const readMaxReads = (max: number | undefined): number =>
+  max === undefined || max === Infinity
+    ? Infinity
+    : requireInteger("maxConcurrentRefreshes", max);
 
 export function readClock(clock: Clock = systemClock): Clock {
   requireMethod("clock", clock, "now");
@@ -106,6 +121,7 @@ function readTiming(
     );
   }
   return {
+    every,
     freshFor:
       optionalDuration("freshFor", options.freshFor) ?? milliseconds(3 * every),
     timeout,

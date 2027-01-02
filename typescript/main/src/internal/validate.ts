@@ -31,6 +31,16 @@ export function optionalDuration(
   return value === undefined ? undefined : requireDuration(name, value);
 }
 
+/** Throws unless `value` is an object that can hold options. `hint` says more about it. */
+export function requireObject(name: string, value: unknown, hint = ""): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    const received = Array.isArray(value) ? "an array" : String(value);
+    throw new TypeError(
+      `${name} must be an object${hint}. Received ${received}.`,
+    );
+  }
+}
+
 /** Throws unless `value` is a function. */
 export function requireFunction(name: string, value: unknown): void {
   if (typeof value !== "function") {
@@ -54,17 +64,6 @@ export function requireNoAdaptive(path: string, options: object): void {
   if ((options as { adaptive?: unknown }).adaptive !== undefined) {
     throw new TypeError(
       `${path}adaptive is not supported by grouped controllers.`,
-    );
-  }
-}
-
-/** Processes that share a limit would each raise it on their own. */
-export function refuseSharedAdaptive(
-  options: Readonly<{ adaptive?: unknown; synchronization?: unknown }>,
-): void {
-  if (options.adaptive !== undefined && options.synchronization !== undefined) {
-    throw new TypeError(
-      "adaptive cannot be combined with synchronization: every process would adapt the shared limit on its own.",
     );
   }
 }

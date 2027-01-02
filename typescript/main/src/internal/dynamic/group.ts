@@ -1,14 +1,13 @@
 import type { Clock } from "../../clock.js";
 import type { ControllerEvent } from "../../controller.js";
 import type { DynamicGroupEvent } from "../../dynamic-group-controller.js";
-import { ConcurrencyGate } from "../../rate-controller.js";
-import { DISPATCH_BATCH, ThroughputGate } from "../../throughput-controller.js";
+import { limitConcurrency } from "../concurrency-limit.js";
 import { EventHub } from "../event-hub.js";
-import type { Gate } from "../gate.js";
+import { enforce } from "../limit.js";
 import type { RoomSource } from "../mapper.js";
 import type { Owner } from "../options.js";
-import { Scheduler } from "../scheduler.js";
-import { maxCostOf, ThroughputMeter } from "../throughput/meter.js";
+import type { Scheduler } from "../scheduler.js";
+import { ThroughputLimit } from "../throughput/throughput-limit.js";
 import type { TimeQueue } from "../time-queue.js";
 import type { Destination } from "../wrap.js";
 import type { GlobalLimit, Member } from "./global-limit.js";
@@ -23,6 +22,8 @@ export type GroupOptions = Readonly<{
   clock: Clock;
   events: EventHub<DynamicGroupEvent>;
   globalLimit: GlobalLimit | undefined;
+  /** Unlike `controllerId`, no two groups have the same one, also not for one key. */
+  claimantId: string;
 }>;
 
 /** One live key: a scheduler of its own, and since when it has had nothing to do. */
@@ -31,87 +32,69 @@ export class Group {
   readonly policy: GroupPolicy;
   readonly scheduler: Scheduler;
   readonly destination: Destination;
-  readonly room: RoomSource;
   isClosing = false;
   readonly #owner: Owner;
-  readonly #member: Member | undefined;
+  #member: Member | undefined;
   /** How long until a new child would allow nothing that this one does not. */
   readonly #usedFor: () => number;
   /** The last call or the end of the last work, whichever came later. */
   #idleSince = 0;
-  #isSettled = false;
 
   constructor(options: GroupOptions) {
     const { globalLimit, key, owner, policy } = options;
-    const { limit } = policy;
+    const { connection } = policy;
     const clock = policy.clock ?? options.clock;
     this.key = key;
     this.policy = policy;
     this.#owner = owner;
 
-    let gate: Gate;
-    if (limit.type === "rate") {
-      gate = new ConcurrencyGate(limit.concurrency);
-      this.#usedFor = () => 0;
-    } else {
-      const throughput = new ThroughputGate(
-        new ThroughputMeter(limit.rule, clock.now()),
-      );
-      gate = throughput;
-      this.#usedFor = () => {
-        const now = clock.now();
-        return Math.max(0, throughput.meter.freshAt(now) - now);
-      };
-    }
-    this.#member = globalLimit?.join(gate);
-    this.scheduler = new GroupScheduler(
-      {
-        controllerId: options.controllerId,
-        clock,
-        gate: this.#member ?? gate,
-        lanes: [{ ...policy.lane, group: key }],
-        events: new GroupEvents(options.events, key),
-        gracefulShutdownPeriod:
-          policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
-        announces: limit.type === "rate" ? "slots" : "credits",
-        ...(limit.type === "rate" ? {} : { dispatchBatch: DISPATCH_BATCH }),
-      },
-      () => this.#noteIfEmpty(),
-    );
-    this.#member?.attach(this.scheduler);
+    const limit =
+      policy.limit.type === "rate"
+        ? limitConcurrency(policy.limit.concurrency, connection)
+        : new ThroughputLimit(policy.limit.rule, connection, clock.now());
+    const { freshAt, scheduler } = enforce(limit, {
+      controllerId: options.controllerId,
+      clock,
+      lanes: [{ ...policy.lane, group: key }],
+      events: new GroupEvents(options.events, key),
+      gracefulShutdownPeriod:
+        policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
+      claimantId: options.claimantId,
+      behind: (gate) => (this.#member = globalLimit?.join(gate)) ?? gate,
+      onIdle: () => this.touch(),
+    });
+    this.scheduler = scheduler;
+    this.#member?.attach(scheduler);
+    this.#usedFor = () => {
+      const now = clock.now();
+      return Math.max(0, freshAt(now) - now);
+    };
     this.destination = {
       ok: true,
-      scheduler: this.scheduler,
+      scheduler,
       lane: 0,
-      maxCost: limit.type === "rate" ? undefined : maxCostOf(limit.rule),
+      maxCost: limit.maxCost?.(),
     };
-    this.room = this.scheduler.roomIn(0);
     this.touch();
   }
 
-  /** A call is coming, which may turn out to be refused. */
+  /** A call is coming, which may turn out to be refused, or the last work has ended. */
   touch(): void {
     this.#idleSince = this.#owner.clock.now();
-    this.#isSettled = false;
   }
 
   get idleForMs(): number {
     return this.#owner.clock.now() - this.#idleSince;
   }
 
-  /** Nothing queued, waiting or running. Only then may the group be evicted. */
-  get isEmpty(): boolean {
-    const lane = this.scheduler.lanes[0];
-    return (
-      lane === undefined ||
-      (lane.queued === 0 && lane.waiting.length === 0 && lane.inFlight === 0)
-    );
+  get room(): RoomSource | undefined {
+    return this.scheduler.lanes[0]?.room;
   }
 
   /** When to look again whether this group can go. A time that has passed means now. */
   evictableAt(idleTimeToLive: number): number {
     const now = this.#owner.clock.now();
-    return this.isEmpty
+    return this.scheduler.isIdle
       ? Math.max(this.#idleSince + idleTimeToLive, now + this.#usedFor())
       : now + idleTimeToLive;
   }
@@ -124,30 +107,6 @@ export class Group {
 
   get isClosed(): boolean {
     return this.scheduler.snapshot().state === "closed";
-  }
-
-  #noteIfEmpty(): void {
-    if (this.#isSettled || !this.isEmpty) return;
-    this.touch();
-    this.#isSettled = true;
-  }
-}
-
-/** Says when its queue was looked at, which also happens after the last job has ended. */
-class GroupScheduler extends Scheduler {
-  readonly #onWake: () => void;
-
-  constructor(
-    options: ConstructorParameters<typeof Scheduler>[0],
-    onWake: () => void,
-  ) {
-    super(options);
-    this.#onWake = onWake;
-  }
-
-  override wake(): void {
-    super.wake();
-    this.#onWake();
   }
 }
 
@@ -174,14 +133,19 @@ class GroupEvents extends EventHub<Readonly<{ type: string }>> {
 }
 
 /**
- * The same clock with one timer for everyone who uses it. `timers` holds the
- * due times.
+ * The same clock with one timer for everyone who uses it, and one more for
+ * background work. The queues hold the due times.
  */
-export const shareClock = (clock: Clock, timers: TimeQueue): Clock => ({
+export const shareClock = (
+  clock: Clock,
+  foreground: TimeQueue,
+  background: TimeQueue,
+): Clock => ({
   now: () => clock.now(),
-  setTimer: (callback, delay) => {
+  setTimer: (callback, delay, options) => {
     // Without a delay, the point is to let the event loop run first.
-    if (delay <= 0) return clock.setTimer(callback, delay);
+    if (delay <= 0) return clock.setTimer(callback, delay, options);
+    const timers = options?.background ? background : foreground;
     const entry = timers.add(clock.now() + delay, callback);
     return { cancel: () => timers.remove(entry) };
   },

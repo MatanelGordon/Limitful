@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { setupProbe as setup } from "./support/reads.js";
-import { settle } from "./support/virtual-clock.js";
+import { createProbe, createProbeScheduler, seconds } from "../src/index.js";
+import { ManualRead, setupProbe as setup } from "./support/reads.js";
+import { recordEvents } from "./support/tasks.js";
+import { settle, VirtualClock } from "./support/virtual-clock.js";
 
 const SECOND = 1_000;
 
@@ -103,6 +105,25 @@ it("stops listening when it closes", async () => {
   await probe.close().orThrow();
   expect(removed).toHaveBeenCalledOnce();
   await goOnline();
+  await page.show("visible");
+  expect(read.calls).toBe(1);
+});
+
+it("leaves the line of a scheduler when the tab is hidden", async () => {
+  const { page } = openPage();
+  const clock = new VirtualClock(0);
+  const scheduler = createProbeScheduler({ clock, maxConcurrentRefreshes: 1 });
+  const busy = new ManualRead();
+  createProbe(busy.run, { every: seconds(60), scheduler });
+  const read = new ManualRead();
+  const probe = createProbe(read.run, { every: seconds(1), scheduler });
+  const { types } = recordEvents(probe);
+  await page.show("hidden");
+  await clock.advance(5 * SECOND);
+  expect(types()).toEqual(["refresh-failed"]);
+  busy.succeed(1);
+  await settle();
+  expect(read.calls).toBe(0);
   await page.show("visible");
   expect(read.calls).toBe(1);
 });

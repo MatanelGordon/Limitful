@@ -1,4 +1,4 @@
-import type { Clock } from "../../clock.js";
+import { type Clock, systemClock } from "../../clock.js";
 import type { CloseOptions } from "../../controller.js";
 import { TimeQueue } from "../time-queue.js";
 
@@ -18,11 +18,16 @@ type Turn = Readonly<{ start: () => void }>;
  */
 export class ProbeSchedule {
   readonly clock: Clock;
+  /**
+   * Wall time, for noticing that the computer slept while the system clock stood
+   * still. An injected clock is trusted, so it has none.
+   */
+  readonly wallNow: () => number;
   /** Everything here runs in the background: it never keeps a process alive. */
   readonly timers: TimeQueue;
   readonly #members = new Set<Member>();
   readonly #maxReads: number;
-  /** Turns of refreshes that have begun, whose time is running. They go first. */
+  /** Turns of refreshes that had a place before and try again. They go first. */
   readonly #urgent = new Set<Turn>();
   readonly #line = new Set<Turn>();
   #reads = 0;
@@ -31,6 +36,7 @@ export class ProbeSchedule {
 
   constructor(clock: Clock, maxReads: number) {
     this.clock = clock;
+    this.wallNow = clock === systemClock ? () => Date.now() : () => 0;
     this.#maxReads = maxReads;
     this.timers = new TimeQueue(clock, () => this.timers.runDue(), {
       background: true,

@@ -408,7 +408,7 @@ The Python binding guide, ER-001/ER-002/ER-004 and the "Result by default" line 
 
 ### D-248 Running work gets a graceful shutdown period before it is stopped
 
-**Status:** Accepted · **Source:** Owner decision (2026-12-23) on [PY-001](./python/v1/decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop), RS-007 and GO-007 · **Supersedes in part:** [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) (what caller cancellation does to running work)
+**Status:** Accepted, amended by [D-267](#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) · **Source:** Owner decision (2026-12-23) on [PY-001](./python/v1/decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop), RS-007 and GO-007 · **Supersedes in part:** [D-182](#d-182-queued-cancellation-wins-the-caller-outcome-without-stopping-running-work) (what caller cancellation does to running work)
 
 **Context.** D-182 never stops work that has started. That fights Python task
 cancellation, Rust future drop and Go context forwarding, which is why the owner
@@ -443,6 +443,37 @@ follow. Not yet edited.
 
 **No period configured.** When the system cancels and no `gracefulShutdownPeriod`
 is configured, running work is aborted at once, the same as a caller cancel.
+
+### D-267 A drain waits for running work, and the application handles process signals
+
+**Status:** Accepted · **Source:** Owner decision (2027-01-02) · **Amends:** [D-248](#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) (a drain without a period), [D-070](#d-070-shutdown-is-either-drain-or-cancel-pending) and [D-241](#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) (running work under `cancel-pending`)
+
+**Context.** D-248 names a drain as a system cancel and says that running work is
+aborted at once when no period is configured. Read literally, a plain drain would
+stop the work it is meant to wait for.
+
+**Decision.**
+
+- **Drain** lets running work finish. Without a `gracefulShutdownPeriod` it waits
+  for as long as the work takes. With one, the work is aborted when it ends.
+- **Cancel-pending** stops running work: at once, or when the
+  `gracefulShutdownPeriod` ends. This includes a drain that escalates to it.
+- **The core library never listens for process signals.** It has to work in a
+  browser too, so core has no checks for the runtime it is in.
+- **The application chooses what each signal does.** The documented recipe is:
+
+  | Signal | Action |
+  | --- | --- |
+  | SIGTERM (a deploy or a stop) | Drain with a grace period |
+  | SIGINT (Ctrl+C) | Drain; a second press is cancel-pending |
+  | SIGABRT | Nothing, because it cannot be relied on |
+
+- **TypeScript** also offers the recipe as an opt-in package for Node,
+  `@limitful/node`. Core never imports it, so browser users carry none of it. A
+  signal handler removes Node's default exit, so the package makes sure that the
+  process still ends.
+
+**Consequences.** LC-001, LC-003, LC-006 and LC-010 follow this record.
 
 ### D-249 Retry with no arguments uses a fixed default delay
 
@@ -960,7 +991,7 @@ with fairness and starvation.
 
 **Status:** Accepted for generic controllers; accumulator-specific cancellation
 and disposal superseded by [D-187](#d-187-accumulator-item-and-instance-signals-have-distinct-effects) and
-[D-188](#d-188-accumulator-compensation-runs-once-per-affected-batch) · **Source:** Q&A Q3; `CLAUDE.md` § Lifecycle and Disposal
+[D-188](#d-188-accumulator-compensation-runs-once-per-affected-batch) · **Amended by:** [D-267](#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) · **Source:** Q&A Q3; `CLAUDE.md` § Lifecycle and Disposal
 
 **Decision.** On dispose, shut down with one of two user-chosen behaviors and only
 then tear everything down: **drain** — let jobs already in the queue finish
@@ -994,7 +1025,7 @@ lifetime, reliability must be complete and precise.
 
 ### D-241 A drain may escalate to cancel-pending, never the reverse
 
-**Status:** Accepted · **Source:** Owner decision on [GO-008](./go/v1/decisions.md#go-008-how-does-shutdown-join) (2026-12-22); refines [D-070](#d-070-shutdown-is-either-drain-or-cancel-pending)
+**Status:** Accepted · **Amended by:** [D-267](#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) · **Source:** Owner decision on [GO-008](./go/v1/decisions.md#go-008-how-does-shutdown-join) (2026-12-22); refines [D-070](#d-070-shutdown-is-either-drain-or-cancel-pending)
 
 **Context.** D-070 offers two shutdown modes but did not say what a second
 shutdown request with the other mode does. Operators drain first and, when a

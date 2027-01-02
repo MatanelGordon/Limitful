@@ -1,0 +1,212 @@
+import { execFile } from "node:child_process";
+import process from "node:process";
+import { promisify } from "node:util";
+import { beforeAll, describe, expect, it } from "vitest";
+import { buildForChildren, packageFolder, runChild } from "./support/child.js";
+
+const isWindows = process.platform === "win32";
+
+/** How a process that a signal stopped looks to its parent. */
+const endedBy = (signal: "SIGTERM" | "SIGINT") =>
+  isWindows
+    ? { status: signal === "SIGTERM" ? 143 : 130, signal: null }
+    : { status: null, signal };
+
+beforeAll(buildForChildren, 60_000);
+
+// LC-012, with real processes
+describe("a process that gets a signal", { timeout: 30_000 }, () => {
+  it("finishes its work, cleans up and ends, although a server still listens", async () => {
+    const { ended } = runChild(`
+      import { createServer } from "node:http";
+      const server = createServer().listen(0);
+      const work = controller.wrap(async ({ id }) => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        console.log("done", id);
+      });
+      closeOnSignals([controller], {
+        gracePeriod: seconds(20),
+        onError,
+        cleanup: () => console.log("cleanup"),
+      });
+      process.on("exit", (status) => console.log("exit", status));
+      void work({ id: 1 });
+      void work({ id: 2 });
+      raise("SIGTERM");
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGTERM"),
+      lines: ["done 1", "done 2", "cleanup", "exit 143"],
+      stderr: "",
+    });
+  });
+
+  it("ends although a task ignores its signal", async () => {
+    const { ended } = runChild(`
+      const work = controller.wrap((_, { signal }) => {
+        signal.addEventListener("abort", () => console.log("aborted"));
+        return new Promise(() => setInterval(() => {}, 1000));
+      });
+      closeOnSignals([controller], {
+        gracePeriod: milliseconds(20),
+        forceExitAfter: milliseconds(100),
+        onError,
+        cleanup: () => console.log("cleanup"),
+      });
+      void work({});
+      raise("SIGTERM");
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGTERM"),
+      lines: ["aborted", "error close-timed-out", "cleanup"],
+      stderr: "",
+    });
+  });
+
+  it("cancels on the second SIGINT", async () => {
+    const { ended } = runChild(`
+      const work = controller.wrap((_, { signal }) => new Promise((resolve) => {
+        const timer = setInterval(() => {}, 1000);
+        signal.addEventListener("abort", () => {
+          clearInterval(timer);
+          console.log("aborted");
+          resolve();
+        });
+      }));
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+      void work({});
+      raise("SIGINT");
+      setTimeout(() => {
+        console.log(controller.snapshot().state);
+        raise("SIGINT");
+      }, 50);
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGINT"),
+      lines: ["draining", "aborted"],
+      stderr: "",
+    });
+  });
+
+  it("does not end with status 0 when nothing could finish the drain", async () => {
+    const { ended } = runChild(`
+      closeOnSignals([controller], {
+        gracePeriod: seconds(20),
+        forceExitAfter: milliseconds(50),
+        onError,
+        cleanup: () => console.log("cleanup"),
+      });
+      void controller.wrap(() => new Promise(() => {}))({});
+      // Linux delivers the signal a moment later.
+      const waiting = setTimeout(() => {}, 5_000);
+      process.once("SIGINT", () => clearTimeout(waiting));
+      raise("SIGINT");
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGINT"),
+      lines: ["error close-timed-out", "cleanup"],
+      stderr: "",
+    });
+  });
+
+  it("ends with the signal although other listeners are left", async () => {
+    const { ended } = runChild(`
+      process.on("SIGTERM", () => console.log("other"));
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+      raise("SIGTERM");
+      setInterval(() => {}, 1000);
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGTERM"),
+      lines: ["other"],
+      stderr: "",
+    });
+  });
+
+  it("reports an exit listener that throws, and keeps the status", async () => {
+    const { ended } = runChild(`
+      process.on("unhandledRejection", () => console.log("unhandled"));
+      process.on("exit", () => { throw new Error("listener"); });
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+      raise("SIGTERM");
+      setInterval(() => {}, 1000);
+    `);
+    // The exit listener that repeats the signal does not run after the error.
+    expect(await ended()).toEqual({
+      status: 143,
+      signal: null,
+      lines: ["error cleanup-failed"],
+      stderr: "",
+    });
+  });
+
+  it("does not stay alive because of the handlers", async () => {
+    const { ended } = runChild(`
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+    `);
+    expect(await ended()).toMatchObject({ status: 0, signal: null });
+  });
+
+  // Windows has no signals between processes: kill() ends the other one at once.
+  describe.skipIf(isWindows)("sent by another process", () => {
+    it.each(["SIGTERM", "SIGINT"] as const)("ends by %s", async (signal) => {
+      const { child, ready, ended } = runChild(`
+        closeOnSignals([controller], {
+          gracePeriod: seconds(20),
+          onError,
+          cleanup: () => console.log("cleanup"),
+        });
+        setInterval(() => {}, 1000);
+        console.log("ready");
+      `);
+      await ready;
+      child.kill(signal);
+      expect(await ended()).toEqual({
+        ...endedBy(signal),
+        lines: ["ready", "cleanup"],
+        stderr: "",
+      });
+    });
+
+    it("gets the default behaviour back when it is undone", async () => {
+      const { child, ready, ended } = runChild(`
+        closeOnSignals([controller], {
+          gracePeriod: seconds(20),
+          onError,
+          cleanup: () => console.log("cleanup"),
+        })();
+        setInterval(() => {}, 1000);
+        console.log("ready");
+      `);
+      await ready;
+      child.kill("SIGTERM");
+      expect(await ended()).toMatchObject({
+        signal: "SIGTERM",
+        lines: ["ready"],
+      });
+    });
+
+    it.each([
+      ["SIGTERM", 143],
+      ["SIGINT", 130],
+    ])("gives a shell the status of %s", async (signal, status) => {
+      const script = `
+        import { closeOnSignals } from "./build/index.js";
+        closeOnSignals([], { gracePeriod: 1000, onError: console.error });
+        process.kill(process.pid, "${signal}");
+        setInterval(() => {}, 1000);
+      `;
+      const { stdout } = await promisify(execFile)(
+        "sh",
+        [
+          "-c",
+          `"$0" --input-type=module --eval "$1"; echo "status $?"`,
+          process.execPath,
+          script,
+        ],
+        { cwd: packageFolder },
+      );
+      expect(stdout).toContain(`status ${status}`);
+    });
+  });
+});

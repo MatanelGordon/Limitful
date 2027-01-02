@@ -62,9 +62,9 @@
     "node": ">=20"
   },
   "peerDependencies": {
-    "ioredis": ">=5",
-    "limitful": ">=0.0.0 <1.0.0",
-    "redis": ">=5"
+    "ioredis": ">=5 <7",
+    "limitful": "0.x",
+    "redis": ">=5 <7"
   },
   "peerDependenciesMeta": {
     "ioredis": {

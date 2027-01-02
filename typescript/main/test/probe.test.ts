@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type Clock,
   type ClockTimerOptions,
@@ -154,6 +154,53 @@ describe("the value", () => {
     await settle();
     expect(seen).toEqual([{ type: "empty" }, true]);
     expect(probe.current()).toMatchObject({ value: 2 });
+  });
+
+  // useSyncExternalStore of React reads again and again and compares by identity.
+  it("is the same object until something changes", async () => {
+    const { clock, fail, probe, succeed } = setup({ attempts: 1 });
+    const readTwice = () => {
+      const current = probe.current();
+      const snapshot = probe.snapshot();
+      expect(probe.current()).toBe(current);
+      expect(probe.snapshot()).toBe(snapshot);
+      expect(snapshot.current).toBe(current);
+      return { current, snapshot };
+    };
+    const created = readTwice();
+    await settle();
+    const reading = readTwice();
+    expect(reading.current).toBe(created.current);
+    expect(reading.snapshot).not.toBe(created.snapshot);
+    await succeed(1);
+    const first = readTwice();
+    clock.skip(500);
+    expect(readTwice()).toEqual(first);
+    expect(readTwice().snapshot).toBe(first.snapshot);
+    await clock.advance(SECOND);
+    await fail();
+    const failed = readTwice();
+    expect(failed.current).toBe(first.current);
+    expect(failed.snapshot).not.toBe(first.snapshot);
+    clock.skip(5 * SECOND);
+    const stale = readTwice();
+    expect(stale.current).toMatchObject({ value: 1, isFresh: false });
+  });
+
+  // A computer that sleeps may stop the monotonic clock.
+  it("is not fresh if wall time says that it is old", async () => {
+    const wall = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      const probe = createProbe(() => 1, { every: seconds(60) });
+      await settle();
+      wall.mockReturnValue(1_000 + 180 * SECOND - 1);
+      expect(probe.current()).toMatchObject({ isFresh: true });
+      wall.mockReturnValue(1_000 + 180 * SECOND);
+      expect(probe.current()).toMatchObject({ isFresh: false });
+      await probe.close();
+    } finally {
+      wall.mockRestore();
+    }
   });
 
   // PB-012, PB-013
@@ -514,6 +561,29 @@ describe("close", () => {
     expect(probe.current()).toMatchObject({ value: 1, isFresh: false });
   });
 
+  // Also in the few microtasks between the wait for an attempt and its start.
+  it("aborts a read that was just about to start", async () => {
+    const reads = new Set<number>();
+    for (let turns = 40; turns < 80; turns++) {
+      const { clock, fail, probe, read } = setup();
+      await settle();
+      await fail();
+      clock.skip(100);
+      // Settles for 50 turns and then fires the timer of the second attempt.
+      const firing = clock.advance(0);
+      for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+      void probe.close();
+      await firing;
+      reads.add(read.calls);
+      if (read.calls > 1) {
+        expect(read.signals[1]?.aborted).toBe(true);
+        await fail();
+      }
+      expect(probe.snapshot().state).toBe("closed");
+    }
+    expect(reads).toEqual(new Set([1, 2]));
+  });
+
   it("closes before the first read without reading", async () => {
     const { probe, read, types } = setup();
     const refreshed = probe.refresh();
@@ -548,12 +618,38 @@ describe("configuration", () => {
       [{ attempts: 0 }, /attempts must be a whole number/],
       [{ delay: 1, backoff: () => 1 }, /either delay or backoff/],
       [{ onListenerError: 1 }, /onListenerError must be a function/],
-      [{ scheduler: {} }, /createProbeScheduler/],
+      [
+        { clock: undefined, scheduler: {} },
+        /scheduler must come from createProbeScheduler/,
+      ],
     ] as const) {
       expect(build(options)).toThrow(message);
     }
     expect(() =>
       createProbe(undefined as never, { every: seconds(1) }),
     ).toThrow(/read function must be a function/);
+  });
+
+  it("says so when the options are missing", async () => {
+    for (const options of [undefined, null, 5, []]) {
+      expect(() => createProbe(() => 1, options as never)).toThrow(
+        /options must be an object with at least `every`/,
+      );
+    }
+    const { probe } = setup();
+    expect(await probe.update(undefined as never)).toMatchObject({
+      error: { type: "invalid-update" },
+    });
+  });
+
+  it("refuses a listener and close options that cannot work", () => {
+    const { probe } = setup();
+    expect(() => probe.subscribe(undefined as never)).toThrow(
+      /listener must be a function/,
+    );
+    expect(() => probe.close(null as never)).toThrow(
+      /close options must be an object/,
+    );
+    expect(probe.snapshot().state).toBe("running");
   });
 });

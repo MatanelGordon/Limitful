@@ -6,11 +6,16 @@ import {
   type LimitfulResult,
   toLimitfulPromise,
 } from "../result.js";
+import { requireObject } from "./validate.js";
+
+export const requireCloseOptions = (options: unknown): void =>
+  requireObject("The close options", options);
 
 /** The requested close mode, or the default. Throws for anything else. */
 export function readCloseMode(
   options: CloseOptions,
 ): NonNullable<CloseOptions["mode"]> {
+  requireCloseOptions(options);
   const mode = options.mode ?? "drain";
   if (mode !== "drain" && mode !== "cancel-pending") {
     throw new TypeError(
