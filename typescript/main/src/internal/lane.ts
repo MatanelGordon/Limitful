@@ -35,6 +35,8 @@ export class Lane {
   #deniedCost = 0;
   /** Queued jobs, including the ones a scope is deciding on. */
   queued = 0;
+  /** The ones a scope is deciding on. They have a slot already, so the limit bounds them. */
+  claiming = 0;
   inFlight = 0;
   /** Starts of this lane since its oldest job last had its turn. */
   startsSinceFair = 0;
@@ -46,7 +48,7 @@ export class Lane {
   }
 
   get hasRoom(): boolean {
-    return this.queued < this.options.maxQueued;
+    return this.queued - this.claiming < this.options.maxQueued;
   }
 
   /** Tells gradual submitters about room, until they have taken it. */

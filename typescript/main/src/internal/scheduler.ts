@@ -3,7 +3,6 @@ import type {
   CloseOptions,
   ControllerSnapshot,
   ControllerState,
-  StartDeadline,
   StartEstimate,
 } from "../controller.js";
 import type { Duration } from "../duration.js";
@@ -120,8 +119,9 @@ export class Scheduler {
     this.timers = new TimeQueue(options.clock, () => this.wake());
     this.#claims =
       options.claims &&
-      new ClaimDesk(options.claims, options.controllerId, this.#effects, {
+      new ClaimDesk(options.claims, this.#effects, {
         onCapacity: () => this.#change(() => this.#unblockLanes()),
+        onAnswer: () => this.wake(),
         announce: (body) =>
           this.#effects.change(() => this.#reporter.emit(() => body)),
       });
@@ -141,10 +141,13 @@ export class Scheduler {
 
   /** Nothing is queued, waiting or running, and no scope owes an answer. */
   get isIdle(): boolean {
+    return !this.#hasJobs && !this.#claims?.isBusy;
+  }
+
+  get #hasJobs(): boolean {
     return (
-      this.#running.size === 0 &&
-      !this.#claims?.isBusy &&
-      this.lanes.every((it) => it.queued === 0 && it.waiting.length === 0)
+      this.#running.size > 0 ||
+      this.lanes.some((it) => it.queued > 0 || it.waiting.length > 0)
     );
   }
 
@@ -168,6 +171,7 @@ export class Scheduler {
   reconfigure(apply: () => void, event: () => EventBody): void {
     this.#change(() => {
       apply();
+      this.#claims?.forgetRule();
       this.#reporter.emit(event);
     });
   }
@@ -213,12 +217,18 @@ export class Scheduler {
     }
     this.#hasWorked = true;
     this.#signals.add(job.request.signal, job);
-    if (this.#claims === undefined && this.#canStart(lane, job.cost)) {
+    const canStart = this.#canStart(lane, job.cost);
+    if (this.#claims === undefined && canStart) {
       this.#reporter.countAccepted();
       this.#reserve(job, lane, this.now);
       this.#launch(job);
     } else if (lane.hasRoom) {
       this.#enqueue(job, lane);
+      if (canStart && (job.timer?.at ?? Infinity) <= this.now) {
+        // Without a scope it would start now, so the answer may take its time.
+        this.timers.remove(job.timer);
+        job.isLastChance = true;
+      }
       this.#pump();
     } else {
       job.stage = "waiting";
@@ -265,11 +275,7 @@ export class Scheduler {
   /** Why a call with this deadline cannot be accepted, if that is certain. */
   isDeadlineUnreachable(
     laneIndex: number,
-    call: Readonly<{
-      priority?: number | undefined;
-      cost?: number | undefined;
-      startDeadline?: StartDeadline | undefined;
-    }>,
+    call: Pick<JobRequest, "priority" | "cost" | "startDeadline">,
   ): boolean {
     if (call.startDeadline === undefined) return false;
     const lane = this.#lane(laneIndex);
@@ -292,10 +298,7 @@ export class Scheduler {
 
   estimateStart(
     laneIndex: number,
-    call: Readonly<{
-      priority?: number | undefined;
-      cost?: number | undefined;
-    }>,
+    call: Pick<JobRequest, "priority" | "cost">,
   ): StartEstimate {
     const lane = this.#lane(laneIndex);
     const cost = call.cost ?? 1;
@@ -377,7 +380,7 @@ export class Scheduler {
     return (
       this.accepting &&
       !this.#pumping &&
-      lane.queued === 0 &&
+      lane.queued === lane.claiming &&
       lane.waiting.length === 0 &&
       lane.blockedUntil(cost) <= now &&
       this.#options.gate.eligibleAt(lane.index, cost, now) <= now &&
@@ -426,9 +429,10 @@ export class Scheduler {
       this.#pumping = false;
     }
     this.#wakeAt(wakeAt);
-    if (!this.isIdle) return;
-    if (this.#hasWorked) this.#options.onIdle?.();
-    this.#hasWorked = false;
+    if (this.#hasWorked && this.isIdle) {
+      this.#hasWorked = false;
+      this.#options.onIdle?.();
+    }
     this.#finishClosing();
   }
 
@@ -465,6 +469,7 @@ export class Scheduler {
     job.list?.remove(job);
     if (this.#claims !== undefined) {
       job.stage = "claiming";
+      lane.claiming++;
       this.#reserve(job, lane, now);
       // A cancelled job still waits for its answer: a grant has to be given back.
       this.#claims.request(job, (permission) =>
@@ -621,6 +626,7 @@ export class Scheduler {
 
   #leaveQueue(job: Job, lane: Lane): void {
     lane.queued--;
+    if (job.stage === "claiming") lane.claiming--;
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
     this.timers.remove(job.timer);
     job.timer = undefined;
@@ -663,8 +669,10 @@ export class Scheduler {
         retry.type === "after" ? now + retry.delay : Infinity,
         now,
       );
+      if (job.isLastChance) this.expire(job);
       if (job.settled) return;
       job.stage = "queued";
+      lane.claiming--;
       lane.restore(job);
       this.#order.returnTurn(job, lane);
       return;
@@ -684,7 +692,7 @@ export class Scheduler {
     if (grant === undefined) return;
     job.grant = undefined;
     this.#unblockLanes();
-    this.#claims?.giveBack(grant, () => this.wake());
+    this.#claims?.giveBack(grant);
   }
 
   #unblockLanes(): void {
@@ -738,6 +746,7 @@ export class Scheduler {
 
   #finishClosing(): void {
     if (this.#state !== "draining" && this.#state !== "cancelling") return;
+    if (this.#hasJobs || this.#claims?.finish() === false) return;
     this.#claims?.disconnect();
     this.timers.clear();
     this.#pause?.cancel();

@@ -210,7 +210,7 @@ describe("a group with a scope", () => {
       {
         type: "concurrency",
         identity: {
-          controllerId: controller.id,
+          controllerId: `${controller.id}/1`,
           jobId: "one",
           reservation: 1,
         },
@@ -262,8 +262,42 @@ describe("a group with a scope", () => {
     void run(call(3, "a"));
     await settle();
     expect(task.started).toEqual([1, 2, 3]);
-    const used = scope.claims.map((it) => it.identity.reservation);
+    const used = scope.claims.map(
+      ({ identity }) => `${identity.controllerId} ${identity.reservation}`,
+    );
     expect(new Set(used).size).toBe(used.length);
+    // Two groups for "a" and one for "b".
+    const claimants = scope.claims.map((it) => it.identity.controllerId);
+    expect(new Set(claimants).size).toBe(3);
+  });
+
+  // SP-015
+  it("applies the stricter rule of two groups that share a scope", async () => {
+    const base = setup({
+      configureGroup: (key) =>
+        shared(provider.scope("one"), perSecond(key === "strict" ? 1 : 5)),
+    });
+    const { clock, controller, finishAll, run, task } = base;
+    const provider = createInMemorySynchronization({ clock });
+    void run(call(1, "strict"));
+    await settle();
+    for (let id = 2; id < 12; id++) void run(call(id, "loose"));
+    await clock.advance(1_000);
+    expect(task.started).toEqual([1, 2]);
+
+    // Once the strict group is gone, its rule is too.
+    await finishAll();
+    for (let second = 0; second < 30; second++) {
+      await clock.advance(1_000);
+      await finishAll();
+    }
+    void run(call(20, "loose"));
+    await clock.advance(1_000);
+    const before = task.started.length;
+    for (let id = 21; id < 31; id++) void run(call(id, "loose"));
+    await clock.advance(999);
+    expect(controller.snapshot().activeGroups).toBe(1);
+    expect(task.started.length - before).toBe(5);
   });
 
   it("does not claim to know when a call would start", async () => {
@@ -334,6 +368,55 @@ describe("eviction of a group with a scope", () => {
     expect(evictions(ofType)).toBe(0);
     await clock.advance(1);
     expect(ofType("group-evicted")).toMatchObject([{ idleForMs: TTL }]);
+  });
+
+  it("waits until a release that failed has been repeated", async () => {
+    const { clock, controller, finishAll, ofType, run, scopeOf } =
+      setupShared();
+    const scope = scopeOf("a");
+    void run(call(1));
+    await settle();
+    scope.onRelease = () => Promise.reject(new Error("down"));
+    await finishAll();
+    await clock.advance(30 * TTL);
+    expect(evictions(ofType)).toBe(0);
+    expect(controller.snapshot().synchronization).toMatchObject({
+      health: "degraded",
+    });
+    scope.onRelease = undefined;
+    await clock.advance(30_000);
+    expect(evictions(ofType)).toBe(1);
+    expect(scope.held).toBe(0);
+  });
+
+  // SP-015, DGC-011
+  it("gives up its rule, and its successor gets no new budget", async () => {
+    const { clock, controller, finishAll, run, scopeOf, task } = setupShared(
+      () => ({ ...perSecond(2), per: seconds(10) }),
+    );
+    const scope = scopeOf("a");
+    void run(call(1));
+    await finishAll();
+    // Another process spends the rest while this one has nothing to do.
+    await clock.advance(9_999);
+    const rule = { ...perSecond(2), per: seconds(10) };
+    const request = {
+      type: "throughput",
+      identity: { controllerId: "other", jobId: "x", reservation: 1 },
+      cost: 1,
+      rule,
+      epoch: 1,
+    } as const;
+    await scope.claim(request, { signal: new AbortController().signal });
+    await clock.advance(1);
+    expect(controller.snapshot().activeGroups).toBe(0);
+    expect(scope.forgotten).toEqual([`${controller.id}/1`]);
+
+    for (const id of [2, 3]) void run(call(id));
+    await settle();
+    expect(task.started).toEqual([1, 2]);
+    await clock.advance(9_999);
+    expect(task.started).toEqual([1, 2, 3]);
   });
 
   it("waits until every claim is released", async () => {

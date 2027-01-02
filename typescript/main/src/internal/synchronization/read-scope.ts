@@ -42,7 +42,13 @@ export function readScope(
       `${path}synchronization must be a scope, such as provider.scope("payments").`,
     );
   }
-  for (const method of ["claim", "release", "snapshot", "onChange"] as const) {
+  for (const method of [
+    "claim",
+    "release",
+    "forgetRule",
+    "snapshot",
+    "onChange",
+  ] as const) {
     requireMethod(`${path}synchronization`, scope, method);
   }
   const { capabilities, mode, name } = scope;
