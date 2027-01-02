@@ -109,6 +109,19 @@ async fn a_drain_ends_with_its_grace_period() {
     limit.closed().await;
 }
 
+// D-248 without a runtime: a grace period that nothing can time is refused
+// like a timeout, instead of letting work run on after it
+#[test]
+fn a_grace_period_without_a_runtime_is_refused_not_ignored() {
+    let limit = RateController::builder(1)
+        .graceful_shutdown_period(SECOND)
+        .build()
+        .unwrap();
+    let outcome = futures::executor::block_on(limit.run(ok()));
+    assert!(matches!(outcome, Err(Error::InvalidJobOptions { .. })));
+    assert_eq!(limit.snapshot().totals.rejected, 1);
+}
+
 // LC-004: both modes refuse new work at once
 #[tokio::test]
 async fn both_modes_refuse_new_work() {

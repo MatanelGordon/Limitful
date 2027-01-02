@@ -47,7 +47,9 @@ async fn main() -> anyhow::Result<()> {
   sampler becomes `concurrency_sampler`, which sets an *effective*
   concurrency at or below `N` ([RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers)).
   Applying the initial value emits no
-  `EffectiveConcurrencyChanged`; only later changes do.
+  `EffectiveConcurrencyChanged`; only later changes do. The sampler is first
+  called when the first job is submitted; jobs submitted while that call runs
+  wait in the queue for its value. A closed controller is not sampled.
 
 ## Recipes
 

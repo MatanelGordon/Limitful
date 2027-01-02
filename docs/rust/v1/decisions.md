@@ -4,8 +4,8 @@ Language-specific decision records for the Rust v1 surface. They are
 **proposals**: they decide how accepted language-neutral behavior is
 *expressed* in Rust. None of them changes portable semantics: where the owner
 has since decided a question they raised, the record says which D-record
-applies. One reading, in [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop),
-is awaiting the owner, as is its companion there: work that finishes within a grace period returns its own result. [RS-020](#rs-020-is-asyncband-limitfuls-building-block), [RS-021](#rs-021-how-does-rust-expose-call-coalescing), and
+applies. The owner confirmed the drain reading of [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop)
+on 2027-01-02. One reading there is still awaiting the owner: work that finishes within a grace period returns its own result. [RS-020](#rs-020-is-asyncband-limitfuls-building-block), [RS-021](#rs-021-how-does-rust-expose-call-coalescing), and
 [RS-022](#rs-022-what-ships-in-rust-v1) record owner decisions from the 2026-12-22 review: Asyncband as the
 private building block, call coalescing, and the v1 scope.
 
@@ -17,7 +17,7 @@ marked as a fragment for the documentation compiler.
 
 | ID | The question in plain words | What these pages assume | Status |
 | --- | --- | --- | --- |
-| [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) | [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) says a system cancel with no `graceful_shutdown_period` stops running work at once, and names drain as an example. Does a drain with no period stop running work? | No: it waits for the work without a limit, as [D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) and matrix case LC-001 require, which D-248 does not replace | Awaiting the owner |
+| [RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) | Running work finishes inside the `graceful_shutdown_period`. Does its caller get the work's own result, or `Cancelled`? | Its own result: the work was not stopped | Awaiting the owner |
 
 Resolved by the owner, kept for history:
 
@@ -26,6 +26,7 @@ Resolved by the owner, kept for history:
 | ~~`max_queued` default~~ | How many jobs may wait in a controller's queue when the caller does not say? The same question covers group queues, accumulator queues, and `DeferredRetryQueue`. | **A** no default: `max_queued` is required at `build()`, as today in Rust, Go, and Python. **B** adopt the spec draft's candidate, 1,024 (C#'s implementation default), in every binding. **C** a different number per utility | Pick one portable number (B is a sound choice). Until then keep **A**: dropping a requirement later is not a breaking change, while changing a default is | **Resolved by [D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child) (2026-12-22): B, with one exception.** Every queue owner that does not set `max_queued` gets 1,024; a dynamic group's child got a smaller one. `max_queued` is optional everywhere except on a dynamic group's child, which states its own since [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound). D-240 also settles that an unset `execution_timeout` means no execution timeout |
 | ~~[RS-007](#rs-007-how-does-rust-cancellation-map-onto-d-182)~~ | May Limitful stop running work when its caller cancels or drops it? | **A** drop only · **B** spawn every job · **C** inline `run` plus `spawn` · **D** the token stops running work too | **C**, keeping D-182 for every signalled cancellation | **Resolved by [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped):** inline `run` plus `spawn`, and a token stops running work as a drop does (**C** with **D**'s token rule) |
 | ~~[RS-019](#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached)~~ | With an adaptive policy attached, is the builder's number always the hard ceiling? | **A** ceiling for rate, nominal for throughput · **B** always the ceiling | **A** | **Resolved by [D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings): B** |
+| ~~[RS-008](#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop)~~ | [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) says a system cancel with no `graceful_shutdown_period` stops running work at once, and names drain as an example. Does a drain with no period stop running work? | **A** it stops running work at once · **B** it waits for the work without a limit | **B**, as [D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) and matrix case LC-001 require | **Resolved by the owner (2027-01-02): B.** A drain lets running work finish, and with no period it waits for it; `CancelPending` stops it. The library never listens for process signals: the application chooses per signal ([recipe](./controller.md#process-signals)) |
 
 Values the spec still marks `Undecided` are required until decided, or off
 when omission is safe
@@ -1388,7 +1389,7 @@ dropped computation alive.
 
 ## RS-008 How do lifecycle and shutdown work without async Drop?
 
-**Status:** Proposed; revised 2026-12-22 for [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) (a later `CancelPending` escalates a drain; the first mode no longer wins) and for [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) (graceful shutdown period; the drain reading is awaiting the owner) · **Affects:** every stateful utility page
+**Status:** Proposed; revised 2026-12-22 for [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) (a later `CancelPending` escalates a drain; the first mode no longer wins) and for [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) (graceful shutdown period; the owner confirmed the drain reading on 2027-01-02) · **Affects:** every stateful utility page
 
 ### Context
 
@@ -1519,10 +1520,15 @@ zero is `ConfigError::Invalid`. It counts from the first `close` call.
 
 `CancelCause::Shutdown` marks these events. D-248 also says that with no period
 a system cancel aborts running work at once, and names drain; read literally that
-would contradict D-070 and LC-001, which it does not supersede. Our reading is
-that a drain with no period waits for the work: **awaiting the owner**. We also
-read the period as follows: work that finishes within it returns its own result,
-not `Cancelled`: **awaiting the owner**.
+would contradict D-070 and LC-001, which it does not supersede. The owner decided
+it on 2027-01-02: a drain lets running work finish, and with no period it waits
+for the work; `CancelPending` stops it. We also read the period as follows: work
+that finishes within it returns its own result, not `Cancelled`: **awaiting the
+owner**.
+
+The library never listens for process signals. The application decides what each
+signal means and calls `close` itself
+([recipe](./controller.md#process-signals)).
 
 Accumulators have no grace period:
 [D-187](../../decisions.md#d-187-accumulator-item-and-instance-signals-have-distinct-effects)

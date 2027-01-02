@@ -41,6 +41,11 @@ impl Engine {
             .deadline
             .and_then(|deadline| deadline.resolve(state.now));
         let dedupe = dedupe.map(|key| (task_name.clone(), key));
+        // A twin that was cancelled or ran out of time will never run, though its
+        // caller may not have taken it out yet: it does not hold the key.
+        if let Some(twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {
+            self.drop_if_stale(state, effects, *twin);
+        }
         let accepted = self.check(state, &options, dedupe.as_ref(), start_by, has_runtime);
         let cost = match accepted {
             Ok(cost) => cost,
@@ -59,6 +64,7 @@ impl Engine {
             expiry: None,
             cancellation: options.cancellation,
             dedupe,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         if job.is_cancelled() {
             self.announce_finished(state, &job, cancelled(CancelStage::PreAdmission));
@@ -112,14 +118,15 @@ impl Engine {
             || self.sampler.is_some()
             || self.settings.pre_admission_timeout.is_some()
             || self.settings.queue_wait_timeout.is_some()
-            || self.settings.execution_timeout.is_some();
+            || self.settings.execution_timeout.is_some()
+            || self.settings.graceful_shutdown_period.is_some();
         if timed && !has_runtime {
             return Err(Error::InvalidJobOptions {
-                reason: "throughput limits, deadlines and timeouts need a tokio runtime; submit from inside one"
+                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime; submit from inside one"
                     .into(),
             });
         }
-        if let Some(key) = dedupe.filter(|key| state.keys.contains(*key)) {
+        if let Some(key) = dedupe.filter(|key| state.keys.contains_key(*key)) {
             return Err(Error::AlreadyQueued { key: key.1.clone() });
         }
         if let Some(start_by) = start_by {
@@ -185,9 +192,15 @@ impl Engine {
             if state.queue.len() >= state.max_queued {
                 return;
             }
-            let Some(seq) = state.waiting.pop_front() else {
+            let Some(&seq) = state.waiting.front() else {
                 return;
             };
+            // A caller that was cancelled or waited too long never enters, even
+            // when room appears before its own task or the timer notices.
+            if self.drop_if_stale(state, effects, seq) {
+                continue;
+            }
+            state.waiting.pop_front();
             // The newcomer may outrank the head, so look again.
             self.enqueue(state, seq);
         }
@@ -197,6 +210,7 @@ impl Engine {
     fn drop_if_stale(&self, state: &mut State, effects: &mut Effects, seq: u64) -> bool {
         let Some(job) = state.jobs.get(&seq) else {
             state.queue.remove(seq);
+            state.waiting.retain(|&each| each != seq);
             return true;
         };
         if job.is_cancelled() {
@@ -219,7 +233,7 @@ impl Engine {
             return false;
         };
         let cost = job.cost;
-        match state.gate.readiness(cost, state.in_flight, state.now) {
+        match state.readiness(cost, state.now) {
             Readiness::Ready => {}
             Readiness::At(at) => {
                 state.eligible_at = Some(at);
@@ -304,7 +318,7 @@ impl Engine {
         job.place = Place::Queued;
         let (priority, start_by) = (job.priority, job.start_by);
         let (dedupe, ticket) = (job.dedupe.clone(), Arc::clone(&job.ticket));
-        state.keys.extend(dedupe);
+        state.keys.extend(dedupe.map(|key| (key, seq)));
         state.queue.push(seq, priority);
         let timeout = self
             .settings
@@ -332,7 +346,7 @@ impl Engine {
         };
         job.place = Place::Waiting;
         let (start_by, dedupe) = (job.start_by, job.dedupe.clone());
-        state.keys.extend(dedupe);
+        state.keys.extend(dedupe.map(|key| (key, seq)));
         state.waiting.push_back(seq);
         let timeout = self
             .settings
@@ -348,6 +362,10 @@ impl Engine {
             return;
         };
         let stage = match job.place {
+            // The caller's own deadline is a queue-wait limit wherever the job waits.
+            Place::Waiting if job.start_by.is_some_and(|at| job.expiry == Some(at)) => {
+                TimeoutStage::QueueWait
+            }
             Place::Waiting => TimeoutStage::PreAdmission,
             Place::Queued => TimeoutStage::QueueWait,
             Place::Running { .. } => TimeoutStage::Execution,
@@ -507,6 +525,10 @@ impl Engine {
         sampled: Option<usize>,
         max_delta: usize,
     ) {
+        // The controller closed while the sampler ran: nothing is left to report.
+        if state.phase == ControllerState::Closed {
+            return;
+        }
         let (queued, in_flight) = (state.queue.len(), state.in_flight);
         self.announce(state, |controller_id, occurred_at| {
             ControllerEvent::Sample {

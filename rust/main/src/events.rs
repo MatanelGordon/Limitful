@@ -377,7 +377,14 @@ impl<V: Send + 'static> Hub<V> {
                 (event, listeners)
             };
             for listener in listeners {
-                if catch_unwind(AssertUnwindSafe(|| listener(&event))).is_err() {
+                let event = &event;
+                // A listener that detached itself is dropped here, and what it
+                // captured is the caller's code too: that may panic as well.
+                let called = catch_unwind(AssertUnwindSafe(move || {
+                    listener(event);
+                    drop(listener);
+                }));
+                if called.is_err() {
                     self.panics.fetch_add(1, Ordering::Relaxed);
                 }
             }

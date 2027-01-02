@@ -80,7 +80,13 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
 
     /// Whether a job with these options would start at once. Reserves nothing.
     fn can_start_now(&self, options: &JobOptions) -> bool {
+        // A deadline already passed or a token already fired refuses the job.
+        let now = self.admission().clock().now();
+        let start_by = options.deadline.and_then(|deadline| deadline.resolve(now));
+        let cancelled = options.cancellation.as_ref();
         self.estimate(options) == Some(Duration::ZERO)
+            && start_by.is_none_or(|start_by| start_by >= now)
+            && !cancelled.is_some_and(crate::CancellationToken::is_cancelled)
     }
 
     /// When a job with these options would start, if that can be said honestly.
@@ -167,7 +173,8 @@ macro_rules! admission_methods {
             $crate::Controller::wrap(self, f)
         }
 
-        /// Whether a job with these options would start at once.
+        /// Whether a job with these options would start at once. A job whose
+        /// deadline has passed or whose token has fired would not.
         ///
         /// It reserves nothing, so the answer may be out of date when you act on it.
         #[must_use]
@@ -177,6 +184,9 @@ macro_rules! admission_methods {
 
         /// When a job with these options would start, or `None` when no honest
         /// estimate exists. It reserves nothing.
+        ///
+        /// The estimate does not look at `deadline`: a start after it is still
+        /// reported, so that you can tell a client how long to wait.
         #[must_use]
         pub fn estimated_start_at(
             &self,
