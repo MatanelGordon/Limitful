@@ -171,8 +171,9 @@ does not know, so it needs the option `RESP: 2` there.
 
 - A claim is the member `instance|reservation|controller`. Counting is by
   cardinality, never `INCR` or `DECR`.
-- A claim is a lease of `staleAfter` that its owner extends with every heartbeat.
-  A dead process therefore frees its claims although nobody knows its keys.
+- A claim is a lease of `staleAfter` that its owner extends after every heartbeat,
+  one pass over all claims at a time. The heartbeat itself does not wait for that
+  pass. A dead process therefore frees its claims although nobody knows its keys.
 - Repeating an operation has no further effect, because its identity is already
   a member. A reservation is remembered for as long as it counts, and for at
   least 10 seconds. Of older ones, the last 64 are kept too, and of the rest only their
@@ -221,6 +222,14 @@ keeps what it has confirmed:
   of up to `staleAfter` pauses throughput starts for that long. After a longer one
   they continue at once, from where they were. A clock that jumps forward counts as
   time that has passed.
+
+- **Leases in time.** Extending takes one call per busy group or scope. At most 32
+  scopes are worked on at once, and for each at most 32 calls are on their way. A
+  pass must end within `staleAfter - heartbeatEvery`, 35 seconds by default. For one
+  grouped scope that is about `busy groups x latency < 32 x 35 s`: some 11,000 busy
+  groups at 100 ms, or 2,200 at 500 ms. A process whose pass takes longer reports
+  `degraded` with the cause, and stays so until a pass is short enough again. A
+  larger `staleAfter` allows more.
 
 ## Outage behavior
 

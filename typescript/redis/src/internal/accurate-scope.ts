@@ -44,8 +44,15 @@ const REMEMBERED_DENIALS = 1_024;
 const REMEMBERED_CONTROLLERS = 1_024;
 /** Keeps one script call short, because Redis does nothing else meanwhile. */
 const BATCH = 500;
-/** Batches on their way at the same time, so that a recovery does not flood Redis. */
-const PARALLEL_BATCHES = 4;
+/*
+ * Batches on their way at the same time. With many of them, as with many busy
+ * groups, more are sent at once so that their leases are extended in time, but
+ * never so many that a recovery floods Redis.
+ */
+const FEWEST_PARALLEL_BATCHES = 4;
+const MOST_PARALLEL_BATCHES = 32;
+/** How many calls in a row one of them should have to make, at most. */
+const CALLS_IN_A_ROW = 16;
 
 type UsedRule = Readonly<{ wire: string; epoch: number }>;
 
@@ -486,9 +493,16 @@ export class AccurateScope {
       }
       batch.push(entry);
     }
+    const atOnce = Math.min(
+      MOST_PARALLEL_BATCHES,
+      Math.max(
+        FEWEST_PARALLEL_BATCHES,
+        Math.ceil(sending.length / CALLS_IN_A_ROW),
+      ),
+    );
     while (sending.length > 0) {
       const outcomes = await Promise.allSettled(
-        sending.splice(0, PARALLEL_BATCHES).map(send),
+        sending.splice(0, atOnce).map(send),
       );
       for (const outcome of outcomes) {
         if (outcome.status === "rejected") throw outcome.reason;
