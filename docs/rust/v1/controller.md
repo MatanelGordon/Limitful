@@ -683,57 +683,99 @@ would without Limitful; the controller still releases the slot and reports
 Neither `Box<dyn Error + Send + Sync>` nor `anyhow::Error` implements
 `std::error::Error`, so with one of them as `E`, `Error<E>` does not either and
 `?` alone does not compile. For a boxed error the compiler says that
-`dyn Error + Send + Sync` is not `Sized`. Add one `map_err` that hands your own
-error back as it is and turns every other outcome into an error with its
-message:
+`dyn Error + Send + Sync` is not `Sized`. Convert with a function of your own,
+used as `limit.run(work).await.map_err(boxed_error)?`.
+
+A plain `other.to_string()` is not enough: the messages of `RetryExhausted` and
+`BatchFailed` leave your error out, because `source()` returns it. The function
+has to take it out of those two:
 
 ```rust
 use limitful::{Error, RateController, Shutdown};
-use std::future::Future;
+use std::sync::Arc;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-pub async fn boxed(
-    limit: &RateController,
-    call: impl Future<Output = Result<u32, BoxError>>,
-) -> Result<u32, BoxError> {
-    let answer = limit.run(call).await.map_err(|e| match e {
+pub fn boxed_error(error: Error<BoxError>) -> BoxError {
+    match error {
         Error::Task(e) => e,
+        Error::RetryExhausted { mut errors, .. } => match errors.pop() {
+            Some(last) => boxed_error(last),
+            None => "no attempt was made".into(),
+        },
+        Error::BatchFailed { batch_id, error } => {
+            format!("batch {batch_id} failed: {error}").into()
+        }
         other => other.to_string().into(),
-    })?;
-    Ok(answer)
+    }
 }
 
-pub async fn with_anyhow(
-    limit: &RateController,
-    call: impl Future<Output = anyhow::Result<u32>>,
-) -> anyhow::Result<u32> {
-    let answer = limit.run(call).await.map_err(|e| match e {
+pub fn anyhow_error(error: Error<anyhow::Error>) -> anyhow::Error {
+    let outcome = error.to_string();
+    match error {
         Error::Task(e) => e,
-        other => anyhow::Error::msg(other.to_string()),
-    })?;
-    Ok(answer)
+        Error::RetryExhausted { mut errors, .. } => match errors.pop() {
+            Some(last) => anyhow_error(last).context(outcome),
+            None => anyhow::Error::msg(outcome),
+        },
+        Error::BatchFailed { error, .. } => anyhow::anyhow!("{outcome}: {error:#}"),
+        _ => anyhow::Error::msg(outcome),
+    }
+}
+
+fn down() -> std::io::Error {
+    std::io::Error::other("card network down")
+}
+
+#[test]
+fn your_error_survives_retrying_and_a_failed_batch() {
+    let retried = boxed_error(Error::RetryExhausted {
+        errors: vec![Error::Task(down().into())],
+        ended_by: None,
+    });
+    assert!(retried.downcast_ref::<std::io::Error>().is_some());
+
+    let retried = anyhow_error(Error::RetryExhausted {
+        errors: vec![Error::Task(down().into())],
+        ended_by: None,
+    });
+    assert!(retried.downcast_ref::<std::io::Error>().is_some());
+    assert_eq!(
+        format!("{retried:#}"),
+        "failed after 1 attempt: card network down"
+    );
+
+    let batched = boxed_error(Error::BatchFailed {
+        batch_id: "b1".to_owned(),
+        error: Arc::new(down().into()),
+    });
+    assert_eq!(batched.to_string(), "batch b1 failed: card network down");
+
+    let batched = anyhow_error(Error::BatchFailed {
+        batch_id: "b1".to_owned(),
+        error: Arc::new(down().into()),
+    });
+    assert_eq!(batched.to_string(), "batch b1 failed: card network down");
 }
 
 #[tokio::test]
-async fn your_error_comes_back_and_a_refusal_keeps_its_message() -> anyhow::Result<()> {
+async fn a_refusal_keeps_its_message() -> anyhow::Result<()> {
     let limit = RateController::builder(1).build()?;
-    let failed = with_anyhow(&limit, async { Err(anyhow::anyhow!("declined")) }).await;
-    assert_eq!(failed.unwrap_err().to_string(), "declined");
-
     limit.close(Shutdown::Drain);
-    let refused = boxed(&limit, async { Ok(1) }).await;
+    let refused = limit.run(async { Ok::<(), BoxError>(()) }).await;
     assert_eq!(
-        refused.unwrap_err().to_string(),
+        refused.map_err(boxed_error).unwrap_err().to_string(),
         "closed: no new work is accepted"
     );
     Ok(())
 }
 ```
 
-The outcome's variant is gone after this line, so match on it first where you
-need it. The messages of `RetryExhausted` and `BatchFailed` do not repeat your
-error: take it from `errors` or `error` first if the report should name it.
+After this the library's outcome is only text, so match on it first where you
+need the variant. A boxed error that went through retries comes out as the last
+attempt's error alone, without the attempt count; with `anyhow` the count is
+kept as context. A batch's error is shared by all its callers, so it comes out
+as text: match `BatchFailed` yourself to keep the `Arc`.
 
 ## Shed load early
 

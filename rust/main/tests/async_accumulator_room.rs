@@ -21,8 +21,8 @@ use accumulator_support::{
 };
 use futures::poll;
 use limitful::{
-    BatchReason, BoxFuture, CancelStage, CancellationToken, Clock, Error, JobOptions,
-    OverMaxPolicy, Overflow, RateController, Set, Shutdown, StartDeadline, TokioClock,
+    AccumulatorEvent, BatchReason, BoxFuture, CancelStage, CancellationToken, Clock, Error,
+    JobOptions, OverMaxPolicy, Overflow, RateController, Set, Shutdown, StartDeadline, TokioClock,
 };
 use tokio::time::Instant;
 
@@ -491,4 +491,64 @@ async fn a_caller_behind_unpolled_waiters_is_served_after_a_refusal() {
     let got = within(sixth, "the caller behind the head waiter").await;
     assert_eq!(got.unwrap(), Ok(12));
     assert_eq!(start.elapsed(), 2 * WINDOW);
+}
+
+/// A hundred callers before a controller that is busy when the first batch asks,
+/// free for the second, and then taken by `then` before the third.
+async fn busy_again(
+    then: impl Fn(&RateController) + Send + Sync + 'static,
+) -> (Vec<accumulator_support::Outcome>, Duration) {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = under_weight(&probe)
+        .weigh_by(|_| 1, 1000, OverMaxPolicy::Reject)
+        .max_queued(10)
+        .overflow(Overflow::UnboundedWait)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let ran = AtomicUsize::new(0);
+    acc.subscribe(move |event| {
+        let ended = matches!(event, AccumulatorEvent::BatchFinished { .. });
+        if ended && ran.fetch_add(1, Ordering::SeqCst) == 0 {
+            then(&limit);
+        }
+    })
+    .detach();
+    let start = Instant::now();
+    let callers: Vec<_> = (0..100).map(|n| tokio::spawn(acc.submit(n))).collect();
+    tokio::time::sleep(WINDOW + MS).await;
+    held.finish(()).await;
+    let ended = within(futures::future::join_all(callers), "every caller").await;
+    let outcomes = ended.into_iter().map(Result::unwrap).collect();
+    (outcomes, start.elapsed())
+}
+
+// LC-1, AA-021: a controller that has served a batch since its last refusal earns the room a fresh window again
+#[tokio::test(start_paused = true)]
+async fn a_second_busy_moment_does_not_cascade_either() {
+    let (outcomes, elapsed) = busy_again(|limit| {
+        drop(limit.spawn(async {
+            tokio::time::sleep(5 * MS).await;
+            Ok::<_, std::convert::Infallible>(())
+        }));
+    })
+    .await;
+    let full = || Err(Error::QueueFull);
+    assert!(outcomes[..10].iter().all(|each| *each == full()));
+    assert_eq!(outcomes[10..20], doubled(10..20));
+    assert!(outcomes[20..30].iter().all(|each| *each == full()));
+    assert_eq!(outcomes[30..], doubled(30..100));
+    assert_eq!(elapsed, 3 * WINDOW);
+}
+
+// LC-1: a guard. A controller that refuses for good after it served a batch still ends the waiting room, one window later
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_closes_after_a_batch_still_ends_the_waiting_room() {
+    let (outcomes, elapsed) = busy_again(|limit| limit.close(Shutdown::Drain)).await;
+    assert_eq!(outcomes[10..20], doubled(10..20));
+    let closed = |each: &accumulator_support::Outcome| *each == Err(Error::Closed);
+    assert!(outcomes[20..].iter().all(closed));
+    assert_eq!(elapsed, 3 * WINDOW);
 }
