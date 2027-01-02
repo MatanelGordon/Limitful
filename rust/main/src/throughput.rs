@@ -404,6 +404,8 @@ macro_rules! credit_methods {
     };
 }
 
+pub(crate) use credit_methods;
+
 /// Limits how many credits' worth of work **starts** per period.
 ///
 /// A job spends its cost (`1` unless [`JobOptions::cost`] says otherwise) the

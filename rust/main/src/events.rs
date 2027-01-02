@@ -13,7 +13,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::{CancelStage, JobId, TimeoutStage, error::Refusal};
+use crate::{CancelStage, GroupPolicy, JobId, TimeoutStage, error::Refusal};
 
 /// Where a utility is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -229,6 +229,29 @@ controller_events! {
         to: usize,
         /// What moved it.
         reason: CapacityReason,
+    },
+    /// A dynamic controller created the child of a group, on the first
+    /// submission for its key.
+    GroupCreated {
+        /// The group's key, as text.
+        group: String,
+        /// The policy `configure_group` chose for it.
+        policy: GroupPolicy,
+    },
+    /// A dynamic controller removed an idle group to make room for another.
+    GroupEvicted {
+        /// The group's key, as text.
+        group: String,
+        /// How long the group had been without work.
+        idle_for: Duration,
+    },
+    /// A dynamic controller refused a new group, because every group slot is
+    /// taken by a group that is still in use.
+    GroupCapacityReached {
+        /// The refused key, as text.
+        group: String,
+        /// The groups in use, which is the configured maximum.
+        active_groups: usize,
     },
     /// The controller moved to another lifecycle state.
     ControllerStateChanged {

@@ -17,7 +17,8 @@ use std::{
 };
 
 use limitful::{
-    ControllerEvent, JobHandle, JobOutcome, RateController, Subscription, ThroughputController,
+    Controller, ControllerEvent, DynamicGroupController, DynamicKey, JobHandle, JobOutcome,
+    RateController, Subscription, ThroughputController,
 };
 use tokio::sync::oneshot;
 
@@ -42,6 +43,22 @@ impl<T: Send + 'static> Held<T> {
 
 /// Starts a job and returns once it is running.
 pub async fn hold(limit: &RateController) -> Held {
+    let (started, running) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let job = limit.spawn(async move {
+        let _ = started.send(());
+        let _ = held.await;
+        Ok(())
+    });
+    running.await.expect("the job starts");
+    Held {
+        job,
+        release: Some(release),
+    }
+}
+
+/// [`hold`] for any controller, such as one group of a dynamic controller.
+pub async fn hold_in(limit: &impl Controller) -> Held {
     let (started, running) = oneshot::channel();
     let (release, held) = oneshot::channel();
     let job = limit.spawn(async move {
@@ -128,6 +145,12 @@ impl Observed for RateController {
 }
 
 impl Observed for ThroughputController {
+    fn listen(&self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Subscription {
+        self.subscribe(listener)
+    }
+}
+
+impl<K: DynamicKey> Observed for DynamicGroupController<K> {
     fn listen(&self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Subscription {
         self.subscribe(listener)
     }
