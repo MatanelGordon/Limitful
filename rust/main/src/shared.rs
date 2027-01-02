@@ -218,6 +218,8 @@ where
             let Some(caller) = caller else {
                 return Err(Error::DeadlineUnreachable);
             };
+            // As the engine resolved it when it took the job in.
+            let start_by = job.callers.start_by(caller.number);
             return Ok(Attached::new(
                 caller,
                 cancellation,
@@ -524,9 +526,15 @@ fn repeat_panic(message: Option<&str>) -> ! {
 /// One caller's view of a shared job.
 ///
 /// Dropping it detaches this caller only. When the last caller is gone, the job is
-/// cancelled: removed at once if it has not started, its work dropped if it is
-/// running. A job never starts once every caller has left, has a fired token or
-/// has a deadline that passed, whether or not any of them was polled since.
+/// cancelled: removed at once if it has not started. A job never starts once
+/// every caller has left, has a fired token or has a deadline that passed,
+/// whether or not any of them was polled since.
+///
+/// Running work is not dropped by the caller that leaves last. It lives in a task
+/// on the runtime of the call that started the job, and only that task can drop
+/// it: the work is dropped, and its slot freed, when that runtime next runs the
+/// task. So keep that runtime running, and expect a call made right after the
+/// drop to find the slot still taken.
 ///
 /// If the runtime that runs the job shuts down, the callers that remain get
 /// [`Error::Cancelled`] with the stage the job was in.
@@ -606,15 +614,22 @@ impl<T, E> Attached<T, E> {
                 };
             }
         }
-        if let Poll::Ready(outcome) = self.ending.as_mut().poll(cx) {
-            return Poll::Ready(outcome);
-        }
+        let ending = self.ending.as_mut().poll(cx);
         let cancelled = self.cancelled.as_mut();
-        if cancelled.is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready()) {
-            let stage = job.stage();
-            return Poll::Ready(Err(Error::Cancelled { stage }));
+        let cancelled = cancelled.is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready());
+        // Accepted, and never started: a job refused at submission keeps its
+        // refusal, as a plain call does.
+        let never_ran = watch.is_some_and(|job| job.started().is_none());
+        match ending {
+            // A token is its caller's own: if the job never started, what became
+            // of it for the others does not answer a caller who cancelled.
+            Poll::Ready(outcome) if !(cancelled && never_ran) => Poll::Ready(outcome),
+            _ if cancelled => {
+                let stage = job.stage();
+                Poll::Ready(Err(Error::Cancelled { stage }))
+            }
+            _ => Poll::Pending,
         }
-        Poll::Pending
     }
 }
 

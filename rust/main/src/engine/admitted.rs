@@ -184,8 +184,8 @@ impl Watch {
         let state = self.engine.lock();
         match state.jobs.get(&self.ticket.seq) {
             Some(job) => job.place.cancel_stage(),
-            None if self.started().is_some() => CancelStage::Executing,
-            None => CancelStage::Queued,
+            // A job that started, unless the engine noted where else it was.
+            None => self.ticket.taken_from().unwrap_or(CancelStage::Executing),
         }
     }
 

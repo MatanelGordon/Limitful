@@ -226,6 +226,14 @@ where
     /// made by a listener that hears the job finish. Your error reaches every
     /// caller as `Error::Task(Arc<E>)`.
     ///
+    /// The function must not call its own wrapper with its own key: that call
+    /// joins the job that is waiting for it, so neither ever ends, however many
+    /// slots are free, unless an `execution_timeout` stops the job.
+    ///
+    /// The number of callers on one job is not bounded. `max_queued` and
+    /// `Overflow::Wait` count jobs, not callers, and no snapshot counts the
+    /// callers: bound them where requests enter.
+    ///
     /// ```
     /// use limitful::RateController;
     ///

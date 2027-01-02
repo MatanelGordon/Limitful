@@ -41,6 +41,9 @@ impl Engine {
         let start_by = options
             .deadline
             .and_then(|deadline| deadline.resolve(state.now));
+        if let (Some(callers), Some(start_by)) = (&callers, start_by) {
+            callers.submitted(start_by);
+        }
         // A twin that was cancelled or ran out of time will never run, though its
         // caller may not have taken it out yet: it does not hold the key.
         if let Some(&twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {
@@ -52,7 +55,15 @@ impl Engine {
         let accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
         let cost = match accepted {
             Ok(cost) => cost,
-            Err(refusal) => return Err(self.reject(state, job_id, task_name, refusal)),
+            Err(refusal) => {
+                // An unreachable deadline only sends the first caller of a
+                // shared job away: the job is then submitted once more.
+                let over = !matches!(refusal, Error::DeadlineUnreachable);
+                if let Some(callers) = callers.as_ref().filter(|_| over) {
+                    callers.end();
+                }
+                return Err(self.reject(state, job_id, task_name, refusal));
+            }
         };
 
         let seq = next_seq();
@@ -117,6 +128,9 @@ impl Engine {
         if let Some(job) = state.jobs.remove(&seq) {
             state.revocable.remove(&seq);
             state.timers.leave(job.runtime);
+            if let Some(callers) = job.callers {
+                callers.end();
+            }
         }
         // Only if this job is the one the engine waits with at the shared
         // ceiling. A queued head keeps its place in that line.
@@ -640,6 +654,9 @@ impl State {
                 self.waiting.remove(seq);
             }
             Place::Running { .. } => {}
+        }
+        if !matches!(job.place, Place::Running { .. }) {
+            job.ticket.take_from(job.place.cancel_stage());
         }
         if let Some(key) = &job.dedupe {
             self.keys.remove(key);

@@ -64,6 +64,24 @@ impl Callers {
         Some(number)
     }
 
+    /// The engine resolves the first caller's deadline as it takes the job in,
+    /// so that `within` counts from the submission, as for a plain call.
+    pub(super) fn submitted(&self, start_by: Instant) {
+        let mut inner = self.lock();
+        let first = inner.attached.iter_mut().find(|(number, _)| *number == 0);
+        // It attached with a deadline, so it was never among the patient ones.
+        if let Some((_, caller)) = first {
+            caller.start_by = Some(start_by);
+        }
+    }
+
+    /// The deadline of an attached caller.
+    pub(crate) fn start_by(&self, number: u64) -> Option<Instant> {
+        let inner = self.lock();
+        let caller = inner.attached.iter().find(|(each, _)| *each == number);
+        caller.and_then(|(_, caller)| caller.start_by)
+    }
+
     /// Takes a caller off. Returns whether it was the last one, or `None` if the
     /// job is over and nobody needs to hear of it.
     pub(crate) fn detach(&self, number: u64) -> Option<bool> {
@@ -108,8 +126,9 @@ impl Callers {
         }
     }
 
-    /// The engine took the job out.
-    pub(super) fn end(&self) {
+    /// The engine took the job out, or refused it. Call it before that is
+    /// announced, so that a call made on hearing of it does not join.
+    pub(crate) fn end(&self) {
         self.lock().over = true;
     }
 

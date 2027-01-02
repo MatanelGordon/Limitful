@@ -360,6 +360,13 @@ impl SettingsService {
   cancelled: removed from the queue at once if it has not started, its work
   future dropped if running
   ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+- **The slot of abandoned running work comes back a little later.** The work
+  lives in a task on the runtime of the call that started the job, and only that
+  task can drop it. The work is dropped, and the slot freed, when that runtime
+  next runs the task: not before the caller's drop returns, and not at all while
+  the runtime stands still. Keep it running, and expect a call made right away
+  to find the slot still taken. A plain `run` future frees its slot as it is
+  dropped.
 - **A job nobody wants never starts.** The controller looks at the callers
   before it starts the job: when every caller has left, has a fired token, or
   has a deadline that passed, the job is removed and never runs, even if no
@@ -382,6 +389,12 @@ impl SettingsService {
   caller never attaches.
 - **`priority` and `cost` are rejected** with `Error::InvalidJobOptions`: one
   job cannot have two of either.
+- **Work must not call its own key.** The inner call joins the job that is
+  waiting for it, so neither ever ends, however many slots are free, unless an
+  `execution_timeout` stops the job.
+- **Callers per job are not bounded.** `max_queued` and
+  `Overflow::Wait { max_waiting }` count jobs, not the callers attached to one,
+  and no snapshot counts them. Bound them where requests enter.
 - **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper
   that has no `share_job_by`, so the mix does not compile. Deduplication refuses
   a duplicate; coalescing answers it.
@@ -1012,7 +1025,7 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | `Run<F>` | waiting for room or queued | Removed; never runs (INV-7); `JobFinished { outcome: Cancelled { .. } }` event |
 | `Run<F>` | executing | Your future is dropped at its current `.await` and never polled again; slot released. Effects it already started elsewhere are not undone |
 | `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
-| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed at once if it has not started, its work future dropped if running |
+| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed at once if it has not started. Running work is dropped, and its slot freed, when the runtime of the call that started it next runs the job's task |
 | `closed()` | — | Nothing; shutdown continues |
 
 **A `run` future that exists holds its place, polled or not.** Running work

@@ -69,6 +69,9 @@ impl Engine {
             if engine.starts_are_over() {
                 // The parent is closing, and this child has not been told yet.
                 let job_id = request.options.id.unwrap_or_else(JobId::generate);
+                if let Some(callers) = &request.callers {
+                    callers.end();
+                }
                 return Ok(Err(engine.reject(
                     state,
                     job_id,

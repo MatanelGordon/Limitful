@@ -52,6 +52,12 @@ they are called in the order they were added. The same holds for
   delivers these events too, in order. Listeners of one utility therefore
   never run concurrently with each other, and there is no order across
   utilities.
+- **Keep listeners quick: the delivery queue has no bound.** While events
+  arrive faster than your listeners handle them, the queue grows, and the thread
+  that is delivering stays in that loop: its own call does not return until the
+  queue is empty. A slow listener under overload therefore delays one caller by
+  as long as the overload lasts. Hand slow work to a bounded channel
+  ([below](#forward-events-to-an-async-consumer)).
 - **Re-entrant calls are safe.** A listener may call back into the utility —
   `snapshot()`, `run`, `close` — without deadlock: no lock is held while it
   runs, and the events its own call produces are queued and delivered after
