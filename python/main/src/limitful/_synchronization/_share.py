@@ -12,12 +12,14 @@ per period, so where the share is below a job's cost this one keeps the rate:
 - A job whose cost is above the share starts on an empty window, and the next
   start waits `cost * per / share`.
 
-A count-only scope cannot stop every instance from starting its first job at
+A scope that does not know the membership yet says so with `is_ready()`, and
+nothing starts until its `ready()` returns; the scope bounds that wait. A
+count-only scope cannot stop every instance from starting its first job at
 once. Not imported by the package, which the scheduler itself imports through.
 """
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 from .._errors import ControllerClosedError
 from .._options import context_without_job
@@ -49,6 +51,9 @@ class LooseShare:
         self._scope = scope
         self._dispatcher = dispatcher
         self._watcher: asyncio.Task[None] | None = None
+        # The wait for the first count, and whether it is over.
+        self._waiting_ready: asyncio.Task[None] | None = None
+        self._ready = False
         self.apply: Callable[[], None] = lambda: None
         self._rate = rate  # the configured limit and period
         self.live_instances = max(1, scope.status().live_instances)
@@ -88,11 +93,20 @@ class LooseShare:
     def check(self, request: Request, now: float) -> Blocked | None:
         # Only for a real job, which proves a running loop; a query may have none.
         if isinstance(request, Job):
-            self.refresh()
             if self._watcher is None or self._watcher.done():
                 self._watcher = asyncio.get_running_loop().create_task(
                     self._watch(), context=context_without_job()
                 )
+            if not self._known():
+                if self._waiting_ready is None or self._waiting_ready.done():
+                    self._waiting_ready = asyncio.get_running_loop().create_task(
+                        self._await_ready(), context=context_without_job()
+                    )
+                return Blocked()  # woken by `_await_ready`
+            if self.refresh():
+                self._dispatcher().pump()
+        elif not self._known():
+            return Blocked()
         free = self._free_at()
         if free is None:
             return Blocked()
@@ -113,7 +127,7 @@ class LooseShare:
     def earliest_start(
         self, request: Request, ahead: Sequence[Request], now: float
     ) -> float | None:
-        free = self._free_at()
+        free = self._free_at() if self._known() else None
         if free is None:
             return None
         at = max(now, free)
@@ -122,6 +136,25 @@ class LooseShare:
             if job.cost > share:
                 at += self._gap(job.cost, share)
         return at
+
+    def _known(self) -> bool:
+        """Whether the scope's count is one to start work by."""
+        if not self._ready:
+            probe: Callable[[], bool] | None = getattr(self._scope, "is_ready", None)
+            self._ready = probe is None or probe()
+        return self._ready
+
+    async def _await_ready(self) -> None:
+        wait: Callable[[], Awaitable[None]] = getattr(self._scope, "ready")  # noqa: B009
+        try:
+            await wait()
+        except Exception as error:  # the application runs on (D-199), but says why
+            asyncio.get_running_loop().call_exception_handler(
+                {"message": "a synchronization scope's ready() failed", "exception": error}
+            )
+        self._ready = True
+        self.refresh()
+        self._dispatcher().pump()
 
     def _free_at(self) -> float | None:
         """From when a start is allowed; `None` while the share is none at all."""
@@ -141,9 +174,11 @@ class LooseShare:
 
     async def aclose(self) -> None:
         """Stop watching. The provider stays open."""
-        if self._watcher is not None:
-            self._watcher.cancel()
-            await asyncio.wait((self._watcher,))
+        tasks = [task for task in (self._watcher, self._waiting_ready) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def _watch(self) -> None:
         clock = self._dispatcher().clock

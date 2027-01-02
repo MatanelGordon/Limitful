@@ -3,11 +3,11 @@
 import asyncio
 
 from _coordination_helpers import FakeScope
-from _redis_helpers import healthcheck
+from _redis_helpers import Link, healthcheck
 from _throughput_controller_helpers import Starts
 
 from limitful import SlidingWindow, ThroughputController
-from limitful.redis import LooseRedisSynchronization
+from limitful.redis import LooseRedisSynchronization, Outage
 from limitful.testing import FakeRedisAdapter, ManualClock, settle
 
 
@@ -89,3 +89,49 @@ async def test_a_cost_above_the_share_keeps_the_rate(clock: ManualClock) -> None
         await clock.advance(180.0)
         await asyncio.gather(*tasks)
     assert starts.times == [0.0, 90.0, 180.0]
+
+
+async def _late_joiner(
+    clock: ManualClock, *, outage: Outage | None = None, stalled: bool = False
+) -> tuple[int, int]:
+    """100 jobs on a fifth instance that never entered its provider: starts, then after 0.5 s."""
+    server = FakeRedisAdapter(clock=clock)
+    others = [healthcheck(server, clock, instance_id=name) for name in "abcd"]
+    for health in others:
+        await health.__aenter__()
+    await clock.advance(10.0)
+    link = Link(server, clock=clock)
+    if stalled:
+        link.stalled = {"heartbeat"}
+    health = healthcheck(link, clock, instance_id="e")
+    sync = LooseRedisSynchronization(healthcheck=health, outage=outage, clock=clock)
+    controller = _controller(sync.scope("api"), 100, 60.0, clock)
+    assert not controller.can_start_now()  # nothing is known yet
+    assert controller.estimated_start_at() is None
+    starts = Starts(clock)
+    tasks = [asyncio.create_task(controller.run(starts.job, "x")) for _ in range(100)]
+    await settle()
+    first = len(starts.log)
+    await clock.advance(0.5)
+    then = len(starts.log)
+    await controller.aclose(mode="cancel-pending")
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await sync.aclose()
+    for one in (health, *others):
+        await one.aclose()
+    return first, then
+
+
+# SP-027: an instance that has not learned the count yet does not take the whole rate.
+async def test_an_unentered_provider_waits_for_the_count(clock: ManualClock) -> None:
+    assert await _late_joiner(clock) == (20, 20)
+
+
+# SP-019: the wait is bounded, and an instance that learns nothing runs on (D-199).
+async def test_the_wait_for_the_count_is_bounded(clock: ManualClock) -> None:
+    assert await _late_joiner(clock, stalled=True) == (0, 100)
+
+
+async def test_a_blind_start_takes_the_startup_share(clock: ManualClock) -> None:
+    outage = Outage(startup_local_share=1)
+    assert await _late_joiner(clock, outage=outage, stalled=True) == (0, 1)
