@@ -150,7 +150,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static QUERIES: AtomicU32 = AtomicU32::new(0);
 
-#[tokio::main]
+// One thread, so the second call is certain to arrive while the first job runs.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), limitful::ConfigError> {
     let limit = RateController::builder(4).build()?;
     // Build it once and keep it: calls meet only through the same wrapper.
