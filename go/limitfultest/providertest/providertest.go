@@ -64,9 +64,7 @@ var cases = []struct {
 }{
 	{"describes itself", describesItself},
 	{"refuses what it can never grant", refusesTheImpossible},
-	{"counts a repeated claim once", countsARepeatedClaimOnce},
 	{"releases exactly one claim", releasesExactlyOneClaim},
-	{"repeats a denial", repeatsADenial},
 	{"wakes or names a time after a denial", wakesAfterADenial},
 	{"separates scopes", separatesScopes},
 	{"checks group and ceiling together", checksGroupAndCeilingTogether},

@@ -117,20 +117,17 @@ func (r *replica) decide(claim limitful.SynchronizationClaim) (limitful.ClaimDec
 	f := r.fleet
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	part := claim
-	part.Divisor = len(f.replicas)
 	if f.down {
-		decision, err := r.part.Claim(context.Background(), part)
+		decision, err := r.part.ClaimPart(context.Background(), claim, len(f.replicas))
 		if decision.Granted != nil {
 			r.held[claim.ID] = claim
-			decision.Granted = &limitful.GrantedClaim{Claim: claim}
 		}
 		return decision, err
 	}
 	decision, err := r.SynchronizationScope.Claim(context.Background(), claim)
 	if decision.Granted != nil {
 		r.held[claim.ID] = claim
-		err = r.part.Adopt(part)
+		err = r.part.Adopt(claim, len(f.replicas))
 	}
 	return decision, err
 }
@@ -189,7 +186,7 @@ func (f *fleet) toggle() {
 			continue
 		}
 		for _, claim := range r.held {
-			if err := r.SynchronizationScope.(*limitful.InMemoryScope).Adopt(claim); err != nil {
+			if err := r.SynchronizationScope.(*limitful.InMemoryScope).Adopt(claim, 1); err != nil {
 				f.t.Error(err)
 			}
 		}
@@ -267,11 +264,11 @@ func (f *fleet) check() {
 		}
 		// Whatever the controllers held is free again.
 		for range f.limit {
-			mustClaim(f.t, r.part, slotClaim(f.limit, 1))
+			mustClaim(f.t, r.part, slotClaim(f.limit))
 		}
 	}
 	for range f.limit {
-		mustClaim(f.t, f.replicas[0].SynchronizationScope, slotClaim(f.limit, 1))
+		mustClaim(f.t, f.replicas[0].SynchronizationScope, slotClaim(f.limit))
 	}
 	for _, r := range f.replicas {
 		r.local.Close()

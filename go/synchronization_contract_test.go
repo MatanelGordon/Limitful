@@ -92,7 +92,7 @@ func TestValidateRefusesClaimsThatCouldNeverBeGranted(t *testing.T) {
 	bucket := rate
 	bucket.Cost, bucket.Strategy = 5, TokenBucket(5)
 	grouped := slot
-	grouped.Group, grouped.GlobalConcurrency, grouped.Divisor = "a", 3, 4
+	grouped.Group, grouped.GlobalConcurrency = "a", 3
 	for name, claim := range map[string]SynchronizationClaim{"slot": slot, "rate": rate, "bucket": bucket, "grouped": grouped} {
 		if err := claim.Validate(); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -107,7 +107,6 @@ func TestValidateRefusesClaimsThatCouldNeverBeGranted(t *testing.T) {
 		"negative ceiling":        {slot, func(c *SynchronizationClaim) { c.GlobalConcurrency = -1 }},
 		"no cost":                 {slot, func(c *SynchronizationClaim) { c.Cost = 0 }},
 		"two slots":               {slot, func(c *SynchronizationClaim) { c.Cost = 2 }},
-		"negative divisor":        {slot, func(c *SynchronizationClaim) { c.Divisor = -1 }},
 		"strategy without period": {slot, func(c *SynchronizationClaim) { c.Strategy = FixedWindow() }},
 		"negative period":         {rate, func(c *SynchronizationClaim) { c.Per = -1 }},
 		"period without strategy": {rate, func(c *SynchronizationClaim) { c.Strategy = ThroughputStrategy{} }},

@@ -237,7 +237,7 @@ func (p *InMemorySynchronization) live(now time.Time) bool {
 	}
 	s.members[p] = struct{}{}
 	for _, lost := range p.lost {
-		s.scope(lost.scope).adopt(claimKey{p, lost.id}, lost.claim, now)
+		s.scope(lost.scope).adopt(claimKey{p, lost.id}, lost.claim, 1, now)
 	}
 	p.lost = nil
 	s.beat()
@@ -281,7 +281,7 @@ func callAll(functions []func()) {
 // InMemoryScope is one named budget of an [InMemorySynchronization].
 //
 // A provider that enforces one instance's part of a limit, because it is loose
-// or has lost its backend, hands its claims to one with their Divisor set.
+// or has lost its backend, does it with [InMemoryScope.ClaimPart].
 type InMemoryScope struct {
 	provider *InMemorySynchronization
 	name     string
@@ -298,13 +298,24 @@ func (s *InMemoryScope) Capabilities() Capabilities { return s.provider.Capabili
 // Snapshot returns that of the provider.
 func (s *InMemoryScope) Snapshot() ProviderSnapshot { return s.provider.Snapshot() }
 
-// Claim decides at once. A share of a limit is rounded down, but is never less
-// than one slot or one start. The decisions on the last 1024 rate claims and
-// denials are remembered for a repeated ID.
-//
-// The error is that of ctx, or matches [ErrInvalidConfig] or [ErrClosed].
+// Claim decides at once. The error is that of ctx, or matches
+// [ErrInvalidConfig] or [ErrClosed].
 func (s *InMemoryScope) Claim(ctx context.Context, claim SynchronizationClaim) (ClaimDecision, error) {
-	if err := s.check(claim); err != nil {
+	return s.ClaimPart(ctx, claim, 1)
+}
+
+// ClaimPart is [InMemoryScope.Claim] under one part of each limit of the claim,
+// which divisor instances share.
+//
+// A part of a concurrency limit is rounded down, but it is at least one slot,
+// so that every instance can work. More instances than slots therefore exceed
+// the limit together, by one slot each. A part of a rate is exact in the long
+// run: a start costs its credits once for every instance, and one that costs
+// more than can be available at once starts alone and is paid for with time.
+//
+// The error also matches [ErrInvalidConfig] when divisor is not positive.
+func (s *InMemoryScope) ClaimPart(ctx context.Context, claim SynchronizationClaim, divisor int) (ClaimDecision, error) {
+	if err := s.check(claim, divisor); err != nil {
 		return ClaimDecision{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -312,7 +323,7 @@ func (s *InMemoryScope) Claim(ctx context.Context, claim SynchronizationClaim) (
 	}
 	var decision ClaimDecision
 	err := s.enter(func(scope *sharedScope, now time.Time) {
-		decision = scope.claim(claimKey{s.provider, claim.ID}, claim, now)
+		decision = scope.claim(claimKey{s.provider, claim.ID}, claim, divisor, now)
 	})
 	return decision, err
 }
@@ -320,22 +331,26 @@ func (s *InMemoryScope) Claim(ctx context.Context, claim SynchronizationClaim) (
 // Adopt counts a claim that another scope has granted, even if that exceeds
 // the limit. A provider calls it for every grant of its backend, so that the
 // part it enforces after losing the backend includes the jobs that already
-// run. Set the Divisor of a rate claim as for Claim, so that a start counts
-// fully against the part. Give an adopted claim back like any other.
+// run. The divisor is the one [InMemoryScope.ClaimPart] would get now: the
+// credits of a rate claim count that many times. Give an adopted claim back
+// like any other.
 //
 // The error matches [ErrInvalidConfig] or [ErrClosed].
-func (s *InMemoryScope) Adopt(claim SynchronizationClaim) error {
-	if err := s.check(claim); err != nil {
+func (s *InMemoryScope) Adopt(claim SynchronizationClaim, divisor int) error {
+	if err := s.check(claim, divisor); err != nil {
 		return err
 	}
 	return s.enter(func(scope *sharedScope, now time.Time) {
-		scope.adopt(claimKey{s.provider, claim.ID}, claim, now)
+		scope.adopt(claimKey{s.provider, claim.ID}, claim, divisor, now)
 	})
 }
 
-func (s *InMemoryScope) check(claim SynchronizationClaim) error {
+func (s *InMemoryScope) check(claim SynchronizationClaim, divisor int) error {
 	if s.name == "" {
 		return invalid("scope name", "must not be empty")
+	}
+	if divisor <= 0 {
+		return invalid("divisor", "must be positive, got %d", divisor)
 	}
 	return claim.Validate()
 }

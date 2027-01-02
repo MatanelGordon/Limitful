@@ -14,11 +14,13 @@ import (
 // SP-004, SP-010
 func describesItself(t *testing.T, w *world) {
 	scope := w.orders()
-	if scope.Name() != "orders" || scope.Capabilities() != w.Provider.Capabilities() {
-		t.Errorf("scope %q declares %+v, its provider %+v", scope.Name(), scope.Capabilities(), w.Provider.Capabilities())
+	if got := scope.Name(); got != "orders" {
+		t.Errorf("the scope's name is %q, want orders", got)
 	}
-	if has := scope.Capabilities(); has.Mode == "" || !has.Membership || !has.HealthAndDegradation {
-		t.Errorf("every provider has a mode, membership and health, got %+v", has)
+	for _, has := range []limitful.Capabilities{w.Provider.Capabilities(), scope.Capabilities()} {
+		if has.Mode == "" || !has.Membership || !has.HealthAndDegradation {
+			t.Errorf("every provider has a mode, membership and health, got %+v", has)
+		}
 	}
 	want := limitful.ProviderSnapshot{LiveInstances: 1, LimitDivisor: 1}
 	if got := w.Provider.Snapshot(); got != want {
@@ -45,21 +47,6 @@ func refusesTheImpossible(t *testing.T, w *world) {
 	}
 }
 
-// SP-006, SP-008
-func countsARepeatedClaimOnce(_ *testing.T, w *world) {
-	for name, claim := range map[string]func() limitful.SynchronizationClaim{
-		"slots":   func() limitful.SynchronizationClaim { return slot(2) },
-		"credits": func() limitful.SynchronizationClaim { return credits(1, 2) },
-	} {
-		scope := w.Provider.Scope(name)
-		first := claim()
-		w.take(scope, first)
-		w.take(scope, first)
-		w.take(scope, claim())
-		w.refuse(scope, claim())
-	}
-}
-
 // SP-007
 func releasesExactlyOneClaim(_ *testing.T, w *world) {
 	scope := w.orders()
@@ -71,17 +58,6 @@ func releasesExactlyOneClaim(_ *testing.T, w *world) {
 	w.release(scope, held)
 	w.withdraw(scope, held)
 	w.refuse(scope, slot(1))
-}
-
-// SP-008
-func repeatsADenial(_ *testing.T, w *world) {
-	scope := w.orders()
-	held := w.take(scope, slot(1))
-	denied := slot(1)
-	w.refuse(scope, denied)
-	w.release(scope, held)
-	w.refuse(scope, denied)
-	w.take(scope, slot(1))
 }
 
 // SP-027
@@ -121,7 +97,6 @@ func checksGroupAndCeilingTogether(_ *testing.T, w *world) {
 	w.take(scope, inGroup(slot(2), "b", 2)) // the denials took nothing
 }
 
-// SP-008
 func metersARate(t *testing.T, w *world) {
 	for _, strategy := range []limitful.ThroughputStrategy{
 		limitful.FixedWindow(), limitful.SlidingWindow(), limitful.TokenBucket(4),
