@@ -1,7 +1,10 @@
 """What the type checkers see. mypy and pyright check this file; pytest only runs it.
 
-Each ignored line is a call that must not type-check: mypy fails on an unused ignore.
+Each ignored line is a call that must not type-check: both checkers fail on an unused
+ignore.
 """
+
+# pyright: reportUnnecessaryTypeIgnoreComment=error
 
 from collections.abc import Callable, Coroutine
 from typing import Any, assert_type
@@ -90,7 +93,7 @@ async def test_queries_updates_and_snapshot_are_typed() -> None:
 async def _never_called(controller: ThroughputController) -> None:
     """Calls that a type checker must reject."""
     ThroughputController(1, 1.0)  # type: ignore[call-arg]  # strategy is required
-    ThroughputController(1, 1.0, SlidingWindow())  # type: ignore[call-arg,misc]  # keyword only
+    ThroughputController(1, 1.0, SlidingWindow())  # type: ignore[call-arg]  # keyword only
     ThroughputController(1, 1.0, strategy=SlidingWindow)  # type: ignore[arg-type]  # the class
     await controller.run(_lookup, "one")  # type: ignore[arg-type]  # wrong argument type
     await controller.run(_lookup)  # type: ignore[arg-type]  # missing argument

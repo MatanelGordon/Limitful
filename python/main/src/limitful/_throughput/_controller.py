@@ -237,8 +237,8 @@ class ThroughputController(QueueController):
         """Counts, limits and balances at this moment, as a frozen value."""
         queue = self._queue
         reading = self._gate.reading(self._clock.now())
-        # meter-fix: the reading gains `effective_limit`.
-        effective: int = getattr(reading, "effective_limit", reading.limit)
+        # A change to a fixed window waits for its boundary; until then the old limit holds.
+        effective = reading.limit_in_force
         return ThroughputControllerSnapshot(
             name=self.name,
             state=self._state,

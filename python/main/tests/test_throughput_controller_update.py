@@ -1,7 +1,7 @@
 """`update()` and `adjust_quota()` on a running ThroughputController.
 
-TC-017 and TC-018 are blocked in the matrix, so nothing here is tagged with them; the
-behavior chosen meanwhile is still pinned.
+The matrix rows on rate increases and shrunk quota capacity are blocked, so no case ID
+is claimed for them; the behavior chosen meanwhile is still pinned.
 """
 
 import asyncio
@@ -65,7 +65,7 @@ async def test_lowering_the_limit_revokes_nothing_already_started(clock: ManualC
         assert starts.times == [0.0, 0.0, 0.0, 10.0, 20.0]
 
 
-# meter-fix (sliding per): shortening the period takes effect for the queue.
+# Shortening the period takes effect for the queue.
 async def test_a_shorter_period_speeds_up_the_queue(clock: ManualClock) -> None:
     starts = Starts(clock)
     async with ThroughputController(1, 100.0, strategy=SlidingWindow(), clock=clock) as controller:
@@ -84,7 +84,7 @@ async def test_a_fixed_window_changes_at_its_next_boundary(clock: ManualClock) -
         await clock.advance(1)
         await controller.update(limit=2, per=1)
         snapshot = controller.snapshot()
-        # meter-fix (effective_limit): the configured limit and the one in force differ.
+        # The configured limit and the one in force differ.
         assert (snapshot.limit, snapshot.per, snapshot.effective_limit) == (2, 1.0, 1)
         assert snapshot.synchronization.local_share == 1
         await clock.advance(9)
@@ -199,7 +199,7 @@ async def test_a_lower_queue_bound_rejects_newcomers(clock: ManualClock) -> None
         await asyncio.gather(*tasks)
 
 
-# meter-fix (initial_tokens): a live bucket cannot take a new starting level.
+# A live bucket cannot take a new starting level.
 async def test_a_new_starting_level_for_a_live_bucket_is_refused(clock: ManualClock) -> None:
     async with ThroughputController(
         1, 1.0, strategy=TokenBucket(capacity=2), clock=clock

@@ -290,7 +290,7 @@ async def test_wrap_keeps_the_name_and_costs_one(
         with pytest.raises(TypeError, match="coroutine object"):
             await controller.run(add(1, 2))  # type: ignore[arg-type]  # the mistake under test
         with pytest.raises(TypeError, match="unexpected keyword 'right'"):
-            await controller.run(add, 1, right=2)  # type: ignore[call-arg]  # likewise
+            await controller.run(add, 1, right=2)  # type: ignore[call-arg, arg-type]  # likewise
         tasks = asyncio.create_task(plain(2, 2))
         await clock.advance(1)
         assert await tasks == 4

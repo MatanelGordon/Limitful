@@ -216,7 +216,7 @@ async def test_an_admitted_job_that_can_no_longer_meet_its_deadline_never_starts
         assert_nothing_left(controller, clock)
 
 
-# meter-fix (start_by): a queued job that will expire first is not counted as ahead.
+# A queued job that will expire first is not counted as ahead.
 async def test_a_job_that_will_expire_does_not_push_others_past_their_deadline(
     clock: ManualClock,
 ) -> None:
@@ -235,7 +235,7 @@ async def test_a_job_that_will_expire_does_not_push_others_past_their_deadline(
         assert starts.log == [("first", 0.0), ("urgent", 10.0), ("third", 20.0)]
 
 
-# meter-fix (ResetQuota): a reset never brings more than `credits`, so more can never start.
+# A reset never brings more than `credits`, so more can never start.
 async def test_a_cost_above_a_reset_amount_is_refused(clock: ManualClock) -> None:
     starts = Starts(clock)
     async with ThroughputController(

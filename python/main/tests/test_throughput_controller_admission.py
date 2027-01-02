@@ -120,6 +120,7 @@ def test_options_report_what_the_controller_was_built_with(clock: ManualClock) -
 
 
 # TC-005: an omitted cost is 1; an explicit one is read once, at submission.
+# JO-005: so are the other options; changing them afterwards changes nothing.
 async def test_cost_defaults_to_one_and_is_read_once(
     clock: ManualClock, recorder: EventRecorder
 ) -> None:
@@ -128,10 +129,10 @@ async def test_cost_defaults_to_one_and_is_read_once(
         controller.subscribe(recorder)
         await controller.run(starts.job, "plain")
         await controller.run(starts.job, "heavy", cost=4)
-        options: dict[str, Any] = {"cost": 2}
+        options: dict[str, Any] = {"cost": 2, "deadline": 5}
         queued = spawn(controller.run(starts.job, "queued", **options))
         await settle()
-        options["cost"] = 5  # the queued job keeps what it was submitted with
+        options.update(cost=5, deadline=0.5)  # the queued job keeps what it was submitted with
         await clock.advance(1)
         await queued
         assert [event.cost for event in recorder.of_type(CreditsSpent)] == [1, 4, 2]
@@ -342,8 +343,8 @@ async def test_starts_are_spaced(clock: ManualClock) -> None:
         assert controller.can_start_now() is True
 
 
-# Smooth pacing charges by cost; a late wake-up is never repaid as a burst. (TC-009 and
-# TC-010 are blocked in the matrix, so this is not tagged with them.)
+# Smooth pacing charges by cost; a late wake-up is never repaid as a burst. The matrix
+# rows for these are blocked, so this test carries no case ID.
 async def test_smooth_pacing_spreads_the_period_by_cost(clock: ManualClock) -> None:
     starts = Starts(clock)
     async with ThroughputController(

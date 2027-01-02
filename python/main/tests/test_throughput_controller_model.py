@@ -31,6 +31,7 @@ from limitful.testing import EventRecorder, ManualClock, settle
 # an expiry never ties with a start, whose time the rules put on other fractions.
 EIGHTH = Fraction(1, 8)
 CANCEL_AT, ADJUST_AT, UPDATE_AT = Fraction(1, 776), Fraction(2, 776), Fraction(3, 776)
+EXPIRY_OFFSET = Fraction(5, 776)  # never ties with a cancellation
 STRATEGIES = ("fixed", "sliding", "bucket")
 TOLERANCE = 1e-7
 
@@ -98,7 +99,11 @@ def _predict(
         due = None
         if head_free is not None:
             due = model.earliest(max(job.arrives, head_free), job.cost, starts)
-        if leaves is not None and (due is None or leaves[0] < due):
+        # A wait that runs out at the very instant of the start wins over the start.
+        gone_first = leaves is not None and (
+            due is None or leaves[0] < due or (leaves == (due, "expired"))
+        )
+        if leaves is not None and gone_first:
             fate[job.name] = (leaves[1], None)
             if head_free is not None:
                 head_free = max(head_free, leaves[0])
@@ -177,7 +182,7 @@ async def test_starts_match_the_definitions(kind: str, seed: int) -> None:
     quota = _quota(rng)
     queue_wait = None
     if rng.random() < 0.4:
-        queue_wait = rng.randint(4, 40) * EIGHTH + CANCEL_AT
+        queue_wait = rng.randint(4, 40) * EIGHTH + EXPIRY_OFFSET
     jobs = _jobs(rng, rng.randint(5, 25))
     adjustments: list[tuple[Fraction, int]] = []
     if quota is not None:
@@ -234,7 +239,7 @@ async def test_starts_match_the_definitions(kind: str, seed: int) -> None:
         label = (job.name, how, due, driver.started.get(job.name), results[job.name])
         if how == "started":
             assert due is not None
-            assert driver.started[job.name] == pytest.approx(float(due), abs=TOLERANCE), label
+            assert driver.started.get(job.name) == pytest.approx(float(due), abs=TOLERANCE), label
         else:
             assert job.name not in driver.started, label
             kinds = {
