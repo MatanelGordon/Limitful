@@ -187,7 +187,8 @@ class LooseShare:
             waiting = asyncio.ensure_future(self._scope.wait_changed())
             try:
                 await asyncio.sleep(0)  # it registers
-                self.refresh()  # a change made before it did
+                if self.refresh():  # a change made before it did
+                    self._dispatcher().pump()
                 await waiting
             except ControllerClosedError:
                 return  # the share stays as it was

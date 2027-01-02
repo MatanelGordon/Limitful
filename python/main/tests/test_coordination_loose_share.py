@@ -1,12 +1,14 @@
 """A loose scope's share: never more than the shared limit on a healthy backend."""
 
 import asyncio
+import json
 
+import pytest
 from _coordination_helpers import FakeScope
 from _redis_helpers import Link, healthcheck
 from _throughput_controller_helpers import Starts
 
-from limitful import SlidingWindow, ThroughputController
+from limitful import RateController, SlidingWindow, ThroughputController
 from limitful.redis import LooseRedisSynchronization, Outage
 from limitful.testing import FakeRedisAdapter, ManualClock, settle
 
@@ -135,3 +137,78 @@ async def test_the_wait_for_the_count_is_bounded(clock: ManualClock) -> None:
 async def test_a_blind_start_takes_the_startup_share(clock: ManualClock) -> None:
     outage = Outage(startup_local_share=1)
     assert await _late_joiner(clock, outage=outage, stalled=True) == (0, 1)
+
+
+# SP-019: the configured startup share holds for a rate too.
+async def test_a_start_during_an_outage_takes_the_startup_share(clock: ManualClock) -> None:
+    link = Link(FakeRedisAdapter(clock=clock), clock=clock)
+    link.down()
+    health = healthcheck(link, clock, instance_id="late")
+    sync = LooseRedisSynchronization(
+        healthcheck=health, outage=Outage(startup_local_share=1), clock=clock
+    )
+    await health.__aenter__()
+    await sync.__aenter__()
+    controller = _controller(sync.scope("api"), 10, 60.0, clock)
+    starts = Starts(clock)
+    tasks = [asyncio.create_task(controller.run(starts.job, "x")) for _ in range(10)]
+    await settle()
+    assert len(starts.log) == 1
+    assert controller.snapshot().synchronization.local_share == 1
+    await controller.aclose(mode="cancel-pending")
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await sync.aclose()
+    await health.aclose()
+
+
+async def test_a_share_raised_during_the_backoff_starts_the_queue(clock: ManualClock) -> None:
+    scope = FakeScope(mode="loose", live=2)
+    starts = Starts(clock)
+    async with _controller(scope, 4, 3600.0, clock) as controller:
+        tasks = [asyncio.create_task(controller.run(starts.job, name)) for name in "abc"]
+        await settle()
+        scope.signal()  # the same count: the watcher backs off
+        await settle()
+        scope.live = 1
+        scope.signal()  # the change comes during the back-off
+        await clock.advance(60.0)
+        assert starts.names == ["a", "b", "c"]
+        await asyncio.gather(*tasks)
+
+
+# SP-027: the snapshot says when this instance has no share at all.
+async def test_a_rate_controller_reports_a_share_of_zero(clock: ManualClock) -> None:
+    server = FakeRedisAdapter(clock=clock)
+    healths = [healthcheck(server, clock, instance_id=name) for name in "abc"]
+    for health in healths:
+        await health.__aenter__()
+    await clock.advance(10.0)
+    sync = LooseRedisSynchronization(healthcheck=healths[2], clock=clock)  # the third of three
+    await sync.__aenter__()
+    controller = RateController(2, synchronization=sync.scope("x"), clock=clock)
+    starts = Starts(clock)
+    task = asyncio.create_task(controller.run(starts.job, "a"))
+    await clock.advance(60.0)
+    assert starts.log == []
+    assert controller.snapshot().synchronization.local_share == 0
+    await controller.aclose(mode="cancel-pending")
+    await asyncio.gather(task, return_exceptions=True)
+    await sync.aclose()
+    for health in healths:
+        await health.aclose()
+
+
+# SP-019: an answer that cannot be decoded is an outage, not the caller's failure.
+@pytest.mark.parametrize(
+    "error",
+    [
+        json.JSONDecodeError("proxy sent HTML", "<html>", 0),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+)
+async def test_a_decode_error_from_claim_is_an_outage(clock: ManualClock, error: Exception) -> None:
+    scope = FakeScope()
+    scope.answers = [error]
+    starts = Starts(clock)
+    async with RateController(1, synchronization=scope, clock=clock) as controller:
+        assert await controller.run(starts.job, "a") == "a"

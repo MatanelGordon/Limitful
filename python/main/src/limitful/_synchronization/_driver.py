@@ -28,6 +28,7 @@ from .._scheduler import Blocked, Dispatcher, Request, Scheduler
 from .._scheduler._jobs import Job, JobState
 from .._scheduler._timers import TimerHandle
 from .._snapshots import SyncStatus
+from ._share import reported_share
 from ._types import (
     ClaimIdentity,
     DeniedClaim,
@@ -105,8 +106,13 @@ class ClaimDriver:
         """The scope's status, with the share enforced here out of `limit`."""
         status = self._scope.status()
         state = status.state if self._degraded_since is None else "degraded"
-        exact = state == "healthy" and status.mode != "loose"
-        share = limit if exact else min(limit, self._share(status.live_instances))
+        own = reported_share(self._scope, self._limit) if status.mode == "loose" else None
+        if own is not None:
+            share = min(limit, own)  # the scope's split, which may give this one nothing
+        elif state == "healthy" and status.mode != "loose":
+            share = limit
+        else:
+            share = min(limit, self._share(status.live_instances))
         return SyncStatus(status.mode, state, status.live_instances, share)
 
     async def aclose(self) -> None:
@@ -154,17 +160,20 @@ class ClaimDriver:
             answer = await self._scope.claim(
                 SynchronizationClaim(identity=identity, limit=self._limit)
             )
-        except (ControllerClosedError, ValueError) as error:
-            # A closed provider or a wiring mistake: running on would ignore the limit.
-            self._claiming = False
-            self._queue.fail_reserved(job, error)
         except asyncio.CancelledError as error:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise
             self._outage(job, identity, error)
         except Exception as error:
-            self._outage(job, identity, error)
+            # A closed provider or a wiring mistake: running on would ignore the limit.
+            # Only `ValueError` itself says so: a subclass, as a decode error is, means
+            # the reply could not be read.
+            if isinstance(error, ControllerClosedError) or type(error) is ValueError:
+                self._claiming = False
+                self._queue.fail_reserved(job, error)
+            else:
+                self._outage(job, identity, error)
         else:
             self._recover()
             if isinstance(answer, DeniedClaim):
