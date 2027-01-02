@@ -6,18 +6,10 @@ import {
 } from "../src/index.js";
 import { ThroughputMeter } from "../src/internal/throughput/meter.js";
 import { SpendRate } from "../src/internal/throughput/spend-rate.js";
+import { randomFrom } from "./support/random.js";
 
 const meterOf = (strategy: ThroughputStrategy, limit = 2) =>
   new ThroughputMeter({ limit, per: milliseconds(1_000), strategy }, 0);
-
-/** Whole numbers below a bound, the same ones for the same seed. */
-const randomFrom = (seed: number) => {
-  let state = seed;
-  return (below: number): number => {
-    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-    return Math.floor((state / 2_147_483_648) * below);
-  };
-};
 
 /** The clock reading of a real process, where doubles are coarse. */
 const EPOCH = 1_800_000_000_000;
@@ -31,6 +23,18 @@ describe("refunding a start that did not happen", () => {
     expect(meter.available(999)).toBe(1);
     meter.spend(1, 1_000);
     expect(meter.eligibleAt(1, 1_000)).toBe(1_500);
+  });
+
+  it("gives back all of it if an update came between two at the same time", () => {
+    const old = meterOf({ type: "sliding-window" }, 3);
+    old.spend(2, 0);
+    // What the higher limit adds is held back, in between the two starts.
+    const meter = old.replaceRule({ ...old.rule, limit: 8 }, 0);
+    meter.spend(1, 0);
+    meter.refund(2, 0);
+    expect(meter.available(0)).toBe(2);
+    expect(meter.available(999)).toBe(2);
+    expect(meter.available(1_000)).toBe(8);
   });
 
   it.each<ThroughputStrategy>([
@@ -158,6 +162,19 @@ describe("refunding when the allowance was full in between", () => {
     meter.refund(2, 0);
     expect(meter.available(10)).toBe(2);
     expect(meter.quota?.balance(10)).toBe(5);
+  });
+
+  it("gives back no start of the old bucket as one of the new bucket", () => {
+    const old = meterOf({ type: "token-bucket", capacity: 9 });
+    old.spend(1, 0);
+    // The eight that are left do not fit, so the first start cost it nothing.
+    const meter = old.replaceRule({ ...old.rule, strategy: bucket }, 0);
+    meter.spend(2, 0);
+    meter.refund(1, 0);
+    expect(meter.available(0)).toBe(0);
+    meter.spend(1, 500);
+    meter.refund(1, 500);
+    expect(meter.available(500)).toBe(1);
   });
 
   it("does not count a start that never was after a change to a window", () => {

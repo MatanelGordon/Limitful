@@ -86,7 +86,8 @@ export function createStrategyMeter(
     }
     case "token-bucket": {
       const { capacity, initialTokens = capacity } = strategy;
-      // Under an unchanged rule, earlier starts can still be refunded.
+      // Under an unchanged rule, earlier starts can still be refunded. A changed
+      // bucket does not know them: it refills, so it only lacks credits for a while.
       if (
         previous instanceof TokenBucket &&
         previous.follows(limit, per, capacity)
@@ -271,8 +272,8 @@ class FixedWindow implements StrategyMeter {
 /** Expired entries that stay exact, for an update with a longer period. */
 const KEPT_EXPIRED = 64;
 
-const isSpend = (entry: Entry | undefined, at: number): boolean =>
-  entry !== undefined && entry.at === at && !entry.held;
+const isSpend = (entry: Entry, at: number): boolean =>
+  entry.at === at && !entry.held;
 
 /** Keeps one entry per distinct start time, so memory is bounded by `limit`. */
 class SlidingWindow implements StrategyMeter {
@@ -315,19 +316,22 @@ class SlidingWindow implements StrategyMeter {
   }
 
   refund(cost: number, spentAt: number): void {
-    let index = this.#entries.length - 1;
-    while (index >= this.#first && !isSpend(this.#entries[index], spentAt)) {
-      index--;
-    }
-    const entry = this.#entries[index];
+    let left = cost;
     // An expired entry no longer counts, so there is nothing to give back.
-    if (entry === undefined || index < this.#first) return;
-    this.#used -= cost;
-    this.#spent -= cost;
-    if (entry.cost > cost) {
-      this.#entries[index] = { ...entry, cost: entry.cost - cost };
-    } else {
-      this.#entries.splice(index, 1);
+    for (let i = this.#entries.length - 1; left > 0 && i >= this.#first; i--) {
+      const entry = this.#entries[i];
+      if (entry === undefined || entry.at < spentAt) break;
+      if (!isSpend(entry, spentAt)) continue;
+      // Credits held since the same time can split the starts of that time.
+      const part = Math.min(left, entry.cost);
+      left -= part;
+      this.#used -= part;
+      this.#spent -= part;
+      if (entry.cost > part) {
+        this.#entries[i] = { ...entry, cost: entry.cost - part };
+      } else {
+        this.#entries.splice(i, 1);
+      }
     }
   }
 
@@ -448,6 +452,8 @@ class TokenBucket implements StrategyMeter {
   readonly #origin: number;
   #fullAt: number;
   #past: Entry;
+  /** The last start that an earlier meter has paid for. */
+  readonly #takenOverAt: number;
   readonly #log = new SpendLog<number>(
     (fullAt, cost, at) => Math.max(fullAt, at) + cost * this.#msPerToken,
   );
@@ -466,6 +472,7 @@ class TokenBucket implements StrategyMeter {
     this.#origin = now;
     this.#fullAt = (capacity - tokens) * this.#msPerToken;
     this.#past = past;
+    this.#takenOverAt = past.at;
   }
 
   eligibleAt(cost: number, now: number): number {
@@ -477,7 +484,8 @@ class TokenBucket implements StrategyMeter {
     const at = now - this.#origin;
     // Once the bucket is full, nothing that came before makes a difference.
     if (this.#fullAt <= at) this.#log.clear();
-    this.#log.add(this.#fullAt, cost, at);
+    // A refund names only a time, and must not give back what was not paid here.
+    if (now !== this.#takenOverAt) this.#log.add(this.#fullAt, cost, at);
     this.#fullAt = Math.max(this.#fullAt, at) + cost * this.#msPerToken;
     this.#past = { at: now, cost: this.#past.cost + cost, held: false };
   }
