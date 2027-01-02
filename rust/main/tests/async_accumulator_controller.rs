@@ -4,21 +4,31 @@
 
 mod accumulator_support;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use accumulator_support::{
     Acc, Boom, Bound, Events, Log, MS, Probe, all, doubled, hand_over, hold, record,
     signals::{self, Comps, compensating},
+    within,
 };
 use futures::poll;
 use limitful::{
-    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, Error, RateController,
-    RejectReason, Retry, Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
+    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, ControllerEvent,
+    DynamicGroupController, Error, GroupPolicy, JobOutcome, RateController, RejectReason, Retry,
+    Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
     accumulator::CompensationReason,
 };
 use tokio::time::Instant;
 
 const LONG: Duration = Duration::from_secs(60);
+/// A window shorter than the time limit of `within`.
+const WINDOW: Duration = Duration::from_secs(10);
 
 fn timed_out(stage: TimeoutStage) -> Result<u32, Error<Boom>> {
     Err(Error::TimedOut { stage })
@@ -262,4 +272,137 @@ async fn a_retried_submit_joins_a_new_batch() {
     let retry = Retry::with_delay(10 * MS);
     assert_eq!(retry.run(|| acc.submit(5)).await, Ok(10));
     assert_eq!(calls.all(), [vec![5], vec![5]]);
+}
+
+// R11-1, INV-14: a panic while the controller admits a batch ends that batch's callers with a panic; the batch task is not started again, and the next batch asks once
+#[tokio::test(start_paused = true)]
+async fn a_panic_during_an_admission_ends_that_batch_once() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&asked);
+    let groups = DynamicGroupController::builder(move |_: &u32| -> GroupPolicy {
+        // The limit only keeps a failing test from looping for ever.
+        assert!(count.fetch_add(1, Ordering::SeqCst) >= 1000, "no policy");
+        GroupPolicy::rate(1).max_queued(1).into()
+    })
+    .idle_time_to_live(LONG)
+    .max_active_groups(4)
+    .build()
+    .unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(MS)
+        .controller(groups.group(7))
+        .build()
+        .unwrap();
+    let events = record(&acc);
+    let callers: Vec<_> = (1..=4).map(|n| tokio::spawn(acc.submit(n))).collect();
+    for caller in callers {
+        let ended = within(caller, "a caller of a batch that was never admitted").await;
+        assert!(ended.unwrap_err().is_panic());
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "once for each batch");
+    assert!(probe.seen.all().is_empty(), "the batch function never ran");
+    let panicked = events.finished();
+    assert_eq!(panicked.len(), 4);
+    assert!(panicked.iter().all(|each| each.1 == JobOutcome::Panicked));
+    assert_eq!(acc.snapshot().in_flight_batches, 0);
+    acc.close(Shutdown::Drain);
+    within(acc.closed(), "the drain").await;
+}
+
+// R11-6, AA-021: a refusal fails the batch that was refused, not the items behind it whose window has not ended
+#[tokio::test(start_paused = true)]
+async fn a_refusal_leaves_the_items_of_no_batch_queued() {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(10)
+        .accumulation_interval(WINDOW)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let mut pending = hand_over(&acc, 1..=15).await;
+    let behind = pending.split_off(10);
+    let refused = within(all(pending), "the refused batch").await;
+    assert!(refused.iter().all(|each| *each == Err(Error::QueueFull)));
+    assert_eq!(acc.snapshot().queued, 5, "items 11 to 15 wait for a batch");
+    held.finish(()).await;
+    let ran = within(all(behind), "the window").await;
+    assert_eq!(ran, doubled(11..=15));
+    assert_eq!(probe.seen.all(), [vec![11, 12, 13, 14, 15]]);
+}
+
+// R11-6, D-047: a task that is admitted and finds nothing due gives its slot back without starting what is queued before its window ends
+#[tokio::test(start_paused = true)]
+async fn an_admission_that_finds_nothing_due_leaves_the_window_running() {
+    let limit = RateController::builder(1).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(WINDOW)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let origin = Instant::now();
+    let mut pending = hand_over(&acc, [1, 2]).await;
+    drop(pending.pop());
+    held.finish(()).await;
+    let first = within(all(pending), "the window").await;
+    assert_eq!(first, doubled([1]));
+    assert_eq!(origin.elapsed(), WINDOW);
+}
+
+// R11-7, AA-021: the injected controller sees how the batch call ended: a batch that returned `Err` is a failed job, one that panicked a panicked job
+#[tokio::test(start_paused = true)]
+async fn the_controller_sees_the_outcome_of_the_batch() {
+    let limit = RateController::builder(1).build().unwrap();
+    let outcomes = Log::<JobOutcome>::default();
+    let sink = outcomes.clone();
+    limit
+        .subscribe(move |event| {
+            if let ControllerEvent::JobFinished { outcome, .. } = event {
+                sink.push(*outcome);
+            }
+        })
+        .detach();
+    let acc: Acc = AsyncAccumulator::builder(|batch: Batch<u32>| async move {
+        match batch.first() {
+            Some(1) => Err(Boom("the database is down")),
+            Some(2) => panic!("a bug in the batch function"),
+            _ => Ok(batch.iter().map(|_| Err(Boom("one item"))).collect()),
+        }
+    })
+    .max_batch_size(1)
+    .accumulation_interval(MS)
+    .controller(limit.clone())
+    .build()
+    .unwrap();
+
+    let failed = within(acc.submit(1), "the failed batch").await;
+    assert!(
+        matches!(failed, Err(Error::BatchFailed { .. })),
+        "{failed:?}"
+    );
+    let panicked = within(tokio::spawn(acc.submit(2)), "the panicked batch").await;
+    let panic = panicked.unwrap_err().into_panic();
+    let text = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(text.contains("a bug in the batch function"), "{text}");
+    let item = within(acc.submit(3), "the item's own failure").await;
+    assert_eq!(item, Err(Error::Task(Boom("one item"))));
+
+    assert_eq!(
+        outcomes.all(),
+        [
+            JobOutcome::Failed,
+            JobOutcome::Panicked,
+            JobOutcome::Succeeded
+        ]
+    );
+    assert_eq!(limit.snapshot().in_flight, 0);
 }

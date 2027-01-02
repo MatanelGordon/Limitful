@@ -7,8 +7,7 @@
 //! a caller's outcome never depends on another runtime being alive or driven.
 
 use std::{
-    convert::Infallible,
-    panic::catch_unwind,
+    panic::resume_unwind,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
@@ -20,11 +19,13 @@ use super::{
     batch_task::{self, Ran},
     compensation::Compensator,
     correlate::Correlation,
-    state::{Admission, Arrival, Effects, Limits, State},
+    state::{Admission, Arrival, Effects, Limits, State, announce},
     submit::{Entered, Home, Slot},
+    undo::CatchUnwind,
 };
 use crate::{
-    BoxFuture, Clock, Error, JobId, JobOptions, RejectReason, Shutdown, error::Refusal, events::Hub,
+    BoxFuture, CancelCause, Clock, Controller, Error, JobId, JobOptions, RejectReason, Shutdown,
+    clock::SleepCheck, error::Refusal, events::Hub,
 };
 
 pub(super) type BatchFn<I, T, E> =
@@ -36,11 +37,48 @@ pub(super) type Weigh<I> = Box<dyn Fn(&I) -> u32 + Send + Sync>;
 pub(super) type Gate<T, E> = Box<
     dyn Fn(
             JobOptions,
-            BoxFuture<'static, Result<Ran<T, E>, Infallible>>,
+            BoxFuture<'static, Ran<T, E>>,
         ) -> BoxFuture<'static, Result<Ran<T, E>, Refusal>>
         + Send
         + Sync,
 >;
+
+/// The panic of a batch, on its way through the controller.
+struct BatchPanic(Arc<str>);
+
+/// A [`Gate`] into `controller`. The controller sees how the call ended: a
+/// batch that returned `Err` is a failed job, and one that panicked is a
+/// panicked job.
+pub(super) fn gate<T, E>(controller: impl Controller) -> Gate<T, E>
+where
+    T: Send + 'static,
+    E: Send + Sync + 'static,
+{
+    Box::new(move |options, work| {
+        let judged = async move {
+            match work.await {
+                // Raised again, without a second report from the panic hook.
+                Ran::Panicked(message) => resume_unwind(Box::new(BatchPanic(message))),
+                ran @ Ran::Returned(Err(_)) => Err(ran),
+                ran => Ok(ran),
+            }
+        };
+        let job = controller.run_with(options, judged);
+        Box::pin(async move {
+            match CatchUnwind::new(Box::pin(job)).await {
+                Ok(Ok(ran) | Err(Error::Task(ran))) => Ok(ran),
+                // Only `Task` carries the work's own value, and it is matched
+                // above: what is left is the controller's refusal.
+                Ok(Err(refusal)) => Err(refusal.map_task(&mut |_| Error::Closed)),
+                Err(panic) => match panic.downcast::<BatchPanic>() {
+                    Ok(batch) => Ok(Ran::Panicked(batch.0)),
+                    // The controller's own: the task ends with it.
+                    Err(panic) => resume_unwind(panic),
+                },
+            }
+        })
+    })
+}
 
 /// The caller's functions. They are only ever called with no lock held.
 pub(super) struct Parts<I, T, E> {
@@ -56,6 +94,8 @@ pub(super) struct Inner<I, T, E> {
     pub(super) limits: Limits,
     pub(super) parts: Parts<I, T, E>,
     clock: Arc<dyn Clock>,
+    /// Whether the clock can wait on a caller's runtime.
+    sleeps: SleepCheck,
     pub(super) hub: Arc<Hub<AccumulatorEvent>>,
     state: Mutex<State<I, T, E>>,
     closed: Completion<()>,
@@ -82,6 +122,7 @@ where
             limits,
             parts,
             clock,
+            sleeps: SleepCheck::default(),
             hub,
             state: Mutex::new(state),
             closed,
@@ -219,7 +260,7 @@ where
             return Err(self.refuse(job_id, Refusal::InvalidJobOptions { reason }));
         }
         let runtime = Handle::try_current().ok();
-        if self.limits.tokio_time && runtime.is_some() && !timers_work() {
+        if runtime.is_some() && !self.sleeps.can_sleep(&*self.clock) {
             let reason = "this tokio runtime has no time driver, which the accumulation window \
                           and the timeouts need: build it with `enable_time`"
                 .to_owned();
@@ -244,7 +285,10 @@ where
             match &admission {
                 // This caller waits from now on, on a runtime that is driven.
                 Admission::Accepted(_) => effects.polled_on = polled_on,
-                Admission::Refused(refusal, _) => self.hub.push(|| rejected(job_id, refusal)),
+                // A token that had fired is an end of the item, not a rejection.
+                Admission::Refused(refusal, _) => self
+                    .hub
+                    .push(|| announce(job_id, refusal, CancelCause::Caller)),
             }
             admission
         });
@@ -330,12 +374,6 @@ impl<I, T, E> Inner<I, T, E> {
             listener_panics: self.hub.panics(),
         }
     }
-}
-
-/// Whether the tokio runtime of this thread can keep time. tokio has no
-/// question to ask: it panics when a timer is made without a time driver.
-fn timers_work() -> bool {
-    catch_unwind(|| drop(tokio::time::sleep_until(Instant::now()))).is_ok()
 }
 
 fn rejected(job_id: JobId, refusal: &Refusal) -> AccumulatorEvent {

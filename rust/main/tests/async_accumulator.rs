@@ -7,11 +7,11 @@ mod accumulator_support;
 use std::{sync::Arc, time::Duration};
 
 use accumulator_support::{
-    Acc, Boom, Bound, Events, Log, MS, Probe, all, doubled, hand_over, record,
+    Acc, Boom, Bound, Events, Log, MS, Probe, all, doubled, hand_over, record, within,
 };
 use futures::poll;
 use limitful::{
-    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, Correlation, Error, Shutdown,
+    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, Correlation, Error, Overflow, Shutdown,
 };
 use tokio::time::Instant;
 
@@ -510,4 +510,31 @@ async fn after_a_flush_the_next_item_starts_a_new_window() {
         events.started(),
         [(1, BatchReason::Flush), (1, BatchReason::Interval)]
     );
+}
+
+// R11-3, AA-028, AA-029: a flush covers the callers that wait for room, and fills batches with them as with queued items
+#[tokio::test(start_paused = true)]
+async fn flush_covers_the_callers_that_wait_for_room() {
+    let seen = Log::<Vec<u32>>::default();
+    let sink = seen.clone();
+    let acc: Acc = AsyncAccumulator::builder(move |batch: Batch<u32>| {
+        sink.push(batch.to_vec());
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(batch.iter().map(|n| Ok(n * 2)).collect())
+        }
+    })
+    .max_batch_size(3)
+    .max_queued(4)
+    .overflow(Overflow::UnboundedWait)
+    .accumulation_interval(Duration::from_secs(3600))
+    .build()
+    .unwrap();
+    let pending = hand_over(&acc, 1..=8).await;
+    assert_eq!(acc.snapshot().waiting, 1, "item 8 waits for room");
+    let origin = Instant::now();
+    within(acc.flush(), "the flush").await;
+    assert_eq!(origin.elapsed(), Duration::from_secs(3), "it waits for all");
+    assert_eq!(seen.all(), [vec![1, 2, 3], vec![4, 5, 6], vec![7, 8]]);
+    assert_eq!(all(pending).await, doubled(1..=8));
 }

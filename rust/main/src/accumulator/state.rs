@@ -39,8 +39,6 @@ pub(super) struct Limits {
     pub(super) batch_execution_timeout: Option<Duration>,
     /// Whether an injected controller admits each batch.
     pub(super) gated: bool,
-    /// Whether time is tokio's: no clock was injected.
-    pub(super) tokio_time: bool,
 }
 
 /// An item that waits: for room in the queue, or in the queue for a batch.
@@ -223,6 +221,10 @@ where
                 reason: "an accumulator runs its batches as tokio tasks; submit from inside a tokio runtime"
                     .to_owned(),
             }
+        } else if fired(arrival.cancellation.as_ref()) {
+            Refusal::Cancelled {
+                stage: CancelStage::PreAdmission,
+            }
         } else if arrival.start_by.is_some_and(|start_by| start_by < self.now) {
             Refusal::DeadlineUnreachable
         } else if self.waiting.is_empty() && self.queue.len() < limits.max_queued {
@@ -293,6 +295,10 @@ where
         self.queued_weight += u64::from(entry.weight);
         self.last_enqueued = Some(seq);
         self.open.arrive(&self.bounds, seq, entry.weight);
+        // A flush that saw this item in the waiting room covers it here too.
+        if self.flush_upto.is_some_and(|upto| seq <= upto) {
+            self.open.seal();
+        }
         let slot = Arc::clone(&entry.slot);
         self.queue.insert(seq, entry);
         effects.wakers.extend(slot.schedule(self.wake_at(seq)));
@@ -347,7 +353,7 @@ where
                 return;
             };
             self.forget_timer(seq, &entry);
-            if fired(&entry) {
+            if fired(entry.cancellation.as_ref()) {
                 let refusal = Refusal::Cancelled {
                     stage: CancelStage::PreAdmission,
                 };
@@ -449,20 +455,25 @@ where
         effects.wakers.extend(slot.schedule(self.wake_at(seq)));
     }
 
-    /// Whether anything handed over up to item `boundary` is still queued or running.
+    /// Whether anything handed over up to item `boundary` is still waiting for
+    /// room, queued or running.
     pub(super) fn outstanding(&self, boundary: u64) -> bool {
         let queued = self.queue.first_key_value();
+        let waiting = self.waiting.first_key_value();
         queued.is_some_and(|(seq, _)| *seq <= boundary)
+            || waiting.is_some_and(|(seq, _)| *seq <= boundary)
             || self
                 .running
                 .values()
                 .any(|running| running.first_seq <= boundary)
     }
 
-    /// Marks everything queued as flushed. Returns the boundary to wait for.
+    /// Marks everything handed over so far as flushed, the callers in the
+    /// waiting room included. Returns the boundary to wait for.
     pub(super) fn flush(&mut self) -> Option<u64> {
-        let boundary = self
-            .last_enqueued
+        let waiting = self.waiting.keys().next_back().copied();
+        let boundary = waiting
+            .max(self.last_enqueued)
             .filter(|_| self.phase != ControllerState::Closed)?;
         if !self.outstanding(boundary) {
             return None;
@@ -496,9 +507,8 @@ where
     }
 }
 
-/// Whether the item's own token has fired.
-pub(super) fn fired<I, T, E>(entry: &Entry<I, T, E>) -> bool {
-    let token = entry.cancellation.as_ref();
+/// Whether an item's own token has fired.
+pub(super) fn fired(token: Option<&CancellationToken>) -> bool {
     token.is_some_and(CancellationToken::is_cancelled)
 }
 

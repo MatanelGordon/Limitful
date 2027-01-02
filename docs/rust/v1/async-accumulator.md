@@ -355,6 +355,10 @@ uses the controller but never closes it, so close it yourself after the
 accumulator has drained. Do not combine `.controller(..)` with a retry inside
 the batch function ([Composition](#composition)).
 
+The controller sees how each batch call ended: a batch function that returns
+`Err` is a failed job of the controller, and one that panics a panicked job. A
+per-item `Err` in an `Ok` batch is not a failure of the call.
+
 A batch is formed when the controller admits it, and one batch asks the
 controller at a time. While the controller makes
 a batch wait, its items are still queued: they count toward `max_queued`, and
@@ -368,7 +372,10 @@ them. Two things follow from the controller being yours to close:
   busy: its `QueueFull` or `WaitingRoomFull` reaches items that the
   accumulator had accepted, also during a drain. Give a shared controller a
   queue (or `Overflow::Wait`) that has room for one waiting batch next to its
-  other work.
+  other work. Items in no due batch are not touched: they wait for their
+  window as before. Every batch that is already due still asks in turn, so
+  while the controller goes on refusing, each full batch in a long queue fails
+  too, as does what a `flush` or a drain covers.
 - If the controller **stops a running batch** (its `execution_timeout`, or
   `close(Shutdown::CancelPending)` on the controller), the controller drops
   the batch future. Every caller still waiting gets the controller's error
@@ -424,9 +431,9 @@ impl Db {
 
 `flush` is `async fn flush(&self)`. It closes the accumulating batch now —
 and as many full batches as the bounds need — and resolves once those batches
-have finished, so it works as a barrier (D-131). A batch that already runs
-with items handed over before the flush is waited for too, also during a
-drain. It never fails: on an empty
+have finished, so it works as a barrier (D-131). It covers callers that still
+wait for queue room, and a batch that already runs with items handed over
+before the flush is waited for too, also during a drain. It never fails: on an empty
 or closed accumulator it returns at once, and concurrent flushes coalesce into
 one boundary. It does **not** stop intake; `close(Shutdown::Drain)` is the
 final flush that also refuses new items.
@@ -529,6 +536,9 @@ impl Inventory {
   is never retried and never changes an outcome already delivered. Disposal
   (`closed()`) waits for pending compensation
   ([D-188](../../decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch)).
+  One call can still start afterwards: a result that reached its `Submit` is
+  compensated when that future is dropped without having read it, also after
+  `closed()` resolved. Finish or drop every `Submit` before the process ends.
 
 ## Options and defaults
 

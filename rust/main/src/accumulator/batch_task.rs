@@ -7,7 +7,6 @@
 //! when its runtime shut down cannot be resumed, so its callers are told.
 
 use std::{
-    convert::Infallible,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -192,7 +191,7 @@ where
             let outcome = || Raw::Stopped(unplaced.clone());
             Some(state.abandon(limits, claim.batch, &outcome, effects))
         } else {
-            state.release(limits, id);
+            state.release(id);
             if let Some(upto) = tried {
                 state.refuse_upto(upto, &unplaced, effects);
             }
@@ -224,7 +223,7 @@ where
                 let options = JobOptions::new().cancellation(admission);
                 gate(options, Box::pin(work)).await
             }
-            _ => work.await.map_err(|never| match never {}),
+            _ => Ok(work.await),
         };
         let formed = match &mut *lock(&self.stage) {
             Stage::Running(formed) => Some((
@@ -281,13 +280,13 @@ where
 
     /// What runs inside the controller's admission: take the batch, call the
     /// batch function, and wait for it.
-    fn work(&self) -> impl Future<Output = Result<Ran<T, E>, Infallible>> + Send + 'static {
+    fn work(&self) -> impl Future<Output = Ran<T, E>> + Send + 'static {
         let inner = Arc::clone(&self.inner);
         let stage = Arc::clone(&self.stage);
         let id = self.id;
         async move {
             let Some(claim) = Self::take_batch(&inner, &stage, id) else {
-                return Ok(Ran::Nothing);
+                return Ran::Nothing;
             };
             // From here on it is the caller's code, and it may panic.
             let parts = &inner.parts;
@@ -297,14 +296,14 @@ where
             }));
             let copies = match copies {
                 Ok(copies) => copies,
-                Err(panic) => return Ok(Ran::Panicked(describe("`Clone` of an input", panic))),
+                Err(panic) => return Ran::Panicked(describe("`Clone` of an input", panic)),
             };
             let keys = catch_unwind(AssertUnwindSafe(|| {
                 parts.correlation.input_keys(&claim.inputs)
             }));
             let keys = match keys {
                 Ok(keys) => keys,
-                Err(panic) => return Ok(Ran::Panicked(describe(KEY_FUNCTION, panic))),
+                Err(panic) => return Ran::Panicked(describe(KEY_FUNCTION, panic)),
             };
             if let Stage::Running(formed) = &mut *lock(&stage) {
                 formed.copies = copies;
@@ -314,12 +313,12 @@ where
             let batch = Batch::new(claim.inputs, claim.token, claim.total_weight);
             let call = match catch_unwind(AssertUnwindSafe(|| (parts.batch)(batch))) {
                 Ok(call) => call,
-                Err(panic) => return Ok(Ran::Panicked(describe(BATCH_FUNCTION, panic))),
+                Err(panic) => return Ran::Panicked(describe(BATCH_FUNCTION, panic)),
             };
-            Ok(match CatchUnwind::new(call).await {
+            match CatchUnwind::new(call).await {
                 Ok(returned) => Ran::Returned(returned),
                 Err(panic) => Ran::Panicked(describe(BATCH_FUNCTION, panic)),
-            })
+            }
         }
     }
 
@@ -433,7 +432,7 @@ where
     fn refused(&self, refusal: &Refusal) {
         let limits = &self.inner.limits;
         self.inner.commit_here(|state, effects| {
-            state.release(limits, self.id);
+            state.release(self.id);
             state.refuse_batch(limits, refusal, effects);
             *lock(&self.stage) = Stage::Done;
         });
@@ -445,8 +444,13 @@ where
         let limits = &inner.limits;
         match stage {
             Stage::Done => {}
+            // A new task would ask the controller again, and panic again.
+            Stage::Admitting { .. } if failed => inner.commit(|state, effects| {
+                let message = Arc::from(ADMISSION_PANICKED);
+                state.panic_admission(limits, self.id, &message, effects);
+            }),
             // Whatever is still due starts again, on a runtime that is left.
-            Stage::Admitting { .. } => inner.commit(|state, _| state.release(limits, self.id)),
+            Stage::Admitting { .. } => inner.commit(|state, _| state.release(self.id)),
             // Nothing of the batch has run: it starts again elsewhere.
             Stage::Ready(claim) => {
                 let stage = Arc::new(Mutex::new(Stage::Ready(claim)));
@@ -488,6 +492,8 @@ where
     }
 }
 
+const ADMISSION_PANICKED: &str =
+    "a function behind the injected controller panicked while it admitted the batch";
 const BATCH_FUNCTION: &str = "the batch function";
 const KEY_FUNCTION: &str = "the key function of the correlation";
 

@@ -5,7 +5,7 @@ use std::{fmt, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 use super::{
     AccumulatorEvent, AsyncAccumulator, Batch, OverMaxPolicy,
     compensation::{Compensation, CompensationError, Compensator},
-    core::{Inner, Parts, Weigh},
+    core::{self, Inner, Parts, Weigh},
     correlate::Correlation,
     plan::{Bounds, WeightBound},
     state::Limits,
@@ -309,11 +309,15 @@ where
     /// the controller at a time. The accumulator never closes the controller.
     ///
     /// If the controller refuses a batch, the items of that batch fail with
-    /// its refusal. That includes a controller that is only busy: a
+    /// its refusal, as does every batch that is due while it goes on refusing;
+    /// items in no batch stay queued. That includes a controller that is only busy: a
     /// `QueueFull` or `WaitingRoomFull` of the controller reaches items that
     /// this accumulator had accepted, so give the controller a queue that
     /// holds the batches you let wait. If the controller stops a batch that is
     /// running, every caller still waiting gets the controller's error.
+    ///
+    /// The controller sees how each call ended: a batch function that returns
+    /// `Err` is a failed job, and one that panics a panicked job.
     ///
     /// # Examples
     ///
@@ -339,9 +343,7 @@ where
     /// ```
     pub fn controller(self, controller: impl Controller) -> Self {
         self.with(|config| {
-            config.parts.gate = Some(Box::new(move |options, work| {
-                Box::pin(controller.run_with(options, work))
-            }));
+            config.parts.gate = Some(core::gate(controller));
         })
     }
 
@@ -467,7 +469,6 @@ where
             item_execution_timeout: config.item_execution_timeout,
             batch_execution_timeout: config.batch_execution_timeout,
             gated: config.parts.gate.is_some(),
-            tokio_time: config.clock.is_none(),
         };
         let clock = config.clock.unwrap_or_else(|| Arc::new(TokioClock));
         let hub = Hub::new(config.listeners);

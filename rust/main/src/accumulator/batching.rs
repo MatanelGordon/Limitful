@@ -164,11 +164,13 @@ where
         self.slots_held = self.slots_held.saturating_sub(1);
     }
 
-    /// Gives back the batching slot of a task that formed no batch.
-    pub(super) fn release(&mut self, limits: &Limits, task: u64) {
+    /// Gives back the batching slot of a task that formed no batch. No batch
+    /// has run in it, so nothing queued has waited for one: it marks no
+    /// backlog, and what is not due yet waits for its window.
+    pub(super) fn release(&mut self, task: u64) {
         if self.admitting.as_ref().is_some_and(|(id, _)| *id == task) {
             self.admitting = None;
-            self.free_slot(limits);
+            self.slots_held = self.slots_held.saturating_sub(1);
         }
     }
 
@@ -188,7 +190,7 @@ where
             self.admitting = None;
             Some(claim)
         } else {
-            self.release(limits, task);
+            self.release(task);
             None
         }
     }
@@ -202,7 +204,7 @@ where
             // been polled since: a cancelled item joins no batch.
             let members = self.queue.iter().take(planned.count);
             let cancelled: Vec<u64> = members
-                .filter_map(|(seq, entry)| fired(entry).then_some(*seq))
+                .filter_map(|(seq, entry)| fired(entry.cancellation.as_ref()).then_some(*seq))
                 .collect();
             if cancelled.is_empty() {
                 return self.start_batch(limits, planned, reason, effects);
@@ -330,6 +332,34 @@ where
         for (_, entry) in self.take_head(planned.count) {
             self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
         }
+    }
+
+    /// A function behind the controller panicked while `task` asked it to
+    /// admit the batch at the head of the queue: the callers of that batch see
+    /// the panic, and the slot goes back.
+    pub(super) fn panic_admission(
+        &mut self,
+        limits: &Limits,
+        task: u64,
+        message: &Arc<str>,
+        effects: &mut Effects<I>,
+    ) {
+        if self.admitting.as_ref().is_none_or(|(id, _)| *id != task) {
+            return;
+        }
+        if let Some((_, planned)) = self.next(limits) {
+            for (_, entry) in self.take_head(planned.count) {
+                let job_id = entry.job_id;
+                let outcome = JobOutcome::Panicked;
+                self.hub
+                    .push(|| AccumulatorEvent::ItemFinished { job_id, outcome });
+                let settled = Settled::Panicked(Arc::clone(message));
+                let waker = entry.slot.settle_returning(settled, Box::new(entry.input));
+                effects.wakers.extend(waker);
+                effects.progress = true;
+            }
+        }
+        self.release(task);
     }
 
     /// Fails the queued items up to number `upto` with `refusal`: their batch

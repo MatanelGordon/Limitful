@@ -12,7 +12,7 @@ use accumulator_support::{
 use futures::poll;
 use limitful::{
     AccumulatorBuilder, AccumulatorEvent, AsyncAccumulator, Batch, ConfigError, Correlation, Error,
-    JobOptions, JobOutcome, Overflow, RejectReason, Shutdown, accumulator::Submit,
+    JobOptions, JobOutcome, Overflow, RejectReason, Shutdown, TokioClock, accumulator::Submit,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -287,6 +287,28 @@ fn a_runtime_without_timers_refuses_the_submission() {
     assert!(probe.seen.all().is_empty(), "no batch ran");
     // The same accumulator works on a runtime that keeps time.
     assert_eq!(runtime(true).block_on(acc.submit(2)), Ok(4));
+}
+
+// R11-9, RS-009, D-116: a clock that is tokio's, injected by hand, is asked like the default one, so the submission is refused and does not panic
+#[test]
+fn an_injected_tokio_clock_without_timers_refuses_the_submission() {
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(MS)
+        .clock(TokioClock)
+        .build()
+        .unwrap();
+    let timeless = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let outcome = timeless.block_on(acc.submit(1));
+    assert!(
+        matches!(&outcome, Err(Error::InvalidJobOptions { reason }) if reason.contains("enable_time")),
+        "{outcome:?}"
+    );
+    assert_eq!(acc.snapshot().queued, 0);
 }
 
 // A batch id starts with the accumulator's name, which is generated when none is given
