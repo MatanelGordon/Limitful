@@ -13,7 +13,9 @@ type OutputKey<T, E> = Arc<dyn Fn(&Result<T, E>) -> String + Send + Sync>;
 
 /// How the results of a batch function are matched to its inputs.
 ///
-/// The default is [`positional`](Self::positional).
+/// The default is [`positional`](Self::positional). Pass another to
+/// [`AccumulatorBuilder::correlation`](crate::AccumulatorBuilder::correlation)
+/// when the service you call answers in its own order or leaves answers out.
 pub struct Correlation<I, T, E>(Mode<I, T, E>);
 
 enum Mode<I, T, E> {
@@ -63,6 +65,41 @@ impl<I, T, E> Correlation<I, T, E> {
     /// [`Error::ContractViolation`](crate::Error::ContractViolation).
     ///
     /// Both functions run outside every lock, on the task that runs the batch.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, Correlation};
+    /// use std::time::Duration;
+    ///
+    /// type Row = (u32, String);
+    ///
+    /// /// Answers in its own order, like `SELECT .. WHERE id IN (..)`.
+    /// async fn names(ids: Batch<u32>) -> Result<Vec<Result<Row, std::io::Error>>, std::io::Error> {
+    ///     Ok(ids.iter().rev().map(|id| Ok((*id, format!("user {id}")))).collect())
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let by_id = Correlation::keyed(
+    ///     |id: &u32| id.to_string(),
+    ///     |row: &Result<Row, std::io::Error>| match row {
+    ///         Ok((id, _)) => id.to_string(),
+    ///         Err(_) => String::new(), // matches no input, so the batch fails
+    ///     },
+    /// );
+    /// let users = AsyncAccumulator::builder(names)
+    ///     .max_batch_size(2)
+    ///     .accumulation_interval(Duration::from_millis(10))
+    ///     .correlation(by_id)
+    ///     .build()?;
+    ///
+    /// let (first, second) = tokio::join!(users.submit(1), users.submit(2));
+    /// assert_eq!(first?.1, "user 1");
+    /// assert_eq!(second?.1, "user 2");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn keyed(
         input_key: impl Fn(&I) -> String + Send + Sync + 'static,
         output_key: impl Fn(&Result<T, E>) -> String + Send + Sync + 'static,

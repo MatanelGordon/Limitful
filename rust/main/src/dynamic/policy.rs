@@ -321,6 +321,32 @@ impl<Queue> fmt::Debug for RateGroup<Queue> {
 /// It becomes a [`GroupPolicy`] once [`max_queued`](Self::max_queued) is set:
 /// with `.into()`, by being returned from `configure_group`, or checked at once
 /// with [`build`](ThroughputGroup::build).
+///
+/// It takes the options of a
+/// [`ThroughputBuilder`](crate::ThroughputBuilder) that concern one group:
+///
+/// ```
+/// use limitful::{DynamicGroupController, GroupPolicy, Pacing, ThroughputStrategy};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // Each API key: 20 starts a second, spread evenly, and 200 waiting.
+/// let per_key = DynamicGroupController::builder(|_: &String| {
+///     let strategy = ThroughputStrategy::SlidingWindow;
+///     GroupPolicy::throughput(20, Duration::from_secs(1), strategy)
+///         .pacing(Pacing::Smooth)
+///         .max_queued(200)
+/// })
+/// .idle_time_to_live(Duration::from_secs(600))
+/// .max_active_groups(10_000)
+/// .build()?;
+///
+/// per_key.run(String::from("key-1"), async { Ok::<_, std::io::Error>(()) }).await?;
+/// assert_eq!(per_key.snapshot().throughput_groups, 1);
+/// # Ok(())
+/// # }
+/// ```
 #[must_use = "a policy does nothing until `configure_group` returns it"]
 pub struct ThroughputGroup<Queue = Unset> {
     credits: CreditOptions,

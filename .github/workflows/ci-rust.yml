@@ -72,3 +72,12 @@ jobs:
             cargo "+$version" check -p "$crate" --all-features --locked
             echo "::endgroup::"
           done
+
+  docs-examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      # Every Rust example on the v1 pages is compiled against the crates in rust/ and checked with rustfmt.
+      - run: ../docs/rust/v1/_dx-harness/check.sh --real

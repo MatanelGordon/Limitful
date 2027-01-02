@@ -10,6 +10,9 @@ publish = false
 
 [dev-dependencies]
 limitful = { path = "../../../../../rust/main" }
+limitful-opentelemetry = { path = "../../../../../rust/opentelemetry" }
+limitful-telemetry = { path = "../../../../../rust/telemetry", features = ["tracing", "metrics"] }
+limitful-tower = { path = "../../../../../rust/tower" }
 anyhow = "1"
 # Private to Limitful core (RS-020); here only so building-blocks.md and RS-020 compile.
 asyncband = { version = "0.8.1", features = ["semaphore", "shutdown", "completion", "oneshot", "latch"] }

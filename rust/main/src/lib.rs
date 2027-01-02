@@ -26,6 +26,8 @@
 //! | --- | --- |
 //! | At most N operations in flight | [`RateController`] |
 //! | At most N starts per period | [`ThroughputController`] |
+//! | A limit per runtime key (tenant, API key, IP), or per known class with an enum key | [`DynamicGroupController`] |
+//! | Many callers' items turned into one bulk call | [`AsyncAccumulator`], with [`AccumulatorBuilder::weigh_by`] for a weight budget |
 //! | Identical concurrent calls answered by one call | [`Controlled::share_job_by`] |
 //! | Retry with backoff, without holding a slot while waiting | [`Retry`] |
 //! | A named operation, or one that refuses queued duplicates | [`RateController::wrap`], [`Controlled::deduplicate_by`] |
@@ -48,6 +50,11 @@
 //! - `spawn(future)` runs the job as a tokio task and returns a [`JobHandle`].
 //! - `can_start_now` and `estimated_start_at` answer without reserving
 //!   anything, so that you can shed load early.
+//!
+//! A [`DynamicGroupController`] takes the key first, `run(key, future)`, and
+//! [`DynamicGroupController::group`] gives one key's group with the methods
+//! above. An [`AsyncAccumulator`] takes items, not futures:
+//! `submit(item)` resolves to the result for that item.
 //!
 //! A controller is a cheap handle: clones share one queue and one limit. Build
 //! it once and keep it. A controller built per request limits nothing.
@@ -80,9 +87,9 @@
 //!   Under `#[tokio::test(start_paused = true)]` every timeout is virtual, and
 //!   [`ManualClock`] moves only when a test says so.
 //! - **Nothing runs before first use.** A builder spawns nothing and needs no
-//!   runtime. Jobs with a deadline or a timeout, and every job of a
-//!   [`ThroughputController`], must be submitted from inside a tokio runtime
-//!   with time enabled.
+//!   runtime. Jobs with a deadline or a timeout, every job of a
+//!   [`ThroughputController`] and every item of an [`AsyncAccumulator`] must
+//!   be submitted from inside a tokio runtime with time enabled.
 //!
 //! # Shutdown
 //!
@@ -97,9 +104,9 @@
 //!
 //! A controller reports each change as a [`ControllerEvent`] to the listeners
 //! given to `on_event` on its builder or to `subscribe`. Listeners are called
-//! one at a time, in the order of the changes, with no lock held. `snapshot`
-//! returns the state at one moment as a plain value, such as a
-//! [`RateSnapshot`].
+//! one at a time, in the order of the changes, with no lock held. An
+//! accumulator reports [`AccumulatorEvent`]s the same way. `snapshot` returns
+//! the state at one moment as a plain value, such as a [`RateSnapshot`].
 //!
 //! # Cargo features and Rust version
 //!

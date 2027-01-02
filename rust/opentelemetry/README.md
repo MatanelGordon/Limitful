@@ -56,6 +56,14 @@ Every measurement also carries the attributes you give to `attributes(..)`.
 `task_name` is recorded only for the names you allow. Job ids and group keys
 never become attributes.
 
+The two histograms record seconds and ask the SDK for these bucket boundaries,
+in seconds, from a millisecond to ten minutes:
+
+`0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
+120, 300, 600`
+
+A view of yours on the SDK's meter provider replaces them.
+
 ## Minimum Rust version
 
 1.86, the same as `limitful`.

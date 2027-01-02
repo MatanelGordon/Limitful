@@ -12,6 +12,7 @@ ready.
 [dependencies]
 limitful = "1"
 limitful-tower = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
 tower = { version = "0.5", features = ["util"] }
 ```
 
@@ -47,6 +48,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **The error is `limitful::Error<S::Error>`.** The inner service's error
   arrives unchanged in `Error::Task`; every other variant is the controller's
   own outcome. In axum, turn it into a response with `HandleErrorLayer`.
+- **Under tower's `timeout`, `buffer` or `load_shed`.** These need an error that
+  converts into a `BoxError`. That holds while the inner error is an error type
+  of yours. When it is itself a `BoxError`, because one of those layers is also
+  inside, add `.map_err(ControllerError::from)` directly outside the
+  `ControllerLayer`; `ControllerError` gives the controller's error back with
+  `into_inner`.
 - **Dropping the response future cancels the request.** A queued request is
   removed and never runs; a running one is dropped and its slot is released.
 - **Clones share one budget.** Every service made by one layer, and every clone
