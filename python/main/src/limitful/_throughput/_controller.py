@@ -79,8 +79,10 @@ class ThroughputController(QueueController):
     quota or a bucket's capacity; `classify` tells it what each failure meant.
 
     With `synchronization=`, which must be a loose scope, this process holds its
-    share of `limit`: `limit` divided by the live instances, never below one. No
-    call is made per job. `quota`, `minimum_start_spacing` and `TokenBucket`
+    share of `limit`: the scope's `local_share` if it has one, else `limit` divided
+    by the live instances. With more instances than `limit`, the scope's split
+    gives some of them nothing; without one, each starts one job per
+    `per * live / limit`. No call is made per job. `quota`, `minimum_start_spacing` and `TokenBucket`
     cannot be divided and are refused with it.
 
     Do not await `aclose` from
@@ -166,7 +168,11 @@ class ThroughputController(QueueController):
         self._share = (
             None
             if synchronization is None
-            else LooseShare(synchronization, dispatcher=lambda: self._dispatcher)
+            else LooseShare(
+                synchronization,
+                dispatcher=lambda: self._dispatcher,
+                rate=lambda: (gate.limit, gate.per),
+            )
         )
         self._scope = synchronization
         super().__init__(
@@ -418,7 +424,8 @@ class ThroughputController(QueueController):
         if self._scope is None:
             return SyncStatus("local", "healthy", 1, effective)
         status = self._scope.status()
-        return SyncStatus(status.mode, status.state, status.live_instances, effective)
+        share = 0 if self._share is not None and self._share.idle() else effective
+        return SyncStatus(status.mode, status.state, status.live_instances, share)
 
     def _require_open(self) -> None:
         self._bind_loop()

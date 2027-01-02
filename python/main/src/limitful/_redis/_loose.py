@@ -27,6 +27,10 @@ class _LooseScope(RedisScope):
     def capabilities(self) -> frozenset[Capability]:
         return LOOSE_CAPABILITIES
 
+    def local_share(self, limit: int) -> int:
+        """This instance's part of `limit`: the parts add up to it, so some may be zero."""
+        return self._provider.share(limit)
+
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         """Answer in memory against this instance's share."""
         provider = self._provider
