@@ -64,6 +64,11 @@ func WithClock(clock Clock) TimedOption {
 // lock. Calls may be concurrent and a slow observer delays the work it
 // observes. A panic in it is contained and reported to the subscriptions as a
 // [Failed] event. Without a subscription nobody hears of it.
+//
+// Do not leave observe through [runtime.Goexit], which t.FailNow and t.Fatal
+// call. It ends the goroutine that caused the event, which may be one that has
+// called Do or Close, and the other events of that moment are lost. In a test,
+// use t.Error.
 func WithObserver(observe func(Event)) ObservedOption {
 	return option{"WithObserver", notNil(observe), func(c *config) { c.observer = observe }}
 }

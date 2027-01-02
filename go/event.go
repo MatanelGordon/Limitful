@@ -265,6 +265,16 @@ func (h *eventHub) close() {
 	}
 }
 
+// silent reports whether nobody listens, so that no event has to be built.
+func (h *eventHub) silent() bool {
+	if h.observer != nil {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.subs) == 0
+}
+
 // protect runs fn and turns a panic into a [*PanicError].
 func protect(fn func() error) (err error) {
 	defer func() {

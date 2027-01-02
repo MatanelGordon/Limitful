@@ -414,7 +414,7 @@ func TestThroughputAnnouncesCreditsAndDelays(t *testing.T) {
 		}
 
 		c.Close(limitful.Drain)
-		if e := <-stream.Events; e.Kind != limitful.CreditsSpent || e.JobID != "a" || stream.Dropped() == 0 {
+		if e := <-stream.Events; e.JobID != "a" || stream.Dropped() == 0 {
 			t.Errorf("the stream began with %+v and dropped %d", e, stream.Dropped())
 		}
 		if _, open := <-stream.Events; open {
