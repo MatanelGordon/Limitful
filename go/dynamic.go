@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -47,6 +48,9 @@ func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group Gro
 	}
 	if err != nil {
 		return nil, within("group", err)
+	}
+	if group.kind == concurrencyGroup {
+		c.owner.checkLimit("every group", group.limit)
 	}
 	return c, nil
 }
@@ -180,6 +184,13 @@ func (c *DynamicGroupController[I, K]) Snapshot() DynamicSnapshot {
 	c.owner.Lock()
 	defer c.owner.Unlock()
 	return c.groups.snapshot()
+}
+
+// Warnings returns what the configuration says that cannot work as written, such
+// as a limit above [WithGlobalConcurrency]. The controller runs all the same. The
+// policies of [NewDynamicGroupControllerFunc] are not known here.
+func (c *DynamicGroupController[I, K]) Warnings() []ConfigWarning {
+	return slices.Clone(c.owner.warnings)
 }
 
 // Subscribe returns a stream of the events of all groups that holds up to

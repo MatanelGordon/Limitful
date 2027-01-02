@@ -308,7 +308,7 @@ func TestCancelledJobKeepsItsGroup(t *testing.T) {
 		queued := submit(ctx, c.For("b"), mustNotRun(t))
 		elapse(time.Hour)
 		cancel()
-		<-queued
+		wantRefusal(t, <-queued, limitful.ErrCancelled, limitful.Queued)
 		elapse(time.Minute - 1)
 		wantRefusal(t, c.For("c").Do(t.Context(), mustNotRun(t)), limitful.ErrGroupCapacityReached, "")
 		running.finish(nil)

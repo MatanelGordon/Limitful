@@ -143,11 +143,9 @@ const sweepSteps = 8
 // group can be evicted.
 func (t *groupTable[K]) sweep(now time.Time, needRoom bool) (evicted []string) {
 	for step := 0; len(t.byDue) > 0; step++ {
-		if step >= sweepSteps && !(needRoom && len(t.groups) >= t.limit) {
-			break
-		}
+		full := needRoom && len(t.groups) >= t.limit
 		g := t.byDue[0]
-		if g.due.After(now) {
+		if g.due.After(now) || step >= sweepSteps && !full {
 			break
 		}
 		if g.due = t.evictable(g, now); g.due.After(now) {

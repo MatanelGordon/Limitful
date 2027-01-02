@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -428,10 +429,11 @@ func TestGroupedGracefulPeriod(t *testing.T) {
 func TestSampledGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		seen := &recorder{}
-		want := 1
+		var want atomic.Int64
+		want.Store(1)
 		c := newGrouped(t, []limitful.Group[string]{
 			limitful.NewGroup("card", 3, input("card"), limitful.WithMaxScalingDelta(3),
-				limitful.WithSample(func(context.Context, limitful.WorkerSnapshot) (int, error) { return want, nil })),
+				limitful.WithSample(func(context.Context, limitful.WorkerSnapshot) (int, error) { return int(want.Load()), nil })),
 			limitful.NewGroup("bank", 1, input("bank")),
 		}, limitful.WithObserver(seen.observe))
 		first := hold(t.Context(), c.For("card"))
@@ -441,7 +443,7 @@ func TestSampledGroup(t *testing.T) {
 		if s := c.Snapshot().Groups["card"]; s.Allocation != 1 || s.Queued != 1 {
 			t.Errorf("after the first sample: %+v", s)
 		}
-		want = 2
+		want.Store(2)
 		wantNil(t, <-second)
 		first.finish(nil)
 		c.Close(limitful.Drain)
@@ -501,4 +503,23 @@ func TestGroupGateChecksItsArguments(t *testing.T) {
 	defer c.Close(limitful.Drain)
 	wantRefusal(t, c.For("a").Do(t.Context(), nil), limitful.ErrInvalidConfig, "")
 	wantRefusal(t, c.For("a").Do(nil, nothing), limitful.ErrInvalidConfig, "") //nolint:staticcheck // the mistake under test
+}
+
+// A limit that the global ceiling makes unreachable is a warning, not an error.
+func TestLimitAboveTheCeilingIsAWarning(t *testing.T) {
+	c := newGrouped(t, cardAndBank(5, 2), limitful.WithGlobalConcurrency(3))
+	defer c.Close(limitful.Drain)
+	if w := c.Warnings(); len(w) != 1 || w[0].Setting != "WithGlobalConcurrency" || !strings.Contains(w[0].Message, `"card"`) {
+		t.Errorf("unexpected warnings %v", w)
+	}
+	tenants := newTenants(t, slotsFor(5), time.Minute, 1, limitful.WithGlobalConcurrency(3))
+	defer tenants.Close(limitful.Drain)
+	if w := tenants.Warnings(); len(w) != 1 {
+		t.Errorf("unexpected warnings %v", w)
+	}
+	plain := newTenants(t, slotsFor(5), time.Minute, 1)
+	defer plain.Close(limitful.Drain)
+	if w := plain.Warnings(); len(w) != 0 {
+		t.Errorf("unexpected warnings %v", w)
+	}
 }

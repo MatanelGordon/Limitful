@@ -3,6 +3,7 @@ package limitful
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 )
 
@@ -46,9 +47,10 @@ func (g *GroupGate) submit(ctx context.Context, s submission) error {
 // their groups, one stream of events and one shutdown.
 type groupOwner struct {
 	*domain
-	hub     *eventHub
-	stopped atomic.Bool
-	done    chan struct{}
+	hub      *eventHub
+	warnings []ConfigWarning
+	stopped  atomic.Bool
+	done     chan struct{}
 }
 
 func newGroupOwner(prefix string, c *config) *groupOwner {
@@ -56,6 +58,16 @@ func newGroupOwner(prefix string, c *config) *groupOwner {
 		domain: newDomain(c),
 		hub:    newEventHub(nextID(prefix), c.clock, c.observer),
 		done:   make(chan struct{}),
+	}
+}
+
+// checkLimit warns about a group that can never use its whole limit.
+func (o *groupOwner) checkLimit(group string, limit int) {
+	if o.ceiling != nil && limit > o.ceiling.limit {
+		o.warnings = append(o.warnings, ConfigWarning{
+			Setting: "WithGlobalConcurrency",
+			Message: fmt.Sprintf("%s may run %d jobs, but all groups together only %d", group, limit, o.ceiling.limit),
+		})
 	}
 }
 

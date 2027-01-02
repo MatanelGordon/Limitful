@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Group is one static group of a [GroupedRateController]. Create it with
@@ -95,6 +96,7 @@ func NewGroupedRateController[I any](groups []Group[I], options ...GroupedOption
 		if err != nil {
 			return nil, within(fmt.Sprintf("group %q", g.name), err)
 		}
+		controller.owner.checkLimit(fmt.Sprintf("group %q", g.name), g.concurrency)
 		controller.groups = append(controller.groups, staticGroup[I]{match: g.match, engine: e})
 		if g.name == c.defaultGroup {
 			controller.fallback = e
@@ -147,6 +149,11 @@ func (c *GroupedRateController[I]) Snapshot() GroupedSnapshot {
 	}
 	return snapshot
 }
+
+// Warnings returns what the configuration says that cannot work as written, such
+// as a group whose limit is above [WithGlobalConcurrency]. The controller runs
+// all the same.
+func (c *GroupedRateController[I]) Warnings() []ConfigWarning { return slices.Clone(c.owner.warnings) }
 
 // Subscribe returns a stream of the events of all groups that holds up to
 // buffer undelivered ones. Further events are dropped and counted, so a slow
