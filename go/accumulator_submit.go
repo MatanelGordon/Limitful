@@ -47,8 +47,8 @@ func (b *batcher[I, O]) take(ctx context.Context, input I) (*batchItem[I, O], er
 	b.mu.Lock()
 	b.admit(it, refusal, &fx)
 	b.mu.Unlock()
+	b.watch(it) // first, because an observer may end this goroutine
 	b.apply(&fx)
-	b.watch(it)
 	return it, nil
 }
 

@@ -396,3 +396,30 @@ func TestAccumulatorLeavesNoTimer(t *testing.T) {
 		}
 	})
 }
+
+// stale is a context that has ended without saying so on its channel, as a
+// context does between its end and the run of its AfterFunc.
+type stale struct {
+	context.Context
+	err error
+}
+
+func (s *stale) Err() error { return s.err }
+
+// QA-009 without the help of the scheduler: the caller has left, its AfterFunc
+// has not run yet, and the batch becomes full.
+func TestEndedContextIsInNoBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		a := newPlain(t, d.batch, 2, time.Minute, hooks{})
+		defer a.Close(limitful.Drain)
+		gone := &stale{Context: context.WithoutCancel(t.Context())}
+		left := enqueueWith(gone, t, a, 1)
+		gone.err = context.Canceled
+		stayed := enqueue(t, a, 2, 3)
+		wantRefusals(t, limitful.ErrCancelled, limitful.Queued, left)
+		d.wantBatches(t, []int{2, 3})
+		d.call(t, 0).succeed()
+		wantValues(t, stayed, 20, 30)
+	})
+}

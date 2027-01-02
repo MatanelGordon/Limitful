@@ -2,6 +2,8 @@ package limitful
 
 import (
 	"context"
+	"math"
+	"math/bits"
 	"strconv"
 	"time"
 )
@@ -97,6 +99,7 @@ func (it *batchItem[I, O]) lapsed(now time.Time) error {
 type itemList[I, O any] struct {
 	first, last *batchItem[I, O]
 	len         int
+	weight      weightSum
 }
 
 func (l *itemList[I, O]) add(it *batchItem[I, O]) {
@@ -108,6 +111,7 @@ func (l *itemList[I, O]) add(it *batchItem[I, O]) {
 	}
 	l.last = it
 	l.len++
+	l.weight = l.weight.plus(weigh(it.weight))
 }
 
 // remove takes it, which must be in the list, out of it.
@@ -124,6 +128,32 @@ func (l *itemList[I, O]) remove(it *batchItem[I, O]) {
 	}
 	it.prev, it.next = nil, nil
 	l.len--
+	l.weight = l.weight.minus(weigh(it.weight))
+}
+
+// weightSum is the exact total of any number of weights. Two items may weigh
+// more together than an int, or three than a uint64, can hold.
+type weightSum struct{ high, low uint64 }
+
+// weigh returns the sum of one weight, which is not negative.
+func weigh(weight int) weightSum { return weightSum{low: uint64(weight)} }
+
+func (s weightSum) plus(other weightSum) weightSum {
+	low, carry := bits.Add64(s.low, other.low, 0)
+	return weightSum{s.high + other.high + carry, low}
+}
+
+func (s weightSum) minus(other weightSum) weightSum {
+	low, borrow := bits.Sub64(s.low, other.low, 0)
+	return weightSum{s.high - other.high - borrow, low}
+}
+
+// int returns the total, or the largest int if it is above that.
+func (s weightSum) int() int {
+	if s.high > 0 || s.low > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(s.low)
 }
 
 // batchLimits bounds one batch. Zero means no bound.
