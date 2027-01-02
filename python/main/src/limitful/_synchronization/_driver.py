@@ -28,7 +28,7 @@ from .._scheduler import Blocked, Dispatcher, Request, Scheduler
 from .._scheduler._jobs import Job, JobState
 from .._scheduler._timers import TimerHandle
 from .._snapshots import SyncStatus
-from ._share import reported_share
+from ._share import report_watch_failure, reported_share
 from ._types import (
     ClaimIdentity,
     DeniedClaim,
@@ -104,6 +104,8 @@ class ClaimDriver:
         self._released = False
         self._watcher: asyncio.Task[None] | None = None
         self._degraded_since: float | None = None
+        # Whether a failed `wait_changed` was already reported, until it recovers.
+        self._watch_reported = False
 
     def follow(
         self, queue: Scheduler, *, dispatcher: Dispatcher, hub: EventHub, source: str
@@ -373,6 +375,8 @@ class ClaimDriver:
 
     def _recover(self) -> None:
         since, self._degraded_since = self._degraded_since, None
+        if since is not None:
+            self._watch_reported = False  # a later failure is a new outage
         if since is not None and self._hub.has_listeners:
             now = self._clock.now()
             self._hub.emit(SynchronizationRecovered(self._source, now, now - since))
@@ -383,8 +387,14 @@ class ClaimDriver:
         """One wait for one change. The next claim arms the next one."""
         try:
             await self._scope.wait_changed()
-        except Exception:
+        except Exception as error:
+            # A closed provider is expected here; a claim tells the caller.
+            if not (self._watch_reported or isinstance(error, ControllerClosedError)):
+                self._watch_reported = True
+                report_watch_failure(self._scope, error)
             await self._clock.sleep_until(self._clock.now() + _BACKOFF)
+        else:
+            self._watch_reported = False
         self._signalled = True
         if self._unreconciled and self._scope.status().state == "healthy":
             self._reconcile()
