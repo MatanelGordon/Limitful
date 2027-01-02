@@ -64,6 +64,8 @@ export class Job {
   stage: JobStage = "submitted";
   /** The caller has its outcome. */
   settled = false;
+  /** It starts because the turn of the oldest job has come. */
+  hasFairTurn = false;
   startedAt: number | undefined;
   timer: TimeEntry | undefined;
   reservedAt = 0;

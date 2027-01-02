@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type Clock,
   createThroughputController,
@@ -8,6 +8,7 @@ import {
   type ThroughputControllerOptions,
   type ThroughputStrategy,
 } from "../src/index.js";
+import { ThroughputMeter } from "../src/internal/throughput/meter.js";
 import { item, type Item, ManualTask, recordEvents } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
 
@@ -348,6 +349,23 @@ describe("quota", () => {
   });
 });
 
+/** 600 calls that may all start, of which the first 256 have. */
+async function setupPaused(options: Partial<ThroughputControllerOptions>) {
+  const quota = { type: "manual", capacity: 1_000, initialCredits: 0 };
+  const all = setup({
+    limit: 1_000,
+    quota: quota as never,
+    ...options,
+  });
+  const abort = new AbortController();
+  for (let id = 0; id < 600; id++) {
+    void all.run(item(id), { signal: abort.signal });
+  }
+  const credits = () =>
+    all.controller.adjustQuota({ type: "set", credits: 1_000 });
+  return { ...all, abort, credits };
+}
+
 describe("scheduling", () => {
   // TC-019: one timer, whatever the queue holds
   it("arms at most one timer", () => {
@@ -383,6 +401,47 @@ describe("scheduling", () => {
     await clock.advance(0);
     expect(seen[0]).toBe(256);
     expect(started()).toBe(601);
+  });
+
+  it("leaves no timer behind when it closes during the pause", async () => {
+    const { clock, controller, credits } = await setupPaused({});
+    void credits();
+    await settle();
+    expect(controller.snapshot().totals.started).toBe(256);
+    await controller.close({ mode: "cancel-pending" }).orThrow();
+    expect(controller.snapshot().totals.started).toBe(256);
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("does not pause for jobs that have left", async () => {
+    const { abort, controller, credits, run, starts } = await setupPaused({});
+    void credits();
+    abort.abort();
+    expect(controller.canStartNow()).toBe(true);
+    const call = run(item(999), {
+      startDeadline: startWithin(milliseconds(0)),
+    });
+    expect((await call).ok).toBe(true);
+    expect(starts).toHaveLength(257);
+  });
+
+  it("goes on after a clock that failed to set the pause", async () => {
+    const clock = new VirtualClock(0);
+    let isBroken = false;
+    const failing: Clock = {
+      now: () => clock.now(),
+      setTimer: (callback, delay) => {
+        if (isBroken) throw new Error("clock");
+        return clock.setTimer(callback, delay);
+      },
+    };
+    const { controller, credits } = await setupPaused({ clock: failing });
+    isBroken = true;
+    expect(() => credits()).toThrow("clock");
+    isBroken = false;
+    await controller.adjustQuota({ type: "add", credits: 1 }).orThrow();
+    await clock.advance(0);
+    expect(controller.snapshot().totals.started).toBe(600);
   });
 
   // TC-020: user code may call back in
@@ -533,6 +592,51 @@ describe("estimates count what is ahead", () => {
     expect(estimate).toMatchObject({ type: "at", startsIn: startedAt });
   });
 
+  // D-115: beyond a bounded look ahead nothing is proven, so the call is accepted
+  it("looks at a bounded number of queued jobs", async () => {
+    const { clock, controller, run } = setup({
+      limit: 1,
+      maxQueued: 100_000,
+      strategy: FIXED,
+    });
+    for (let id = 0; id < 5_000; id++) void run(item(id));
+    const asked = vi.spyOn(ThroughputMeter.prototype, "eligibleAt");
+    try {
+      expect(controller.estimateStart()).toEqual({ type: "unknown" });
+      expect(asked.mock.calls.length).toBeLessThan(1_100);
+      asked.mockClear();
+      const far = run(item(1), { startDeadline: startWithin(seconds(3_000)) });
+      expect(asked.mock.calls.length).toBeLessThan(1_100);
+      // What can be proven early still is.
+      expect(
+        await run(item(2), { startDeadline: startWithin(seconds(1_000)) }),
+      ).toMatchObject({ error: { type: "deadline-unreachable" } });
+      expect(controller.snapshot().queued).toBe(5_000);
+      await clock.advance(3_000_000);
+      expect(await far).toMatchObject({ error: { type: "timed-out" } });
+    } finally {
+      asked.mockRestore();
+    }
+  });
+
+  it("knows the start of the last job that fits in a queue of the default size", () => {
+    const { controller, submit } = setup({ limit: 1 });
+    submit(1_024);
+    expect(controller.estimateStart()).toMatchObject({ startsIn: 1_024_000 });
+  });
+
+  it("changes nothing by looking ahead", async () => {
+    const { clock, controller, submit, times } = setup({ limit: 3 });
+    submit(1);
+    await clock.advance(400);
+    submit(7);
+    for (let turn = 0; turn < 3; turn++) {
+      expect(controller.estimateStart()).toMatchObject({ startsIn: 2_000 });
+    }
+    await clock.advance(5_000);
+    expect(times()).toEqual([0, 400, 400, 1_000, 1_400, 1_400, 2_000, 2_400]);
+  });
+
   it("is unknown without a place in the queue", () => {
     const full = setup({ limit: 1, maxQueued: 1 });
     full.submit(2);
@@ -662,16 +766,160 @@ describe("update", () => {
   });
 });
 
+const inFirst = (ms: number, times: readonly number[]): number =>
+  times.filter((at) => at < ms).length;
+
+describe("an update with a longer period or another strategy", () => {
+  const TEN = { limit: 10, maxQueued: 10_000 } as const;
+  const BUCKET = { type: "token-bucket", capacity: 10 } as const;
+
+  it.each([
+    ["sliding-window", SLIDING, 100, 150, SLIDING],
+    ["fixed-window", FIXED, 100, 150, FIXED],
+    ["sliding-window to fixed-window", SLIDING, 100, 150, FIXED],
+    ["fixed-window to sliding-window", FIXED, 300, 350, SLIDING],
+    ["token-bucket to sliding-window", BUCKET, 1_000, 500, SLIDING],
+    ["token-bucket to fixed-window", BUCKET, 1_000, 500, FIXED],
+  ] as const)(
+    "counts the starts that no longer counted: %s",
+    async (_, strategy, per, updateAt, next) => {
+      const { clock, controller, submit, times } = setup({
+        ...TEN,
+        strategy,
+        per: milliseconds(per),
+      });
+      submit(10);
+      await clock.advance(updateAt);
+      await controller
+        .update({ limit: 10, per: seconds(1), strategy: next })
+        .orThrow();
+      submit(10);
+      await clock.advance(2_000);
+      expect(inFirst(1_000, times())).toBe(10);
+      expect(times()).toHaveLength(20);
+    },
+  );
+
+  it("remembers starts through an update in between", async () => {
+    const { clock, controller, submit, times } = setup({
+      ...TEN,
+      per: milliseconds(100),
+    });
+    submit(10);
+    await clock.advance(150);
+    for (const strategy of [BUCKET, FIXED, SLIDING]) {
+      await controller
+        .update({ limit: 10, per: milliseconds(100), strategy })
+        .orThrow();
+    }
+    await controller
+      .update({ limit: 10, per: seconds(1), strategy: SLIDING })
+      .orThrow();
+    submit(10);
+    await clock.advance(2_000);
+    expect(inFirst(1_000, times())).toBe(10);
+    expect(times()).toHaveLength(20);
+  });
+
+  it.each([SLIDING, FIXED])(
+    "holds nothing back for starts that never happened: $type",
+    async (strategy) => {
+      const { clock, controller, submit } = setup({
+        ...TEN,
+        strategy,
+        per: milliseconds(100),
+      });
+      for (let turn = 0; turn < 3; turn++) {
+        submit(1);
+        await clock.advance(200);
+      }
+      await controller
+        .update({ limit: 10, per: seconds(1), strategy })
+        .orThrow();
+      expect(controller.snapshot().availableCredits).toBe(7);
+    },
+  );
+
+  it("recovers after one period, whatever it has forgotten", async () => {
+    const { clock, controller, submit } = setup({
+      ...TEN,
+      per: milliseconds(10),
+    });
+    for (let turn = 0; turn < 500; turn++) {
+      submit(1);
+      await clock.advance(20);
+    }
+    await controller
+      .update({ limit: 400, per: seconds(10), strategy: SLIDING })
+      .orThrow();
+    expect(controller.snapshot().availableCredits).toBe(0);
+    await clock.advance(10_000);
+    expect(controller.snapshot().availableCredits).toBe(400);
+  });
+
+  // INV-4 for time, with every start ever made on record
+  it("never exceeds a sliding window that updates lead to", async () => {
+    for (let seed = 1; seed <= 60; seed++) {
+      let state = seed;
+      const random = (below: number): number => {
+        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+        return Math.floor((state / 2_147_483_648) * below);
+      };
+      const pick = <T>(from: readonly [T, ...T[]]): T =>
+        from[random(from.length)] ?? from[0];
+      const { clock, controller, run, starts } = setup({
+        limit: 5,
+        maxQueued: 10_000,
+      });
+      let rule: { limit: number; per: number; strategy: ThroughputStrategy } = {
+        limit: 5,
+        per: 1_000,
+        strategy: SLIDING,
+      };
+      let seen = 0;
+      const check = (): void => {
+        for (; seen < starts.length; seen++) {
+          if (rule.strategy.type !== "sliding-window") continue;
+          const at = starts[seen]?.[1] ?? 0;
+          const inWindow = starts
+            .slice(0, seen + 1)
+            .filter(([, other]) => other > at - rule.per).length;
+          expect(inWindow, `seed ${seed}`).toBeLessThanOrEqual(rule.limit);
+        }
+      };
+      for (let turn = 0; turn < 60; turn++) {
+        for (let id = random(4); id > 0; id--) void run(item(turn));
+        await clock.advance(random(250));
+        check();
+        if (random(4) > 0) continue;
+        rule = {
+          limit: 3 + random(6),
+          per: pick([100, 400, 1_000, 3_000]),
+          strategy: pick<ThroughputStrategy>([SLIDING, SLIDING, FIXED, BUCKET]),
+        };
+        const before = starts.length;
+        await controller
+          .update({ ...rule, per: milliseconds(rule.per) })
+          .orThrow();
+        await settle();
+        expect(seen).toBe(before);
+        check();
+      }
+    }
+  });
+});
+
 describe("repeated updates", () => {
-  const rules: [string, ThroughputStrategy][] = [
-    ["sliding-window", SLIDING],
-    ["fixed-window", FIXED],
-    ["token-bucket", { type: "token-bucket", capacity: 2 }],
+  /** The most starts within one second, at no more than 3 a second. */
+  const rules: [string, ThroughputStrategy, number][] = [
+    ["sliding-window", SLIDING, 3],
+    ["fixed-window", FIXED, 6],
+    ["token-bucket", { type: "token-bucket", capacity: 2 }, 5],
   ];
 
-  it.each(rules)("never hold up a %s", async (_, strategy) => {
+  it.each(rules)("never hold up a %s", async (_, strategy, mostPerSecond) => {
     const { clock, controller, submit, times } = setup({ strategy });
-    submit(8);
+    submit(40);
     for (let turn = 0; turn < 12; turn++) {
       await clock.advance(300);
       await controller
@@ -680,6 +928,10 @@ describe("repeated updates", () => {
     }
     await clock.advance(400);
     expect(times().length).toBeGreaterThanOrEqual(7);
+    for (const from of times()) {
+      const inSecond = times().filter((at) => at >= from && at < from + 1_000);
+      expect(inSecond.length).toBeLessThanOrEqual(mostPerSecond);
+    }
   });
 
   it("keep the rhythm of a quota", async () => {

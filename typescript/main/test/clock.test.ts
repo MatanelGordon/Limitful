@@ -50,6 +50,92 @@ describe("systemClock", () => {
   });
 });
 
+/** Replaces what the host offers and records what the clock does with it. */
+function stubHost(names: readonly string[]) {
+  const log: string[] = [];
+  const due = new Map<object, () => void>();
+  const soon = (name: string) => (callback: () => void) => {
+    log.push(name);
+    const handle = { unref: () => log.push("unref") };
+    due.set(handle, callback);
+    return handle;
+  };
+  class Channel {
+    port1 = {
+      listener: undefined as (() => void) | undefined,
+      addEventListener: (_: "message", listener: () => void) => {
+        this.port1.listener = listener;
+      },
+      removeEventListener: () => {
+        this.port1.listener = undefined;
+      },
+      start: () => {},
+      close: () => log.push("close"),
+      unref: () => log.push("unref"),
+    };
+    port2 = {
+      postMessage: () => soon("message")(() => this.port1.listener?.()),
+    };
+  }
+  const host: Record<string, unknown> = {
+    setImmediate: soon("immediate"),
+    MessageChannel: Channel,
+    setTimeout: soon("timeout"),
+  };
+  for (const name of Object.keys(host)) {
+    vi.stubGlobal(name, names.includes(name) ? host[name] : undefined);
+  }
+  const clear = (handle: object): void => {
+    log.push("clear");
+    due.delete(handle);
+  };
+  vi.stubGlobal("clearImmediate", clear);
+  vi.stubGlobal("clearTimeout", clear);
+  return { fire: () => due.forEach((callback) => callback()), log };
+}
+
+describe("systemClock without a delay", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    [["setImmediate", "MessageChannel", "setTimeout"], ["immediate"]],
+    [
+      ["MessageChannel", "setTimeout"],
+      ["message", "close"],
+    ],
+    [["setTimeout"], ["timeout"]],
+  ])("uses the fastest of %j", (names, expected) => {
+    const { fire, log } = stubHost(names);
+    let calls = 0;
+    systemClock.setTimer(() => calls++, 0);
+    expect(calls).toBe(0);
+    fire();
+    expect(calls).toBe(1);
+    expect(log).toEqual(expected);
+  });
+
+  it("keeps using a timer for a delay", () => {
+    const { log } = stubHost(["setImmediate", "MessageChannel", "setTimeout"]);
+    systemClock.setTimer(() => {}, 0.1);
+    expect(log).toEqual(["timeout"]);
+  });
+
+  it.each([
+    [["setImmediate"], ["immediate", "unref", "clear", "clear"]],
+    [["MessageChannel"], ["message", "unref", "close", "close"]],
+    [["setTimeout"], ["timeout", "unref", "clear", "clear"]],
+  ])("can be cancelled and lets a process exit: %j", (names, expected) => {
+    const { fire, log } = stubHost(names);
+    let calls = 0;
+    const timer = systemClock.setTimer(() => calls++, 0, { background: true });
+    timer.cancel();
+    timer.cancel();
+    fire();
+    expect(calls).toBe(0);
+    expect(log).toEqual(expected);
+  });
+});
+
 describe("TimeQueue", () => {
   // TC-019: one armed timer, whatever the number of entries
   it("runs entries in order behind a single timer", async () => {

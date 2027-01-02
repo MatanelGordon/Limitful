@@ -155,6 +155,9 @@ it is.
 - Earlier starts keep counting, and stored credits stay, up to the new capacity.
 - What a higher limit adds becomes available after one period, so an update never
   causes a burst.
+- After a longer `per` or another `strategy`, starts that had stopped counting may
+  count again. If the exact times are no longer known, they all count from the last
+  one. New starts can then wait for up to one period, but never come too early.
 - A lower limit or a lower `maxQueued` never removes a queued job.
 - `initialTokens` has no effect in an update.
 - `expectedGeneration` is optional. It refuses the update if someone else has
@@ -183,11 +186,13 @@ Plus the [queue options](./controller.md#queue-and-admission) and the
 Here time decides when a call starts, so
 [`estimateStart()`](./controller.md#ask-before-you-call) can usually compute it. It
 assumes that the jobs queued now all keep their place, except those that expire
-first.
+first. With more than about 1,000 jobs ahead, the estimate is `unknown`.
 
 For the same reason a `startDeadline` that the queued jobs make impossible is
 refused at once with `deadline-unreachable`. A later cancellation, `update()` or
-`adjustQuota()` might have made room. The controller does not wait for that.
+`adjustQuota()` might have made room. The controller does not wait for that. If too
+many jobs are ahead to tell, the call is accepted, and expires in the queue if its
+deadline passes.
 
 ## Limit concurrency too
 

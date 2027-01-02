@@ -61,6 +61,43 @@ describe("refunding a start that did not happen", () => {
   });
 });
 
+describe("a copy to try starts on", () => {
+  it.each<ThroughputStrategy>([
+    { type: "sliding-window" },
+    { type: "fixed-window" },
+    { type: "token-bucket", capacity: 3 },
+  ])("is independent and agrees with the original: $type", (strategy) => {
+    const meter = meterOf(strategy, 3);
+    meter.spend(1, 0);
+    meter.spend(1, 300);
+    const copy = meter.clone(300);
+    const twin = meterOf(strategy, 3);
+    twin.spend(1, 0);
+    twin.spend(1, 300);
+    for (const at of [300, 1_000, 1_300, 2_300]) {
+      expect(copy.eligibleAt(1, at)).toBe(twin.eligibleAt(1, at));
+      copy.spend(1, at);
+      twin.spend(1, at);
+      expect(copy.available(at)).toBe(twin.available(at));
+    }
+    expect(meter.available(300)).toBe(1);
+  });
+});
+
+it("tells held credits from spent ones at any time", () => {
+  const meter = meterOf({ type: "sliding-window" }, 2);
+  meter.spend(2, 0);
+  const next = meter.replaceRule({ ...meter.rule, limit: 4 }, 400);
+  expect(next.available(400)).toBe(0);
+  expect(next.available(1_000)).toBe(2);
+  next.spend(2, 1_000);
+  const last = next.replaceRule({ ...next.rule, limit: 6 }, 1_200);
+  // Two that are held since 400, two that were spent at 1000 and two new ones.
+  expect([1_200, 1_400, 2_000, 2_200].map((at) => last.available(at))).toEqual([
+    0, 2, 4, 6,
+  ]);
+});
+
 describe("refunding when the allowance was full in between", () => {
   const bucket = { type: "token-bucket", capacity: 2 } as const;
 
