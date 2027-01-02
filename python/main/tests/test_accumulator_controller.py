@@ -16,13 +16,16 @@ from limitful import (
     Err,
     JobCancelledError,
     JobFinished,
+    JobInfo,
     LimitfulEvent,
     QueueFullError,
     RetryExhaustedError,
     TaskFailedError,
     TimedOutError,
     capture,
+    current_job,
 )
+from limitful._options import reset_current_job, set_current_job
 from limitful.testing import EventRecorder, ManualClock, settle
 
 pytestmark = pytest.mark.parametrize("kind", KINDS)
@@ -547,3 +550,29 @@ async def test_a_batch_nobody_waits_for_is_never_called(kind: Kind, clock: Manua
         await settle()
 
     assert batch.calls == []
+
+
+# What the accumulator starts serves many callers, so it belongs to no job, not
+# even the one the accumulator happened to be built in (a controller could take
+# the batch for a call from inside that job).
+async def test_batches_do_not_inherit_the_job_that_built_the_accumulator(
+    kind: Kind, clock: ManualClock
+) -> None:
+    seen: list[JobInfo | None] = []
+
+    class Looking(Gate):
+        async def run(self, fn: Callable[[*Ts], Awaitable[T]], /, *args: *Ts) -> T:
+            seen.append(current_job())
+            return await super().run(fn, *args)
+
+    outer = JobInfo("outer", "someone", "task", None)
+    token = set_current_job(outer)
+    try:
+        acc = make(kind, Batch(), clock=clock, size=1, controller=Looking())
+        async with acc:
+            await start(acc, "a")
+            assert current_job() is outer
+    finally:
+        reset_current_job(token)
+
+    assert seen == [None]

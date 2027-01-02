@@ -12,8 +12,8 @@ from .._errors import (
     TimedOutError,
 )
 from .._events import JobOutcome
+from .._outcomes import outcome_copy
 from ._correlate import Mismatch, ResultShapeError, correlate, job_cancelled
-from ._outcome_copy import outcome_copy
 from ._records import Batch, Delivery, Item, failure
 from ._values import AbandonReason
 

@@ -1,14 +1,13 @@
 """What every part of the accumulator shares: state, counts, events, and settling."""
 
 import asyncio
-import contextvars
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 from .._events import JobFinished, JobOutcome, JobRejected, LimitfulEvent, RejectionReason
-from .._options import Overflow
+from .._options import Overflow, context_without_job
 from .._protocols import Controller
 from .._resource import Resource
 from .._time import Clock
@@ -58,9 +57,9 @@ class Core(Resource, Generic[I]):
         super().__init__(kind=kind, name=name, clock=clock)
         self._settings = settings
         self._forming = forming
-        # Batches and timers run in this context, never in that of whoever happened
-        # to submit or to close: a batch serves many callers.
-        self._context = contextvars.copy_context()
+        # Batches, timers and compensation run in this context, never in that of
+        # whoever happened to submit or to close: a batch serves many callers.
+        self._context = context_without_job()
         self._batches: dict[Batch[I], None] = {}
         # Timer and compensation tasks, held until they end.
         self._tasks: set[asyncio.Task[None]] = set()
