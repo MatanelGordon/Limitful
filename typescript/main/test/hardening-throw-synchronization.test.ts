@@ -34,6 +34,7 @@ const SHARED = KINDS.filter((kind) => kind.isShared);
 type Method = "claim" | "release" | "forgetRule" | "snapshot" | "onChange";
 
 type Room = {
+  called: number;
   isArmed: boolean;
   harness: Harness | undefined;
   run: AnyCall | undefined;
@@ -115,7 +116,17 @@ function faulty(
       isActing = true;
       try {
         const reentry = REENTRIES[fault];
+        // Until there is a controller, a re-entry has nothing to call.
+        if (room.harness !== undefined || reentry === undefined) room.called++;
         if (reentry !== undefined) {
+          // A scope may signal as soon as it is listened to, before it has
+          // said how to stop listening.
+          if (name === "onChange" && fault === "tells that something changed") {
+            const stop = real(...args);
+            room.called++;
+            reentry(room, scope);
+            return stop;
+          }
           reentry(room, scope);
           return real(...args);
         }
@@ -158,7 +169,12 @@ async function check(
   fault: string,
   isLost: boolean,
 ): Promise<void> {
-  const room: Room = { isArmed: true, harness: undefined, run: undefined };
+  const room: Room = {
+    called: 0,
+    isArmed: true,
+    harness: undefined,
+    run: undefined,
+  };
   const note = `${kind.name}: ${method} ${fault}${isLost ? ", lost" : ""}`;
   let harness: Harness;
   try {
@@ -169,18 +185,35 @@ async function check(
     // Creating a controller may fail if its scope does. Nothing runs then.
     expect(error, note).toBeDefined();
     expect(method, note).toBe("onChange");
+    expect(room.called, `${note}: never called`).toBeGreaterThan(0);
     return;
   }
   room.harness = harness;
   const run = harness.controller.wrap(harness.tasks.run);
   room.run = run;
+  if (method === "release") {
+    // A claim whose caller gives up before the answer is given back unused.
+    // A throughput limit releases nothing else.
+    const abort = new AbortController();
+    harness.scope.isPaused = true;
+    harness.call(run, 90, { signal: abort.signal });
+    await settle();
+    abort.abort();
+    harness.scope.isPaused = false;
+    harness.scope.answer();
+  }
   harness.submitAll(run);
   await harness.drive();
-  room.isArmed = false;
+  // A rule is forgotten at close, so that fault stays armed until the end.
+  room.isArmed = method === "forgetRule";
   harness.scope.signal();
   // A release that was really lost is repeated after a pause of up to 10 s.
   await harness.clock.advance(11_000);
   await harness.verify(run, note);
+  // Closing may have made the fault submit one more call.
+  await settle();
+  harness.checkCalls(note);
+  expect(room.called, `${note}: never called`).toBeGreaterThan(0);
   // An `onChange` that gave no way to stop listening has left a listener that
   // nobody can remove.
   if (method !== "onChange" || fault in REENTRIES) {
@@ -203,7 +236,15 @@ describe.each(SHARED)("$name", (kind) => {
   );
 
   describe.each(["forgetRule", "onChange"] as const)("%s", (method) => {
-    it.each(FAULTS)("that %s", async (fault) => {
+    // Only a dynamic controller listens to a scope after it has been created.
+    const faults = FAULTS.filter(
+      (it) =>
+        method !== "onChange" ||
+        kind.name.startsWith("dynamic") ||
+        !(it in REENTRIES) ||
+        it === "tells that something changed",
+    );
+    it.each(faults)("that %s", async (fault) => {
       await check(kind, method, fault, false);
     });
   });
@@ -212,6 +253,7 @@ describe.each(SHARED)("$name", (kind) => {
     "an unsubscribe function that %s",
     async (fault) => {
       let isWrapped = false;
+      let called = 0;
       const harness = new Harness(kind, {
         scope: (scope) => {
           // Every group of a dynamic controller asks for its scope again.
@@ -222,6 +264,7 @@ describe.each(SHARED)("$name", (kind) => {
             const stop = real(listener);
             return () => {
               stop();
+              called++;
               return ANSWERS[fault]?.() as undefined;
             };
           };
@@ -231,6 +274,7 @@ describe.each(SHARED)("$name", (kind) => {
       const run = harness.controller.wrap(harness.tasks.run);
       harness.submitAll(run);
       await harness.verify(run, `${kind.name}: unsubscribe ${fault}`);
+      expect(called, `${fault}: never called`).toBeGreaterThan(0);
     },
   );
 
@@ -253,18 +297,18 @@ describe.each(SHARED)("$name", (kind) => {
   );
 });
 
-describe("an async `has` of the capabilities of a scope", () => {
-  it("does not end the process when it rejects", async () => {
+describe("a `has` of the capabilities of a scope that does not say true", () => {
+  it.each([
+    ["rejects", () => Promise.reject(new Error("has"))],
+    ["resolves false", () => Promise.resolve(false)],
+    ["resolves true", () => Promise.resolve(true)],
+    ["returns a string", () => "yes"],
+  ])("fails configuration when it %s", (_, has) => {
     const scope = new ScriptedScope();
-    scope.capabilities = {
-      has: () => Promise.reject(new Error("has")),
-    } as unknown as ScriptedScope["capabilities"];
-    const controller = createRateController({
-      concurrency: 1,
-      synchronization: scope,
-    });
-    await controller.wrap(() => 1)({});
-    await controller.close().orThrow();
+    scope.capabilities = { has } as unknown as ScriptedScope["capabilities"];
+    expect(() =>
+      createRateController({ concurrency: 1, synchronization: scope }),
+    ).toThrow(/does not declare/);
   });
 });
 
@@ -332,13 +376,19 @@ describe("a share function of the in-memory provider", () => {
 
   describe.each(SHARED)("$name", (kind) => {
     it.each(Object.keys(faults))("that %s", async (fault) => {
-      const room: Room = { isArmed: true, harness: undefined, run: undefined };
+      const room: Room = {
+        called: 0,
+        isArmed: true,
+        harness: undefined,
+        run: undefined,
+      };
       let isActing = false;
       const provider = createInMemorySynchronization({
         clock: { now: () => room.harness?.clock.now() ?? 0 } as Clock,
         share: (limit) => {
           if (!room.isArmed || isActing) return limit;
           isActing = true;
+          room.called++;
           try {
             return faults[fault]?.(room) as number;
           } finally {
@@ -358,6 +408,7 @@ describe("a share function of the in-memory provider", () => {
       provider.shareChanged();
       await harness.verify(run, `${kind.name}: share ${fault}`);
       await provider.close().orThrow();
+      expect(room.called, `${fault}: never called`).toBeGreaterThan(0);
     });
   });
 });

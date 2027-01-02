@@ -63,9 +63,11 @@ export function readScope(
   }
   const required: readonly SynchronizationCapability[] =
     mode === "accurate" ? [...ALWAYS, ...FOR_ACCURACY[limit]] : ALWAYS;
-  const missing = required.filter(
-    (it) => !ignoreRejection(capabilities.has(it)),
-  );
+  const missing = required.filter((it) => {
+    // Only `true` declares it: D-150 does not let a doubt pass.
+    const has: unknown = ignoreRejection(capabilities.has(it));
+    return has !== true;
+  });
   if (missing.length > 0) {
     throw new TypeError(
       `${path === "" ? "" : `${path}synchronization: `}${utility} cannot use the ${mode} synchronization scope "${name}", because it does not declare: ${missing.join(", ")}.`,

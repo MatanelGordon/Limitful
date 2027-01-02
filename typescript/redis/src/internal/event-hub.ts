@@ -33,7 +33,9 @@ export function callSafely(
 ): void {
   const report = (error: unknown): void => {
     try {
-      onError?.(error);
+      // A type check lets an async hook pass for a `void` one.
+      const returned: unknown = onError?.(error);
+      if (returned instanceof Promise) returned.catch(() => undefined);
     } catch {
       // The hook is the last place a telemetry failure can go.
     }
