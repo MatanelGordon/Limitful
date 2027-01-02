@@ -154,6 +154,9 @@ pub enum Error<E> {
         reason: String,
     },
     /// A batch function returned results that do not match its inputs.
+    ///
+    /// [`Error::flatten`] returns it too, for a shared batch error that it
+    /// cannot hand over.
     ContractViolation {
         /// What did not match.
         reason: String,
@@ -427,15 +430,14 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
                 TimeoutStage::Execution => "timed out while running; its effects are unknown",
             }),
             Self::Cancelled { stage } => f.write_str(match stage {
-                CancelStage::PreAdmission => "cancelled while waiting for room in the queue",
+                CancelStage::PreAdmission => "cancelled before entering the queue",
                 CancelStage::Queued => "cancelled in the queue",
                 CancelStage::Executing => "cancelled while running",
             }),
             Self::AlreadyQueued { key } => write!(f, "a job with key {key:?} is already queued"),
             Self::InvalidJobOptions { reason } => write!(f, "invalid job options: {reason}"),
-            Self::ContractViolation { reason } => {
-                write!(f, "the batch function broke its contract: {reason}")
-            }
+            // `flatten` makes one too, so the prefix must not name a culprit.
+            Self::ContractViolation { reason } => write!(f, "contract violation: {reason}"),
             Self::Closed => f.write_str("closed: no new work is accepted"),
             Self::UnmatchedGroup { group } => write!(f, "group {group:?} is not accepted"),
             Self::GroupCapacityReached { max_active_groups } => {
