@@ -410,6 +410,18 @@ class ClaimIdentity:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ThroughputRule:
+    """How a rate limit refills, for a rate claim."""
+
+    period: float
+    strategy: FixedWindow | SlidingWindow | TokenBucket
+    minimum_start_spacing: float | None = None
+    smooth: bool = False
+    quota: ManualQuota | RefillQuota | ResetQuota | None = None
+    epoch: int = 1
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SynchronizationClaim:
     """The permission request; never the job's function or arguments."""
 
@@ -418,9 +430,7 @@ class SynchronizationClaim:
     cost: int = 1
     group: str | None = None
     global_limit: int | None = None
-    period: float | None = None
-    strategy: FixedWindow | SlidingWindow | TokenBucket | None = None
-    epoch: int = 1
+    rate: ThroughputRule | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -88,6 +88,7 @@ from ._synchronization import (
     SynchronizationClaim,
     SynchronizationProvider,
     SynchronizationScope,
+    ThroughputRule,
 )
 from ._time import Clock
 
@@ -167,6 +168,7 @@ __all__ = [
     "SynchronizationRecovered",
     "SynchronizationScope",
     "TaskFailedError",
+    "ThroughputRule",
     "TimedOutError",
     "TokenBucket",
     "UnboundedWait",

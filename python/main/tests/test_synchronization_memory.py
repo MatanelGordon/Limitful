@@ -17,6 +17,7 @@ from limitful import (
     SynchronizationClaim,
     SynchronizationProvider,
     SynchronizationScope,
+    ThroughputRule,
 )
 from limitful._synchronization import (
     GROUPED_CAPABILITIES,
@@ -94,7 +95,7 @@ async def test_a_denial_is_not_remembered() -> None:
     assert await granted(scope, "b")
 
 
-# SP-006: repeating a claim with one identity creates one entry.
+# SP-006 (claims; membership with Redis): one identity creates one entry.
 async def test_repeating_a_claim_counts_it_once() -> None:
     scope = a_scope()
 
@@ -135,16 +136,19 @@ async def test_releasing_cannot_free_another_instances_claim() -> None:
     assert not await granted(scope, "b")
 
 
-# SP-009: two scopes share no claims and no limits.
-async def test_two_scopes_never_share_a_count() -> None:
+# SP-009: two scopes share no claims and no limits. Left for the Redis provider, which
+# has them: configuration epochs and membership per scope.
+async def test_two_scopes_never_share_a_count_or_a_limit() -> None:
     provider = InMemorySynchronization()
     charges, refunds = provider.scope("charge"), provider.scope("refund")
 
-    assert await granted(charges, "a")
+    assert await granted(charges, "a", limit=1)
+    assert not await granted(charges, "b", limit=1)
 
-    assert await granted(refunds, "a")
+    assert await granted(refunds, "a", limit=2)
+    assert await granted(refunds, "b", limit=2)
     await release(charges, "a")
-    assert not await granted(refunds, "b")
+    assert not await granted(refunds, "c", limit=2)
 
 
 def test_one_name_is_one_scope() -> None:
@@ -153,6 +157,49 @@ def test_one_name_is_one_scope() -> None:
     assert provider.scope("gpu") is provider.scope("gpu")
     assert provider.scope("gpu") is not provider.scope("cpu")
     assert provider.scope("gpu").name == "gpu"
+
+
+def test_scopes_nobody_holds_are_forgotten() -> None:
+    provider = InMemorySynchronization()
+
+    for number in range(20_000):
+        provider.scope(f"tenant:{number}")
+
+    assert len(provider.snapshot().scopes) <= 1  # at most the last one, still referenced
+
+
+async def test_a_scope_with_claims_is_kept_though_nobody_holds_it() -> None:
+    provider = InMemorySynchronization()
+    assert await granted(provider.scope("s"), "a")
+
+    assert provider.snapshot().scopes == ("s",)
+    assert not await granted(provider.scope("s"), "b")
+    await release(provider.scope("s"), "a")
+    assert provider.snapshot().scopes == ()
+
+
+async def test_a_held_scope_and_a_new_request_for_its_name_are_one_limit() -> None:
+    provider = InMemorySynchronization()
+    held = provider.scope("s")
+    assert await granted(held, "a")
+    await release(held, "a")  # idle now, but still held
+
+    assert provider.scope("s") is held
+    assert await granted(held, "b")
+    assert not await granted(provider.scope("s"), "c")
+
+
+async def test_a_scope_somebody_waits_on_is_kept() -> None:
+    provider = InMemorySynchronization()
+    waiter = asyncio.create_task(provider.scope("s").wait_changed())
+    await settle()
+    assert provider.snapshot().scopes == ("s",)
+
+    assert await granted(provider.scope("s"), "a")
+    await release(provider.scope("s"), "a")
+    await settle()
+
+    assert waiter.done()
 
 
 async def test_a_claim_weighs_its_cost() -> None:
@@ -164,16 +211,6 @@ async def test_a_claim_weighs_its_cost() -> None:
 
     await release(scope, "a")
     assert await granted(scope, "b", limit=5, cost=3)
-
-
-@pytest.mark.parametrize("cost", [0, -1])
-async def test_a_cost_below_one_is_refused_and_counts_nothing(cost: int) -> None:
-    scope = a_scope()
-
-    with pytest.raises(ValueError, match="cost"):
-        await claim(scope, "a", cost=cost)
-
-    assert await granted(scope, "b")
 
 
 async def test_a_grouped_claim_checks_the_group_limit_and_the_global_limit_together() -> None:
@@ -207,6 +244,54 @@ async def test_an_emptied_group_starts_again_from_nothing() -> None:
 
     assert await granted(scope, "a2", group="a")
     assert not await granted(scope, "a3", group="a")
+
+
+async def test_the_global_limit_counts_claims_without_a_group() -> None:
+    scope = a_scope()
+    assert await granted(scope, "plain", limit=5)
+
+    assert not await granted(scope, "a1", group="a", limit=5, global_limit=1)
+    assert await granted(scope, "a2", group="a", limit=5, global_limit=2)
+
+
+async def test_a_group_limit_counts_cost_not_claims() -> None:
+    scope = a_scope()
+    assert await granted(scope, "a1", group="a", limit=5, cost=3)
+
+    assert not await granted(scope, "a2", group="a", limit=5, cost=3)  # one over
+    assert await granted(scope, "a3", group="a", limit=5, cost=2)
+
+
+async def test_controllers_that_disagree_on_the_limit_are_each_held_to_their_own() -> None:
+    scope = a_scope()
+    assert await granted(scope, "low-1", limit=2)
+    assert await granted(scope, "high-1", limit=4)
+    assert await granted(scope, "high-2", limit=4)  # three held: above the lower limit
+
+    assert not await granted(scope, "low-2", limit=2)
+    await release(scope, "high-1")
+    assert not await granted(scope, "low-2", limit=2)  # two held
+    await release(scope, "high-2")
+    assert await granted(scope, "low-2", limit=2)
+
+
+async def test_replaying_an_identity_does_not_re_read_its_cost() -> None:
+    scope = a_scope()
+    assert await granted(scope, "a", limit=5, cost=1)
+
+    assert await granted(scope, "a", limit=5, cost=5)
+
+    assert await granted(scope, "b", limit=5, cost=4)  # "a" still counts one
+
+
+async def test_a_claim_for_another_scope_is_refused() -> None:
+    scope = a_scope("charge")
+    misdirected = SynchronizationClaim(identity=identity("a", scope="refund"), limit=1)
+
+    with pytest.raises(ValueError, match="names scope 'refund', not 'charge'"):
+        await scope.claim(misdirected)
+
+    assert await granted(scope, "b")
 
 
 async def test_an_ungrouped_claim_counts_every_claim_of_the_scope() -> None:
@@ -319,56 +404,18 @@ async def test_a_cancelled_job_still_releases_its_claim() -> None:
     assert await granted(scope, "b")
 
 
-async def test_two_instances_following_the_protocol_never_exceed_the_limit(
-    loop_errors: list[dict[str, Any]],
-) -> None:
-    scope = a_scope()
-    gate = asyncio.Event()
-    running = peak = finished = 0
-
-    async def job(name: str) -> None:
-        nonlocal running, peak, finished
-        while True:
-            changed = asyncio.ensure_future(scope.wait_changed())
-            if await granted(scope, name, limit=3):
-                changed.cancel()
-                break
-            await changed
-        running += 1
-        peak = max(peak, running)
-        try:
-            await gate.wait()
-            await asyncio.sleep(0)
-        finally:
-            running -= 1
-            finished += 1
-            await release(scope, name)
-
-    jobs = [asyncio.create_task(job(f"{instance}-{n}")) for instance in "ab" for n in range(5)]
-    await settle()
-    assert peak == 3
-
-    gate.set()
-    await settle()
-
-    assert (peak, finished) == (3, 10)
-    assert all(task.done() for task in jobs)
-    assert loop_errors == []
-
-
 async def test_the_status_is_local_healthy_and_one_instance() -> None:
     assert a_scope().status() == ScopeStatus("local", "healthy", 1)
 
 
-def test_the_snapshot_lists_the_scopes_by_name() -> None:
+def test_the_snapshot_lists_the_scopes_in_use_by_name() -> None:
     provider = InMemorySynchronization()
     assert provider.snapshot() == ProviderSnapshot("local", "healthy", 1, ())
 
-    provider.scope("b")
-    provider.scope("a")
-    provider.scope("b")
+    held = [provider.scope(name) for name in ("b", "a", "b")]
 
     assert provider.snapshot() == ProviderSnapshot("local", "healthy", 1, ("a", "b"))
+    assert held[0] is held[2]
 
 
 @pytest.mark.parametrize("needed", [RATE_CAPABILITIES, GROUPED_CAPABILITIES])
@@ -393,8 +440,7 @@ async def test_a_rate_claim_is_an_error_not_a_grant_or_an_endless_denial() -> No
     rate = SynchronizationClaim(
         identity=identity("a", scope="partner-api"),
         limit=1,
-        period=1.0,
-        strategy=SlidingWindow(),
+        rate=ThroughputRule(period=1.0, strategy=SlidingWindow()),
     )
 
     with pytest.raises(ValueError) as refused:

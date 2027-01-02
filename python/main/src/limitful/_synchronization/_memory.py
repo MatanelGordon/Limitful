@@ -5,12 +5,12 @@ claim is atomic and a cancellation cannot leave half of one behind.
 """
 
 import asyncio
+import weakref
 from collections.abc import Callable
 from types import CoroutineType
 from typing import Any
 
 from .._errors import ControllerClosedError
-from .._options import require_int
 from .._resource import CloseMode, Resource
 from .._time import Clock
 from ._capabilities import GROUPED_CAPABILITIES, RATE_CAPABILITIES
@@ -41,10 +41,14 @@ def _require_scope_name(name: object) -> str:
 class _MemoryScope:
     """One shared limit: the set of held claim ids, and the totals derived from it."""
 
-    def __init__(self, name: str, enter: Callable[[], str | None]) -> None:
+    def __init__(
+        self, name: str, enter: Callable[[], str | None], busy: "dict[str, _MemoryScope]"
+    ) -> None:
         self._name = name
         # Binds the loop; returns the provider's name once it is closed.
         self._enter = enter
+        # The provider's strong references: a scope with claims must not be forgotten.
+        self._busy = busy
         self._held: dict[str, tuple[str | None, int]] = {}  # claim id -> group, cost
         self._total = 0
         self._groups: dict[str, int] = {}
@@ -63,20 +67,24 @@ class _MemoryScope:
         closed_by = self._enter()
         if closed_by is not None:
             raise ControllerClosedError(source=closed_by)
-        if request.period is not None:
+        if request.rate is not None:
             # Neither a grant nor a denial would be true: one ignores the rate, the
             # other would keep the job queued for ever.
             raise ValueError(
                 f"scope {self._name!r} cannot grant a rate claim: InMemorySynchronization "
                 "does not yet declare 'atomic-throughput-reservation'"
             )
+        if request.identity.scope != self._name:
+            raise ValueError(
+                f"the claim's identity names scope {request.identity.scope!r}, not {self._name!r}"
+            )
         claim_id = request.identity.claim_id
         if claim_id not in self._held:
-            cost = require_int(request.cost, "cost", minimum=1)
-            if not self._fits(request, cost):
+            if not self._fits(request):
                 return DeniedClaim(retry="when-signalled")
-            self._held[claim_id] = (request.group, cost)
-            self._add(request.group, cost)
+            self._held[claim_id] = (request.group, request.cost)
+            self._add(request.group, request.cost)
+            self._busy[self._name] = self
         return GrantedClaim(identity=request.identity)
 
     async def release(self, claim: GrantedClaim, /) -> None:
@@ -86,6 +94,8 @@ class _MemoryScope:
             return
         group, cost = held
         self._add(group, -cost)
+        if not self._held:
+            self._busy.pop(self._name, None)
         self._signal()
 
     def wait_changed(self) -> "CoroutineType[Any, Any, None]":
@@ -100,6 +110,7 @@ class _MemoryScope:
         self._held.clear()
         self._groups.clear()
         self._total = 0
+        self._busy.pop(self._name, None)
         self._signal()
 
     async def _wait(self, changed: asyncio.Event) -> None:
@@ -108,11 +119,12 @@ class _MemoryScope:
             return
         await changed.wait()
 
-    def _fits(self, request: SynchronizationClaim, cost: int) -> bool:
-        if request.global_limit is not None and self._total + cost > request.global_limit:
+    def _fits(self, request: SynchronizationClaim) -> bool:
+        ceiling = request.global_limit
+        if ceiling is not None and self._total + request.cost > ceiling:
             return False
         used = self._total if request.group is None else self._groups.get(request.group, 0)
-        return used + cost <= request.limit
+        return used + request.cost <= request.limit
 
     def _add(self, group: str | None, cost: int) -> None:
         self._total += cost
@@ -134,11 +146,18 @@ class InMemorySynchronization(Resource):
 
     It enforces concurrency and grouped limits. It does not yet grant rate
     claims, so a `ThroughputController` rejects its scopes.
+
+    A scope is kept while somebody holds it or it has claims, and forgotten
+    otherwise, so per-tenant names do not pile up. After `aclose`, `status()` and
+    `snapshot()` still say healthy: a closed in-memory provider has nothing to be
+    unhealthy about.
     """
 
     def __init__(self, *, clock: Clock | None = None) -> None:
         super().__init__(kind="in-memory-synchronization", clock=clock)
-        self._scopes: dict[str, _MemoryScope] = {}
+        # Every scope somebody can still reach, and strongly those with claims.
+        self._scopes: weakref.WeakValueDictionary[str, _MemoryScope] = weakref.WeakValueDictionary()
+        self._busy: dict[str, _MemoryScope] = {}
 
     def scope(self, name: str) -> SynchronizationScope:
         """The scope of this name: one name is one shared limit."""
@@ -147,11 +166,12 @@ class InMemorySynchronization(Resource):
         checked = _require_scope_name(name)
         scope = self._scopes.get(checked)
         if scope is None:
-            scope = self._scopes[checked] = _MemoryScope(checked, self._enter_scope)
+            scope = _MemoryScope(checked, self._enter_scope, self._busy)
+            self._scopes[checked] = scope
         return scope
 
     def snapshot(self) -> ProviderSnapshot:
-        """The status and the names of the scopes asked for so far."""
+        """The status and the names of the scopes in use."""
         return ProviderSnapshot("local", "healthy", 1, tuple(sorted(self._scopes)))
 
     def _enter_scope(self) -> str | None:
@@ -160,7 +180,7 @@ class InMemorySynchronization(Resource):
 
     def _begin_close(self, mode: CloseMode) -> None:
         # A clean shutdown removes this instance's claims, in both modes.
-        for scope in self._scopes.values():
+        for scope in list(self._scopes.values()):
             scope.clear()
 
     def _escalate_close(self) -> None:
