@@ -29,4 +29,4 @@ toolchain CI had when these gates were written; the MSRV of `limitful` is 1.86.
 - [ ] The crate README describes the library, not a scaffold
       CHECK: ! grep -n 'scaffold' main/README.md
 - [ ] No private path reached the branch
-      CHECK: ! git diff origin/feature/csharp-rate-control...HEAD | grep -nE '^\+.*(C:[\\/]+Users|/root/|/home/[a-z]+/)'
+      CHECK: ! git diff origin/feature/csharp-rate-control...HEAD | grep -nE '^\+.*(C:[\\/]+Users|/ro[o]t/|/home/[a-z]+/)'
