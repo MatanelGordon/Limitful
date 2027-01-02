@@ -2,9 +2,10 @@
 
 use std::{
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     hash::{BuildHasher, RandomState},
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -58,6 +59,7 @@ impl<E> RetryContext<'_, E> {
     /// waits out (jitter). Every call draws a new one.
     ///
     /// It comes from [`Retry::random`] when that is set, so a test can fix it.
+    /// It is in that range whatever the source returns.
     ///
     /// ```
     /// use limitful::Retry;
@@ -72,7 +74,7 @@ impl<E> RetryContext<'_, E> {
     /// ```
     #[must_use]
     pub fn random(&self) -> f64 {
-        self.random.map_or_else(random, |draw| draw())
+        in_range(self.random.map_or_else(random, |draw| draw()))
     }
 }
 
@@ -251,6 +253,9 @@ impl<E> Retry<E> {
     }
 
     /// Three attempts in total with this wait between them.
+    ///
+    /// With a wait of zero the next attempt follows at once, after other tasks
+    /// had one turn to run.
     #[must_use]
     pub fn with_delay(delay: Duration) -> Self {
         Self::waiting(Backoff::Fixed(delay))
@@ -327,6 +332,9 @@ impl<E> Retry<E> {
     /// from `0.0` up to, but not including, `1.0`; a test gives fixed ones to make
     /// jitter exact.
     ///
+    /// A number outside that range is moved to its nearest end, and one that is
+    /// not finite becomes `0.0`, so a wrong source cannot break a backoff.
+    ///
     /// It does not reach a [schedule](Self::with_backoff_schedule), which draws
     /// its own numbers.
     #[must_use]
@@ -371,7 +379,7 @@ impl<E> Retry<E> {
     /// [`clock`](Self::clock) is used instead, and a policy that never waits needs
     /// neither.
     ///
-    /// A panic in `work` or in your `classify`, backoff or event function
+    /// A panic in `work` or in your `classify`, backoff, random or event function
     /// unwinds into the caller.
     ///
     /// # Cancel safety
@@ -607,7 +615,8 @@ impl<E> Retry<E> {
 
     async fn sleep(&self, wait: Duration) {
         if wait.is_zero() {
-            return;
+            // Nothing to wait for, but other tasks get their turn between two attempts.
+            return give_way().await;
         }
         match self.clock.now().checked_add(wait) {
             Some(until) => self.clock.sleep_until(until).await,
@@ -743,6 +752,30 @@ fn is_terminal<E>(error: &Error<E>, missed_deadline: bool) -> bool {
         | Error::BatchFailed { .. }
         | Error::RetryExhausted { .. }
         | Error::Task(_) => false,
+    }
+}
+
+/// Lets other tasks run once. It needs no runtime of a certain kind.
+async fn give_way() {
+    let mut gave_way = false;
+    poll_fn(|context| {
+        if std::mem::replace(&mut gave_way, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Brings what a random source returned into `0.0..1.0`.
+fn in_range(draw: f64) -> f64 {
+    /// The largest `f64` below one.
+    const BELOW_ONE: f64 = 1.0 - f64::EPSILON / 2.0;
+    if draw.is_finite() {
+        draw.clamp(0.0, BELOW_ONE)
+    } else {
+        0.0
     }
 }
 

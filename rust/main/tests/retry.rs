@@ -8,13 +8,14 @@ mod retry_kit;
 
 use std::{
     cell::Cell,
+    panic::AssertUnwindSafe,
     pin::pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use common::{Log, MS, Meter, hold, ok};
-use futures::poll;
+use futures::{FutureExt, poll};
 use limitful::{
     CancelStage, ConfigError, Error, ManualClock, OutcomeClass, RateController, Retry, Shutdown,
     TimeoutStage,
@@ -288,6 +289,52 @@ async fn a_retry_inside_a_controller_holds_one_slot() {
     let error = job.await.map_err(Error::flatten).unwrap_err();
     assert!(matches!(error, Error::RetryExhausted { .. }));
     limit.run(ok()).await.unwrap();
+}
+
+// RS-015: a source that leaves the range cannot break a backoff: its numbers are brought into it
+#[tokio::test(start_paused = true)]
+async fn a_random_source_out_of_range_is_clamped() {
+    let below_one = 1.0 - f64::EPSILON / 2.0;
+    for (drawn, given) in [
+        (7.0, below_one),
+        (1.0, below_one),
+        (-3.0, 0.0),
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (0.25, 0.25),
+    ] {
+        let seen = Log::default();
+        let sink = seen.clone();
+        let policy = Retry::with_backoff(move |context| {
+            let draw = context.random();
+            sink.push(draw);
+            // The backoff of the rustdoc example, which panics on a number above 2.
+            (100 * MS * context.attempt).mul_f64(1.0 - draw / 2.0)
+        })
+        .random(move || drawn);
+        let run = AssertUnwindSafe(replay(&policy, failed(3))).catch_unwind();
+        assert_eq!(run.await.unwrap().0, exhausted(3), "a draw of {drawn}");
+        assert_eq!(seen.all(), [given, given], "a draw of {drawn}");
+    }
+}
+
+// RS-006: a wait of zero still lets other tasks run, so a holder can leave between two refusals
+#[tokio::test]
+async fn a_zero_delay_lets_other_tasks_run() {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let mut held = hold(&limit).await;
+    held.release(()); // the holder needs one more poll to finish
+    let attempts = Cell::new(0);
+    let result = Retry::<std::convert::Infallible>::with_delay(Duration::ZERO)
+        .attempts(10_000)
+        .classify(|_| OutcomeClass::Overloaded)
+        .run(|| {
+            attempts.set(attempts.get() + 1);
+            limit.run(ok())
+        })
+        .await;
+    assert_eq!((result, attempts.get()), (Ok(()), 2));
 }
 
 // RS-006: `Retry` cannot look into your error type, so a nested controller's outcome is flattened
