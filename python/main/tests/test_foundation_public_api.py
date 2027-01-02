@@ -113,7 +113,7 @@ def test_version_comes_from_the_package_metadata() -> None:
     assert limitful.__version__ == metadata.version("limitful")
 
 
-# OB-009: the core package declares no observability dependency.
+# OB-009 (helper only): the core package declares no observability dependency.
 def test_the_core_has_no_runtime_dependencies() -> None:
     requirements = metadata.requires("limitful") or []
 
