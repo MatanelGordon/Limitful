@@ -58,6 +58,11 @@ class FixedWindowGate(TimeGate):
         """The limit of the window running at `now`, before any staged change."""
         return self._window(reached(now))[2]
 
+    def changes_at(self, now: float) -> float | None:
+        """The boundary a staged change is still waiting for at `now`, if any."""
+        staged = self._staged
+        return None if staged is None or reached(now) >= staged.at else seconds(staged.at)
+
     @property
     def max_cost(self) -> int:
         """A job is judged against the configured limit."""

@@ -179,7 +179,9 @@ class ThroughputController(QueueController):
             else LooseShare(
                 synchronization,
                 dispatcher=lambda: self._dispatcher,
-                rate=lambda: (gate.limit, gate.per),
+                # A fixed window keeps its old limit until the boundary.
+                rate=lambda: (min(gate.limit, gate.limit_in_force(time.now())), gate.per),
+                next_change=lambda: gate.changes_at(time.now()),
             )
         )
         self._scope = synchronization
@@ -227,7 +229,7 @@ class ThroughputController(QueueController):
     def _enforce(self) -> None:
         limit = self._allowed
         if self._share is not None:
-            limit = min(limit, self._share.of(self._gate.limit))
+            limit = min(limit, self._share.of())
         if limit != self._gate.effective_limit:
             self._gate.set_effective_limit(self._clock.now(), limit)
 
@@ -398,6 +400,8 @@ class ThroughputController(QueueController):
     def snapshot(self) -> ThroughputControllerSnapshot:
         """Counts, limits and balances at this moment, as a frozen value."""
         queue = self._queue
+        if self._share is not None:
+            self._share.refresh()  # a window boundary may have passed with no job
         reading = self._gate.reading(self._clock.now())
         # A change to a fixed window waits for its boundary; until then the old limit holds.
         effective = min(reading.effective_limit, reading.limit_in_force)
