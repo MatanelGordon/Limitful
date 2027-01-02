@@ -96,8 +96,6 @@ class JobRejected(_JobEvent):
 class CallCoalesced(_JobEvent):
     """A call attached to the shared job `job_id` instead of submitting one."""
 
-    caller_id: str
-
 
 @dataclass(frozen=True, slots=True)
 class StateChanged(LimitfulEvent):
@@ -191,7 +189,7 @@ class CompensationFailed(LimitfulEvent):
     batch_id: str
     error: Exception
     # The accumulator's affected-item records; a tuple so a handler cannot edit it.
-    affected: tuple[object, ...] = ()
+    affected: tuple[object, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,12 +199,12 @@ class RetryEvent(LimitfulEvent):
 
 @dataclass(frozen=True, slots=True)
 class AttemptFailed(RetryEvent):
-    """One attempt failed; `next_delay` seconds pass before the next."""
+    """One attempt failed; `next_delay` seconds pass before the next, or `None` if none follows."""
 
     attempt: int
     error: Exception
     classified_as: OutcomeClass
-    next_delay: float
+    next_delay: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,7 +308,7 @@ class EventHub:
     def __init__(self) -> None:
         # Keyed by a private token so one function can subscribe more than once.
         self._listeners: dict[object, Listener] = {}
-        self._pending: deque[LimitfulEvent] = deque()
+        self._pending: deque[tuple[LimitfulEvent, tuple[tuple[object, Listener], ...]]] = deque()
         self._delivering = False
 
     @property
@@ -336,18 +334,21 @@ class EventHub:
         """Deliver `event` to every listener, after any event already being delivered."""
         if not self._listeners:
             return
-        self._pending.append(event)
+        # Captured now, so a listener added later never sees an earlier event.
+        self._pending.append((event, tuple(self._listeners.items())))
         if self._delivering:
             return
         self._delivering = True
         try:
             while self._pending:
-                self._deliver(self._pending.popleft())
+                self._deliver(*self._pending.popleft())
         finally:
             self._delivering = False
 
-    def _deliver(self, event: LimitfulEvent) -> None:
-        for token, listener in list(self._listeners.items()):
+    def _deliver(
+        self, event: LimitfulEvent, subscribed: tuple[tuple[object, Listener], ...]
+    ) -> None:
+        for token, listener in subscribed:
             if token not in self._listeners:
                 continue
             try:

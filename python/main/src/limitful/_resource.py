@@ -14,15 +14,33 @@ Subclass `Resource`, pass `kind` (the prefix of a generated name), `name` and
   `ControllerClosedError` (announcing the rejection itself if it must).
 - `_begin_close(mode)` runs once, synchronously, on the first `aclose`. Stop
   accepting work, cancel what this mode cancels, and start any grace timer.
-- `_escalate_close()` runs once, synchronously, when cancel-pending arrives
-  during a drain. It must do what cancel-pending does.
+- `_escalate_close()` runs once, synchronously, when a drain becomes
+  cancel-pending. It must do what cancel-pending does.
+- `self._escalate()` makes that change from inside, for a controller whose
+  `graceful_shutdown_period` ends during a drain.
+- Order: the state changes and `StateChanged` is emitted, then the hook runs,
+  so `StateChanged` precedes the `JobFinished` and `JobRejected` events the
+  hook causes.
+- The hooks and the closing task see no `current_job()`, even when a job asked
+  for the shutdown, so tasks and timers they create belong to no job.
 - `_wait_closed()` returns when every piece of work the resource owns has
   ended. It runs in a task the resource owns, so a caller who stops waiting
   does not stop the shutdown. It must also notice an escalation made while it
   is waiting. The resource is `closed` when it returns or raises.
-- `_on_enter()` is optional: start background work on `async with`. `aclose`
-  can run while it is suspended, so check `self._state` after each `await`
-  before starting anything, or the new work outlives the shutdown.
+- `_wait_closed()` must absorb the `CancelledError` of the jobs it cancels (for
+  example with `asyncio.wait`). One that escapes becomes a `RuntimeError` for
+  the callers of `aclose`. If the closing task itself is cancelled, as when the
+  loop is torn down, the resource stays in its closing state and a later
+  `aclose` runs `_wait_closed()` again.
+- `_on_enter()` is optional: start background work on `async with`. It runs
+  once, however often the resource is entered. `aclose` can run while it is
+  suspended, so check `self._state` after each `await` before starting
+  anything, or the new work outlives the shutdown.
+- A second or nested `async with` returns the resource without starting it
+  again. Leaving any of the blocks closes it.
+- `aclose()` called from inside the resource's own job, as a drain with no
+  grace period, would wait for itself. The base does not detect this: it is a
+  caller error (a controller may detect it).
 """
 
 import asyncio
@@ -33,6 +51,7 @@ from typing import Literal, Self
 
 from ._errors import ControllerClosedError
 from ._events import EventHub, Listener, ResourceState, StateChanged, Subscription
+from ._options import context_without_job
 from ._time import Clock, resolve_clock
 
 CloseMode = Literal["drain", "cancel-pending"]
@@ -44,7 +63,8 @@ _TRANSITIONS: dict[ResourceState, tuple[ResourceState, ...]] = {
     "closed": (),
 }
 
-# Only for readable generated names; nothing is looked up by them.
+# Only makes generated names readable. Nothing is looked up by it, and names
+# are not unique across processes.
 _numbers: dict[str, "itertools.count[int]"] = {}
 
 
@@ -69,6 +89,9 @@ class Resource(ABC):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closer: asyncio.Task[None] | None = None
         self._close_waiters = 0
+        # Whether the end of the closing task has reached a caller or the loop.
+        self._close_seen = False
+        self._entry: asyncio.Event | None = None
 
     @property
     def name(self) -> str:
@@ -91,30 +114,36 @@ class Resource(ABC):
         self._bind_loop()
         if self._state == "running":
             self._start_close(mode)
-        elif self._state == "draining" and mode == "cancel-pending":
-            self._transition("cancelling")
-            self._escalate_close()
+        elif mode == "cancel-pending":
+            self._escalate()
         closer = self._ensure_closer()
         self._close_waiters += 1
         try:
             # Not `asyncio.shield`: since Python 3.14 it reports the closer's failure to the
             # loop itself once this caller has been cancelled, on top of our own report.
             await asyncio.wait((closer,))
+            self._close_seen = True
             closer.result()
         finally:
             self._close_waiters -= 1
+            self._report_unseen_failure(closer)
 
     async def __aenter__(self) -> Self:
         self._bind_loop()
-        if self._state != "running":
-            raise ControllerClosedError(source=self._name)
+        self._require_running()
+        if self._entry is not None:
+            await self._entry.wait()
+            self._require_running()
+            return self
+        self._entry = asyncio.Event()
         try:
             await self._on_enter()
+            self._require_running()
         except BaseException:
-            # `__aexit__` will not run, so nothing else would stop what started.
-            if self._state == "running":
-                self._start_close("cancel-pending")
+            await self._abandon_entry()
             raise
+        finally:
+            self._entry.set()
         return self
 
     async def __aexit__(
@@ -136,6 +165,21 @@ class Resource(ABC):
                 "one loop only: create it inside that loop (main(), a lifespan, or a test)."
             )
 
+    def _require_running(self) -> None:
+        if self._state != "running":
+            raise ControllerClosedError(source=self._name)
+
+    async def _abandon_entry(self) -> None:
+        # `__aexit__` will not run, so nothing else would stop what started.
+        try:
+            if self._state == "running":
+                self._start_close("cancel-pending")
+        except Exception as error:
+            self._report(error)
+        # No `result()`: the entry error is the one to raise, and a failed close
+        # that no `aclose` caller receives is reported by the done callback.
+        await asyncio.wait((self._ensure_closer(),))
+
     def _transition(self, current: ResourceState) -> None:
         previous = self._state
         if current not in _TRANSITIONS[previous]:
@@ -147,36 +191,62 @@ class Resource(ABC):
     def _start_close(self, mode: CloseMode) -> None:
         self._transition("draining" if mode == "drain" else "cancelling")
         try:
-            self._begin_close(mode)
+            context_without_job().run(self._begin_close, mode)
         finally:
             self._ensure_closer()
+
+    def _escalate(self) -> None:
+        """Turn a drain into cancel-pending; in any other state, do nothing."""
+        if self._state != "draining":
+            return
+        self._transition("cancelling")
+        context_without_job().run(self._escalate_close)
 
     def _ensure_closer(self) -> "asyncio.Task[None]":
         closer = self._closer
         # A cancelled closer (a loop being torn down) would otherwise make a later
         # `aclose` raise CancelledError in a caller nobody cancelled.
         if closer is None or closer.cancelled():
-            closer = asyncio.get_running_loop().create_task(self._run_close())
-            closer.add_done_callback(self._report_unawaited_failure)
+            closer = asyncio.get_running_loop().create_task(
+                self._run_close(), context=context_without_job()
+            )
+            closer.add_done_callback(self._report_unseen_failure)
             self._closer = closer
+            self._close_seen = False
         return closer
 
     async def _run_close(self) -> None:
         try:
             await self._wait_closed()
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            # It came from owned work. Left alone it would reach `aclose` callers
+            # as a cancellation nobody asked for, and the state would never end.
+            self._transition("closed")
+            raise RuntimeError(
+                f"closing {self._name!r} failed: _wait_closed let a CancelledError "
+                "of its own work escape"
+            ) from error
         except Exception:
             self._transition("closed")
             raise
         self._transition("closed")
 
-    def _report_unawaited_failure(self, closer: "asyncio.Task[None]") -> None:
-        if closer.cancelled():
+    def _report_unseen_failure(self, closer: "asyncio.Task[None]") -> None:
+        """Report a failed close that no caller is left to receive."""
+        if self._close_waiters or self._close_seen or not closer.done() or closer.cancelled():
             return
         error = closer.exception()
-        if error is not None and not self._close_waiters:
-            closer.get_loop().call_exception_handler(
-                {"message": f"closing {self._name!r} failed", "exception": error}
-            )
+        if error is not None:
+            self._close_seen = True
+            self._report(error)
+
+    def _report(self, error: BaseException) -> None:
+        asyncio.get_running_loop().call_exception_handler(
+            {"message": f"closing {self._name!r} failed", "exception": error}
+        )
 
     async def _on_enter(self) -> None:
         """Start background work when the resource is entered."""
@@ -184,12 +254,12 @@ class Resource(ABC):
 
     @abstractmethod
     def _begin_close(self, mode: CloseMode) -> None:
-        """Start shutting down in `mode`."""
+        """Start shutting down in `mode`. The state has already changed and been announced."""
 
     @abstractmethod
     def _escalate_close(self) -> None:
-        """Turn the drain in progress into cancel-pending."""
+        """Apply cancel-pending to a drain. The state has already changed and been announced."""
 
     @abstractmethod
     async def _wait_closed(self) -> None:
-        """Return when all owned work has ended."""
+        """Return when all owned work has ended, absorbing its cancellations."""

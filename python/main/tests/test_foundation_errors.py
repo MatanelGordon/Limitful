@@ -59,7 +59,7 @@ REJECTIONS = (
 )
 
 
-# ER-003: every category is its own semantic library error.
+# ER-003 (helper only): every category is its own semantic library error.
 def test_every_category_is_distinguishable() -> None:
     errors = [factory() for factory in FACTORIES]
 
@@ -68,7 +68,7 @@ def test_every_category_is_distinguishable() -> None:
     assert all(isinstance(error, Exception) for error in errors)
 
 
-# ER-003: admission refusals share RejectedError and nothing else does.
+# ER-003 (helper only): admission refusals share RejectedError and nothing else does.
 def test_only_admission_refusals_are_rejections() -> None:
     for factory in FACTORIES:
         error = factory()

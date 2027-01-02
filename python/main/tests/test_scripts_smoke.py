@@ -1,7 +1,11 @@
 """Unit tests for the pure parts of the wheel smoke test (python/scripts/smoke.py)."""
 
 import importlib.util
+import io
 import sys
+import tarfile
+import tempfile
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -90,8 +94,71 @@ def test_backticks_followed_by_text_with_backticks_are_inline_code_not_a_fence()
 
 
 def test_an_unclosed_fence_is_an_error() -> None:
-    with pytest.raises(ValueError, match="line 2"):
+    with pytest.raises(smoke.SmokeError, match="README line 2"):
         smoke.extract_examples(_markdown("text", "```python", "x = 1"))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- ```python",
+        "* ```python",
+        "+ ```python",
+        "1. ```python",
+        "2) ```python",
+        "> ```python",
+        "  > ~~~sh",
+        "> - ```python",
+        "- - ```python",
+    ],
+)
+def test_a_fence_on_a_list_or_quote_line_is_refused(line: str) -> None:
+    with pytest.raises(smoke.SmokeError, match="README line 3"):
+        smoke.extract_examples(_markdown("# T", "", line, "x = 1", "```"))
+
+
+def test_a_list_fence_cannot_swallow_the_block_after_it() -> None:
+    text = _markdown("- ```python", "  x", "  ```", "", "```python", "y", "```")
+
+    with pytest.raises(smoke.SmokeError, match="README line 1"):
+        smoke.extract_examples(text)
+
+
+def test_inline_code_on_a_list_line_is_not_a_fence() -> None:
+    assert smoke.extract_examples(_markdown("- ```x = 1``` is inline code")) == []
+
+
+@pytest.mark.parametrize(
+    "info",
+    ["py", "PY", "py3", "Python", "python3", "python,ignore", "{.python}", "{python}"],
+)
+def test_a_python_language_spelled_another_way_is_refused(info: str) -> None:
+    with pytest.raises(smoke.SmokeError, match="README line 2"):
+        smoke.extract_examples(_markdown("text", f"```{info}", "x = 1", "```"))
+
+
+@pytest.mark.parametrize("info", ["pycon", "pytest", "toml", "python-repl"])
+def test_languages_that_only_start_like_python_are_left_alone(info: str) -> None:
+    assert smoke.extract_examples(_markdown(f"```{info}", "x", "```")) == []
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [["```sh", "ls"], ["```", "text"], ["    ```", ""]],
+)
+def test_a_python_fence_swallowed_by_an_unclosed_block_is_refused(opening: list[str]) -> None:
+    text = _markdown(*opening, "```python", "x()", "```")
+
+    with pytest.raises(smoke.SmokeError, match="README line 3"):
+        smoke.extract_examples(text)
+
+
+def test_windows_line_endings_are_read_like_unix_ones() -> None:
+    (example,) = smoke.extract_examples("a\r\n```python\r\nx = 1\r\n```\r\n")
+
+    assert (example.line, example.code) == (2, "x = 1\n")
+    with pytest.raises(smoke.SmokeError, match="README line 2"):
+        smoke.extract_examples("a\r\n```py\r\nx = 1\r\n```\r\n")
 
 
 METADATA = _markdown(
@@ -273,3 +340,185 @@ def test_summary_line() -> None:
     line = smoke.summary("limitful-1.2.3-py3-none-any.whl", run=2, skipped=1)
 
     assert line == "smoke: wheel=limitful-1.2.3-py3-none-any.whl examples=2 skipped=1 OK"
+
+
+def _example(code: str) -> object:
+    return smoke.Example(7, code, False)
+
+
+def _run_example(tmp_path: Path, code: str, timeout: float) -> str | None:
+    result: str | None = smoke._run_example(
+        Path(sys.executable), _example(code), tmp_path / "example", timeout
+    )
+    return result
+
+
+def test_a_passing_example_reports_nothing(tmp_path: Path) -> None:
+    assert _run_example(tmp_path, "print('ok')\n", smoke.DEFAULT_TIMEOUT) is None
+
+
+def test_a_failing_example_reports_its_line_exit_code_and_output(tmp_path: Path) -> None:
+    failure = _run_example(tmp_path, "print('seen')\nraise SystemExit(3)\n", smoke.DEFAULT_TIMEOUT)
+
+    assert failure is not None
+    assert failure.startswith("README line 7: exited with code 3\n")
+    assert "seen" in failure
+
+
+# The timeout itself is the behavior, so a real child process has to outlive it.
+def test_a_hanging_example_is_stopped_and_reported(tmp_path: Path) -> None:
+    failure = _run_example(tmp_path, "import time\ntime.sleep(30)\n", 0.5)
+
+    assert failure is not None
+    assert failure.startswith("README line 7: timed out after 0.5 s")
+
+
+def test_a_hanging_import_is_a_smoke_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(smoke, "_PROBE", "import time\ntime.sleep(30)\n")
+
+    with pytest.raises(smoke.SmokeError, match="timed out after 0.5 s"):
+        smoke._probe(Path(sys.executable), tmp_path, 0.5)
+
+
+def _write_wheel(dist: Path) -> None:
+    with zipfile.ZipFile(dist / "limitful-1.2.3-py3-none-any.whl", "w") as archive:
+        archive.writestr("limitful/__init__.py", "")
+        archive.writestr("limitful/py.typed", "")
+        archive.writestr("limitful-1.2.3.dist-info/METADATA", METADATA)
+
+
+def _write_sdist(dist: Path) -> None:
+    with tarfile.open(dist / "limitful-1.2.3.tar.gz", "w:gz") as tar:
+        for name in ("limitful-1.2.3/README.md", "limitful-1.2.3/pyproject.toml"):
+            tar.addfile(tarfile.TarInfo(name), io.BytesIO())
+
+
+@pytest.fixture
+def work_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Make `main` create its temporary directory where the test can see it."""
+    root = tmp_path / "work"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    return root
+
+
+@pytest.fixture
+def dist(tmp_path: Path) -> Path:
+    directory = tmp_path / "dist"
+    directory.mkdir()
+    return directory
+
+
+def _main(dist: Path, *options: str) -> int:
+    # `--dist` skips the build, so a uv that only has to exist is enough.
+    code: int = smoke.main(["--uv", sys.executable, "--dist", str(dist), *options])
+    return code
+
+
+@pytest.mark.parametrize(
+    ("broken", "expected"),
+    [
+        ("missing directory", "is not a directory"),
+        ("empty directory", "exactly one"),
+        ("corrupt wheel", "cannot read the wheel"),
+        ("corrupt sdist", "cannot read the sdist"),
+    ],
+)
+def test_main_fails_with_a_message_and_removes_its_directory(
+    broken: str,
+    expected: str,
+    dist: Path,
+    work_root: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if broken == "corrupt wheel":
+        (dist / "limitful-1.2.3-py3-none-any.whl").write_bytes(b"not a zip file")
+        _write_sdist(dist)
+    if broken == "corrupt sdist":
+        _write_wheel(dist)
+        (dist / "limitful-1.2.3.tar.gz").write_bytes(b"not a tar file")
+    target = dist / "nowhere" if broken == "missing directory" else dist
+
+    assert _main(target) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("smoke: FAIL: ")
+    assert expected in error
+    assert list(work_root.iterdir()) == []
+
+
+def test_main_fails_when_uv_cannot_be_found(
+    tmp_path: Path, work_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert smoke.main(["--uv", str(tmp_path / "no-uv")]) == 1
+
+    assert "uv not found" in capsys.readouterr().err
+    assert list(work_root.iterdir()) == []
+
+
+def test_keep_leaves_the_temporary_directory_and_names_it(
+    dist: Path, work_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _main(dist, "--keep") == 1
+
+    (kept,) = work_root.iterdir()
+    assert f"smoke: kept {kept.resolve()}" in capsys.readouterr().out
+
+
+def test_a_directory_that_cannot_be_removed_is_reported(
+    dist: Path,
+    work_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(smoke.shutil, "rmtree", lambda *args, **kwargs: None)
+
+    assert _main(dist) == 1
+
+    assert "could not remove" in capsys.readouterr().err
+
+
+def _fake_installation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, readme: str) -> None:
+    """Stand in for uv and the fresh environment, which need a real build."""
+    report = _report(
+        file=str(tmp_path / "site-packages" / "limitful" / "__init__.py"),
+        purelib=str(tmp_path / "site-packages"),
+    )
+    (tmp_path / "README.md").write_text(readme, encoding="utf-8")
+    monkeypatch.setattr(smoke, "README", tmp_path / "README.md")
+    monkeypatch.setattr(smoke, "_run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(smoke, "_probe", lambda *args, **kwargs: report)
+
+
+@pytest.mark.usefixtures("work_root")
+def test_main_refuses_a_readme_it_cannot_read_completely(
+    tmp_path: Path,
+    dist: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_wheel(dist)
+    _write_sdist(dist)
+    _fake_installation(monkeypatch, tmp_path, "- ```python\n  x\n  ```\n")
+
+    assert _main(dist, "--allow-no-examples") == 1
+
+    assert "smoke: FAIL: README line 1" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("work_root")
+def test_main_succeeds_with_the_summary_as_its_last_line(
+    tmp_path: Path,
+    dist: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_wheel(dist)
+    _write_sdist(dist)
+    _fake_installation(monkeypatch, tmp_path, "# nothing to run\n")
+
+    assert _main(dist, "--allow-no-examples") == 0
+
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "smoke: wheel=limitful-1.2.3-py3-none-any.whl examples=0 skipped=0 OK"
+    )
