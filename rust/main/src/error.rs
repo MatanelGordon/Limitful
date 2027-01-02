@@ -396,10 +396,15 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::InvalidGroupConfiguration { group, reason } => {
                 write!(f, "invalid configuration for group {group:?}: {reason}")
             }
-            // The three below keep a cause, which `source` returns: it is not
-            // repeated here.
+            // A cause that `source` returns is not repeated here.
             Self::BatchFailed { batch_id, .. } => write!(f, "batch {batch_id} failed"),
-            Self::RetryExhausted { errors } => write!(f, "all {} attempts failed", errors.len()),
+            Self::RetryExhausted { errors } => {
+                write!(f, "all {} attempts failed", errors.len())?;
+                match errors.last() {
+                    Some(last) => write!(f, "; the last: {last}"),
+                    None => Ok(()),
+                }
+            }
             Self::Task(error) => fmt::Display::fmt(error, f),
         }
     }

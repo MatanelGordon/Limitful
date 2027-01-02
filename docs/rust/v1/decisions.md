@@ -961,8 +961,8 @@ mean the work started and which are worth retrying. It implements `Display`, `Cl
 when `E: Clone`, and `std::error::Error` when `E: std::error::Error`. A
 message never repeats what `source()` returns: `Task(E)` shows the task
 error's own message and passes on the task error's `source()`, while
-`BatchFailed` and `RetryExhausted` show only their own message and return
-their cause from `source()` (changed after the foundations review, R02-16;
+`BatchFailed` shows only its own message and returns its cause from
+`source()` (changed after the foundations review, R02-16;
 before it `Task` printed "the task failed: " plus the cause and also returned
 the cause from `source()`, so a chain report named it twice). Of the two contract spellings, `Closed` and
 `Task(E)` are used. Configuration errors are the separate `ConfigError`

@@ -120,37 +120,17 @@ fn an_error_chain_names_each_cause_once() {
     assert_eq!(batch.to_string(), "batch b1 failed");
     assert_eq!(chain(&batch), "batch b1 failed: upload failed: disk");
 
-    let retried = Error::RetryExhausted {
-        errors: vec![Error::QueueFull, Error::Task(upload())],
-    };
-    assert_eq!(retried.to_string(), "all 2 attempts failed");
-    assert_eq!(
-        chain(&retried),
-        "all 2 attempts failed: upload failed: disk"
-    );
-
-    // Nesting adds nothing of its own either.
-    let nested = Error::Task(Error::RetryExhausted {
-        errors: vec![Error::BatchFailed {
-            batch_id: "b2".into(),
-            error: Arc::new(upload()),
-        }],
+    // Nesting adds nothing of its own either. (`RetryExhausted` has its chain
+    // tested with `Retry`.)
+    let nested = Error::Task(Error::BatchFailed {
+        batch_id: "b2".into(),
+        error: Arc::new(Error::Task(upload())),
     });
     let report = chain(&nested);
-    assert_eq!(
-        report,
-        "all 1 attempts failed: batch b2 failed: upload failed: disk"
-    );
-    for cause in [
-        "attempts failed",
-        "batch b2 failed",
-        "upload failed",
-        "disk",
-    ] {
+    assert_eq!(report, "batch b2 failed: upload failed: disk");
+    for cause in ["batch b2 failed", "upload failed", "disk"] {
         assert_eq!(report.matches(cause).count(), 1, "{report}");
     }
-    let empty = Error::<Upload>::RetryExhausted { errors: Vec::new() };
-    assert_eq!(chain(&empty), "all 0 attempts failed");
 }
 
 // ER-003: a batch function that called a controller hands its error to every

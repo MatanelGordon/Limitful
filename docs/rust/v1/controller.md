@@ -595,9 +595,8 @@ pub struct PaymentError;
 into `anyhow::Error` or `Box<dyn Error>`. A message never repeats what
 `source()` returns, so a report of the whole chain (`{:#}` with `anyhow`)
 names each cause once: `Error::Task(e)` prints `e`'s own message and passes on
-`e`'s source, while `BatchFailed` and `RetryExhausted` print only what they add
-("batch b1 failed", "all 3 attempts failed") and return the batch error, or
-the last attempt's error, from `source()`. Your own error stays typed in
+`e`'s source, while `BatchFailed` prints only what it adds ("batch b1 failed")
+and returns the batch error from `source()`. Your own error stays typed in
 `Error::Task(e)`; match it there rather than searching the chain for it.
 Configuration mistakes are a separate `ConfigError`, returned from `build()`.
 A panic in inline work unwinds through `run` into your task, exactly as it
