@@ -373,16 +373,17 @@ where
         Submit::new(move || inner.enter(input, options))
     }
 
-    /// Closes the batches that hold everything queued now, without waiting for
-    /// their windows, and resolves once those batches have ended.
+    /// Closes the batches that hold everything handed over so far, without
+    /// waiting for their windows, and resolves once those batches have ended.
     ///
     /// A full batch still closes on its bound, so a backlog becomes several
     /// batches. An injected controller still decides when each of them runs.
     ///
-    /// It is a barrier for everything handed over before it: a batch that
-    /// already runs with such items is waited for too, also during a drain.
-    /// It returns at once only when nothing handed over so far is queued or
-    /// running, and on a closed accumulator.
+    /// It is a barrier for everything handed over before it: callers that
+    /// still wait for queue room are covered, and a batch that already runs
+    /// with such items is waited for too, also during a drain. It returns at
+    /// once only when nothing handed over so far waits for room, is queued or
+    /// is running, and on a closed accumulator.
     ///
     /// # Cancel safety
     ///

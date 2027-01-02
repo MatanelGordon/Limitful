@@ -424,9 +424,9 @@ impl Db {
 
 `flush` is `async fn flush(&self)`. It closes the accumulating batch now —
 and as many full batches as the bounds need — and resolves once those batches
-have finished, so it works as a barrier (D-131). A batch that already runs
-with items handed over before the flush is waited for too, also during a
-drain. It never fails: on an empty
+have finished, so it works as a barrier (D-131). It covers callers that still
+wait for queue room, and a batch that already runs with items handed over
+before the flush is waited for too, also during a drain. It never fails: on an empty
 or closed accumulator it returns at once, and concurrent flushes coalesce into
 one boundary. It does **not** stop intake; `close(Shutdown::Drain)` is the
 final flush that also refuses new items.

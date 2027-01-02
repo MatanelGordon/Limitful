@@ -293,6 +293,10 @@ where
         self.queued_weight += u64::from(entry.weight);
         self.last_enqueued = Some(seq);
         self.open.arrive(&self.bounds, seq, entry.weight);
+        // A flush that saw this item in the waiting room covers it here too.
+        if self.flush_upto.is_some_and(|upto| seq <= upto) {
+            self.open.seal();
+        }
         let slot = Arc::clone(&entry.slot);
         self.queue.insert(seq, entry);
         effects.wakers.extend(slot.schedule(self.wake_at(seq)));
@@ -449,20 +453,25 @@ where
         effects.wakers.extend(slot.schedule(self.wake_at(seq)));
     }
 
-    /// Whether anything handed over up to item `boundary` is still queued or running.
+    /// Whether anything handed over up to item `boundary` is still waiting for
+    /// room, queued or running.
     pub(super) fn outstanding(&self, boundary: u64) -> bool {
         let queued = self.queue.first_key_value();
+        let waiting = self.waiting.first_key_value();
         queued.is_some_and(|(seq, _)| *seq <= boundary)
+            || waiting.is_some_and(|(seq, _)| *seq <= boundary)
             || self
                 .running
                 .values()
                 .any(|running| running.first_seq <= boundary)
     }
 
-    /// Marks everything queued as flushed. Returns the boundary to wait for.
+    /// Marks everything handed over so far as flushed, the callers in the
+    /// waiting room included. Returns the boundary to wait for.
     pub(super) fn flush(&mut self) -> Option<u64> {
-        let boundary = self
-            .last_enqueued
+        let waiting = self.waiting.keys().next_back().copied();
+        let boundary = waiting
+            .max(self.last_enqueued)
             .filter(|_| self.phase != ControllerState::Closed)?;
         if !self.outstanding(boundary) {
             return None;
