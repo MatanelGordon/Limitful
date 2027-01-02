@@ -306,7 +306,10 @@ class ThroughputGate(TimeGate):
         held = 0 if isinstance(old, TokenBucketGate) else old.held(now)
         allowance = limit if self._effective is None else min(self._effective, limit)
         available = max(0, self.available_credits(now) - past)
-        owed = max(held + past, allowance - available)
+        # A bucket logs no starts: what it spent is what it lacks of the limit. Against
+        # a lowered allowance that would be forgotten, and issued again on a restore.
+        due = limit if isinstance(old, TokenBucketGate) else allowance
+        owed = max(held + past, due - available)
         pace = _pace(strategy, limit, per, now)
         # Only an effective limit is pinned: without one, the pace must follow later updates.
         if self._effective is not None:

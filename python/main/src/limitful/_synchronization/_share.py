@@ -221,8 +221,10 @@ class LooseShare:
             waiting = asyncio.ensure_future(self._scope.wait_changed())
             try:
                 await asyncio.sleep(0)  # it registers
-                if self.refresh():  # a change made before it did
-                    self._dispatcher().pump()
+                # A change made before it did. Pump even if `refresh` reports none:
+                # a query may have taken the change, and a query starts no job.
+                self.refresh()
+                self._dispatcher().pump()
                 await waiting
                 self._watch_reported = False
             except ControllerClosedError:

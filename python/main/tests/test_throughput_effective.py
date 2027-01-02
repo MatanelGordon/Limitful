@@ -148,6 +148,25 @@ def test_a_strategy_switch_keeps_the_effective_limit(old: Strategy, new: Strateg
     assert gate.limit == CEILING
 
 
+# A bucket keeps no start log, so what it spent must be charged against the limit:
+# charged against the effective one, a restore would hand the spent burst out again.
+@pytest.mark.parametrize("new", [FixedWindow(), SlidingWindow()])
+@pytest.mark.parametrize("spent", [0, 60, 95, CEILING])
+def test_leaving_a_bucket_while_lowered_does_not_reissue_what_it_spent(
+    new: Strategy, spent: int
+) -> None:
+    gate = gate_of(TokenBucket(capacity=CEILING))
+    if spent:
+        commit(gate, 0.0, cost=spent)
+    gate.set_effective_limit(0.0, 10)
+
+    gate.update(0.0, strategy=new, largest_queued_cost=0)
+
+    assert gate.available_credits(0.0) == max(0, 10 - spent)
+    gate.set_effective_limit(0.0, CEILING)
+    assert gate.available_credits(0.0) == CEILING - spent
+
+
 @pytest.mark.parametrize("seed", range(60))
 def test_window_strategies_match_an_oracle_while_the_effective_limit_moves(seed: int) -> None:
     """A job fits under the effective limit, or else only into an empty window.
