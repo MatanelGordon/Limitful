@@ -116,7 +116,9 @@ by their first call.
   Choose `maxActiveGroups` for that.
 - A group with an [adaptive policy](./adaptive-capacity-policy.md) also stays until
   the policy has seen every `throttled` and `overloaded` outcome. That happens at the
-  next sample.
+  next sample. It stays for as long as the policy keeps its limit below normal too,
+  and only the [`capacity-changed`](./observability.md) events show which groups those
+  are.
 - When `maxActiveGroups` exist, a call for a new key first removes a group that has
   been idle long enough. If there is none, the call fails with
   `group-capacity-reached`.
