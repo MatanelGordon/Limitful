@@ -363,9 +363,9 @@ Every call returns `error` or `(T, error)`. A refusal by the gate is a
 whose `Stage` says where it happened. Your function's own failure is a
 `*limitful.TaskError` wrapping it. Exhausted retries are a
 `*limitful.RetryExhaustedError` holding every attempt. `ErrClosed` is its own
-category, a rejection like `ErrQueueFull`; a job that shutdown stopped is
-`ErrCancelled` with `ErrClosed` as its cause, so test `ErrClosed` before
-`ErrCancelled`. Test for `*TaskError` first: your function's failure may wrap
+category, a rejection like `ErrQueueFull`. A job that shutdown stopped matches
+both `ErrCancelled` and `ErrClosed`, its cause, and may have run in part. So
+test `ErrCancelled` first: an `ErrClosed` after that was never accepted. Test for `*TaskError` first: your function's failure may wrap
 any error, including one that looks like a refusal
 ([GO-005](decisions.md#go-005-what-crosses-the-error-boundary)).
 
@@ -389,14 +389,17 @@ func httpStatus(err error) int {
 		return http.StatusBadGateway // the dependency failed, not the gate
 	}
 	switch {
+	case errors.Is(err, limitful.ErrCancelled):
+		if errors.Is(err, limitful.ErrClosed) {
+			return http.StatusServiceUnavailable // shutdown stopped it, perhaps halfway
+		}
+		return statusClientClosedRequest
 	case errors.Is(err, limitful.ErrClosed):
-		return http.StatusServiceUnavailable // the server is leaving, not the client
+		return http.StatusServiceUnavailable // never accepted: safe to send again
 	case errors.Is(err, limitful.ErrQueueFull), errors.Is(err, limitful.ErrWaitingRoomFull):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, limitful.ErrTimedOut), errors.Is(err, limitful.ErrDeadlineUnreachable):
 		return http.StatusGatewayTimeout
-	case errors.Is(err, limitful.ErrCancelled):
-		return statusClientClosedRequest
 	case errors.Is(err, limitful.ErrInvalidJobOptions), errors.Is(err, limitful.ErrAlreadyQueued):
 		return http.StatusConflict
 	}
