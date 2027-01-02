@@ -346,10 +346,10 @@ func explain(err error) string {
 		return fmt.Sprintf("operation failed: %v", e.Err)
 	case *limitful.Error:
 		switch {
-		case errors.Is(e, limitful.ErrClosed):
-			return "owner shutting down"
 		case errors.Is(e, limitful.ErrCancelled), errors.Is(e, limitful.ErrTimedOut):
 			return fmt.Sprintf("stopped at %s: %v", e.Stage, e)
+		case errors.Is(e, limitful.ErrClosed): // after ErrCancelled, which may match both
+			return "never accepted: owner shutting down"
 		case errors.Is(e, limitful.ErrQueueFull), errors.Is(e, limitful.ErrWaitingRoomFull):
 			return "capacity exhausted"
 		case errors.Is(e, limitful.ErrDeadlineUnreachable):
@@ -374,8 +374,9 @@ rejection, like `ErrQueueFull`, and does **not** match `ErrCancelled`. A job
 that [shutdown](#shutdown) stopped is a cancellation: `ErrCancelled` at
 `Queued` or `Executing`, with `ErrClosed` as its cause, so
 `errors.Is(err, limitful.ErrClosed)` answers "was shutdown the reason?" for
-both. Map `ErrClosed` to "the server is leaving" (HTTP 503, gRPC
-`Unavailable`), never to a client-side status.
+both. Test `ErrCancelled` first when you must tell a job that was stopped,
+perhaps halfway, from one that was never accepted. Map both to "the server is
+leaving" (HTTP 503, gRPC `Unavailable`), never to a client-side status.
 
 **Nested gates.** When one gate's callback calls another gate, the inner
 refusal is the outer callback's error, so it reaches you as

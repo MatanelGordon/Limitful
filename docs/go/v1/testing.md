@@ -264,7 +264,9 @@ its own driver goroutine, or use a `synctest` bubble.
 
 `WithClock` accepts any `Clock` with `Now() time.Time` and
 `AfterFunc(time.Duration, func()) func() bool`. Return a stop function that
-reports whether it prevented the callback. Use a single monotonic timeline
+reports whether it prevented the callback. Limitful may call all of these while
+it holds a lock that the callback needs, so none of them may run the callback or
+wait for a running one. Use a single monotonic timeline
 for reads and wake-ups. The adapter below moves the epoch while preserving
 timer durations; wrap a simulation scheduler the same way.
 
