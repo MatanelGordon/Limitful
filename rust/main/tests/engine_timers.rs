@@ -291,6 +291,9 @@ fn a_drain_applies_the_limit_of_a_job_on_an_idle_runtime() {
     });
 }
 
+/// `closed` can be awaited in a task that moves between threads.
+fn sendable(_: &impl Send) {}
+
 // D-248: `closed` on a runtime without timers waits, and does not panic
 #[test]
 fn closed_can_be_awaited_without_a_time_driver() {
@@ -307,6 +310,7 @@ fn closed_can_be_awaited_without_a_time_driver() {
         limit.close(Shutdown::Drain);
         bare.block_on(async {
             let mut closed = pin!(limit.closed());
+            sendable(&closed);
             assert!(poll!(closed.as_mut()).is_pending());
             drop(job);
             closed.await;

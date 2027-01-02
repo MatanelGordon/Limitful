@@ -115,6 +115,7 @@ impl Engine {
         };
         // It was never queued and never waited: only its runtime knows of it.
         if let Some(job) = state.jobs.remove(&seq) {
+            state.revocable.remove(&seq);
             state.timers.leave(job.runtime);
         }
         // Only if this job is the one the engine waits with at the shared
@@ -339,6 +340,7 @@ impl Engine {
             state.waiting.remove(seq);
         }
         state.in_flight += 1;
+        state.revocable.remove(&seq);
         effects.starts += 1;
         let now = state.now;
         let expiry = self
@@ -587,6 +589,9 @@ impl State {
     /// Takes a job in, and notes the runtime it came from.
     fn admit_job(&mut self, seq: u64, mut job: Job) {
         job.runtime = self.timers.enter();
+        if job.cancellation.is_some() || job.callers.is_some() {
+            self.revocable.insert(seq);
+        }
         self.jobs.insert(seq, job);
     }
 
@@ -622,6 +627,7 @@ impl State {
     /// Removes a job from everywhere but the counters.
     pub(super) fn take(&mut self, seq: u64) -> Option<Job> {
         let job = self.jobs.remove(&seq)?;
+        self.revocable.remove(&seq);
         if let Some(at) = job.expiry {
             self.expiries.remove(&(at, seq));
         }

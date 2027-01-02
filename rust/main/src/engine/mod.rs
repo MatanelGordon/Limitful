@@ -144,6 +144,9 @@ struct State {
     /// for the earliest of them, and the engine applies whatever is overdue at
     /// every change.
     expiries: BTreeSet<(Instant, u64)>,
+    /// Jobs that have not started and can stop being wanted without the engine
+    /// hearing of it: those with a token or with shared callers.
+    revocable: BTreeSet<u64>,
     /// Namespaces and keys of jobs that have not started, for deduplication,
     /// and which job holds each.
     keys: HashMap<DedupeKey, u64>,
@@ -293,6 +296,7 @@ impl Engine {
                 waiting: Room::default(),
                 in_flight: 0,
                 expiries: BTreeSet::new(),
+                revocable: BTreeSet::new(),
                 keys: HashMap::new(),
                 eligible_at: None,
                 announced: None,
