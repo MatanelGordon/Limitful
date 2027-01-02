@@ -1150,28 +1150,97 @@ retry is a spawned task running the policy. Option D is not shipped;
   plus `within`) has passed on the policy's clock, it is the caller's deadline
   and terminal. Before that it is the controller's timeout, which a classifier
   may opt in.
+- The deadline is about the start. Only an attempt that timed out waiting can
+  have missed it. Any other failure that arrives after an `at` deadline is
+  classified and counted like every failure, and the budget only refuses the
+  wait that would follow.
 
 **A choice for the owner.** `StartDeadline::within` restarts for every attempt,
 so one attempt that misses it ends the operation, but the deadline does not
 bound the operation as a whole. D-250 does not say which of the two a relative
-deadline means under retry. An error that said which limit expired would
-remove the need to tell the two timeouts apart by time.
+deadline means under retry.
 
-**What a stopped retry returns**, as in the TypeScript binding:
+**A known gap.** Telling the two timeouts apart by time errs in two cases: an
+attempt that started in time, in which a second controller timed out after the
+deadline, and a closure that did slow work before it submitted, so that the
+controller counted `within` from a later moment. In both the timeout is taken
+for the missed deadline, and the operation ends early. `Retry` cannot do
+better with what it sees. The engine knows which limit expired; when it says
+so, in the error or by a signal inside the crate, the guess can go.
 
-- A terminal failure ends the operation as itself. It is returned plain, also
-  after earlier failures, and a `Cancelled` is terminal whoever cancelled.
+**What a stopped retry returns.** One rule is above the others: the result
+never says "nothing started" once an attempt may have run. An attempt may have
+run unless its error is a refusal, a waiting-stage timeout or a cancellation
+before the start. `Retry` sees nothing but the error.
+
 - A declined failure, by the classifier or by the default rule, is returned as
   it is when it is the only failure. After earlier failures the result is
   `RetryExhausted { errors }` with every error, oldest first, and the declined
   one last ([RD-009](../../testing.md#retrydecorator-rd); D-017 leaves this
   open).
-- The end of an `at` deadline is terminal too, with the errors the TypeScript
-  binding returns when its deadline ends:
-  `DeadlineUnreachable` when it has passed before the first attempt or the
-  next backoff would end after it, `TimedOut { stage: PreAdmission }` when a
-  backoff's timer fired late, and the attempt's own failure when that arrives
-  after it. The errors of earlier attempts are then only in the events.
+- A cancellation is terminal
+  ([D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry)) and
+  always a plain `Cancelled`, whoever cancelled. Its stage is `Executing` once
+  an attempt may have run: for a cancelled backoff, for a later attempt that
+  was withdrawn from the queue, and for a token that fired while an attempt
+  failed. In that last case `classify` is not asked and no wait is announced;
+  a value that arrives all the same is returned. While nothing may have run,
+  the stage is the cancelled attempt's own, and `PreAdmission` for a cancelled
+  backoff. A `Cancelled` cannot carry the earlier errors, and no new public
+  type was added for them: they are in the events only.
+- Any other terminal failure is returned as itself while no attempt may have
+  run. After that, one that says its own job never started (`Closed`,
+  `DeadlineUnreachable`, a missed deadline, `InvalidJobOptions`,
+  `InvalidGroupConfiguration`) is the last of `RetryExhausted { errors }`.
+  `Error::is_rejection()` on the result is therefore `true` only if no attempt
+  started.
+- An `at` deadline ends retrying between two attempts with
+  `DeadlineUnreachable` when the next backoff would end after it, and with
+  `TimedOut { stage: PreAdmission }` when the backoff's timer fired late. Both
+  follow the rule above: alone while nothing may have run, last in
+  `RetryExhausted` after that.
+
+An earlier text of this record said that these results are the ones of the
+TypeScript binding. They are not. TypeScript reaches its deadline results only
+before a task has started, and Rust took them over without that condition, so
+a request that was sent could be reported as not sent.
+
+**Differences from the TypeScript binding.** For the same program the two
+bindings can return different results. No record settles these; they are for
+the owner. [retry-decorator.md](./retry-decorator.md#the-same-program-a-different-result)
+has the whole table.
+
+1. Scope of the deadline. TypeScript: until the first attempt has started.
+   Rust: `at` counts for every attempt, `within` for each attempt by itself.
+2. A relative deadline. TypeScript: one budget from the call; attempts that
+   were refused get what is left. Rust: `within` starts again every time.
+3. Exactly at the deadline. TypeScript: too late. Rust: on time, as its
+   controllers are.
+4. Terminal failures. TypeScript: `cancelled`, `controller-closed`,
+   `invalid-call-options`; a classifier may repeat `deadline-unreachable`.
+   Rust: also `DeadlineUnreachable`, `InvalidGroupConfiguration`,
+   `ContractViolation` and a missed deadline.
+5. A terminal failure after an attempt ran. TypeScript: returned as itself,
+   `controller-closed` included. Rust: `Closed`, a refusal or a deadline is
+   the last of `RetryExhausted`.
+6. A later attempt cancelled in the queue after work ran. TypeScript:
+   `cancelled` with the stage `queued`. Rust: `Cancelled { stage: Executing }`.
+7. The token fires during an attempt that ignores it. TypeScript: answers
+   `cancelled` at once and lets the task go on, so a value is lost. Rust:
+   waits for the attempt and returns a value; a failure becomes `Cancelled`.
+8. Errors of a controller nested inside the attempt. TypeScript looks through
+   them. Rust sees them only if the attempt flattens them.
+9. A policy function that fails. TypeScript: the result `retry-policy-threw`
+   with the errors so far. Rust: the panic unwinds into the caller.
+10. Smaller ones: TypeScript announces `attempt-failed` only, gives
+    `retry-exhausted` a `reason` and an attempt count, shows the classifier
+    every error so far, uses one job id for all attempts and reports a cancel
+    reason. Rust has none of these, announces how an operation ended, and
+    clamps a random source that leaves its range.
+
+The two agree that a cancelled backoff is `Executing` once work ran and
+`PreAdmission` after refusals only, and that a cancellation wins over a
+deadline that has passed.
 
 **Not in Rust v1: `retry_priority`.** The three modes of
 [D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable) are
@@ -1255,7 +1324,13 @@ across attempts; `StartDeadline::within` restarts at each submission.
 - A caller that matches on a declined failure after a retry
   (`Err(Error::Task(..))`) must also look at the last of
   `RetryExhausted { errors }`, because that is where it sits when earlier
-  attempts failed. Terminal failures need no such look.
+  attempts failed. The same holds for `Closed`, a refusal and a deadline once
+  an attempt may have run.
+- `errors` is not one entry per attempt in every case: a deadline that refused
+  the next backoff is an entry of its own at the end.
+- A cancelled backoff after a failure that left no trace still reports
+  `Executing`. That errs on the side of "the outcome is unknown", because
+  `Retry` cannot know which failures of the caller leave no trace.
 - `RetryEvent<'_, E>` borrows the attempt's error; hooks that forward events
   copy them into owned values ([retry-decorator.md](./retry-decorator.md#observability)).
 
