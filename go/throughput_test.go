@@ -147,6 +147,7 @@ func TestThroughputRefusesInvalidConfiguration(t *testing.T) {
 		{"WithQuota", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithQuota(limitful.ManualQuota(1))}},
 		{"WithMinimumStartSpacing", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithMinimumStartSpacing(1)}},
 		{"WithSmooth", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithSmooth(true)}},
+		{"WithSynchronization", 1, time.Second, window, []limitful.ThroughputOption{shared}},
 	} {
 		c, err := limitful.NewThroughputController(test.limit, test.per, test.strategy, test.options...)
 		if c != nil || !errors.Is(err, limitful.ErrInvalidConfig) || !strings.Contains(err.Error(), test.setting+": ") {
@@ -380,6 +381,80 @@ func TestThroughputRefusesDeadlinesItCannotMeet(t *testing.T) {
 		wantNil(t, c.AdjustQuota(1))
 		wantNil(t, <-possible)
 		d.wantTimes(t, time.Second)
+	})
+}
+
+// JO-018: the proof counts the cost of the job itself.
+func TestThroughputDeadlineProofCountsTheCost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 2, time.Second, limitful.SlidingWindow())
+		defer c.Close(limitful.Drain)
+		wantNil(t, c.Do(t.Context(), nothing))
+		soon := time.Now().Add(time.Second / 2)
+		err := c.DoWith(t.Context(), limitful.JobOptions{Cost: new(2), Deadline: soon}, mustNotRun(t))
+		wantRefusal(t, err, limitful.ErrDeadlineUnreachable, "")
+		wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Deadline: soon}, nothing))
+	})
+}
+
+// The snapshot tells what is left without an event, also after time has brought
+// credits back and nothing has happened since.
+func TestThroughputSnapshotOfCredits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 5, time.Second, limitful.FixedWindow(),
+			limitful.WithMinimumStartSpacing(time.Second), limitful.WithQuota(limitful.ManualQuota(7)))
+		defer c.Close(limitful.CancelPending)
+		want := func(when string, credits, balance int) {
+			t.Helper()
+			if s := c.Snapshot(); s.CreditsLeft != credits || s.QuotaBalance != balance {
+				t.Errorf("%s: %d credits and a balance of %d, want %d and %d",
+					when, s.CreditsLeft, s.QuotaBalance, credits, balance)
+			}
+		}
+		want("new", 5, 7)
+		wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Cost: new(3)}, nothing))
+		want("after a start", 2, 4)
+		<-time.After(time.Second)
+		want("in the next window", 4, 4)
+		wantNil(t, c.AdjustQuota(10))
+		want("after an addition", 5, 14)
+		wantNil(t, c.AdjustQuota(-14))
+		want("after taking all away", 0, 0)
+
+		free := newThroughput(t, 5, time.Second, limitful.TokenBucket(8))
+		defer free.Close(limitful.Drain)
+		if s := free.Snapshot(); s.CreditsLeft != 8 || s.QuotaBalance != 0 {
+			t.Errorf("without a quota: %+v", s)
+		}
+	})
+}
+
+// An observer that leaves through runtime.Goexit ends the goroutine of Close
+// and not the shutdown.
+func TestThroughputCloseSurvivesAnObserverThatLeaves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 1, time.Hour, limitful.FixedWindow(),
+			limitful.WithObserver(leaveOnce(limitful.ItemComplete)))
+		stream := c.Subscribe(8)
+		running := hold(t.Context(), c)
+		queued := submit(t.Context(), c, mustNotRun(t))
+		synctest.Wait()
+		returned := false
+		go func() {
+			c.Close(limitful.CancelPending)
+			returned = true
+		}()
+		wantRefusal(t, <-queued, limitful.ErrCancelled, limitful.Queued)
+		wantRefusal(t, <-running.outcome, limitful.ErrCancelled, limitful.Executing)
+		running.finish(nil)
+		<-c.Done()
+		synctest.Wait()
+		if returned {
+			t.Error("the observer did not leave on the goroutine of Close")
+		}
+		for range stream.Events { // ends, because the stream is closed
+		}
+		c.Close(limitful.Drain) // returns at once
 	})
 }
 

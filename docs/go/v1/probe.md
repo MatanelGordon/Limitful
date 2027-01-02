@@ -111,7 +111,7 @@ func monitor(read func(context.Context) (int, error), ping func(context.Context)
 | --- | --- | --- | --- |
 | `read`, `every` | `func(context.Context) (T, error)`, `time.Duration` | required | Positive fixed delay |
 | Probe and factory options | `...ProbeOption`, `...ProbeFactoryOption` | none | Keep shared policy settings in typed slices |
-| `WithFreshFor` | `time.Duration` | 3 × `every` | Age at which a reading stops being fresh. Three intervals leave room for one refresh that runs into its timeout |
+| `WithFreshFor` | `time.Duration` | 3 × `every` | Age at which a reading stops being fresh. Three intervals let a reading outlast one refresh that fails quickly; one that fails only at its timeout uses them up |
 | `WithRefreshTimeout` | `time.Duration` | `every` | Cancels the context of the current read |
 | `WithHistoryCapacity` | `int` | 1 | Successful readings that `History()` keeps |
 | `WithClock`, `WithScheduler` | `Clock`, `ProbeScheduler` | system, private | Timer source and shared scheduler. Both together are refused with `ErrInvalidConfig`: give the clock to `NewProbeFactory` |
@@ -159,8 +159,9 @@ func budget(p *limitful.Probe[int], log *slog.Logger) (int, error) {
 
 `read` must honor its context. It ends at the refresh timeout and when the
 probe closes; `context.Cause` tells which, `ErrTimedOut` or `ErrClosed`. The
-probe waits for a read that ignores it, so the next refresh is late rather than
-overlapping. A reader cancelling its own request has no effect on the probe.
+probe waits for a read that ignores it, without a limit: the next refresh is late
+rather than overlapping, and the read keeps its place under
+`WithMaxConcurrentRefreshes`. A reader cancelling its own request has no effect on the probe.
 
 `Close()` stops refreshing, cancels a running read, waits for it and drops its
 result. The last reading stays available. `ProbeFactory.Close()` does this for
@@ -197,7 +198,10 @@ func monitorQuota(c limitful.Controller, read func(context.Context) (int, error)
 
 `ProbeSnapshot[T]` carries `Value T`, `HasValue`, `IsFresh` (bool),
 `LastSuccessfulAt`, `LastAttemptAt` (time.Time), `LastFailure error` and
-`Generation uint64` incremented on success. Observe `Refreshed` and `Failed`.
+`Generation uint64` incremented on success. Observe `Refreshed` and `Failed`. A failed refresh
+emits `Failed` with `Reason` `refresh`. One that runs out of time does so at the
+timeout, before `read` has returned, so a read that hangs is visible; a value
+that it still returns later counts.
 
 `History() []ProbeSample[T]` copies the last successful readings, oldest first,
 each with `Value`, `SampledAt` and `Generation`.

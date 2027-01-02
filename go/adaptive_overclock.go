@@ -25,9 +25,13 @@ const (
 //
 // A controller refuses a nominal value that is not positive. One at or above
 // its ceiling leaves no room to overclock: that is a warning, and the
-// controller runs at its ceiling. Give the policy to WithAdaptive directly: a
-// controller does not see the nominal value of a policy that wraps this one,
-// and takes its own number.
+// controller runs at its ceiling.
+//
+// Give the policy to WithAdaptive directly. A controller does not see the
+// nominal value of a policy that wraps this one, and takes its own number. It
+// then starts there instead of at nominal and has no time limit or cooldown
+// for an overclock, so this policy never asks for one: at every evaluation it
+// asks for nominal. The numbers in this comment hold for now and may change.
 func DefaultOverclockPolicy(nominal int) AdaptiveCapacityPolicy {
 	return overclockPolicy{nominal: nominal}
 }
@@ -35,7 +39,7 @@ func DefaultOverclockPolicy(nominal int) AdaptiveCapacityPolicy {
 type overclockPolicy struct{ nominal int }
 
 func (p overclockPolicy) Propose(o Observation) CapacityProposal {
-	nominal := min(p.nominal, o.Maximum)
+	nominal := min(max(p.nominal, o.Minimum), o.Maximum)
 	used := o.Utilization * float64(o.Effective)
 	switch {
 	case !o.Fresh:
@@ -46,6 +50,8 @@ func (p overclockPolicy) Propose(o Observation) CapacityProposal {
 		return CapacityProposal{Target: nominal, Reason: "throttled"}
 	case o.Overloaded > 0:
 		return CapacityProposal{Target: nominal, Reason: "overloaded"}
+	case o.Nominal != nominal: // the controller would not bound an overclock
+		return CapacityProposal{Target: nominal, Reason: "steady"}
 	case o.Effective > nominal && used < exitUtilization*float64(nominal):
 		return CapacityProposal{Target: nominal, Reason: "demand-fell"}
 	case o.Effective > nominal, o.Queued > 0 && o.Utilization >= enterUtilization:
