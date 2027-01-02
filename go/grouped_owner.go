@@ -93,13 +93,13 @@ func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
 	} else {
 		defer o.obligations.Done()
 	}
-	s.track.refused()
-	if errors.Is(refusal, ErrGroupCapacityReached) {
-		o.hub.emit(Event{Kind: GroupCapacityReached, Group: group})
-	}
 	refusal.JobID = s.options.ID
 	if refusal.JobID == "" {
 		refusal.JobID = nextID("job")
+	}
+	s.track.refused(refusal)
+	if errors.Is(refusal, ErrGroupCapacityReached) {
+		o.hub.emit(Event{Kind: GroupCapacityReached, Group: group})
 	}
 	o.hub.emit(Event{
 		Kind: ItemComplete, JobID: refusal.JobID, TaskName: s.task, Group: group,

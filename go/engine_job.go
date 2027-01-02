@@ -47,7 +47,7 @@ type submission struct {
 // refused without an engine. Nil follows nothing.
 type jobTrack struct {
 	atomic.Pointer[job]
-	settled atomic.Bool
+	refusal atomic.Pointer[Error]
 }
 
 // set is called before the engine admits or refuses the job.
@@ -58,9 +58,9 @@ func (t *jobTrack) set(j *job) {
 }
 
 // refused is called before anybody hears of a refusal without an engine.
-func (t *jobTrack) refused() {
+func (t *jobTrack) refused(refusal *Error) {
 	if t != nil {
-		t.settled.Store(true)
+		t.refusal.Store(refusal)
 	}
 }
 

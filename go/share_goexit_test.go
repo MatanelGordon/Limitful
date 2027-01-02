@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -67,6 +68,36 @@ func TestShareObserverLeavesDuringTheSubmission(t *testing.T) {
 			wantNil(t, <-waiting)
 		})
 	})
+}
+
+// The same when a grouping controller refuses the job before it reaches a
+// queue: the callers hear that refusal.
+func TestShareObserverLeavesDuringARefusalWithoutAGroup(t *testing.T) {
+	for _, kind := range []limitful.EventKind{limitful.GroupCapacityReached, limitful.ItemComplete} {
+		t.Run(kind.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var left atomic.Bool
+				c := newTenants(t, slotsFor(1), time.Minute, 1, limitful.WithObserver(func(e limitful.Event) {
+					if e.Kind == kind && e.Group == "b" && left.CompareAndSwap(false, true) {
+						runtime.Goexit()
+					}
+				}))
+				wantNil(t, c.For("a").Do(t.Context(), nothing))
+				l := share(c.For("b"))
+				for range 2 { // the observer leaves during the first
+					err := (<-l.start(t.Context(), "k")).err
+					wantRefusal(t, err, limitful.ErrGroupCapacityReached, "")
+					if refusalOf(t, err).JobID == "" {
+						t.Errorf("no job ID in %v", err)
+					}
+				}
+				if !left.Load() {
+					t.Error("the observer heard nothing")
+				}
+				c.Close(limitful.Drain)
+			})
+		})
+	}
 }
 
 // An observer that leaves at every event changes no outcome of a shared job.
