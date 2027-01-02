@@ -2684,7 +2684,7 @@ func failedQuotes(ctx context.Context, pricing limitful.Controller, skus iter.Se
 Export `limitful.Map(ctx, c, workers, inputs, fn) iter.Seq[MapResult[I, O]]`
 (changed in round 2), with exactly the semantics channels.md documents:
 completion order, at most `workers` submissions, constant memory, one result
-per input, early exit that cancels every outstanding call and waits for it
+per input even after the context ends, early exit that cancels every outstanding call and waits for it
 (before [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped): cancelled queued calls and joined running ones), and a panic
 for `workers < 1`. Keep the channel and `iter.Seq2` recipes for the
 shapes `Map` does not cover.

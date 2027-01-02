@@ -81,11 +81,11 @@ func TestThroughputOverclocksUpToItsNumber(t *testing.T) {
 						return s.job(1, err)(ctx)
 					})
 				}
-				pass(sustained - evaluation/2)
+				passEvaluations(sustained - evaluation/2)
 				if got := s.within(5*time.Second, 6*time.Second); got != 4 {
 					t.Errorf("%d starts per second before the demand was sustained, want 4", got)
 				}
-				pass(5 * evaluation)
+				passEvaluations(5 * evaluation)
 				want.Effective, want.Reason = 6, "sustained-demand"
 				if got := c.Snapshot().CapacitySnapshot; got != want {
 					t.Errorf("overclocked: %+v", got)
@@ -94,7 +94,7 @@ func TestThroughputOverclocksUpToItsNumber(t *testing.T) {
 					t.Errorf("%d starts per second while overclocked, want 6", got)
 				}
 				refuse.Store(true)
-				pass(5 * evaluation)
+				passEvaluations(5 * evaluation)
 				want.Effective, want.Reason = 4, "throttled"
 				if got := c.Snapshot().CapacitySnapshot; got != want {
 					t.Errorf("after a refusal: %+v", got)
@@ -120,11 +120,11 @@ func TestThroughputOverclockMintsNoQuota(t *testing.T) {
 		for range 100 {
 			submit(t.Context(), c, s.job(1, nil))
 		}
-		pass(sustained)
+		passEvaluations(sustained)
 		if got := c.Snapshot().Effective; got != 6 {
 			t.Fatalf("not overclocked: %d", got)
 		}
-		pass(20 * evaluation)
+		passEvaluations(20 * evaluation)
 		if got := s.within(0, time.Hour); got != 50 {
 			t.Errorf("%d starts from a quota of 50", got)
 		}
@@ -149,7 +149,7 @@ func TestThroughputCostAboveALoweredLimit(t *testing.T) {
 				c := newThroughput(t, 10, time.Second, strategy, lowered())
 				defer c.Close(limitful.Drain)
 				wantNil(t, c.Do(t.Context(), nothing))
-				pass(evaluation)
+				passEvaluations(evaluation)
 				if got := c.Snapshot().Effective; got != 1 {
 					t.Fatalf("the limit is %d", got)
 				}
@@ -164,7 +164,7 @@ func TestThroughputCostAboveALoweredLimit(t *testing.T) {
 				if at, ok := c.EstimatedStartAt(limitful.JobOptions{}); !ok || at.At.Sub(s.began) != 4*time.Second {
 					t.Errorf("the next job is expected after %v (%v), want 4s", at.At.Sub(s.began), ok)
 				}
-				pass(4 * time.Second)
+				passEvaluations(4 * time.Second)
 				want := []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second}
 				if !slices.Equal(s.at, want) {
 					t.Errorf("started at %v, want %v", s.at, want)
@@ -182,7 +182,7 @@ func TestThroughputDeadlineProofExpectsTheCeiling(t *testing.T) {
 		defer c.Close(limitful.CancelPending)
 		cost := 10
 		wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Cost: &cost}, nothing))
-		pass(evaluation) // ten credits again, and one per second from now on
+		passEvaluations(evaluation) // ten credits again, and one per second from now on
 		wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Cost: &cost}, nothing))
 		tooEarly := limitful.JobOptions{Cost: &cost, Deadline: time.Now().Add(900 * ms)}
 		wantRefusal(t, c.DoWith(t.Context(), tooEarly, mustNotRun(t)), limitful.ErrDeadlineUnreachable, "")
@@ -201,7 +201,7 @@ func TestThroughputCloseEndsAnOverclock(t *testing.T) {
 		for range 80 {
 			go func() { wantNil(t, c.Do(t.Context(), s.job(1, nil))) }()
 		}
-		pass(sustained + evaluation/2)
+		passEvaluations(sustained + evaluation/2)
 		c.Close(limitful.Drain)
 		changes := events.of(limitful.CapacityChanged)
 		if len(changes) != 2 || changes[1].Current != 4 || changes[1].Reason != "shutdown" {
@@ -273,7 +273,7 @@ func TestThroughputNeverExceedsItsCeilingWhileTheLimitMoves(t *testing.T) {
 				go func() {
 					wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Cost: &cost}, s.job(cost, nil)))
 				}()
-				pass(time.Duration(jobs.IntN(400)) * ms)
+				passEvaluations(time.Duration(jobs.IntN(400)) * ms)
 			}
 			c.Close(limitful.Drain)
 			if len(s.at) != count {

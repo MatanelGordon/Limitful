@@ -14,7 +14,6 @@ import (
 type RateController struct {
 	engine     *engine
 	slots      *slots      // the engine's gate, guarded by its lock
-	sampler    *sampler    // nil without WithSample
 	adaptation *adaptation // nil without WithAdaptive
 	hub        *eventHub
 	closing    atomic.Bool
@@ -49,13 +48,10 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 	hub := newEventHub(nextID("rate"), c.clock, c.observer)
 	gate := &slots{limit: concurrency}
 	controller := &RateController{
-		engine: newEngine(new(domain), gate, c, hub, ""),
+		engine: newEngine(newDomain(c), gate, c, hub, ""),
 		slots:  gate,
 		hub:    hub,
 		done:   make(chan struct{}),
-	}
-	if c.sample != nil {
-		controller.sampler = newSampler(controller.engine, gate)
 	}
 	if c.adaptive != nil {
 		a, err := newAdaptation(c, concurrency, hub, controller)
@@ -122,9 +118,6 @@ func (c *RateController) DoWith(ctx context.Context, job JobOptions, fn func(con
 }
 
 func (c *RateController) submit(ctx context.Context, s submission) error {
-	if c.sampler != nil {
-		c.sampler.begin()
-	}
 	if c.adaptation != nil {
 		c.adaptation.begin()
 	}
@@ -186,8 +179,8 @@ func (c *RateController) Snapshot() RateSnapshot {
 	c.engine.Lock()
 	defer c.engine.Unlock()
 	snapshot := RateSnapshot{QueueSnapshot: c.engine.snapshot()}
-	if c.sampler != nil {
-		snapshot.WorkerSnapshot = c.sampler.snapshot()
+	if c.engine.sampler != nil {
+		snapshot.WorkerSnapshot = c.engine.sampler.snapshot()
 	} else {
 		snapshot.WorkerSnapshot = c.slots.snapshot()
 	}
@@ -211,9 +204,6 @@ func (c *RateController) Subscribe(buffer int) *Subscription { return c.hub.subs
 func (c *RateController) Close(mode ShutdownMode) {
 	c.engine.shut(mode)
 	if c.closing.CompareAndSwap(false, true) {
-		if c.sampler != nil {
-			c.sampler.stop()
-		}
 		if c.adaptation != nil {
 			c.adaptation.stop()
 		}

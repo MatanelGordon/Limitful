@@ -54,8 +54,7 @@ const (
 	BatchExceeded
 	// CompensationError reports a failed compensation: BatchID, Size and Err.
 	CompensationError
-	// RetryFinished reports the end of a deferred retry: JobID, Size (attempts)
-	// and Err.
+	// RetryFinished reports the end of a deferred retry: JobID, Attempts and Err.
 	RetryFinished
 	// CapacityChanged reports an accepted adaptation: Previous, Current and
 	// Reason.
@@ -126,6 +125,7 @@ type Event struct {
 	BatchID      string
 	Reason       string
 	Size         int
+	Attempts     int
 	Weight       int
 	Previous     int
 	Current      int
@@ -225,7 +225,8 @@ func (h *eventHub) remove(s *Subscription) {
 }
 
 // emit completes e with the owner's identity and the time, then delivers it on
-// the calling goroutine.
+// the calling goroutine. A panic in the observer is reported to the
+// subscriptions, and to nobody if there are none.
 func (h *eventHub) emit(e Event) {
 	h.mu.RLock()
 	subs := h.subs

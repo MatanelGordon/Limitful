@@ -25,6 +25,7 @@ func RetryPriorityProbabilistic(chance float64) RetryPriority { panic("unimpleme
 // is WithDelay (D-249).
 type Backoff func(Attempt) time.Duration
 
+// ExponentialBackoff doubles base up to maximum; zero or less means no limit.
 func ExponentialBackoff(base, maximum time.Duration) Backoff {
 	panic("unimplemented")
 }
@@ -46,6 +47,11 @@ func NewDeferredRetryQueue(terminal func(Event), options ...DeferredRetryOption)
 }
 
 func (q *DeferredRetryQueue) Submit(ctx context.Context, fn func(context.Context) error) error {
+	panic("unimplemented")
+}
+
+// SubmitWith accepts only JobOptions.ID.
+func (q *DeferredRetryQueue) SubmitWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error {
 	panic("unimplemented")
 }
 func (q *DeferredRetryQueue) Close(mode ShutdownMode)            { panic("unimplemented") }

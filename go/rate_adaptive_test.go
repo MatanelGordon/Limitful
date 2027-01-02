@@ -44,7 +44,7 @@ func askFor(target int) limitful.AdaptiveOption {
 }
 
 // pass lets virtual time go on and everything due in it happen.
-func pass(d time.Duration) {
+func passEvaluations(d time.Duration) {
 	time.Sleep(d)
 	synctest.Wait()
 }
@@ -123,11 +123,11 @@ func TestRateOverclocksUpToItsNumber(t *testing.T) {
 			return nil
 		})
 		defer stop()
-		pass(sustained - evaluation/2)
+		passEvaluations(sustained - evaluation/2)
 		if _, peak, _ := m.read(); peak != 3 {
 			t.Errorf("%d at once before the demand was sustained", peak)
 		}
-		pass(5 * evaluation)
+		passEvaluations(5 * evaluation)
 		want.Effective, want.Reason = 5, "sustained-demand"
 		if got := c.Snapshot(); got.CapacitySnapshot != want || got.InFlight != 5 {
 			t.Errorf("overclocked: %+v", got)
@@ -137,7 +137,7 @@ func TestRateOverclocksUpToItsNumber(t *testing.T) {
 		}
 
 		refuse.Store(true)
-		pass(2 * evaluation)
+		passEvaluations(2 * evaluation)
 		want.Effective, want.Reason = 3, "throttled"
 		if got := c.Snapshot(); got.CapacitySnapshot != want || got.InFlight != 3 {
 			t.Errorf("after a refusal: %+v", got)
@@ -163,7 +163,7 @@ func TestRateRaiseStartsQueuedJobs(t *testing.T) {
 			})))
 		defer c.Close(limitful.Drain)
 		wantNil(t, c.Do(t.Context(), nothing))
-		pass(evaluation)
+		passEvaluations(evaluation)
 		target.Store(3)
 		first := hold(t.Context(), c)
 		release := make(chan struct{})
@@ -174,7 +174,7 @@ func TestRateRaiseStartsQueuedJobs(t *testing.T) {
 		if got := c.Snapshot(); got.InFlight != 1 || got.Queued != 2 {
 			t.Errorf("before the raise: %+v", got)
 		}
-		pass(sustained)
+		passEvaluations(sustained)
 		if got := c.Snapshot(); got.InFlight != 3 || got.Queued != 0 {
 			t.Errorf("after the raise: %+v", got)
 		}
@@ -260,7 +260,7 @@ func TestRateOverclockBypassesNoOtherLimit(t *testing.T) {
 			})
 		})
 		defer stop()
-		pass(sustained + evaluation)
+		passEvaluations(sustained + evaluation)
 		if got := outer.Snapshot().Effective; got != 5 {
 			t.Fatalf("not overclocked: %d", got)
 		}
@@ -269,7 +269,7 @@ func TestRateOverclockBypassesNoOtherLimit(t *testing.T) {
 		for range 4 {
 			submit(t.Context(), outer, func(context.Context) error { <-release; return nil })
 		}
-		pass(5 * evaluation)
+		passEvaluations(5 * evaluation)
 		if _, peak, _ := m.read(); peak != 2 {
 			t.Errorf("%d at once behind the inner limit of 2", peak)
 		}
@@ -304,14 +304,14 @@ func TestRateSamplerAndPolicyTogether(t *testing.T) {
 				t.Errorf("got %+v, want %d in flight, a limit of %d, %q", got, inFlight, effective, reason)
 			}
 		}
-		pass(evaluation + evaluation/2)
+		passEvaluations(evaluation + evaluation/2)
 		inFlight := c.Snapshot().InFlight // jobs that started before the first sample keep their slots
 		want(inFlight, 2, "sample")
 		workers.Store(8)
-		pass(2 * evaluation)
+		passEvaluations(2 * evaluation)
 		want(max(inFlight, 6), 6, "policy")
 		target.Store(3)
-		pass(evaluation)
+		passEvaluations(evaluation)
 		want(max(inFlight, 6), 3, "policy")
 	})
 }
@@ -330,7 +330,7 @@ func TestRateCloseEndsAnOverclock(t *testing.T) {
 				return overclock.Propose(o)
 			})))
 		stop := saturate(t, c, 6, takesTime)
-		pass(5 * evaluation)
+		passEvaluations(5 * evaluation)
 		stop()
 		c.Close(limitful.Drain)
 	})
@@ -338,7 +338,7 @@ func TestRateCloseEndsAnOverclock(t *testing.T) {
 		var events recorder
 		c := newRate(t, 4, limitful.WithObserver(events.observe), limitful.WithAdaptive(limitful.DefaultOverclockPolicy(2)))
 		stop := saturate(t, c, 12, takesTime)
-		pass(sustained + evaluation)
+		passEvaluations(sustained + evaluation)
 		if got := c.Snapshot().Effective; got != 4 {
 			t.Fatalf("not overclocked: %d", got)
 		}

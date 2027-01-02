@@ -66,16 +66,18 @@ Size the buffer for bursts; a slow receiver loses events, never time in
 event arrives. When every event matters, use
 `WithObserver(func(Event))`: it calls synchronously outside locks, including
 at startup, and never drops. It may run concurrently, so synchronize mutable state.
-Observer panics are isolated and reported to other observers as `Failed`
-without recursive re-emission. Neither mechanism promises a global order.
+An observer's panic is contained and reported to the subscriptions as `Failed`;
+without a subscription nobody hears of it. Neither mechanism promises a global order.
 Neither replaces the caller result except for [deferred retry](retry-decorator.md).
 
 ## Raw fields and slog
 
 `Event` carries `Kind EventKind`, `OccurredAt time.Time`, `Duration time.Duration`,
 `Stage Stage`, `Err error`, `ControllerID`, `JobID`, `TaskName`, `Group`, `WorkerID`, `BatchID`, `Reason`
-(strings), `Size`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
-applicable. `ItemComplete` includes non-execution, with nil error for success.
+(strings), `Size`, `Attempts`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
+applicable. Every submission emits exactly one `ItemComplete`, a refusal
+included, with a nil error for success. Only a nil context or function is
+refused without an event. `RetryFinished` carries `Attempts`.
 `CallCoalesced` reports a call that [joined another's job](controller.md#share-one-job-between-identical-calls).
 Worker counts, compensation, capacity and health events are listed on the
 owning pages. `ControllerID` is generated per owner; `TaskName` is the
@@ -108,8 +110,9 @@ func checkout(log *slog.Logger) (*limitful.RateController, error) {
 
 The optional `go/prometheus` module exposes
 `NewCollector(name string, queue func() limitful.QueueSnapshot) (prometheus.Collector, error)`
-for in-flight, queued, waiting and queued-cost gauges. Every queue owner's
-snapshot embeds `QueueSnapshot`, so the same constructor serves rate,
+for the gauges `limitful_in_flight`, `limitful_queued`, `limitful_waiting` and
+`limitful_queued_cost`. Their only label is `component`, the name you give.
+Every queue owner's snapshot embeds `QueueSnapshot`, so the same constructor serves rate,
 throughput, grouped, dynamic and both accumulators: pass a function that
 reads it. Keep the collector to unregister at shutdown.
 
@@ -208,7 +211,25 @@ func traceOrder(ctx context.Context, meters metric.MeterProvider, traces trace.T
 ```
 
 In a service construct both resources once and share them. The caller supplies
-exporters, sampling and attribute filtering. Separate queue, batch and backoff
-measurements from task time. Library metric and span names are
-[Undecided](../../subsystems/observability.md#open-items); removing the
-adapter changes telemetry only. See [GO-010](decisions.md#go-010-how-do-events-reach-go-consumers).
+exporters, sampling and attribute filtering. At shutdown close the
+**controllers, then the observer, then the providers**: each still records what
+the one before it reports. `Observer.Close` flushes the providers for at most
+ten seconds and leaves them running.
+
+| Name | Kind | Recorded by | Attributes besides `component` |
+| --- | --- | --- | --- |
+| `limitful.jobs.finished` | counter | `Observe` | `outcome`, `task_name` |
+| `limitful.jobs.rejected` | counter | `Observe` | `reason`, `task_name` |
+| `limitful.job` | histogram, seconds | `Observe` | `task_name` |
+| `limitful.queue_wait` | histogram, seconds | `Do` | none |
+| `limitful.queue_wait` | span | `Do` | `outcome` and `reason`, if the job never started |
+
+`component` is the name given to `NewObserver`. `outcome` is `succeeded`,
+`failed`, `panicked`, `cancelled` or `timed_out`, and on a span also
+`rejected`. `reason` is the category of the refusal, such as `queue_full`.
+`task_name` is absent for unnamed jobs. Job IDs, groups and error texts are
+never attributes.
+
+The module has no gauges and no batch or backoff spans. Read current depth with
+the Prometheus collector, or from `Snapshot()` in a gauge of your own. Removing
+the adapter changes telemetry only. See [GO-010](decisions.md#go-010-how-do-events-reach-go-consumers).

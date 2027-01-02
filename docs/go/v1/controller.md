@@ -45,7 +45,9 @@ func directory(c limitful.Controller, lookup func(context.Context, int) (string,
 
 Only queued keys collide. Each wrapper owns a namespace; invoking another
 wrapper with the same key is independent. `ErrAlreadyQueued` rejects a
-duplicate instead of joining the original. Neither `ID` nor deduplication
+duplicate instead of joining the original. The option needs one of Limitful's
+own controllers, or a [`Named`](#name-an-operation) view of one: with any other
+`Controller`, every call returns `ErrInvalidConfig`. Neither `ID` nor deduplication
 makes a payment idempotent. To join the original instead, [share the job](#share-one-job-between-identical-calls).
 Don't wrap an already gated function in the same gate: with one slot the
 outer call would wait for itself.
@@ -103,19 +105,24 @@ func tenantSettings(c limitful.Controller, load func(context.Context, string) (S
 - There is one queue entry, one slot, one execution and one outcome. A failure
   reaches every caller too; it is not retried once per caller. Each join emits
   `CallCoalesced` with the shared job's ID.
-- Nothing is cached. After the outcome is delivered, the next call starts a
-  new job.
-- Every caller receives the same value, so treat it as read-only. The key must
-  cover everything the function depends on, including a tenant or user it
-  takes from the context. Use it for reads, never for a payment.
+- Nothing is cached. Once the job has its outcome, the next call starts a new
+  one. While a controller drains, a call can still join a live job, because
+  that adds no work.
+- Every caller receives the same value, so treat it as read-only. The job sees
+  the input and the context values of the call that started it, so the key must
+  cover everything the result depends on, including a tenant or user taken
+  from the context. Use it for reads, never for a payment.
 - Each caller keeps its own context ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
-  One that is cancelled or runs out of time leaves alone with `ErrCancelled`;
-  the job is cancelled only when every caller has left.
+  One that is cancelled or runs out of time leaves alone with `ErrCancelled`,
+  even the one that started the job: the job has neither its cancellation nor
+  its deadline. When the last caller leaves, the job is cancelled, and the next
+  call starts a new one.
 - A wrapped function has no `JobOptions`, so a shared call has no priority,
   cost, ID or latest start. To bound one caller's wait, give its context a
   deadline.
 - `WithShareJobBy` and `WithDeduplicateBy` answer the same question
-  differently. A wrapper with both returns `ErrInvalidConfig` from every call,
+  differently, and both need Limitful's own controllers. A wrapper with both,
+  or on any other `Controller`, returns `ErrInvalidConfig` from every call,
   because `Wrap` itself has no error result.
 
 ## Name an operation
@@ -339,10 +346,10 @@ func explain(err error) string {
 		return fmt.Sprintf("operation failed: %v", e.Err)
 	case *limitful.Error:
 		switch {
-		case errors.Is(e, limitful.ErrClosed):
-			return "owner shutting down"
 		case errors.Is(e, limitful.ErrCancelled), errors.Is(e, limitful.ErrTimedOut):
 			return fmt.Sprintf("stopped at %s: %v", e.Stage, e)
+		case errors.Is(e, limitful.ErrClosed): // after ErrCancelled, which may match both
+			return "never accepted: owner shutting down"
 		case errors.Is(e, limitful.ErrQueueFull), errors.Is(e, limitful.ErrWaitingRoomFull):
 			return "capacity exhausted"
 		case errors.Is(e, limitful.ErrDeadlineUnreachable):
@@ -367,8 +374,9 @@ rejection, like `ErrQueueFull`, and does **not** match `ErrCancelled`. A job
 that [shutdown](#shutdown) stopped is a cancellation: `ErrCancelled` at
 `Queued` or `Executing`, with `ErrClosed` as its cause, so
 `errors.Is(err, limitful.ErrClosed)` answers "was shutdown the reason?" for
-both. Map `ErrClosed` to "the server is leaving" (HTTP 503, gRPC
-`Unavailable`), never to a client-side status.
+both. Test `ErrCancelled` first when you must tell a job that was stopped,
+perhaps halfway, from one that was never accepted. Map both to "the server is
+leaving" (HTTP 503, gRPC `Unavailable`), never to a client-side status.
 
 **Nested gates.** When one gate's callback calls another gate, the inner
 refusal is the outer callback's error, so it reaches you as

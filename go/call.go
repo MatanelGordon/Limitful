@@ -191,6 +191,8 @@ func ownController(c Controller) (submitter, bool) {
 		return c, true
 	case *ThroughputController:
 		return c, true
+	case *GroupGate:
+		return c, true
 	case *named:
 		_, own := ownController(c.controller)
 		return c, own
