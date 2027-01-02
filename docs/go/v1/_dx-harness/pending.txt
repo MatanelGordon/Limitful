@@ -1,0 +1,7 @@
+# Tests and examples on the pages that describe behavior go/ does not have yet.
+# One name per line. Their blocks are still type-checked and run, but a failing
+# run does not fail the harness. Delete a line once its behavior has landed;
+# delete this file, and the -pending flag in check.sh, when it is empty.
+
+# WithSynchronization on the controllers
+TestLocalRelease
