@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"sync"
@@ -228,6 +229,32 @@ func TestPartOfAFixedWindowPaysWithWholeWindows(t *testing.T) {
 	}
 	clock.Advance(30 * time.Second)
 	mustClaim(t, scope, claim(1))
+}
+
+// SP-019: a charge too large for an int is not cheaper for it: it is capped
+// there, and still holds back what follows for longer than one period.
+func TestPartOfARateSurvivesHugeCosts(t *testing.T) {
+	for name, strategy := range map[string]limitful.ThroughputStrategy{
+		"fixed window":   limitful.FixedWindow(),
+		"sliding window": limitful.SlidingWindow(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, clock := newSync(t)
+			scope := partScope(p, "search", 4)
+			claim := func() limitful.SynchronizationClaim {
+				c := rateClaim(math.MaxInt/2, math.MaxInt/2)
+				c.Strategy = strategy
+				return c
+			}
+			mustClaim(t, scope, claim())
+			for range 2 {
+				if wait := mustDeny(t, scope, claim()); wait < time.Minute {
+					t.Errorf("wait %v for a rate spent many times over", wait)
+				}
+				clock.Advance(time.Minute)
+			}
+		})
+	}
 }
 
 // SP-006, SP-008: a claim that comes twice is counted once.

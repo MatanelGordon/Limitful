@@ -3,6 +3,7 @@ package limitful
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -97,6 +98,7 @@ type sharedJob[O any] struct {
 	track  jobTrack
 
 	callers int // guarded by sharing.mu
+	waiting waiters
 
 	// done is closed once value and err are final.
 	done  chan struct{}
@@ -104,12 +106,50 @@ type sharedJob[O any] struct {
 	err   error
 }
 
+// waiters holds the contexts of the calls that wait for a shared job, so that
+// the engine can ask whether anyone still does. Its lock is taken last.
+type waiters struct {
+	mu       sync.Mutex
+	contexts []context.Context
+	gone     error // set once all of them had ended; nobody joins after that
+}
+
+// join adds a caller, unless the job has been given up.
+func (w *waiters) join(ctx context.Context) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.gone != nil {
+		return false
+	}
+	if len(w.contexts) == cap(w.contexts) { // make room from those that left
+		w.contexts = slices.DeleteFunc(w.contexts, func(c context.Context) bool { return c.Err() != nil })
+	}
+	w.contexts = append(w.contexts, ctx)
+	return true
+}
+
+// deserted returns why nobody waits any more, or nil while somebody does.
+func (w *waiters) deserted() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.gone != nil || len(w.contexts) == 0 {
+		return w.gone
+	}
+	for _, ctx := range w.contexts {
+		if ctx.Err() == nil {
+			return nil
+		}
+	}
+	w.gone = causeOf(w.contexts[len(w.contexts)-1])
+	return w.gone
+}
+
 // attach returns the job for key with the caller counted in. It starts one
 // unless there is one to join.
 func (s *sharing[O]) attach(ctx context.Context, key string, fn func(context.Context) (O, error)) *sharedJob[O] {
 	s.mu.Lock()
 	if j := s.jobs[key]; j != nil {
-		if _, unsettled := j.stage(); unsettled && !j.closing() {
+		if _, unsettled := j.stage(); unsettled && !j.closing() && j.waiting.join(ctx) {
 			j.callers++
 			s.mu.Unlock()
 			s.announceJoin(j)
@@ -118,6 +158,8 @@ func (s *sharing[O]) attach(ctx context.Context, key string, fn func(context.Con
 	}
 	work, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	j := &sharedJob[O]{key: key, id: nextID("job"), cancel: cancel, callers: 1, done: make(chan struct{})}
+	j.waiting.join(ctx)
+	j.track.deserted = j.waiting.deserted
 	s.jobs[key] = j
 	s.mu.Unlock()
 	go s.run(work, j, fn)
@@ -218,20 +260,29 @@ func (s *sharing[O]) leave(j *sharedJob[O]) (stage Stage, last, unsettled bool) 
 func (s *sharing[O]) wait(ctx context.Context, j *sharedJob[O]) (O, error) {
 	select {
 	case <-j.done:
-		return j.value, j.err
+		return j.outcome(ctx)
 	case <-ctx.Done():
 	}
 	var none O
 	stage, last, unsettled := s.leave(j)
 	if !unsettled { // the outcome is on its way
-		<-j.done
-		return j.value, j.err
+		return j.outcome(ctx)
 	}
 	if !last {
 		return none, &Error{Kind: ErrCancelled, Stage: stage, JobID: j.id, Cause: causeOf(ctx)}
 	}
 	j.cancel(context.Cause(ctx))
+	return j.outcome(ctx)
+}
+
+// outcome waits for the outcome of j and returns it as the caller with ctx
+// should see it.
+func (j *sharedJob[O]) outcome(ctx context.Context) (O, error) {
 	<-j.done
+	var none O
+	if ctx.Err() == nil {
+		return j.value, j.err
+	}
 	// The engine saw the end of the shared context. This caller's own reason may
 	// be another, such as its deadline. A bare ErrClosed is a shutdown, which was
 	// faster than this caller.
@@ -252,7 +303,7 @@ func (j *sharedJob[O]) stage() (Stage, bool) {
 	t.engine.Lock()
 	defer t.engine.Unlock()
 	switch t.state {
-	case jobNew, jobQueued:
+	case jobNew, jobQueued, jobClaiming:
 		return Queued, true
 	case jobWaiting:
 		return PreAdmission, true

@@ -52,6 +52,9 @@ type submission struct {
 type jobTrack struct {
 	atomic.Pointer[job]
 	refusal atomic.Pointer[Error]
+	// deserted, if set, returns why nobody wants the work any more, or nil. It
+	// is set before the submission and called under the engine's lock.
+	deserted func() error
 }
 
 // set is called before the engine admits or refuses the job.
@@ -81,6 +84,9 @@ type job struct {
 	band     int
 	cost     int
 	deadline time.Time
+	// deserted is jobTrack.deserted: the context of a shared job does not end
+	// with the callers that wait for it.
+	deserted func() error
 	// done is closed once err is final and announced.
 	done chan struct{}
 
@@ -119,6 +125,18 @@ func (j *job) id() string {
 		return j.givenID
 	}
 	return "job-" + strconv.FormatUint(j.number, 10)
+}
+
+// ended returns why the job must not start any more because of who wants it,
+// or nil. A caller whose context has ended may not have said so yet.
+func (j *job) ended() error {
+	if j.ctx.Err() != nil {
+		return causeOf(j.ctx)
+	}
+	if j.deserted != nil {
+		return j.deserted()
+	}
+	return nil
 }
 
 // openWork creates the context of the job's function. It follows the caller's

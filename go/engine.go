@@ -237,6 +237,9 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 		deadline: s.options.Deadline,
 		done:     make(chan struct{}),
 	}
+	if s.track != nil {
+		j.deserted = s.track.deserted
+	}
 	s.track.set(j)
 	if goesFirst(ctx) {
 		j.band = frontBand
@@ -245,8 +248,8 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 	cost, err := e.gate.price(s.options.Cost)
 	j.cost = cost
 	switch {
-	case ctx.Err() != nil:
-		refusal = &Error{Kind: ErrCancelled, Stage: Queued, Cause: causeOf(ctx)}
+	case j.ended() != nil:
+		refusal = &Error{Kind: ErrCancelled, Stage: Queued, Cause: j.ended()}
 	case err != nil:
 		refusal = &Error{Kind: ErrInvalidJobOptions, Cause: err}
 	}
@@ -371,9 +374,9 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 			continue
 		}
 		// Nor a job whose caller has left but has not said so yet.
-		if j.ctx.Err() != nil {
+		if cause := j.ended(); cause != nil {
 			e.withdraw(j)
-			e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: Queued, Cause: causeOf(j.ctx)}, now, fx)
+			e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: Queued, Cause: cause}, now, fx)
 			continue
 		}
 		answer := e.check(now, j.cost)

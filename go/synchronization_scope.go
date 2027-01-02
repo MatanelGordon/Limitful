@@ -1,6 +1,7 @@
 package limitful
 
 import (
+	"math"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,15 @@ func (c SynchronizationClaim) holdsSlot() bool { return c.Per == 0 || c.GlobalCo
 // is never zero, or some instance could start nothing at all.
 func part(limit, divisor int) int { return max(1, limit/divisor) }
 
+// charge returns what a claim takes of a rate that divisor instances share: its
+// cost that many times, or as much as an int holds.
+func charge(cost, divisor int) int {
+	if cost > math.MaxInt/divisor {
+		return math.MaxInt
+	}
+	return cost * divisor
+}
+
 // known reports whether the claim has been granted already. A slot that was
 // given back is not known any more.
 func (s *sharedScope) known(key claimKey, claim SynchronizationClaim) bool {
@@ -88,7 +98,7 @@ func (s *sharedScope) claim(key claimKey, claim SynchronizationClaim, divisor in
 		return s.deny(0), changed
 	}
 	if claim.Per > 0 {
-		if wait := group.rate.wait(claim.Cost*divisor, now); wait > 0 {
+		if wait := group.rate.wait(charge(claim.Cost, divisor), now); wait > 0 {
 			return s.deny(wait), changed
 		}
 	}
@@ -102,7 +112,7 @@ func (s *sharedScope) grant(key claimKey, claim SynchronizationClaim, divisor in
 		group.held[key] = struct{}{}
 	}
 	if claim.Per > 0 {
-		s.spends.add(key, group, group.rate.spend(claim.Cost*divisor, now))
+		s.spends.add(key, group, group.rate.spend(charge(claim.Cost, divisor), now))
 	}
 }
 

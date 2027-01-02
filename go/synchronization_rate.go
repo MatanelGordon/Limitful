@@ -78,11 +78,11 @@ func (r *sharedRate) wait(charge int, now time.Time) time.Duration {
 		if missing := float64(credits) - r.tokens; missing > 1e-6 {
 			wait = max(wait, r.timeToEarn(missing))
 		}
-	case r.used+credits <= r.limit:
+	case credits <= r.limit-r.used:
 	case r.strategy.Kind() == FixedWindowKind:
 		wait = max(wait, r.start.Add(r.per).Sub(now))
 	default:
-		excess := r.used + credits - r.limit
+		excess := r.used - r.limit + credits
 		for _, s := range r.spends {
 			if excess -= s.credits; excess <= 0 {
 				wait = max(wait, s.last.Add(r.per).Sub(now))
@@ -226,5 +226,9 @@ func (r *sharedRate) idle(now time.Time) bool {
 }
 
 func (r *sharedRate) timeToEarn(credits float64) time.Duration {
-	return time.Duration(math.Ceil(credits / float64(r.limit) * float64(r.per)))
+	nanos := math.Ceil(credits / float64(r.limit) * float64(r.per))
+	if nanos >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return time.Duration(nanos)
 }
