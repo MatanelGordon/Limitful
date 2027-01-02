@@ -140,7 +140,7 @@ pub enum Error<E> {
     InvalidGroupConfiguration { group: String, reason: String },
     /// Accumulators only: the whole batch failed; every caller in it gets the same error.
     BatchFailed { batch_id: String, error: Arc<E> },
-    RetryExhausted { errors: Vec<Error<E>> },
+    RetryExhausted { errors: Vec<Error<E>>, ended_by: Option<Box<Error<E>>> },
     Task(E),
 }
 impl<E> Error<E> {
@@ -243,6 +243,9 @@ impl StartEstimate {
 #[must_use]
 pub struct Subscription(());
 impl Subscription {
+    pub fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        todo!()
+    }
     pub fn detach(self) {
         todo!()
     }

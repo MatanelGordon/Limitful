@@ -10,7 +10,12 @@
     clippy::missing_panics_doc
 )]
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
 use futures::poll;
 use limitful::{
@@ -23,8 +28,34 @@ use tokio::{sync::Semaphore, time::Instant};
 #[allow(clippy::unused_async)]
 #[path = "../common/mod.rs"]
 mod common;
+mod kept;
 pub mod signals;
-pub use common::{Log, MS, Meter, hold};
+pub use common::{LateClock, Log, MS, Meter, hold, runtime};
+pub use kept::Kept;
+
+/// Runs `test` on a thread of its own and fails it when it has not ended
+/// within `seconds` of real time. This is only a guard against a hang, for
+/// tests that leave paused time: several runtimes, or several threads.
+pub fn limited(seconds: u64, test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(Duration::from_secs(seconds)) {
+        Ok(()) => thread.join().unwrap(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(thread.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("HUNG: no end within {seconds} s"),
+    }
+}
+
+/// Waits for `work` for at most a minute of paused time.
+pub async fn within<F: Future>(work: F, what: &str) -> F::Output {
+    let limited = tokio::time::timeout(Duration::from_secs(60), work).await;
+    limited.unwrap_or_else(|_| panic!("HUNG: {what}"))
+}
 
 /// A task error that is neither `Clone` nor `Default`.
 #[derive(Debug, PartialEq, Eq)]
@@ -191,17 +222,17 @@ impl Events for Log<AccumulatorEvent> {
 }
 
 /// Hands each input over now, in order, and returns the pending futures.
-pub async fn hand_over(acc: &Acc, inputs: impl IntoIterator<Item = u32>) -> Vec<Submit<u32, Boom>> {
+pub async fn hand_over(acc: &Acc, inputs: impl IntoIterator<Item = u32>) -> Vec<Kept> {
     let mut pending = Vec::new();
     for input in inputs {
         let mut submit = acc.submit(input);
         assert!(poll!(&mut submit).is_pending(), "item {input} is accepted");
-        pending.push(submit);
+        pending.push(Kept::new(submit));
     }
     pending
 }
 
-pub async fn all(pending: Vec<Submit<u32, Boom>>) -> Vec<Outcome> {
+pub async fn all<F: Future<Output = Outcome>>(pending: Vec<F>) -> Vec<Outcome> {
     futures::future::join_all(pending).await
 }
 

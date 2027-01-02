@@ -1,8 +1,14 @@
 //! The accumulator behind its handles: one lock, and everything that has to
 //! happen outside it.
+//!
+//! No task of the accumulator keeps time. Each waiting caller's own future
+//! waits for the moments that matter to its item, on the runtime that polls
+//! it, and every change under the lock first catches up with what is over. So
+//! a caller's outcome never depends on another runtime being alive or driven.
 
 use std::{
     convert::Infallible,
+    panic::catch_unwind,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
@@ -14,9 +20,8 @@ use super::{
     batch_task::{self, Ran},
     compensation::Compensator,
     correlate::Correlation,
-    state::{Effects, Entry, Limits, State},
+    state::{Admission, Arrival, Effects, Limits, State},
     submit::{Entered, Home, Slot},
-    timer::{self, Arm, Timed},
 };
 use crate::{
     BoxFuture, Clock, Error, JobId, JobOptions, RejectReason, Shutdown, error::Refusal, events::Hub,
@@ -54,8 +59,6 @@ pub(super) struct Inner<I, T, E> {
     pub(super) hub: Arc<Hub<AccumulatorEvent>>,
     state: Mutex<State<I, T, E>>,
     closed: Completion<()>,
-    /// Wakes the timer task when something is due earlier than it expects.
-    wake: Arc<Notify>,
     /// Wakes `flush` callers when an item or a batch has ended.
     progress: Notify,
 }
@@ -73,7 +76,7 @@ where
         hub: Arc<Hub<AccumulatorEvent>>,
     ) -> Arc<Self> {
         let (closer, closed) = asyncband::completion::new();
-        let state = State::new(Arc::clone(&hub), clock.now(), closer);
+        let state = State::new(Arc::clone(&hub), limits.bounds, clock.now(), closer);
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             limits,
@@ -82,7 +85,6 @@ where
             hub,
             state: Mutex::new(state),
             closed,
-            wake: Arc::new(Notify::new()),
             progress: Notify::new(),
         })
     }
@@ -93,56 +95,102 @@ where
         &self,
         change: impl FnOnce(&mut State<I, T, E>, &mut Effects<I>) -> R,
     ) -> R {
+        self.commit_at(None, change)
+    }
+
+    /// [`commit`](Self::commit) from a task that a runtime is polling: what
+    /// becomes due starts on that runtime, which is driven right now.
+    pub(super) fn commit_here<R>(
+        &self,
+        change: impl FnOnce(&mut State<I, T, E>, &mut Effects<I>) -> R,
+    ) -> R {
+        let here = Handle::try_current().ok();
+        self.commit(|state, effects| {
+            effects.polled_on = here;
+            change(state, effects)
+        })
+    }
+
+    /// [`commit`](Self::commit) at a moment that a clock has reported: the
+    /// change sees a time that is no earlier.
+    fn commit_at<R>(
+        &self,
+        reached: Option<Instant>,
+        change: impl FnOnce(&mut State<I, T, E>, &mut Effects<I>) -> R,
+    ) -> R {
+        let (result, effects) = self.change(reached, change);
+        self.perform(effects);
+        result
+    }
+
+    /// The part of a commit that runs under the lock. The caller owes the
+    /// effects to [`perform`](Self::perform).
+    pub(super) fn change<R>(
+        &self,
+        reached: Option<Instant>,
+        change: impl FnOnce(&mut State<I, T, E>, &mut Effects<I>) -> R,
+    ) -> (R, Effects<I>) {
         let now = self.clock.now();
         let mut effects = Effects::default();
         let result = {
             let mut state = self.lock();
             state.now = state.now.max(now);
+            if let Some(at) = reached {
+                state.now = state.now.max(at);
+            }
             // What is already over must not take room from what arrives now.
-            state.expire(&mut effects);
+            state.expire(false, &mut effects);
             let result = change(&mut state, &mut effects);
             self.settle(&mut state, &mut effects);
-            let (due, can_start) = (state.next_due(), state.runtime.is_some());
-            effects.arm = state.timer.arm(due, can_start);
             result
         };
-        self.perform(effects);
-        result
+        (result, effects)
     }
 
     fn settle(&self, state: &mut State<I, T, E>, effects: &mut Effects<I>) {
-        state.promote(&self.limits);
-        state.launch(&self.limits, effects);
+        let polled_on = effects.polled_on.take();
+        state.promote(&self.limits, effects);
+        state.launch(&self.limits, polled_on.as_ref(), effects);
+        // What is due exactly now could still start now; what did not, ends now
+        // and may leave room for someone else.
+        if state.expire(true, effects) {
+            state.promote(&self.limits, effects);
+            state.launch(&self.limits, polled_on.as_ref(), effects);
+        }
         state.close_if_done(effects);
-        effects.runtime.clone_from(&state.runtime);
     }
 
     /// Everything that may call the caller's code or start a task.
-    fn perform(&self, effects: Effects<I>) {
-        for token in effects.tokens {
-            token.cancel();
-        }
-        for waker in effects.wakers {
-            waker.wake();
-        }
-        drop(effects.inputs);
-        if let (Some(runtime), Some(me)) = (&effects.runtime, self.me.upgrade()) {
-            for (task, admission) in effects.launches {
-                batch_task::start(&me, runtime, task, admission);
+    pub(super) fn perform(&self, effects: Effects<I>) {
+        let me = self.me.upgrade();
+        let mut closed = None;
+        // A batch that no runtime can run ends at once and may make the next
+        // one due: a list, so that a long queue is not a deep recursion.
+        let mut rounds = vec![effects];
+        while let Some(effects) = rounds.pop() {
+            // Batches first: nothing below can keep one from starting.
+            for launch in effects.launches {
+                if let Some(me) = &me {
+                    rounds.extend(batch_task::start(me, launch));
+                }
             }
-            if let Arm::Start(generation) = effects.arm {
-                let home: Weak<dyn Timed> = self.me.clone();
-                runtime.spawn(timer::drive(home, Arc::clone(&self.wake), generation));
+            for token in effects.tokens {
+                token.cancel();
             }
+            for waker in effects.wakers {
+                waker.wake();
+            }
+            if effects.progress {
+                self.progress.notify_waiters();
+            }
+            closed = closed.or(effects.closed);
         }
-        if effects.arm == Arm::Wake {
-            self.wake.notify_one();
-        }
-        if effects.progress {
-            self.progress.notify_waiters();
-        }
-        if let Some(closer) = effects.closed {
-            let _ = closer.complete(());
+        if let Some(closer) = closed {
+            // Behind the last event, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers.
+            self.hub.push_then(move || {
+                let _ = closer.complete(());
+            });
         }
         self.hub.deliver();
     }
@@ -171,35 +219,48 @@ where
             return Err(self.refuse(job_id, Refusal::InvalidJobOptions { reason }));
         }
         let runtime = Handle::try_current().ok();
+        if self.limits.tokio_time && runtime.is_some() && !timers_work() {
+            let reason = "this tokio runtime has no time driver, which the accumulation window \
+                          and the timeouts need: build it with `enable_time`"
+                .to_owned();
+            return Err(self.refuse(job_id, Refusal::InvalidJobOptions { reason }));
+        }
         let slot = Slot::new();
         let cancellation = options.cancellation;
-        let admitted = self.commit(|state, effects| {
-            let entry = Entry {
+        let admission = self.commit(|state, effects| {
+            let polled_on = runtime.clone();
+            let arrival = Arrival {
                 job_id: job_id.clone(),
                 input,
                 weight,
                 slot: Arc::clone(&slot),
-                enqueued_at: state.now,
+                runtime,
                 start_by: options
                     .deadline
                     .and_then(|deadline| deadline.resolve(state.now)),
-                expiry: None,
                 cancellation: cancellation.clone(),
             };
-            let admitted = state.admit(&self.limits, entry, runtime, effects);
-            if let Err(refusal) = &admitted {
-                self.hub.push(|| rejected(job_id, refusal));
+            let admission = state.admit(&self.limits, arrival, effects);
+            match &admission {
+                // This caller waits from now on, on a runtime that is driven.
+                Admission::Accepted(_) => effects.polled_on = polled_on,
+                Admission::Refused(refusal, _) => self.hub.push(|| rejected(job_id, refusal)),
             }
-            admitted
+            admission
         });
-        match admitted {
-            Ok(seq) => Ok(Entered {
+        match admission {
+            Admission::Accepted(seq) => Ok(Entered {
                 seq,
                 slot,
                 home: Arc::clone(self) as Arc<dyn Home>,
                 cancellation,
             }),
-            Err(refusal) => Err(refusal.widen()),
+            Admission::Refused(refusal, input) => {
+                // The input is the caller's: it is dropped here, by its own
+                // task, with no lock held.
+                drop(input);
+                Err(refusal.widen())
+            }
         }
     }
 
@@ -230,6 +291,17 @@ where
             progress.await;
         }
     }
+
+    /// Another runtime on which the task of a batch can start: that of the
+    /// batch's item at `position`, or of the queued item there when the batch
+    /// is not formed yet. With the number of that item.
+    pub(super) fn elsewhere(&self, batch: Option<u64>, position: usize) -> Option<(u64, Handle)> {
+        let state = self.lock();
+        match batch {
+            Some(batch) => state.member_runtime(batch, position),
+            None => state.queued_runtime(position),
+        }
+    }
 }
 
 impl<I, T, E> Inner<I, T, E> {
@@ -241,22 +313,29 @@ impl<I, T, E> Inner<I, T, E> {
         // The completer lives in `self`, so it cannot be abandoned while we wait.
         let _ = self.closed.wait().await;
     }
+}
 
+impl<I, T, E> Inner<I, T, E> {
     pub(super) fn snapshot(&self) -> AccumulatorSnapshot {
         let weighted = self.limits.bounds.weight.is_some();
         let state = self.lock();
-        let planned = state
-            .next_batch(&self.limits, None)
-            .map(|next| next.planned);
+        let open = state.open_batch();
         AccumulatorSnapshot {
+            waiting: state.waiting.len(),
             queued: state.queue.len(),
             queued_weight: weighted.then_some(state.queued_weight),
-            current_batch_size: planned.map_or(0, |planned| planned.count),
-            current_batch_weight: weighted.then(|| planned.map_or(0, |planned| planned.weight)),
+            current_batch_size: open.count,
+            current_batch_weight: weighted.then_some(open.weight),
             in_flight_batches: state.running.len(),
             listener_panics: self.hub.panics(),
         }
     }
+}
+
+/// Whether the tokio runtime of this thread can keep time. tokio has no
+/// question to ask: it panics when a timer is made without a time driver.
+fn timers_work() -> bool {
+    catch_unwind(|| drop(tokio::time::sleep_until(Instant::now()))).is_ok()
 }
 
 fn rejected(job_id: JobId, refusal: &Refusal) -> AccumulatorEvent {
@@ -276,47 +355,17 @@ where
     fn leave(&self, seq: u64) {
         self.commit(|state, effects| state.withdraw(seq, effects));
     }
-}
 
-impl<I, T, E> Timed for Inner<I, T, E>
-where
-    I: Send + 'static,
-    T: Send + 'static,
-    E: Send + Sync + 'static,
-{
-    fn tick(&self) -> Option<Instant> {
-        let now = self.clock.now();
-        let mut effects = Effects::default();
-        let next = {
-            let mut state = self.lock();
-            state.now = state.now.max(now);
-            state.expire(&mut effects);
-            self.settle(&mut state, &mut effects);
-            let next = state.next_due();
-            state.timer.set(next);
-            next
-        };
-        self.perform(effects);
-        next
-    }
-
-    fn sleep_until(&self, at: Instant) -> BoxFuture<'static, ()> {
-        self.clock.sleep_until(at)
-    }
-
-    fn timer_ended(&self, generation: u64, lost: bool) {
-        self.commit(|state, effects| {
-            state.timer.ended(generation);
-            if lost {
-                state.lose_runtime(effects);
-            }
+    fn reached(&self, seq: u64, at: Instant) {
+        // Whoever is polled here is waiting on a runtime that is driven now.
+        let polled_on = Handle::try_current().ok();
+        self.commit_at(Some(at), |state, effects| {
+            effects.polled_on = polled_on;
+            state.woke(seq, effects);
         });
     }
-}
 
-impl<I, T, E> Drop for Inner<I, T, E> {
-    fn drop(&mut self) {
-        // The timer task holds no reference to this; it ends when it wakes.
-        self.wake.notify_one();
+    fn clock(&self) -> &dyn Clock {
+        &*self.clock
     }
 }

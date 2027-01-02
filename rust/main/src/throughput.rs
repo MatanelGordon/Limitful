@@ -1,13 +1,21 @@
 //! Limits on how much work starts per period.
 
+mod update;
+
 use std::{fmt, sync::Arc, time::Duration};
+
+pub(crate) use update::{QuotaChange, Setting};
+pub use update::{ThroughputUpdate, UpdateError};
 
 use crate::{
     Clock, ConfigError, Controller, ControllerEvent, ControllerState, JobOptions, Shutdown,
     Subscription, TokioClock, Totals,
     builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
-    controller::{admission_methods, sealed::Sealed},
-    engine::{Admission, Balance, Change, Credits, Engine, Gate, Rate, Rule, Spacing},
+    controller::{
+        admission_methods,
+        sealed::{Sealed, Token},
+    },
+    engine::{Admission, Balance, Change, Credits, Engine, Gate, GateReading, Rate, Rule, Spacing},
     events::{Hub, Listener},
 };
 
@@ -193,146 +201,6 @@ impl fmt::Display for QuotaAdjustmentError {
 
 impl std::error::Error for QuotaAdjustmentError {}
 
-/// A new configuration for a running [`ThroughputController`].
-///
-/// The rate is always replaced. Every other setting keeps its current value
-/// unless it is set here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThroughputUpdate {
-    rule: Rule,
-    expected_generation: Option<u64>,
-    max_queued: Option<usize>,
-    pacing: Option<Pacing>,
-    minimum_start_spacing: Option<Setting<Duration>>,
-    quota: Option<QuotaChange>,
-}
-
-impl ThroughputUpdate {
-    /// Replaces the limit, the period and the strategy.
-    ///
-    /// A token bucket that stays a token bucket keeps its credits, whatever
-    /// [`Start`] says here.
-    #[must_use]
-    pub fn new(limit: u32, per: Duration, strategy: ThroughputStrategy) -> Self {
-        Self {
-            rule: Rule {
-                limit,
-                per,
-                strategy,
-            },
-            expected_generation: None,
-            max_queued: None,
-            pacing: None,
-            minimum_start_spacing: None,
-            quota: None,
-        }
-    }
-
-    /// Fails with [`UpdateError::StaleGeneration`] unless the controller is still
-    /// at this [generation](ThroughputSnapshot::generation).
-    #[must_use]
-    pub fn expected_generation(mut self, generation: u64) -> Self {
-        self.expected_generation = Some(generation);
-        self
-    }
-
-    /// Changes the queue bound at once. Jobs already queued stay.
-    #[must_use]
-    pub fn max_queued(mut self, max_queued: usize) -> Self {
-        self.max_queued = Some(max_queued);
-        self
-    }
-
-    /// Changes the pacing.
-    #[must_use]
-    pub fn pacing(mut self, pacing: Pacing) -> Self {
-        self.pacing = Some(pacing);
-        self
-    }
-
-    /// Changes the minimum start spacing. Zero is an error, as on the builder:
-    /// [`without_minimum_start_spacing`](Self::without_minimum_start_spacing)
-    /// removes it.
-    #[must_use]
-    pub fn minimum_start_spacing(mut self, spacing: Duration) -> Self {
-        self.minimum_start_spacing = Some(Setting::To(spacing));
-        self
-    }
-
-    /// Removes the minimum start spacing. The next start still keeps the old
-    /// distance from the last one.
-    #[must_use]
-    pub fn without_minimum_start_spacing(mut self) -> Self {
-        self.minimum_start_spacing = Some(Setting::Remove);
-        self
-    }
-
-    /// Changes the quota's rules at its next interval and keeps its balance. A
-    /// smaller capacity applies at once. Without a quota so far, this adds one at
-    /// once, with its starting balance.
-    #[must_use]
-    pub fn quota(mut self, quota: Quota) -> Self {
-        self.quota = Some(QuotaChange::To(quota));
-        self
-    }
-
-    /// Removes the quota at its next interval, or at once if it is manual.
-    #[must_use]
-    pub fn without_quota(mut self) -> Self {
-        self.quota = Some(QuotaChange::Remove);
-        self
-    }
-}
-
-/// What an update does to a setting that may be absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Setting<T> {
-    To(T),
-    Remove,
-}
-pub(crate) type QuotaChange = Setting<Quota>;
-
-/// Why [`update`](ThroughputController::update) changed nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum UpdateError {
-    /// Another update came first.
-    StaleGeneration {
-        /// The generation in force.
-        current: u64,
-    },
-    /// The named setting has an invalid value.
-    Invalid {
-        /// The setting.
-        option: &'static str,
-        /// What is wrong and what is accepted.
-        reason: String,
-    },
-    /// The controller is closed.
-    Closed,
-}
-
-impl fmt::Display for UpdateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::StaleGeneration { current } => {
-                write!(f, "the configuration is already at generation {current}")
-            }
-            Self::Invalid { option, reason } => write!(f, "invalid `{option}`: {reason}"),
-            Self::Closed => f.write_str("the controller is closed"),
-        }
-    }
-}
-
-impl std::error::Error for UpdateError {}
-
-impl From<ConfigError> for UpdateError {
-    fn from(error: ConfigError) -> Self {
-        let ConfigError::Invalid { option, reason } = error;
-        Self::Invalid { option, reason }
-    }
-}
-
 fn check_rule(rule: Rule) -> Result<(), ConfigError> {
     if rule.limit == 0 {
         return Err(ConfigError::invalid("limit", "must be at least 1"));
@@ -341,7 +209,7 @@ fn check_rule(rule: Rule) -> Result<(), ConfigError> {
     if u64::try_from(rule.per.as_nanos()).is_err() {
         return Err(ConfigError::invalid(
             "per",
-            "must be shorter than 500 years",
+            "must fit in 64 bits of nanoseconds (about 584 years)",
         ));
     }
     if let ThroughputStrategy::TokenBucket { capacity, start } = rule.strategy {
@@ -479,7 +347,7 @@ impl ThroughputController {
             queue: QueueOptions::new(DEFAULT_MAX_QUEUED),
             clock: Arc::new(TokioClock),
             name: None,
-            listener: None,
+            listeners: Vec::new(),
         }
     }
 
@@ -494,8 +362,11 @@ impl ThroughputController {
     /// used in full where the old window has forgotten its starts. A token bucket
     /// keeps its credits. A change of strategy waits for the end of the fixed
     /// window, or else until every sliding limit still enforced has run out, and
-    /// counts the starts the old strategy still remembers. Sending the same
-    /// change again does not put that moment off.
+    /// counts the starts the old strategy still remembers. A new sliding window
+    /// that reaches back further assumes the most the old rule allowed there
+    /// while it was in force, a full window where a rule before it was, and
+    /// nothing before the controller was built. Sending the same change again
+    /// does not put that moment off.
     ///
     /// The generation counts accepted updates, so it goes up at once. The
     /// snapshot's `limit`, `per` and `strategy` are the rule in force, which is
@@ -676,6 +547,11 @@ impl ThroughputController {
     /// Attaches a listener until the returned [`Subscription`] is dropped.
     ///
     /// Listeners run one at a time, in commit order, with no lock held.
+    ///
+    /// A listener that owns a handle to this controller keeps it alive, and the
+    /// controller keeps the listener, also after `close`. Drop the
+    /// [`Subscription`] when you are done, or let the listener own a `Weak` or
+    /// a channel instead of the handle.
     pub fn subscribe(
         &self,
         listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,
@@ -687,30 +563,42 @@ impl ThroughputController {
     #[must_use]
     pub fn snapshot(&self) -> ThroughputSnapshot {
         let reading = self.engine.read();
-        let next_eligible_in = self.engine.next_start_in();
-        self.engine.with_gate(|gate, now| {
-            let Gate::Credits(credits) = gate else {
-                unreachable!("a throughput controller is built with a credit gate")
-            };
-            let credits_available = credits.available(now);
-            ThroughputSnapshot {
-                state: reading.state,
-                limit: credits.rate.rule.limit,
-                per: credits.rate.rule.per,
-                strategy: credits.rate.rule.strategy,
-                credits_available,
-                quota_balance: credits.quota.as_ref().map(|quota| quota.credits),
-                next_eligible_in,
-                in_flight: reading.in_flight,
-                queued: reading.queued,
-                waiting_for_queue: reading.waiting,
-                generation: credits.generation,
-                totals: Totals {
-                    rejected: reading.rejected,
-                },
-                listener_panics: self.engine.hub().panics(),
+        let (rule, credits_available, quota_balance, generation) = match reading.gate {
+            GateReading::Credits {
+                rule,
+                available,
+                quota_balance,
+                generation,
+            } => (rule, available, quota_balance, generation),
+            // The builder always makes a credit gate.
+            GateReading::Slots { .. } => {
+                let (strategy, per) = (ThroughputStrategy::FixedWindow, Duration::ZERO);
+                let limit = 0;
+                let idle = Rule {
+                    limit,
+                    per,
+                    strategy,
+                };
+                (idle, 0, None, 0)
             }
-        })
+        };
+        ThroughputSnapshot {
+            state: reading.state,
+            limit: rule.limit,
+            per: rule.per,
+            strategy: rule.strategy,
+            credits_available,
+            quota_balance,
+            next_eligible_in: reading.next_start_in,
+            in_flight: reading.in_flight,
+            queued: reading.queued,
+            waiting_for_queue: reading.waiting,
+            generation,
+            totals: Totals {
+                rejected: reading.rejected,
+            },
+            listener_panics: self.engine.hub().panics(),
+        }
     }
 
     /// Begins shutdown and returns at once. From now on every submission gets
@@ -722,7 +610,12 @@ impl ThroughputController {
         self.engine.close(mode);
     }
 
-    /// Resolves once shutdown has finished. It does not start one.
+    /// Resolves once shutdown has finished and every listener has been called
+    /// for every event up to the `Closed` state change. It does not start a
+    /// shutdown.
+    ///
+    /// A listener must not wait for it: the listener is one of the calls it
+    /// waits for.
     ///
     /// # Cancel safety
     ///
@@ -734,11 +627,11 @@ impl ThroughputController {
 
 impl Sealed for ThroughputController {
     #[allow(private_interfaces)]
-    fn admission(&self) -> Arc<dyn Admission> {
+    fn admission(&self, _: Token) -> Arc<dyn Admission> {
         Arc::clone(&self.engine) as Arc<dyn Admission>
     }
 
-    fn estimate(&self, options: &JobOptions) -> Option<Duration> {
+    fn estimate(&self, options: &JobOptions, _: Token) -> Option<Duration> {
         self.engine.estimate(options)
     }
 }
@@ -760,7 +653,7 @@ pub struct ThroughputBuilder {
     queue: QueueOptions,
     clock: Arc<dyn Clock>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<ControllerEvent>>,
+    listeners: Vec<Listener<ControllerEvent>>,
 }
 
 impl ThroughputBuilder {
@@ -787,8 +680,12 @@ impl ThroughputBuilder {
     }
 
     /// Attaches a listener that sees every event from the first one.
+    ///
+    /// Call it once per listener: each call adds one, and they are called in
+    /// the order they were added. A listener that owns a handle to this
+    /// controller keeps it alive; see [`Subscription`].
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
-        self.listener = Some(Arc::new(listener));
+        self.listeners.push(Arc::new(listener));
         self
     }
 
@@ -815,7 +712,7 @@ impl ThroughputBuilder {
             .queue
             .settings(name_or_generated(self.name, "throughput"), None);
         let gate = self.credits.open(self.clock.now());
-        let hub = Hub::new(self.listener);
+        let hub = Hub::new(self.listeners);
         Ok(ThroughputController {
             engine: Engine::new(settings, gate, self.clock, hub, None, None),
         })

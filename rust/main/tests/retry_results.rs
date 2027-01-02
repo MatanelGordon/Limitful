@@ -15,7 +15,7 @@ use limitful::{
     CancelStage, CancellationToken, Error, JobOptions, OutcomeClass, RateController, Retry,
     Shutdown, StartDeadline, ThroughputController, ThroughputStrategy, TimeoutStage,
 };
-use retry_kit::{SECOND, ends, noting, replay};
+use retry_kit::{SECOND, all_failed, cut_short, ends, noting, replay};
 use tokio::time::Instant;
 
 const QUEUE_WAIT: TimeoutStage = TimeoutStage::QueueWait;
@@ -56,7 +56,7 @@ async fn a_declined_failure_is_alone_or_last() {
         let outcomes = vec![Err(Error::Task("down")), Err(declined.clone())];
         let (result, began) = replay(&Retry::new(), outcomes).await;
         let errors = vec![Error::Task("down"), declined];
-        assert_eq!(result, Err(Error::RetryExhausted { errors }));
+        assert_eq!(result, Err(all_failed(errors)));
         assert_eq!(began, [0, 100]);
     }
 }
@@ -87,7 +87,7 @@ async fn a_terminal_failure_after_refusals_only_is_returned_as_itself() {
 }
 
 // RD-008, D-017: once an attempt may have run, a terminal failure that says "nothing started" is
-// the last of `RetryExhausted`, behind the errors of the attempts that ran
+// the `ended_by` of `RetryExhausted`, beside the errors of the attempts before it
 #[tokio::test(start_paused = true)]
 async fn a_terminal_refusal_after_work_ran_keeps_the_errors() {
     for ran in [Error::Task("down"), Error::TimedOut { stage: EXECUTION }] {
@@ -97,11 +97,11 @@ async fn a_terminal_refusal_after_work_ran_keeps_the_errors() {
                 .classify(|_| OutcomeClass::Overloaded)
                 .on_event(noting(&events));
             // A refusal in between does not undo that an attempt ran.
-            let errors = vec![ran.clone(), Error::QueueFull, terminal.clone()];
-            let outcomes = errors.iter().cloned().map(Err).collect();
+            let errors = vec![ran.clone(), Error::QueueFull];
+            let outcomes = errors.iter().chain([&terminal]).cloned().map(Err).collect();
             let (result, began) = replay(&policy, outcomes).await;
             assert_eq!(began, [0, 100, 200]);
-            assert_eq!(result, Err(Error::RetryExhausted { errors }));
+            assert_eq!(result, Err(cut_short(errors, terminal.clone())));
             assert!(!result.unwrap_err().is_rejection());
             assert_eq!(
                 events.all().last().unwrap(),
@@ -137,8 +137,8 @@ async fn a_deadline_after_work_ran_keeps_the_errors() {
         })
         .await;
     // The second attempt would start at 550 ms.
-    let errors = vec![Error::Task("unavailable"), Error::DeadlineUnreachable];
-    assert_eq!(result, Err(Error::RetryExhausted { errors }));
+    let errors = vec![Error::Task("unavailable")];
+    assert_eq!(result, Err(cut_short(errors, Error::DeadlineUnreachable)));
     assert!(!result.unwrap_err().is_rejection());
     assert_eq!(sent.get(), 1);
 }
@@ -161,8 +161,8 @@ async fn a_relative_deadline_after_work_ran_keeps_the_errors() {
         })
         .await;
     // The window has room again only after a second, which is later than 100 ms.
-    let errors = vec![Error::Task("down"), Error::DeadlineUnreachable];
-    assert_eq!(result, Err(Error::RetryExhausted { errors }));
+    let errors = vec![Error::Task("down")];
+    assert_eq!(result, Err(cut_short(errors, Error::DeadlineUnreachable)));
     assert_eq!(*ran.lock().unwrap(), 1);
 }
 
@@ -184,8 +184,8 @@ async fn closing_after_work_ran_keeps_the_errors() {
         limit.close(Shutdown::Drain);
     };
     let (result, ()) = tokio::join!(ends(retrying), close);
-    let errors = vec![Error::Task("unavailable"), Error::Closed];
-    assert_eq!(result, Err(Error::RetryExhausted { errors }));
+    let errors = vec![Error::Task("unavailable")];
+    assert_eq!(result, Err(cut_short(errors, Error::Closed)));
     assert_eq!(*ran.lock().unwrap(), 1);
 
     // A controller that was closed all along refused the only attempt: nothing ran.
@@ -220,7 +220,7 @@ fn write_may_have_happened(error: &Error<StoreError>) -> bool {
         | Error::TimedOut {
             stage: TimeoutStage::Execution,
         } => true,
-        Error::RetryExhausted { errors } => errors.iter().any(write_may_have_happened),
+        Error::RetryExhausted { errors, .. } => errors.iter().any(write_may_have_happened),
         _ => false,
     }
 }

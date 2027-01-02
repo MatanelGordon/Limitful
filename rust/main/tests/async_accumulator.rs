@@ -95,6 +95,78 @@ async fn a_backlog_runs_as_consecutive_batches_without_a_cadence() {
     assert_eq!(probe.meter.peak(), 1);
 }
 
+// R08-3, AA-006, D-046: a partial batch that is left from a backlog follows the batch before it at once, with its window not over
+#[tokio::test(start_paused = true)]
+async fn a_partial_backlog_follows_the_batch_before_it_at_once() {
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(LONG)
+        .build()
+        .unwrap();
+    let events = record(&acc);
+    let start = Instant::now();
+    let pending = hand_over(&acc, [1, 2, 3]).await;
+    probe.entered().await;
+    probe.release(2);
+    assert_eq!(all(pending).await, doubled([1, 2, 3]));
+    assert_eq!(start.elapsed(), Duration::ZERO, "the partial batch waited");
+    assert_eq!(probe.seen.all(), [vec![1, 2], vec![3]]);
+    assert_eq!(events.started().len(), 2);
+}
+
+// R08-3, AA-006, D-047: what arrives while every batching slot is busy starts when a slot is free; the first item after that gets a full window again
+#[tokio::test(start_paused = true)]
+async fn items_that_waited_for_a_slot_start_when_it_is_free() {
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(10)
+        .accumulation_interval(20 * MS)
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let first = hand_over(&acc, [1]).await;
+    probe.entered().await;
+    assert_eq!(start.elapsed(), 20 * MS, "the first item had its window");
+    let waited = hand_over(&acc, [2, 3]).await;
+    tokio::time::sleep(5 * MS).await;
+    probe.release(1);
+    assert_eq!(all(first).await, doubled([1]));
+    probe.entered().await;
+    assert_eq!(
+        start.elapsed(),
+        25 * MS,
+        "no window for what waited for a slot"
+    );
+    probe.release(1);
+    assert_eq!(all(waited).await, doubled([2, 3]));
+    // The queue was empty and a slot is free: a new window starts.
+    let again = Instant::now();
+    probe.release(1);
+    assert_eq!(acc.submit(4).await, Ok(8));
+    assert_eq!(again.elapsed(), 20 * MS);
+    assert_eq!(probe.seen.all(), [vec![1], vec![2, 3], vec![4]]);
+}
+
+// QA-022, D-240: without `max_queued`, 1,024 items wait and the next one is refused
+#[tokio::test(start_paused = true)]
+async fn the_default_queue_holds_1024_items() {
+    let gated = Probe::gated();
+    let acc = gated
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .build()
+        .unwrap();
+    let _running = hand_over(&acc, [0]).await;
+    gated.entered().await;
+    let _queued = hand_over(&acc, 1..=1024).await;
+    assert_eq!(acc.snapshot().queued, 1024);
+    assert_eq!(acc.submit(1025).await, Err(Error::QueueFull));
+}
+
 // AA-007: with a free batching slot, a batch starts on its own window while the previous one still runs
 #[tokio::test(start_paused = true)]
 async fn a_window_does_not_wait_for_the_previous_batch() {

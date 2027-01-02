@@ -17,10 +17,10 @@ use std::{
 use common::{Log, MS, Meter, hold, ok};
 use futures::{FutureExt, poll};
 use limitful::{
-    CancelStage, ConfigError, Error, ManualClock, OutcomeClass, RateController, Retry, Shutdown,
-    TimeoutStage,
+    CancelStage, ConfigError, Error, JobOptions, ManualClock, OutcomeClass, RateController, Retry,
+    Shutdown, TimeoutStage,
 };
-use retry_kit::{SECOND, ends, exhausted, failed, noting, replay, verbatim};
+use retry_kit::{SECOND, all_failed, ends, exhausted, failed, noting, replay, verbatim};
 
 const QUEUE_WAIT: TimeoutStage = TimeoutStage::QueueWait;
 
@@ -57,6 +57,20 @@ async fn a_first_success_waits_for_nothing_and_reports_no_failure() {
     let policy = Retry::new().on_event(noting(&events));
     assert_eq!(replay(&policy, vec![Ok(1)]).await, (Ok(1), vec![0]));
     assert_eq!(events.all(), ["Succeeded { attempts: 1, elapsed: 0ns }"]);
+}
+
+// RD-012: every hook given to `on_event` is called for every event, in the
+// order the hooks were added
+#[tokio::test(start_paused = true)]
+async fn every_on_event_hook_is_called() {
+    let calls = Log::default();
+    let (first, second) = (calls.clone(), calls.clone());
+    let policy = Retry::new()
+        .on_event(move |_| first.push("metrics"))
+        .on_event(move |_| second.push("tracing"));
+    let outcomes = vec![Err(Error::Task("down")), Ok(1)];
+    assert_eq!(replay(&policy.clone(), outcomes).await.0, Ok(1));
+    assert_eq!(calls.all(), ["metrics", "tracing", "metrics", "tracing"]);
 }
 
 // RD-005, RD-011: every way to wait. Rust's backoff sees the attempt, its error and the time so far
@@ -150,7 +164,7 @@ async fn refusals_are_repeated_only_when_opted_in() {
         Error::GroupCapacityReached {
             max_active_groups: 1,
         },
-        Error::RetryExhausted { errors: vec![] },
+        all_failed(vec![]),
         Error::BatchFailed {
             batch_id: "b".into(),
             error: Arc::new("down"),
@@ -194,22 +208,24 @@ async fn admission_refusals_can_be_opted_in() {
     assert_eq!((retried, attempts), (Ok(1), 2));
 }
 
-// RD-012: one event per failed attempt, with its number, error and time, then one for the end
+// RD-012: one event per failed attempt, with the operation's id, the attempt's number, error and
+// time, then one for the end
 #[tokio::test(start_paused = true)]
 async fn events_are_one_per_attempt_and_one_end() {
     let events = Log::default();
     let policy = Retry::with_delay(SECOND).on_event(verbatim(&events));
     let result = policy
-        .run(|| async {
+        .run_with(JobOptions::new().id("order-7"), |_| async {
             tokio::time::sleep(SECOND).await;
             Err::<(), _>(Error::Task("down"))
         })
         .await;
-    assert!(matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
+    assert_eq!(result, exhausted(3).map(drop));
     let failed = |attempt, next_delay, elapsed| {
         format!(
-            "AttemptFailed {{ attempt: {attempt}, class: TransientFailure, \
-             next_delay: {next_delay}, error: Task(\"down\"), elapsed: {elapsed} }}"
+            "AttemptFailed {{ operation_id: JobId(order-7), attempt: {attempt}, \
+             class: TransientFailure, next_delay: {next_delay}, error: Task(\"down\"), \
+             elapsed: {elapsed} }}"
         )
     };
     assert_eq!(
@@ -218,7 +234,7 @@ async fn events_are_one_per_attempt_and_one_end() {
             failed(1, "Some(1s)", "1s"),
             failed(2, "Some(1s)", "3s"),
             failed(3, "None", "5s"),
-            "Exhausted { attempts: 3, elapsed: 5s }".to_owned(),
+            "Exhausted { operation_id: JobId(order-7), attempts: 3, elapsed: 5s }".to_owned(),
         ]
     );
 }
@@ -231,7 +247,7 @@ async fn a_declined_failure_keeps_the_errors_gathered_so_far() {
     let outcomes = vec![Err(Error::Task("down")), Err(Error::Task("bad request"))];
     let (result, began) = replay(&policy, outcomes).await;
     let errors = vec![Error::Task("down"), Error::Task("bad request")];
-    assert_eq!(result, Err(Error::RetryExhausted { errors }));
+    assert_eq!(result, Err(all_failed(errors)));
     assert_eq!(began, [0, 100]);
     assert_eq!(
         events.all(),
@@ -270,7 +286,7 @@ async fn a_wait_holds_no_slot() {
     assert!(poll!(retrying.as_mut()).is_pending());
     clock.advance(SECOND).await;
     let result = ends(retrying).await;
-    assert!(matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
+    assert_eq!(result, exhausted(3).map(drop));
     assert_eq!(attempts.peak(), 1, "attempts run one after the other");
 }
 
@@ -355,7 +371,7 @@ async fn nested_controllers_are_flattened_inside_the_attempt() {
         })
         .await;
     let errors = vec![Error::Task(Error::Closed); 3];
-    assert_eq!(nested, Err(Error::RetryExhausted { errors }));
+    assert_eq!(nested, Err(all_failed(errors)));
     assert_eq!(attempts.get(), 3);
 
     attempts.set(0);

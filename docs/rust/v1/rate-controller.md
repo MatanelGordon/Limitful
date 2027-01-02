@@ -48,8 +48,12 @@ async fn main() -> anyhow::Result<()> {
   concurrency at or below `N` ([RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers)).
   Applying the initial value emits no
   `EffectiveConcurrencyChanged`; only later changes do. The sampler is first
-  called when the first job is submitted; jobs submitted while that call runs
-  wait in the queue for its value. A closed controller is not sampled.
+  called when the first job is submitted. A job submitted while that call
+  runs cannot start yet, so it follows the overflow policy like any job that
+  has to wait: it waits in the queue for the value if the queue has room.
+  With `max_queued(0)` there is no queue, so such a job is refused with
+  `QueueFull`, or waits outside under `Overflow::Wait`. A closed controller is
+  not sampled.
 
 ## Recipes
 
@@ -214,13 +218,13 @@ One ceiling shared by every instance of a service arrives in v1.1, with
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `usize` (`builder` argument) | **required** | The absolute in-flight **ceiling** `N`; `0` is a `ConfigError`. A sampler can only lower the effective value, never exceed `N` |
-| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or reject |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or overflow. With a `concurrency_sampler`, a job that arrives while the first sample is being taken cannot start now, so with `0` it overflows |
 | `overflow` | `Overflow` | `Overflow::Reject` | `Reject`, `Wait { max_waiting }`, or `UnboundedWait` |
 | `pre_admission_timeout` | `Duration` | not configured | Limit on waiting for queue room. A `ConfigError` with `Overflow::Reject`, under which nobody waits |
 | `queue_wait_timeout` | `Duration` | not configured | Limit on time queued; expired jobs are removed |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops the running work and reports `TimedOut { stage: Execution }` |
 | `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
-| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`. |
+| `concurrency_sampler` | `Fn(&SampleContext) -> Option<usize>` | none (effective = `N`) | Effective concurrency, clamped to `1..=N`; `None` keeps the current value. `SampleContext` carries `concurrency` (the ceiling `N`), `effective_concurrency`, `in_flight`, `queued` and `completed_since_last_sample`, all of the moment of the sample |
 | `sample_interval` | `Duration` | 1 s ([D-174](../../decisions.md#d-174-parallelworkers-defaults-sampling-to-one-second)) | How often the sampler runs |
 | `max_scaling_delta` | `usize` | 1 ([D-021](../../decisions.md#d-021-worker-count-changes-by-one-per-sample-by-default)) | Largest change per sample |
 | `clock` | `impl Clock` | `TokioClock` | Time source for timeouts and sampling |

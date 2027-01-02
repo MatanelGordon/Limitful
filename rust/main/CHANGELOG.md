@@ -36,7 +36,8 @@ The first release: Limitful for Rust, v1.
   (`StartDeadline::within` or `at`) and a cancellation token for one job.
 - `Controlled` wrappers with `name` and `deduplicate_by`, and shared calls
   with `share_job_by`: concurrent calls with the same key share one job and
-  its outcome.
+  its outcome. A wrapped function is called when its job starts, so a job
+  that is refused has run none of it.
 - `JobHandle` for jobs that run as a task of their own, with `cancel` and
   `detach`.
 - A timeout for each stage: `pre_admission_timeout`, `queue_wait_timeout` and
@@ -50,4 +51,4 @@ The first release: Limitful for Rust, v1.
   `snapshot()` for a utility's state at one moment.
 - `Clock`, with `TokioClock` as the default and `ManualClock` for tests.
 
-The crate needs Rust 1.86 and tokio 1.x.
+The crate needs Rust 1.86 and tokio 1.49 or newer.

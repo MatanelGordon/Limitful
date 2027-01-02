@@ -34,7 +34,7 @@ reqwest = "0.13"
 thiserror = "2"
 ```
 
-Core needs Rust 1.86 or newer (edition 2024) and tokio 1.x
+Core needs Rust 1.86 or newer (edition 2024) and tokio 1.49 or newer
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
 Core uses [Apache Asyncband](./building-blocks.md) internally; you never
 name an Asyncband type, and you do not add it yourself ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
@@ -249,9 +249,10 @@ pub async fn run_payments(
         Err(error) if may_have_charged(error) => {
             reconcile.push(order.idempotency_key.clone()); // look it up by key; never charge again blindly
         }
-        Err(error) => match ended_by(error) {
+        Err(error) => match last_failure(error) {
             Error::Task(GatewayError::Declined) => println!("card declined"),
-            other => eprintln!("charge failed: {other}"),
+            // What went wrong last, also when a deadline ended the retrying after it.
+            last => eprintln!("charge failed: {last}"),
         },
     }
 
@@ -270,15 +271,18 @@ fn may_have_charged<E>(error: &Error<E>) -> bool {
         | Error::Cancelled {
             stage: CancelStage::Executing,
         } => true,
-        Error::RetryExhausted { errors } => errors.iter().any(may_have_charged),
+        // What ended a retry early (`ended_by`) never started, so only the attempts count.
+        Error::RetryExhausted { errors, .. } => errors.iter().any(may_have_charged),
         _ => false,
     }
 }
 
-/// The failure that ended a retried call: alone, or the last of `RetryExhausted`.
-fn ended_by<E>(error: &Error<E>) -> &Error<E> {
+/// The failure of the last attempt of a retried call: the error itself, or the last of the
+/// `errors` of `RetryExhausted`. A deadline or a closed controller that cut the retrying short is
+/// not an attempt: it is in `ended_by`.
+fn last_failure<E>(error: &Error<E>) -> &Error<E> {
     match error {
-        Error::RetryExhausted { errors } => errors.last().unwrap_or(error),
+        Error::RetryExhausted { errors, .. } => errors.last().unwrap_or(error),
         other => other,
     }
 }
@@ -354,6 +358,12 @@ explicit steps:
 - **Timers follow tokio time** (`TokioClock`), so `#[tokio::test(start_paused = true)]`
   makes every timeout virtual. A late timer delays a start; it never starts
   early or bursts to catch up.
+- **A job's timeouts run where the job runs.** Its deadline and stage timeouts
+  are timed by the task that awaits it (`run`), or by its own task (`spawn`),
+  on that task's runtime. Another runtime that is idle, blocked or gone delays
+  nothing, so one controller can serve several runtimes. A job that needs a
+  timer must be submitted from inside a runtime
+  ([timers](./building-blocks.md#timers)).
 - **Nothing runs before first use.** Builders spawn nothing. `Probe` and
   `RedisHealthcheck`, which come after v1, say `.spawn()` because they start tasks.
 - **Asyncband is used privately.** Shared outcomes and `closed()` use
@@ -383,7 +393,7 @@ explicit steps:
 | --- | --- |
 | [controller.md](./controller.md) | `run(future)` inline, `wrap` for reuse, `spawn` for detached work, one sealed `Controller` trait |
 | [rate-controller.md](./rate-controller.md) | A bounded queue in front of N in-flight futures |
-| [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer, lazy credit math |
+| [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer per runtime in use, lazy credit math |
 | [dynamic-group-controller.md](./dynamic-group-controller.md) | Runtime keys, bounded children, `GroupPolicy::rate`/`throughput`; an enum key for fixed classes |
 | [retry-decorator.md](./retry-decorator.md) | A reusable `Retry` policy runs a closure outside the controller |
 | [async-accumulator.md](./async-accumulator.md) | `submit(item).await` from any task; one batch call per batch |
@@ -426,7 +436,7 @@ name is used as is.
 | Invalid job options | `invalid-call-options` | `InvalidJobOptionsError` | `Error::InvalidJobOptions { reason }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Closed | `controller-closed` | `CancelledError(Shutdown)` | `Error::Closed` (the contract's `Closed` spelling, used everywhere) | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Task failure | `task-threw` with `cause` | `TaskFailedError(Cause)` | `Error::Task(E)` — your error, typed | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Retry exhausted | `RetryExhaustedError` | aggregated error | `Error::RetryExhausted { errors: Vec<Error<E>> }`, oldest first | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
+| Retry exhausted | `RetryExhaustedError` | aggregated error | `Error::RetryExhausted { errors, ended_by }`: one error per attempt, oldest first, and what ended it early | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Whole-batch failure (accumulators) | — | — | `Error::BatchFailed { batch_id, error: Arc<E> }`; a per-item failure stays `Task(E)` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Overflow | `{ type: "reject" }`, `{ type: "wait", maxWaiting }` | `Overflow` | `Overflow::Reject` (default), `Overflow::Wait { max_waiting }`, `Overflow::UnboundedWait` | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Shutdown modes | `close({ mode: "drain" \| "cancel-pending" })` | `StopAsync(mode)`, `DisposeAsync()` | `close(Shutdown::Drain \| Shutdown::CancelPending)`, then `closed().await` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |

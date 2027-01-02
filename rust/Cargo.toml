@@ -13,15 +13,15 @@ categories = ["asynchronous", "concurrency"]
 
 [workspace.dependencies]
 asyncband = "0.8.1"
-futures = "0.3"
+futures = "0.3.30"
 limitful = { version = "0.0.0", path = "main" }
 metrics = "0.25"
 opentelemetry = { version = "0.33", default-features = false }
-pin-project-lite = "0.2"
-tokio = "1"
-tokio-util = "0.7"
-tower = { version = "0.5", default-features = false }
-tracing = { version = "0.1", default-features = false }
+pin-project-lite = "0.2.11"
+tokio = "1.49"
+tokio-util = "0.7.12"
+tower = { version = "0.5.2", default-features = false }
+tracing = { version = "0.1.40", default-features = false }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -100,7 +100,7 @@ fn source_of(error: &Error<BoxError>) -> Option<&(dyn StdError + 'static)> {
         Error::BatchFailed { error, .. } => Some(&***error),
         // The last attempt's error is not a `std::error::Error` here, so its own
         // cause stands in for it.
-        Error::RetryExhausted { errors } => errors.last().and_then(source_of),
+        Error::RetryExhausted { errors, .. } => errors.last().and_then(source_of),
         _ => None,
     }
 }

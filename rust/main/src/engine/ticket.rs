@@ -24,6 +24,9 @@ pub(crate) struct Ticket {
 struct Cell {
     phase: Phase,
     started: Option<Instant>,
+    /// When the job's current stage runs out of time. The job's future waits
+    /// for that moment itself, and then asks the engine.
+    due: Option<Instant>,
     waker: Option<Waker>,
 }
 
@@ -47,6 +50,13 @@ pub(crate) enum Step {
     Return(Refusal),
 }
 
+/// What a job's future sees when it looks at its ticket.
+pub(super) struct Look {
+    pub(super) step: Poll<Step>,
+    /// When to ask the engine, if nothing happens before.
+    pub(super) due: Option<Instant>,
+}
+
 impl Ticket {
     pub(super) fn new(seq: u64, job_id: JobId, task_name: Option<Arc<str>>) -> Arc<Self> {
         Arc::new(Self {
@@ -56,25 +66,47 @@ impl Ticket {
             cell: Mutex::new(Cell {
                 phase: Phase::Pending,
                 started: None,
+                due: None,
                 waker: None,
             }),
         })
     }
 
     /// Reads the phase and arranges a wake-up for the next change.
-    pub(crate) fn poll_step(&self, cx: &Context<'_>) -> Poll<Step> {
-        let mut cell = self.lock();
-        let step = match &cell.phase {
-            Phase::Pending => Poll::Pending,
-            Phase::Running => Poll::Ready(Step::Work),
-            Phase::Aborted(refusal) => return Poll::Ready(Step::Abort(refusal.clone())),
-            Phase::Ended(refusal) => return Poll::Ready(Step::Return(refusal.clone())),
-        };
-        match &mut cell.waker {
-            Some(waker) => waker.clone_from(cx.waker()),
-            empty => *empty = Some(cx.waker().clone()),
+    ///
+    /// A waker is the caller's code: it is cloned and dropped with the lock
+    /// released, because either may run anything, a call into this engine
+    /// included.
+    pub(super) fn look(&self, cx: &Context<'_>) -> Look {
+        let mut fresh: Option<Waker> = None;
+        loop {
+            let mut cell = self.lock();
+            let step = match &cell.phase {
+                Phase::Pending => Poll::Pending,
+                Phase::Running => Poll::Ready(Step::Work),
+                Phase::Aborted(refusal) => Poll::Ready(Step::Abort(refusal.clone())),
+                Phase::Ended(refusal) => Poll::Ready(Step::Return(refusal.clone())),
+            };
+            let look = Look {
+                step,
+                due: cell.due,
+            };
+            let over = matches!(cell.phase, Phase::Aborted(_) | Phase::Ended(_));
+            let known = |waker: &Waker| waker.will_wake(cx.waker());
+            if over || cell.waker.as_ref().is_some_and(known) {
+                return look;
+            }
+            let Some(waker) = fresh.take() else {
+                drop(cell);
+                // The phase may change meanwhile: look again with the clone in hand.
+                fresh = Some(cx.waker().clone());
+                continue;
+            };
+            let replaced = cell.waker.replace(waker);
+            drop(cell);
+            drop(replaced);
+            return look;
         }
-        step
     }
 
     /// When the job started, if it did.
@@ -103,6 +135,16 @@ impl Ticket {
         let mut cell = self.lock();
         cell.phase = phase;
         cell.waker.take()
+    }
+
+    /// Records when the job's current stage runs out of time. Returns who to
+    /// wake once the engine is unlocked: the job's future, if the moment it
+    /// waits for comes too late now. A wait that ends too early corrects itself.
+    pub(super) fn set_due(&self, due: Option<Instant>) -> Option<Waker> {
+        let mut cell = self.lock();
+        let before = std::mem::replace(&mut cell.due, due);
+        let sooner = due.is_some_and(|due| before.is_none_or(|before| due < before));
+        if sooner { cell.waker.take() } else { None }
     }
 
     fn lock(&self) -> MutexGuard<'_, Cell> {

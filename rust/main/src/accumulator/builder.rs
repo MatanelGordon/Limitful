@@ -94,7 +94,7 @@ struct Config<I, T, E> {
     batch_execution_timeout: Option<Duration>,
     clock: Option<Arc<dyn Clock>>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<AccumulatorEvent>>,
+    listeners: Vec<Listener<AccumulatorEvent>>,
 }
 
 impl<I, T, E> AccumulatorBuilder<I, T, E>
@@ -128,7 +128,7 @@ where
                 batch_execution_timeout: None,
                 clock: None,
                 name: None,
-                listener: None,
+                listeners: Vec::new(),
             },
             required: PhantomData,
         }
@@ -217,6 +217,11 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     }
 
     /// How many items may wait for a batch. The default is 1024.
+    ///
+    /// It must be at least [`max_batch_size`](Self::max_batch_size): a queue
+    /// that cannot hold one full batch would refuse items while it waits for
+    /// a window to end. That also holds for the default, so a batch size above
+    /// 1024 needs a `max_queued` of its own.
     pub fn max_queued(self, value: usize) -> Self {
         self.with(|config| config.max_queued = value)
     }
@@ -224,7 +229,8 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     /// How many batches may run at once. The default is 1.
     ///
     /// A batch holds its slot from the moment it is due until its batch
-    /// function returns.
+    /// function returns. What is queued while every slot is busy starts as
+    /// soon as one is free, without waiting for a window.
     pub fn max_concurrent_batches(self, value: usize) -> Self {
         self.with(|config| config.max_concurrent_batches = value)
     }
@@ -278,12 +284,14 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
         self.with(|config| config.name = Some(name.into()))
     }
 
-    /// Attaches a listener for the accumulator's whole life.
+    /// Attaches a listener for the accumulator's whole life. Each call adds
+    /// one: the listeners given earlier stay.
     ///
     /// Listeners run one at a time, in commit order, with no lock held, on the
-    /// task that caused the event: keep them cheap.
+    /// task that caused the event: keep them cheap. Call it once per listener:
+    /// each call adds one, and they are called in the order they were added.
     pub fn on_event(self, listener: impl Fn(&AccumulatorEvent) + Send + Sync + 'static) -> Self {
-        self.with(|config| config.listener = Some(Arc::new(listener)))
+        self.with(|config| config.listeners.push(Arc::new(listener)))
     }
 }
 
@@ -297,9 +305,14 @@ where
     /// call may start.
     ///
     /// A batch is formed when the controller admits it, so items stay queued,
-    /// and can still be cancelled or time out, while it waits. The accumulator
-    /// never closes the controller. If the controller refuses a batch, the
-    /// items of that batch fail with its refusal; if it stops a batch that is
+    /// and can still be cancelled or time out, while it waits. One batch asks
+    /// the controller at a time. The accumulator never closes the controller.
+    ///
+    /// If the controller refuses a batch, the items of that batch fail with
+    /// its refusal. That includes a controller that is only busy: a
+    /// `QueueFull` or `WaitingRoomFull` of the controller reaches items that
+    /// this accumulator had accepted, so give the controller a queue that
+    /// holds the batches you let wait. If the controller stops a batch that is
     /// running, every caller still waiting gets the controller's error.
     ///
     /// # Examples
@@ -337,7 +350,15 @@ where
     /// after the batch started, or every caller of a batch that was cancelled
     /// or timed out as a whole.
     ///
-    /// The call happens after the batch function has returned. A failure or a
+    /// The call happens after the batch function has returned. A result that
+    /// had reached its [`Submit`](super::Submit) is the caller's: if that
+    /// future is then dropped before it was polled again, nobody read the
+    /// result, and `f` is called for it alone, with
+    /// [`CompensationReason::CallersGaveUp`](super::CompensationReason::CallersGaveUp).
+    /// That call is started on the runtime of the task that dropped the
+    /// future, and may come after the batch's own call.
+    ///
+    /// A failure or a
     /// panic of `f` is reported as
     /// [`AccumulatorEvent::CompensationFailed`] and nothing else: it is not
     /// retried and changes no outcome. [`closed`](AsyncAccumulator::closed)
@@ -364,8 +385,8 @@ where
     T: Send + 'static,
     E: Send + Sync + 'static,
 {
-    /// Checks the values and builds the accumulator. Nothing is spawned: the
-    /// first submission starts the first timer.
+    /// Checks the values and builds the accumulator. Nothing is spawned and
+    /// nothing counts down before the first submission.
     ///
     /// # Errors
     ///
@@ -374,6 +395,7 @@ where
     /// - a `max_batch_size`, `max_batch_weight`, `max_queued` or
     ///   `max_concurrent_batches` of zero;
     /// - an `accumulation_interval` or a timeout of zero;
+    /// - a `max_queued`, given or default, below `max_batch_size`;
     /// - `pre_admission_timeout` with `Overflow::Reject`, under which nobody
     ///   waits.
     ///
@@ -407,6 +429,18 @@ where
         }
         positive("accumulation_interval", Some(config.interval))?;
         at_least_one("max_queued", config.max_queued)?;
+        if let Some(size) = config
+            .max_batch_size
+            .filter(|size| *size > config.max_queued)
+        {
+            return Err(ConfigError::invalid(
+                "max_queued",
+                format!(
+                    "the queue holds {} items, fewer than `max_batch_size` {size}, so no batch could fill; raise `max_queued` to at least {size} or lower `max_batch_size`",
+                    config.max_queued
+                ),
+            ));
+        }
         at_least_one("max_concurrent_batches", config.max_concurrent_batches)?;
         positive("pre_admission_timeout", config.pre_admission_timeout)?;
         positive("queue_wait_timeout", config.queue_wait_timeout)?;
@@ -432,9 +466,11 @@ where
             queue_wait_timeout: config.queue_wait_timeout,
             item_execution_timeout: config.item_execution_timeout,
             batch_execution_timeout: config.batch_execution_timeout,
+            gated: config.parts.gate.is_some(),
+            tokio_time: config.clock.is_none(),
         };
         let clock = config.clock.unwrap_or_else(|| Arc::new(TokioClock));
-        let hub = Hub::new(config.listener);
+        let hub = Hub::new(config.listeners);
         Ok(AsyncAccumulator::from_inner(Inner::new(
             limits,
             config.parts,
