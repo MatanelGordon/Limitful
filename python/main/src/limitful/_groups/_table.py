@@ -56,6 +56,11 @@ class GroupChild(Protocol):
         """Nothing is waiting for the queue, queued, reserved or running."""
         ...
 
+    @property
+    def unused(self) -> bool:
+        """No job has ever started, so there is no spend to recover."""
+        ...
+
     def close(self) -> None:
         """Release an idle child. Called once.
 
@@ -94,7 +99,7 @@ class DynamicSnapshot:
 class _Entry(Generic[C]):
     child: C
     config: GroupConfig
-    keep: float  # how long it must stay idle before it may be evicted
+    keep: float  # how long it must stay idle once a job has started
     order: int = 0  # which expiry record is current
     holds: int = 0  # submissions in progress; a held group is never evicted
     idle_since: float = 0.0  # meaningful only while the key is listed as idle
@@ -212,7 +217,8 @@ class GroupTable(Generic[C]):
 
     def _schedule(self, key: str, entry: "_Entry[C]") -> None:
         entry.order = next(self._orders)
-        record = (entry.idle_since + entry.keep, entry.order, key, entry)
+        keep = self._ttl if entry.child.unused else entry.keep
+        record = (entry.idle_since + keep, entry.order, key, entry)
         heapq.heappush(self._expiries, record)
         if len(self._expiries) > 2 * len(self._idle) + _SLACK:
             self._expiries = [r for r in self._expiries if self._current(r)]
@@ -331,7 +337,8 @@ class GroupTable(Generic[C]):
     def expire(self, now: float) -> list[str]:
         """Evict every group idle for as long as it is kept; return their keys.
 
-        That is the time to live, or a throughput group's recovery time if longer.
+        That is the time to live, or, for a throughput group that has started a
+        job, its recovery time if longer.
 
         A child that fails to close is still evicted; the failure goes to the
         loop's exception handler.

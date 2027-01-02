@@ -67,11 +67,13 @@ is 40,000 calls in flight.
   includes credits spent and any quota balance: a returning name starts fresh.
   So that this never lets a name exceed its limit, a throughput group is kept
   idle for `idle_time_to_live` or for the time its limits take to recover from
-  empty, whichever is longer. You do not have to size the TTL for it:
+  empty, whichever is longer. A group that never started a job (for example one
+  whose only call was refused for its `cost`) has nothing to recover and is kept
+  for `idle_time_to_live` only. You do not have to size the TTL for it:
 
   | Limit | Time to recover |
   | --- | --- |
-  | `FixedWindow`, `SlidingWindow` | `per` |
+  | `FixedWindow`, `SlidingWindow` | `per`; with `adaptive=` and `smooth=True`, `limit * per`, the longest gap at one credit per period |
   | `TokenBucket` | `capacity * per / limit`; with `adaptive=`, `capacity * per`, the refill at one credit per period |
   | `minimum_start_spacing` | the spacing |
   | `RefillQuota` | `ceil(capacity / credits) * every` |

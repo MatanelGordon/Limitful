@@ -51,6 +51,11 @@ class _Child:
         """Nothing is waiting, queued or running, cancelled work included."""
         return self.scheduler.idle
 
+    @property
+    def unused(self) -> bool:
+        """No job has ever started here."""
+        return not self.scheduler.totals().started
+
     def close(self) -> None:
         """Leave the dispatcher. The group table calls this once, on an idle group."""
         if self.driver is not None:

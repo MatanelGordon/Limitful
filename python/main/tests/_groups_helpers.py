@@ -17,6 +17,7 @@ class FakeChild:
         self.key = key
         self.config = config
         self.work = 0
+        self.unused = False
         self.closed = 0
         self.idle_reads = 0
         self.close_error: BaseException | None = None

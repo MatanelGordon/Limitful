@@ -15,6 +15,8 @@ from limitful import (
     AccumulatorSnapshot,
     AsyncAccumulator,
     DeferredRetryQueue,
+    Group,
+    GroupedRateController,
     InMemorySynchronization,
     Probe,
     ProviderSnapshot,
@@ -254,6 +256,49 @@ async def test_a_snapshot_without_a_field_emits_no_metric_for_it(
 ) -> None:
     async with LimitfulCollector([FakeTarget("x", snapshot)], clock=clock) as collector:
         assert _names(collector) == metrics
+
+
+async def test_a_grouped_controller_is_exposed_as_the_sum_of_its_groups(
+    clock: ManualClock,
+) -> None:
+    gate = asyncio.Event()
+
+    async def work() -> None:
+        return None
+
+    async with GroupedRateController(
+        groups={
+            "tenant-a": Group(concurrency=1, max_queued=1),
+            "tenant-b": Group(concurrency=1, max_queued=2, queue_wait_timeout=5.0),
+        },
+        name="tenants",
+        clock=clock,
+    ) as tenants:
+        await tenants.run(work, group="tenant-a")
+        jobs = [asyncio.ensure_future(tenants.run(gate.wait, group="tenant-a")) for _ in range(3)]
+        jobs += [asyncio.ensure_future(tenants.run(gate.wait, group="tenant-b")) for _ in range(3)]
+        await settle()
+        await clock.advance(5.0)  # both queued jobs of tenant-b time out
+        jobs.append(asyncio.ensure_future(tenants.run(gate.wait, group="tenant-b")))
+        await settle()
+        async with LimitfulCollector([tenants], clock=clock) as collector:
+            values = samples(collector)
+            text = exposition(collector)
+            gate.set()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+    assert values == {
+        ("limitful_in_flight", "tenants"): 2,
+        ("limitful_queued", "tenants"): 2,
+        ("limitful_waiting", "tenants"): 0,
+        ("limitful_jobs_total", "tenants", "succeeded"): 1,
+        ("limitful_jobs_total", "tenants", "failed"): 0,
+        ("limitful_jobs_total", "tenants", "rejected"): 1,
+        ("limitful_jobs_total", "tenants", "cancelled"): 0,
+        ("limitful_jobs_total", "tenants", "timed-out"): 2,
+        ("limitful_snapshot_age_seconds", "tenants"): 0.0,
+    }
+    assert "tenant-a" not in text and "tenant-b" not in text
 
 
 async def test_group_names_never_become_labels(clock: ManualClock) -> None:

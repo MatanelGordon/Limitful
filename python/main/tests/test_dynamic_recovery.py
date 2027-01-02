@@ -12,11 +12,14 @@ from limitful import (
     GroupCapacityReachedError,
     GroupConfig,
     GroupEvicted,
+    InvalidJobOptionsError,
+    Keep,
     ManualQuota,
     RefillQuota,
     ResetQuota,
     SlidingWindow,
     TokenBucket,
+    adaptive_policy,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
 
@@ -51,6 +54,19 @@ RECOVERY: dict[str, tuple[float, dict[str, Any]]] = {
         {"quota": RefillQuota(capacity=5, initial_credits=5, credits=2, every=3.0)},
     ),
     "reset-quota": (6.0, {"quota": ResetQuota(capacity=5, credits=5, every=6.0)}),
+    # Adapted down to 1, a smooth gap of a cost-10 job is 10 periods, not one.
+    "adaptive-smooth-window": (
+        10.0,
+        {
+            "limit": 10,
+            "per": 1.0,
+            "strategy": FixedWindow(),
+            "smooth": True,
+            "adaptive": adaptive_policy(
+                lambda state, sample: (state, Keep("steady")), initial=None, evaluate_every=30.0
+            ),
+        },
+    ),
 }
 
 
@@ -131,6 +147,37 @@ async def test_a_group_with_a_short_life_is_not_held_back_by_a_recovering_one(
         assert clock.pending_timers == 1
         await clock.advance(60.0 - TTL)
         assert [event.group for event in recorder.of_type(GroupEvicted)] == ["rate", "slow"]
+
+
+async def test_a_group_that_never_started_a_job_is_kept_for_the_time_to_live_only(
+    clock: ManualClock, recorder: EventRecorder
+) -> None:
+    async with _controller(clock, _config(per=3600.0), max_active_groups=1) as controller:
+        controller.subscribe(recorder)
+        with pytest.raises(InvalidJobOptionsError, match="can never start"):
+            await controller.run(_noop, group="a", cost=2)
+
+        await clock.advance(TTL - 0.001)
+        assert recorder.of_type(GroupEvicted) == []
+        await clock.advance(0.001)
+
+        assert [event.group for event in recorder.of_type(GroupEvicted)] == ["a"]
+        await controller.run(_noop, group="b")
+
+
+async def test_a_refused_call_does_not_shorten_the_time_of_a_group_that_started(
+    clock: ManualClock, recorder: EventRecorder
+) -> None:
+    async with _controller(clock, _config(per=5.0)) as controller:
+        controller.subscribe(recorder)
+        await controller.run(_noop, group="a")
+        with pytest.raises(InvalidJobOptionsError):
+            await controller.run(_noop, group="a", cost=2)
+
+        await clock.advance(5.0 - 0.001)
+        assert recorder.of_type(GroupEvicted) == []
+        await clock.advance(0.001)
+        assert len(recorder.of_type(GroupEvicted)) == 1
 
 
 # There is no per-group `adjust_quota`: a spent manual quota could never be topped up.
