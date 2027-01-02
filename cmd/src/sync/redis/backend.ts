@@ -52,6 +52,8 @@ function pairs(flat: readonly string[]): [string, string][] {
 export class RedisBackend implements SyncBackend {
   private readonly prefix: string;
   private readonly staleMs: number;
+  /** Makes each start's rate entry unique within this process (the owner is unique per process). */
+  private starts = 0;
 
   constructor(private readonly config: RedisBackendConfig) {
     this.prefix = keyPrefix(config.key);
@@ -130,6 +132,7 @@ export class RedisBackend implements SyncBackend {
           request.rate?.perMs ?? 0,
           request.kind,
           this.staleMs,
+          `${this.claimName(request.claimId)}#${String(this.starts++)}`,
         ],
       ),
     );

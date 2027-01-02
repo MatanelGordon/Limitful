@@ -4,6 +4,8 @@
 import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createSync } from '../../src/sync/index.js';
+import { RedisLink } from '../../src/sync/redis/link.js';
+import { BEAT } from '../../src/sync/redis/scripts.js';
 
 const servers: net.Server[] = [];
 const sockets: net.Socket[] = [];
@@ -24,6 +26,8 @@ function silentServer(): Promise<number> {
     const server = net.createServer((socket) => {
       sockets.push(socket);
       socket.on('error', () => undefined);
+      // Read and discard, so the end of the client's stream is noticed.
+      socket.resume();
     });
     servers.push(server);
     server.listen(0, '127.0.0.1', () => {
@@ -55,5 +59,36 @@ describe('a Redis that never answers', () => {
       granted: true,
     });
     await provider.close();
+  });
+});
+
+describe('a closed link', () => {
+  it('refuses to connect again', async () => {
+    const link = new RedisLink({ url: 'redis://127.0.0.1:1', connectTimeoutMs: 100 });
+    await link.close();
+    await expect(link.eval(BEAT, [], [])).rejects.toThrow(/closed/);
+  });
+
+  it('drops a connection that was still being made when it was closed', async () => {
+    const port = await silentServer();
+    const link = new RedisLink({
+      url: `redis://127.0.0.1:${String(port)}`,
+      connectTimeoutMs: 5000,
+    });
+    const attempt = link.eval(BEAT, [], []).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    // Wait until the server has the socket, then close the link.
+    while (sockets.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    const socket = sockets[0];
+    const dropped = new Promise<void>((resolve) => {
+      socket?.on('close', () => {
+        resolve();
+      });
+    });
+    await link.close();
+    await dropped;
+    expect(await attempt).toBeInstanceOf(Error);
   });
 });

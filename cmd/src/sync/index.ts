@@ -27,6 +27,8 @@ export interface CreateSyncOptions extends SyncOptions {
   readonly instance?: string;
   /** Explicit Redis time, for deterministic tests on a real server only. */
   readonly clock?: () => number;
+  /** Told about an error thrown by a health or share listener (also counted in `listenerErrors`). */
+  readonly onError?: (error: unknown) => void;
 }
 
 /** Fail at configuration time, naming the sync, and never echoing the url. */

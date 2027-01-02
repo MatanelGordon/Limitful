@@ -266,6 +266,29 @@ describe('recovery', () => {
     expect(order).toEqual(['reconcile:x', 'event:healthy']);
   });
 
+  it('does not touch the backend again when it is closed while a recovery is under way', async () => {
+    const { world, machine } = setup();
+    const a = machine('pc-a');
+    await a.provider.start();
+    a.backend.down = true;
+    await a.provider.acquire(req('x', 10));
+    a.backend.down = false;
+    // The recovery's first call is held in flight.
+    let answer: ((names: readonly string[]) => void) | undefined;
+    a.backend.beat = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const tick = world.advance(1000);
+    await Promise.resolve();
+    await a.provider.close();
+    const callsAtClose = a.backend.calls.length;
+    answer?.(['pc-a/i1']);
+    await tick;
+    expect(a.backend.calls.slice(callsAtClose)).toEqual([]);
+    expect(a.events.map((e) => e.status)).toEqual(['degraded']);
+  });
+
   it('keeps trying after a failed attempt, and reports healthy only once', async () => {
     const { world, machine } = setup();
     const a = machine('pc-a');
@@ -407,5 +430,124 @@ describe('lifecycle', () => {
     await a.provider.start();
     await a.provider.start();
     expect(a.backend.calls.filter((c) => c === 'beat')).toHaveLength(1);
+  });
+});
+
+describe('onShareChange', () => {
+  it('fires when the live machines change, and not when nothing changed', async () => {
+    const { world, machine } = setup();
+    const a = machine('pc-a');
+    const b = machine('pc-b');
+    let fired = 0;
+    a.provider.onShareChange(() => {
+      fired += 1;
+    });
+    await a.provider.start();
+    await world.advance(5000);
+    expect(fired).toBe(0); // the first sample changed nothing yet: only pc-a is there
+    await b.provider.start();
+    await world.advance(5000);
+    expect(fired).toBe(1); // pc-b joined
+    await world.advance(5000);
+    expect(fired).toBe(1); // same members again
+  });
+
+  it('fires when a loose sync takes a new sample with other machines in it', async () => {
+    const { world, machine } = setup('loose');
+    const a = machine('pc-a');
+    const b = machine('pc-b');
+    let fired = 0;
+    a.provider.onShareChange(() => {
+      fired += 1;
+    });
+    await a.provider.start();
+    await b.provider.start();
+    await world.advance(60_000);
+    expect(fired).toBe(1);
+    expect(a.provider.share({ global: 8 }).limits.global).toBe(4);
+  });
+
+  it('fires when the provider degrades and again when it recovers', async () => {
+    const { world, machine } = setup();
+    const a = machine('pc-a');
+    await a.provider.start();
+    const seen: string[] = [];
+    a.provider.onShareChange(() => {
+      seen.push(a.provider.health());
+    });
+    a.backend.down = true;
+    await a.provider.acquire(req('x', 4));
+    a.backend.down = false;
+    await world.advance(1000);
+    expect(seen).toEqual(['degraded', 'healthy']);
+  });
+
+  it('stops firing once the listener is removed', async () => {
+    const { world, machine } = setup();
+    const a = machine('pc-a');
+    const b = machine('pc-b');
+    let fired = 0;
+    const stop = a.provider.onShareChange(() => {
+      fired += 1;
+    });
+    stop();
+    await a.provider.start();
+    await b.provider.start();
+    await world.advance(5000);
+    expect(fired).toBe(0);
+  });
+});
+
+describe('a listener that throws', () => {
+  it('never escapes: admission goes on, and the failure is counted and reported to onError', async () => {
+    const world = new World();
+    const store = new MemoryStore(() => world.clock.now);
+    const scheduler = world.scheduler();
+    const backend = new FlakyBackend(new MemoryBackend({ store, key: 'k', owner: 'pc-a/i1' }));
+    const reported: unknown[] = [];
+    const provider = world.register(
+      new CoordinatedSync({
+        id: 'lan',
+        mode: 'accurate',
+        machine: 'pc-a',
+        instance: 'i1',
+        backend,
+        scheduler,
+        onError: (error) => reported.push(error),
+      }),
+      scheduler,
+    );
+    provider.onHealth(() => {
+      throw new Error('health listener broke');
+    });
+    provider.onShareChange(() => {
+      throw new Error('share listener broke');
+    });
+    await provider.start();
+    backend.down = true;
+    expect(await provider.acquire(req('x', 4))).toEqual({ granted: true });
+    backend.down = false;
+    await world.advance(1000);
+    expect(provider.health()).toBe('healthy');
+    // degraded: one health + one share; recovered: one health + one share.
+    expect(provider.listenerErrors).toBe(4);
+    expect(reported.map((e) => (e as Error).message)).toEqual([
+      'health listener broke',
+      'share listener broke',
+      'health listener broke',
+      'share listener broke',
+    ]);
+  });
+
+  it('is still counted, and does not throw, without an onError option', async () => {
+    const { machine } = setup();
+    const a = machine('pc-a');
+    a.provider.onHealth(() => {
+      throw new Error('broke');
+    });
+    await a.provider.start();
+    a.backend.down = true;
+    await expect(a.provider.acquire(req('x', 4))).resolves.toEqual({ granted: true });
+    expect(a.provider.listenerErrors).toBe(1);
   });
 });

@@ -98,7 +98,8 @@ return redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. string.format('%.0f', now - t
  * claim added to every set, or nothing changes. Repeating a claim that exists is a grant.
  * KEYS: members, claims, meta, rate, group (or claims again when there is no group).
  * ARGV: now, self, claimName, globalLimit, groupLimit (-1: none), groupName, rateCount (0: none),
- *       ratePerMs, kind, staleMs.
+ *       ratePerMs, kind, staleMs, rateEntry (unique per start, so a claim id used again after its
+ *       release still counts as a second start).
  * Returns {1, 0} granted, or {0, retryAfterMs} (0 when the backend cannot say).
  */
 export const CLAIM = script(`
@@ -117,7 +118,7 @@ if rcount > 0 then
     local oldest = redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')
     return {0, math.max(1, tonumber(oldest[2]) + per - now)}
   end
-  redis.call('ZADD', KEYS[4], now, ARGV[3])
+  redis.call('ZADD', KEYS[4], now, ARGV[11])
   redis.call('PEXPIRE', KEYS[4], per * 2)
 end
 redis.call('ZADD', KEYS[2], now, ARGV[3])

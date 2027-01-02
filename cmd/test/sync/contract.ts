@@ -172,6 +172,82 @@ export function defineSyncContract(
       expect(granted(await a.acquire(batch('run-3')))).toBe(true);
     });
 
+    it('counts every start toward the rate, even when a claim id is used again after its release', async () => {
+      const [a, b] = await startAll(env, ['pc-a', 'pc-b']);
+      if (a === undefined || b === undefined) throw new Error('setup');
+      const rated = (id: string): AcquireRequest =>
+        request(id, { global: 10, rate: { count: 2, perMs: 60_000 } });
+      expect(granted(await a.acquire(rated('j')))).toBe(true);
+      await a.release('j');
+      expect(granted(await a.acquire(rated('j')))).toBe(true);
+      // Two starts happened in the window, so the third is denied.
+      expect(granted(await b.acquire(rated('k')))).toBe(false);
+    });
+
+    it('frees a group place when its claim is released', async () => {
+      const [a, b] = await startAll(env, ['pc-a', 'pc-b']);
+      if (a === undefined || b === undefined) throw new Error('setup');
+      const video = (id: string): AcquireRequest =>
+        request(id, { group: 'video', limits: { global: 4, group: 2 } });
+      expect(granted(await a.acquire(video('v1')))).toBe(true);
+      expect(granted(await a.acquire(video('v2')))).toBe(true);
+      await a.release('v1');
+      expect(granted(await b.acquire(video('v3')))).toBe(true);
+      expect(granted(await b.acquire(video('v4')))).toBe(false);
+    });
+
+    it('prunes the group claims of a machine that crashed', async () => {
+      const [a, b] = await startAll(env, ['pc-a', 'pc-b']);
+      if (a === undefined || b === undefined) throw new Error('setup');
+      const video = (id: string): AcquireRequest =>
+        request(id, { group: 'video', limits: { global: 9, group: 2 } });
+      await a.acquire(video('v1'));
+      await a.acquire(video('v2'));
+      expect(granted(await b.acquire(video('v3')))).toBe(false);
+      await env.advance(30_000, [a]);
+      expect(granted(await b.acquire(video('v3')))).toBe(true);
+      expect(granted(await b.acquire(video('v4')))).toBe(true);
+    });
+
+    it('removes only its own claims, in every set, when a machine closes cleanly', async () => {
+      const [a, b] = await startAll(env, ['pc-a', 'pc-b']);
+      if (a === undefined || b === undefined) throw new Error('setup');
+      const video = (id: string): AcquireRequest =>
+        request(id, { group: 'video', limits: { global: 4, group: 2 } });
+      const plain = (id: string): AcquireRequest => request(id, { global: 4 });
+      await a.acquire(video('a1'));
+      await b.acquire(video('b1'));
+      await b.acquire(plain('b2'));
+      await a.close();
+      // pc-a's global and group claims are gone; pc-b's three... two are still counted.
+      expect(granted(await b.acquire(video('b3')))).toBe(true); // group: b1 + b3 = 2
+      expect(granted(await b.acquire(video('b4')))).toBe(false); // group is full
+      expect(granted(await b.acquire(plain('b5')))).toBe(true); // global: b1, b2, b3, b5 = 4
+      expect(granted(await b.acquire(plain('b6')))).toBe(false);
+    });
+
+    it('a reconcile fixes the group claims too and leaves other machines claims alone', async () => {
+      const a = await env.makeFlaky({ machine: 'pc-a' });
+      const b = env.make({ machine: 'pc-b' });
+      await a.provider.start();
+      await b.start();
+      await env.advance(BEAT);
+      const video = (id: string): AcquireRequest =>
+        request(id, { group: 'video', limits: { global: 9, group: 2 } });
+      await a.provider.acquire(video('a1'));
+      await b.acquire(video('b1'));
+      await a.down();
+      await a.provider.release('a1'); // only local: Redis cannot be told
+      await a.provider.acquire({ ...video('a2'), group: 'video' });
+      await a.up();
+      await env.advance(40_000);
+      expect(a.provider.health()).toBe('healthy');
+      // Group video holds b1 and a2: full. a1 is gone, b1 survived the reconcile.
+      expect(granted(await b.acquire(video('b2')))).toBe(false);
+      await a.provider.release('a2');
+      expect(granted(await b.acquire(video('b2')))).toBe(true);
+    });
+
     it('counts a repeated acquire with the same claim id once', async () => {
       const [a, b] = await startAll(env, ['pc-a', 'pc-b']);
       if (a === undefined || b === undefined) throw new Error('setup');

@@ -58,6 +58,8 @@ export interface MemoryBackendConfig {
 export class MemoryBackend implements SyncBackend {
   private readonly shared: SharedLimit;
   private readonly staleMs: number;
+  /** Makes each start's rate entry unique, so a claim id used again still counts as a new start. */
+  private started = 0;
 
   constructor(private readonly config: MemoryBackendConfig) {
     this.shared = config.store.limit(config.key);
@@ -127,7 +129,7 @@ export class MemoryBackend implements SyncBackend {
           retryAfterMs: Math.max(1, oldest + request.rate.perMs - now),
         });
       }
-      starts.set(name, now);
+      starts.set(`${name}#${String(this.started++)}`, now);
     }
     claims.set(name, {
       owner: this.config.owner,

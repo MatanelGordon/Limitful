@@ -2,6 +2,10 @@
 // heartbeat and sampling timers, the 500 ms call timeout (D-208), the running claims, and the
 // degraded mode (D-199): on an outage the machine keeps working on a finite local share and comes
 // back through a reconcile, never by throwing at the caller.
+//
+// Two behaviors are accepted as they are, so a later reader does not "fix" them: a denial with no
+// better hint asks the host to retry after a fixed 100 ms, and a machine that starts while the
+// backend is down knows only itself, so it runs on the full limit until the first recovery.
 
 import { decideLocal, type LocalClaim } from './local.js';
 import { SYNC_DEFAULTS, type SyncOptions } from './options.js';
@@ -30,6 +34,8 @@ export interface CoordinatedConfig extends SyncOptions {
   readonly instance: string;
   readonly backend: SyncBackend;
   readonly scheduler: Scheduler;
+  /** Told about an error a listener threw (which is also counted in `listenerErrors`). */
+  readonly onError?: (error: unknown) => void;
 }
 
 type Attempt<T> = { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -57,6 +63,9 @@ export class CoordinatedSync implements SyncProvider {
   private names: string[];
   private sampledAt: number;
   private readonly listeners = new Set<(event: HealthEvent) => void>();
+  private readonly shareListeners = new Set<() => void>();
+  private readonly reportError: ((error: unknown) => void) | undefined;
+  private failedListeners = 0;
 
   private readonly running = new Map<string, LocalClaim & { readonly startedAt: number }>();
   private starts: number[] = [];
@@ -81,6 +90,7 @@ export class CoordinatedSync implements SyncProvider {
     this.self = memberName(config.machine, config.instance);
     this.backend = config.backend;
     this.scheduler = config.scheduler;
+    this.reportError = config.onError;
     this.timing = {
       callTimeoutMs: config.callTimeoutMs ?? SYNC_DEFAULTS.callTimeoutMs,
       heartbeatMs: config.heartbeatMs ?? SYNC_DEFAULTS.heartbeatMs,
@@ -186,6 +196,17 @@ export class CoordinatedSync implements SyncProvider {
     };
   }
 
+  onShareChange(listener: () => void): () => void {
+    this.shareListeners.add(listener);
+    return () => {
+      this.shareListeners.delete(listener);
+    };
+  }
+
+  get listenerErrors(): number {
+    return this.failedListeners;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -222,11 +243,13 @@ export class CoordinatedSync implements SyncProvider {
   }
 
   private async recover(): Promise<void> {
-    if (this.closed || this.status !== 'degraded') return;
+    if (this.isClosed() || this.status !== 'degraded') return;
     try {
       await this.call(() => this.backend.beat(this.takeMeta(true)));
       let names: readonly string[] = [];
       for (let round = 0; ; round += 1) {
+        // A close during the recovery ends it: nothing may be written to the backend after `close`.
+        if (this.isClosed()) return;
         const version = this.version;
         const now = this.scheduler.now();
         const snapshot = [...this.running.values()].map((claim) => ({
@@ -235,6 +258,7 @@ export class CoordinatedSync implements SyncProvider {
           ageMs: Math.max(0, now - claim.startedAt),
         }));
         await this.call(() => this.backend.reconcile(snapshot, this.takeMeta(true)));
+        if (this.isClosed()) return;
         names = await this.call(() => this.backend.sample());
         if (version === this.version) break;
         if (round >= 4) throw new Error('claims kept changing while reconciling');
@@ -246,8 +270,10 @@ export class CoordinatedSync implements SyncProvider {
       this.status = 'healthy';
       this.attempts = 0;
       this.emit({ status: 'healthy' });
+      this.emitShare();
     } catch {
       this.backend.reset();
+      if (this.isClosed()) return;
       this.attempts += 1;
       this.scheduleRecovery();
     }
@@ -263,8 +289,11 @@ export class CoordinatedSync implements SyncProvider {
   private applySample(names: readonly string[]): void {
     const sorted = [...names].sort();
     // Frozen membership (D-084): while blind, a late answer may remove machines but never add any.
-    this.names = this.status === 'degraded' ? freezeMembers(this.names, sorted) : sorted;
+    const next = this.status === 'degraded' ? freezeMembers(this.names, sorted) : sorted;
+    const changed = next.join('\n') !== this.names.join('\n');
+    this.names = next;
     this.sampledAt = this.scheduler.now();
+    if (changed) this.emitShare();
   }
 
   private remember(request: AcquireRequest): void {
@@ -356,6 +385,7 @@ export class CoordinatedSync implements SyncProvider {
     if (this.status === 'degraded' || this.closed) return;
     this.status = 'degraded';
     this.emit({ status: 'degraded', reason });
+    this.emitShare();
     this.scheduleRecovery();
   }
 
@@ -366,14 +396,26 @@ export class CoordinatedSync implements SyncProvider {
   }
 
   private emit(event: HealthEvent): void {
-    for (const listener of [...this.listeners]) {
-      try {
+    for (const listener of [...this.listeners])
+      this.notify(() => {
         listener(event);
-      } catch (error) {
-        // A listener must not break admission, and its error must not vanish: rethrow outside.
-        queueMicrotask(() => {
-          throw error;
-        });
+      });
+  }
+
+  private emitShare(): void {
+    for (const listener of [...this.shareListeners]) this.notify(listener);
+  }
+
+  /** Run a listener. Its error must not break admission or a timer, and must not vanish: count it and report it. */
+  private notify(call: () => void): void {
+    try {
+      call();
+    } catch (error) {
+      this.failedListeners += 1;
+      try {
+        this.reportError?.(error);
+      } catch {
+        // The error handler failed too; it is already counted and there is nowhere left to report it.
       }
     }
   }

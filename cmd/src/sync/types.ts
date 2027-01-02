@@ -20,7 +20,10 @@ export interface Limits {
 }
 
 export interface AcquireRequest {
-  /** Stable identity of this start; repeating an acquire with the same id is idempotent. */
+  /**
+   * Identity of this start. Repeating an acquire with the same id while it is held is idempotent,
+   * so the id must be unique per attempt: the host uses `${job}.${attempt}`, never just `${job}`.
+   */
   readonly claimId: string;
   readonly kind: SyncUse;
   readonly group?: string;
@@ -69,6 +72,16 @@ export interface SyncProvider {
   health(): SyncHealth;
   /** Listen for health changes; returns the function that stops listening. */
   onHealth(listener: (event: HealthEvent) => void): () => void;
+  /**
+   * Listen for moments when `share()` may return something else: the live machines changed, the
+   * provider became degraded, or it recovered. The host re-reads `share()` then, and need not poll.
+   */
+  onShareChange(listener: () => void): () => void;
+  /**
+   * How many listeners (health or share) threw. A listener's error never escapes into admission or
+   * a timer; it is counted here and passed to the provider's `onError` option when there is one.
+   */
+  readonly listenerErrors: number;
   /** Remove this provider's membership and claims. Never rejects. */
   close(): Promise<void>;
 }

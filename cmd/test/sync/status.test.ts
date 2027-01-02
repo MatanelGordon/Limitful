@@ -5,9 +5,10 @@ import { main } from '../../src/cli.js';
 import { COMMAND_HANDLERS } from '../../src/commands/index.js';
 import { createStatus } from '../../src/commands/status.js';
 import { MemoryBackend, MemoryStore } from '../../src/sync/memory.js';
+import { classifyFailure } from '../../src/sync/failure.js';
 import { formatAge, formatSeen, renderSync } from '../../src/sync/status-render.js';
 import type { SyncReader } from '../../src/sync/index.js';
-import type { SyncConfig } from '../../src/config/index.js';
+import { ConfigError, type SyncConfig } from '../../src/config/index.js';
 import { captureIo, makeProject } from '../cli/io.js';
 
 const T0 = 1_700_000_000_000;
@@ -245,10 +246,36 @@ describe('limitful status: exit codes and selection', () => {
     const code = await main(['status'], captured.io, { ...COMMAND_HANDLERS, status });
     expect(code).toBe(1);
     expect(captured.stdout()).toContain(
-      'sync lan   key: team/nightly   mode: accurate   unreachable: connect ECONNREFUSED 10.0.0.5:6379',
+      'sync lan   key: team/nightly   mode: accurate   unreachable: connection refused',
     );
     expect(captured.stdout()).toContain('held by: pc-studio (1m05s)');
     expect(captured.stdout() + captured.stderr()).not.toContain('topsecret');
+    // Only the kind of failure, never the address it was about.
+    expect(captured.stdout() + captured.stderr()).not.toContain('10.0.0.5');
+    expect(captured.stdout() + captured.stderr()).not.toContain('6379');
+  });
+
+  it('reports a sync with a bad url as unreachable and still prints the others', async () => {
+    const store = await readmeState();
+    const status = createStatus({
+      openReader: (sync) => {
+        if (sync.id === 'lan')
+          throw new ConfigError('sync "lan": url is not a valid redis:// or rediss:// url');
+        return {
+          read: () => backendFor(store, sync.key, 'status/reader').read(),
+          close: () => Promise.resolve(),
+        };
+      },
+    });
+    const project = makeProject(TWO_SYNCS);
+    const captured = captureIo({ cwd: project.dir, env: project.env });
+    const code = await main(['status'], captured.io, { ...COMMAND_HANDLERS, status });
+    expect(code).toBe(1);
+    expect(captured.stdout()).toContain(
+      'sync lan   key: team/nightly   mode: accurate   unreachable: invalid url',
+    );
+    expect(captured.stdout()).toContain('held by: pc-studio (1m05s)');
+    expect(captured.stderr()).toBe('');
   });
 
   it('treats a sync whose url is still ${...} as not configured here, and does not connect', async () => {
@@ -314,6 +341,28 @@ key = "ci/deploy-lock"
     const captured = captureIo({ cwd: project.dir, env: project.env });
     expect(await main(['status', '--help'], captured.io)).toBe(0);
     expect(captured.stdout()).toContain('limitful status [--profile <name>]');
+  });
+});
+
+describe('classifyFailure', () => {
+  it.each([
+    ['connect ECONNREFUSED 10.0.0.5:6379', 'connection refused'],
+    ['no answer within 2000 ms', 'timed out'],
+    ['Connection timeout', 'timed out'],
+    ['connect ETIMEDOUT 10.0.0.5:6379', 'timed out'],
+    ['WRONGPASS invalid username-password pair or user is disabled.', 'authentication failed'],
+    ['NOAUTH Authentication required.', 'authentication failed'],
+    ['getaddrinfo ENOTFOUND redis.internal', 'host not found'],
+    ['read ECONNRESET', 'connection lost'],
+    ['Socket closed unexpectedly', 'connection lost'],
+    ['something else entirely at 10.1.1.1', 'connection failed'],
+  ])('%s -> %s', (message, expected) => {
+    expect(classifyFailure(new Error(message))).toBe(expected);
+  });
+
+  it('names a bad url, whatever the message says', () => {
+    const error = new ConfigError('sync "lan": url is not valid');
+    expect(classifyFailure(error)).toBe('invalid url');
   });
 });
 

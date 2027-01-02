@@ -3,6 +3,7 @@
 // configured on this machine, 1 when Redis could not be reached. The url is never printed.
 
 import { resolveConfig, type SyncConfig } from '../config/index.js';
+import { classifyFailure } from '../sync/failure.js';
 import { openReader, type SyncReader } from '../sync/index.js';
 import { renderSync } from '../sync/status-render.js';
 import { EXIT, type CommandHandler } from './context.js';
@@ -15,10 +16,6 @@ export interface StatusDeps {
 /** A `${...}` that expansion left alone: the sync is declared but not set up on this machine. */
 function unresolved(text: string): boolean {
   return /(?<!\$)\$\{/.test(text);
-}
-
-function describeFailure(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function createStatus(deps: StatusDeps): CommandHandler {
@@ -55,18 +52,20 @@ export function createStatus(deps: StatusDeps): CommandHandler {
         );
         continue;
       }
-      const reader = deps.openReader(sync);
+      let reader: SyncReader | undefined;
       try {
+        // Opening can fail too (a bad url); that is this sync's problem, not the run's.
+        reader = deps.openReader(sync);
         const snapshot = await reader.read();
         stdout.write(`${renderSync(sync, snapshot, idWidth).join('\n')}\n`);
         read += 1;
       } catch (error) {
         stdout.write(
-          `sync ${sync.id.padEnd(idWidth)} key: ${sync.key}   mode: ${sync.mode}   unreachable: ${describeFailure(error)}\n`,
+          `sync ${sync.id.padEnd(idWidth)} key: ${sync.key}   mode: ${sync.mode}   unreachable: ${classifyFailure(error)}\n`,
         );
         unreachable += 1;
       } finally {
-        await reader.close();
+        await reader?.close();
       }
     }
 

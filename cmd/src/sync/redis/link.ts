@@ -34,10 +34,14 @@ export function describeError(error: unknown, url: string): string {
 export class RedisLink {
   private client: Client | undefined;
   private connecting: Promise<Client> | undefined;
+  /** Rejects the connection attempt in flight, so a reset or close does not leave it hanging. */
+  private abort: ((error: Error) => void) | undefined;
+  private closed = false;
 
   constructor(private readonly config: LinkConfig) {}
 
   private connect(): Promise<Client> {
+    if (this.closed) return Promise.reject(new Error('the connection is closed'));
     if (this.client?.isReady === true) return Promise.resolve(this.client);
     if (this.connecting !== undefined) return this.connecting;
     const client = createClient({
@@ -49,13 +53,24 @@ export class RedisLink {
     // An unhandled 'error' event would crash the process; a failed call already reports it.
     client.on('error', () => undefined);
     this.client = client;
-    const pending = client.connect().then(
+    const attempt = new Promise<Client>((resolve, reject) => {
+      this.abort = reject;
+      client.connect().then(() => {
+        resolve(client);
+      }, reject);
+    });
+    const pending: Promise<Client> = attempt.then(
       () => {
-        this.connecting = undefined;
+        this.settle(pending);
+        if (this.closed) {
+          // Closed while the connection was being made: do not leave it open.
+          client.destroy();
+          throw new Error('the connection is closed');
+        }
         return client;
       },
       (error: unknown) => {
-        this.connecting = undefined;
+        this.settle(pending);
         if (this.client === client) this.client = undefined;
         client.destroy();
         throw new Error(describeError(error, this.config.url));
@@ -63,6 +78,13 @@ export class RedisLink {
     );
     this.connecting = pending;
     return pending;
+  }
+
+  private settle(pending: Promise<Client>): void {
+    if (this.connecting === pending) {
+      this.connecting = undefined;
+      this.abort = undefined;
+    }
   }
 
   /** Run a script: `EVALSHA`, and `EVAL` (which also caches it) when the server does not know it yet. */
@@ -90,12 +112,17 @@ export class RedisLink {
   /** Drop the connection, even a half-open one; the next call connects again. */
   reset(): void {
     const client = this.client;
+    const abort = this.abort;
     this.client = undefined;
     this.connecting = undefined;
+    this.abort = undefined;
+    abort?.(new Error('the connection was dropped'));
     if (client !== undefined) client.destroy();
   }
 
+  /** Close for good: no call connects again. */
   close(): Promise<void> {
+    this.closed = true;
     this.reset();
     return Promise.resolve();
   }
