@@ -1,7 +1,7 @@
 """Extract standalone Rust examples. Count Cargo artifacts, not absence of errors.
 
 Without arguments every page is checked against the stubs. With `--real` the v1 pages are
-checked against the crates in `rust/`, from the `real/` package.
+checked against the crates in `rust/`, from the `real/` package, and their tests are run.
 """
 from dataclasses import dataclass
 import json
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 from typing import Iterable, Iterator
@@ -21,6 +22,13 @@ STUB_ONLY = frozenset({
 FRAGMENT = "<!-- dx: fragment -->"
 # An example of an API that ships after v1, on a page that is otherwise v1.
 AFTER_V1 = "<!-- dx: after-v1 -->"
+# The only spelling that is checked. `rs` and `Rust` render the same and would be left out.
+RUST_INFO = re.compile(r"(rust|rs)(?:,|\s|$)", re.IGNORECASE)
+# A Rust fence that does not open a block at the top level: in a quote, or indented like code.
+HIDDEN_FENCE = re.compile(r"^[ \t>]*(?:`{3,}|~{3,})[ \t]*(?:rust|rs)(?:,|\s|$)", re.IGNORECASE)
+TEST_ATTRIBUTE = re.compile(r"(?m)^\s*#\[(?:tokio::)?test\b")
+# The tests on the pages use paused time and end in milliseconds. One that hangs must not block the run.
+TEST_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -36,6 +44,11 @@ class Block:
     def target(self) -> str:
         slug = re.sub("[^a-z0-9_]", "_", self.page.lower().removesuffix(".md"))
         return f"dx_{slug}_{self.line}"
+
+    @property
+    def program(self) -> bool:
+        """Whether the block has a `main`: it is an example target then, and a test target otherwise."""
+        return bool(re.search(r"(?m)^(?:pub )?(?:async )?fn main\s*\(", self.source))
 
     @property
     def label(self) -> str:
@@ -56,12 +69,22 @@ def extract(page: str, text: str) -> Iterator[Block]:
         start = i
         i += 1
         if not opening:
+            if HIDDEN_FENCE.match(line):
+                raise ValueError(
+                    f"{page}:{start+1}: this Rust fence is quoted or indented four columns or more, so it "
+                    "would not be checked; start it within three columns, outside a quote"
+                )
             continue
         fence = opening[1]
         closing = re.compile(r"^ {0,3}" + fence[0] + "{%d,}" % len(fence) + r"\s*$")
         while i < len(lines) and not closing.match(lines[i]):
             i += 1
-        if re.match(r"rust(?:,|\s|$)", opening[2].strip()):
+        language = RUST_INFO.match(opening[2].strip())
+        if language and language[1] != "rust":
+            raise ValueError(
+                f"{page}:{start+1}: a `{language[1]}` fence would not be checked; write it as `rust`"
+            )
+        if language:
             if i == len(lines):
                 raise ValueError(f"{page}:{start+1}: unclosed Rust fence")
             marker = lines[start-1].strip() if start > 0 else ""
@@ -75,8 +98,7 @@ def generate(blocks: Iterable[Block]) -> None:
     for block in blocks:
         # main gets normal binary checking; other snippets get --test, so
         # #[test], #[tokio::test] and cfg(test) bodies cannot disappear.
-        binary = re.search(r"(?m)^(?:pub )?(?:async )?fn main\s*\(", block.source)
-        path = Path("examples" if binary else "tests") / f"{block.target}.rs"
+        path = Path("examples" if block.program else "tests") / f"{block.target}.rs"
         path.parent.mkdir(exist_ok=True)
         if not path.exists() or path.read_text(encoding="utf-8") != block.source:
             path.write_text(block.source, encoding="utf-8", newline="\n")
@@ -113,6 +135,46 @@ def check(blocks: dict[str, Block]) -> tuple[set[str], bool]:
     return passed - failed, cargo.returncode == 0
 
 
+def run_tests(blocks: dict[str, Block]) -> tuple[set[str], bool]:
+    """Runs the tests of these blocks. Returns the blocks with a failing test, and whether all ran."""
+    passed = failed = 0
+    broken: set[str] = set()
+    ran = True
+    if blocks:
+        cargo_command = shlex.split(os.environ.get("CARGO", "cargo"))
+        cmd = [*cargo_command, "test", "--quiet", "--no-fail-fast", *(f"--test={name}" for name in sorted(blocks))]
+        # Build first: only the run has a time limit.
+        built = subprocess.run([*cmd, "--no-run"], stdout=subprocess.DEVNULL).returncode == 0
+        # A session of its own, so that a test that hangs can be stopped together with Cargo.
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+        ) as cargo:
+            try:
+                output, _ = cargo.communicate(timeout=TEST_SECONDS)
+                ended = True
+            except BaseException as stopped:
+                if hasattr(os, "killpg"):
+                    os.killpg(cargo.pid, signal.SIGKILL)
+                else:
+                    cargo.kill()
+                if not isinstance(stopped, subprocess.TimeoutExpired):
+                    raise
+                output, _ = cargo.communicate()
+                output += f"\nthe tests on the pages did not end within {TEST_SECONDS} s\n"
+                ended = False
+        for totals in re.finditer(r"(?m)^test result: \S+ (\d+) passed; (\d+) failed;", output):
+            passed, failed = passed + int(totals[1]), failed + int(totals[2])
+        broken = set(re.findall(r"to rerun pass `--test (\S+)`", output)) & blocks.keys()
+        if cargo.returncode != 0:
+            print(output, file=sys.stderr)
+        for name in sorted(broken):
+            print(f"{blocks[name].label}: a test failed", file=sys.stderr)
+        # A build failure, a hang, and a failure that names no block are fatal too.
+        ran = built and ended and (cargo.returncode == 0 or bool(broken))
+    print(f"tests: blocks={len(blocks)} passed={passed} failed={failed}")
+    return broken, ran
+
+
 def unformatted(blocks: dict[str, Block]) -> set[str]:
     """Names of extracted examples that `rustfmt --check --edition 2024` would change."""
     files = {}
@@ -145,13 +207,27 @@ def main(arguments: list[str]) -> int:
         left_out = {id(b) for b in blocks if b.fragment or (real and b.after_v1)}
         targets = {b.target: b for b in blocks if id(b) not in left_out}
         skipped = len(left_out)
+        for block in blocks:
+            if id(block) in left_out:
+                print(f"skipped ({'fragment' if block.fragment else 'after-v1'}): {block.label}", file=sys.stderr)
         checked = len(blocks) - skipped
         if not checked or len(targets) != checked:
             raise ValueError("no standalone examples or duplicate Cargo target names")
         generate(targets.values())
         compiled, success = check(targets)
         # Formatting is part of the gate: a block passes only if it compiles *and* is formatted.
-        passed = len(compiled - unformatted(targets))
+        good = compiled - unformatted(targets)
+        if real:
+            # Against the real crates a test on a page can run, so it must also pass.
+            tests = {
+                name: targets[name]
+                for name in good
+                if not targets[name].program and TEST_ATTRIBUTE.search(targets[name].source)
+            }
+            failing, ran = run_tests(tests)
+            good -= failing
+            success = success and ran
+        passed = len(good)
         return int(not success or passed != checked)
     except (OSError, RuntimeError, ValueError) as error:
         print(error, file=sys.stderr)
