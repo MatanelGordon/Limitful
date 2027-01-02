@@ -112,7 +112,7 @@ parameter names.
 limitful each -p crf=23 -p out=encoded -- ffmpeg -i {} -crf {crf} {out}/{name}.mkv ::: a.mov b.mov
 
 # fields: each line of the file is "file,quality"
-limitful each --sep , -- ffmpeg -i {1} -crf {2} out/{name}.mkv --from jobs.csv
+limitful each --sep , --from jobs.csv -- ffmpeg -i {1} -crf {2} out/{name}.mkv
 
 # extra arguments: the command is in limitful.toml, these are appended
 limitful each --profile encode -- -loglevel error ::: a.mov b.mov
