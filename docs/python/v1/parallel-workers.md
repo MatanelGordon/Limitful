@@ -23,6 +23,8 @@ runtime does not give. Python already has precise tools for each real need.
 
 ### A fixed set of pollers
 
+The `SIGTERM` handler here is the application's own ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
+
 ```python
 import asyncio
 import signal
@@ -217,6 +219,9 @@ async def main() -> None:
 if __name__ == "__main__":
     asyncio.run(main())
 ```
+
+For the other signals, and Windows, see
+[Shutting down on a signal](./controller.md#shutting-down-on-a-signal).
 
 Why each line is there:
 
