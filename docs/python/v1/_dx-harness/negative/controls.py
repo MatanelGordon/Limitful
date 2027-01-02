@@ -148,6 +148,7 @@ async def controls(http: httpx.AsyncClient) -> None:
     limitful.retry(attempts=5)
     limitful.retry(delay=0.1)
     limitful.retry(backoff=lambda context: 0.1)
+    limitful.RetryPolicy(attempts=2, delay=0.1)
     limitful.retry(attempts=3, delay=0.1, backoff=lambda context: 0.1)  # expect-error
 
     # Graceful shutdown (D-248): set on a controller at construction, never per call,

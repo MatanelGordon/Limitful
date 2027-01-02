@@ -802,8 +802,11 @@ asyncio.run(main())
   events that drain produces. The outer `async with` then closes it again,
   which is a no-op.
 - `aclose()` (and leaving `async with`) drains: pending and delayed retries
-  still run. `aclose(mode="cancel-pending")` ends each pending job with
-  `RetryFinished(outcome=Err(JobCancelledError(...)))`.
+  still run. `aclose(mode="cancel-pending")` ends each job that is waiting out a
+  delay, or has not started, with
+  `RetryFinished(outcome=Err(JobCancelledError(...)))`. An attempt already
+  running finishes and is not cancelled: its job reports success, or its own
+  failure if no retry would have followed, and `JobCancelledError` otherwise.
 - Cancellation is terminal here too: an attempt that fails with
   `JobCancelledError`, `ControllerClosedError`, or `InvalidJobOptionsError` ends
   its job at once.

@@ -1123,7 +1123,7 @@ _Classifier = Callable[[Exception, RetryContext], OutcomeClass]
 
 @dataclass(frozen=True, slots=True, init=False)
 class RetryPolicy:
-    """Built only by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
+    """Built by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
 
     Each attempt runs in its own task with a copy of the caller's context.
 
@@ -1139,6 +1139,15 @@ class RetryPolicy:
     on_event: Callable[[RetryEvent], object] | None
     random: Random | None
     clock: Clock | None
+
+    def __init__(
+        self, *, attempts: int = 3, delay: _Duration | None = None,
+        backoff: _Backoff | None = None, on: _Eligible = Exception,
+        classify: _Classifier | None = None,
+        on_event: Callable[[RetryEvent], object] | None = None, random: Random | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        raise NotImplementedError
 
     def __call__(self, fn: Callable[P, Awaitable[T]], /) -> Callable[P, Coroutine[Any, Any, T]]:
         raise NotImplementedError
