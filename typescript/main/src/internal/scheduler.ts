@@ -42,6 +42,7 @@ import { StartOrder } from "./start-order.js";
 import {
   ClaimDesk,
   type ClaimSource,
+  LONGEST_WAIT,
   type Permission,
 } from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
@@ -167,9 +168,9 @@ export class Scheduler {
     return this.#options.clock.now();
   }
 
-  /** Nothing is queued, waiting or running, and no scope owes an answer. */
+  /** Nothing is queued, waiting or running, and no scope decides about a claim. */
   get isIdle(): boolean {
-    return !this.#hasJobs && !this.#claims?.isBusy;
+    return !this.#hasJobs && !this.#claims?.isDeciding;
   }
 
   get #hasJobs(): boolean {
@@ -211,7 +212,7 @@ export class Scheduler {
     this.#change(() => {
       apply();
       this.#order.forgetHorizon();
-      this.#claims?.forgetRule();
+      this.#unblockLanes();
       this.#reporter.emit(event);
     });
   }
@@ -266,7 +267,7 @@ export class Scheduler {
       this.#enqueue(job, lane);
       if (canStart && (job.timer?.at ?? Infinity) <= this.now) {
         // Without a scope it would start now, so the answer may take its time.
-        this.timers.remove(job.timer);
+        this.#expireAt(job, this.now + LONGEST_WAIT);
         job.isLastChance = true;
       }
       this.#pump();
@@ -573,9 +574,13 @@ export class Scheduler {
 
   /** Ends the current waiting stage at its own timeout or the start deadline. */
   #armPendingTimer(job: Job, stageTimeout: Duration | undefined): void {
+    const timeoutAt = this.now + (stageTimeout ?? Infinity);
+    this.#expireAt(job, Math.min(timeoutAt, job.deadlineAt));
+  }
+
+  #expireAt(job: Job, at: number): void {
     this.timers.remove(job.timer);
     job.timer = undefined;
-    const at = Math.min(this.now + (stageTimeout ?? Infinity), job.deadlineAt);
     if (!Number.isFinite(at)) return;
     job.timer = this.timers.add(at, () => this.expire(job));
   }
@@ -601,14 +606,8 @@ export class Scheduler {
     this.timers.runDue();
     if (!job.settled && job.isAborted) this.#cancel(job, "caller");
     if (permission.type === "denied") {
-      const { retry } = permission;
-      const { now } = this;
       this.#rollBack(job, lane);
-      lane.block(
-        job.cost,
-        retry.type === "after" ? now + retry.delay : Infinity,
-        now,
-      );
+      lane.block(job.cost, permission, this.now);
       if (job.isLastChance) this.expire(job);
       if (job.settled) return;
       job.stage = "queued";
@@ -616,6 +615,7 @@ export class Scheduler {
       lane.restore(job);
       return;
     }
+    lane.countGrant();
     job.grant = permission.grant;
     if (job.settled) {
       this.#rollBack(job, lane);
@@ -635,7 +635,7 @@ export class Scheduler {
   }
 
   #unblockLanes(): void {
-    for (const lane of this.lanes) lane.unblock();
+    for (const lane of this.lanes) lane.unblock(this.now);
   }
 
   #beginClose(mode: "drain" | "cancel-pending"): void {

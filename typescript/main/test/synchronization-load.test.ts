@@ -1,18 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { createInMemorySynchronization, seconds } from "../src/index.js";
+import { randomFrom } from "./support/random.js";
 import { ScriptedScope } from "./support/scripted-scope.js";
 import { setupRate } from "./support/synchronized.js";
 import { item, type Item } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
-
-/** A small generator, so that a failure can be repeated from its seed. */
-const randomFrom = (seed: number) => {
-  let state = seed;
-  return (below: number): number => {
-    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-    return Math.floor((state / 2_147_483_648) * below);
-  };
-};
 
 describe("under random load", () => {
   // SP-029, LC-007

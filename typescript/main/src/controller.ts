@@ -164,8 +164,9 @@ export type CommonControllerOptions = QueueOptions &
      * Shares the limit with other processes. Omit it for one in-process limit.
      *
      * Give every controller of a scope the same limit. While time limits
-     * differ, for example during a rollout, the strictest one applies to all.
-     * So a raised limit takes effect once every open controller has it.
+     * differ, for example during a rollout, a job starts only if all of them
+     * allow it. So a raised limit takes effect once every open controller has
+     * made a call with it.
      *
      * Jobs ask the scope at the same time, so one of lower priority may start
      * first if its answer comes sooner.

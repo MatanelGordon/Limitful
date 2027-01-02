@@ -1,8 +1,10 @@
 import {
   createInMemorySynchronization,
   type Duration,
+  type LimitfulPromise,
   minutes,
   type SynchronizationCapability,
+  type SynchronizationCloseError,
   type SynchronizationProvider,
 } from "limitful";
 import type { RedisHealthcheckOptions } from "./healthcheck.js";
@@ -24,6 +26,7 @@ import {
 /** Shares approximate limits: each process enforces its own part. */
 export interface LooseRedisSynchronization extends SynchronizationProvider {
   readonly mode: "loose";
+  close(): LimitfulPromise<void, SynchronizationCloseError>;
 }
 
 type LooseOptions = Readonly<{

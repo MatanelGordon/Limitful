@@ -1,8 +1,10 @@
 import {
   createInMemorySynchronization,
   type Duration,
+  type LimitfulPromise,
   milliseconds,
   type SynchronizationCapability,
+  type SynchronizationCloseError,
   type SynchronizationProvider,
 } from "limitful";
 import type { RedisAdapter } from "./adapter.js";
@@ -27,6 +29,7 @@ import {
 /** Shares exact limits: Redis grants every start. */
 export interface RedisSynchronization extends SynchronizationProvider {
   readonly mode: "accurate";
+  close(): LimitfulPromise<void, SynchronizationCloseError>;
 }
 
 type AccurateOptions = Readonly<{

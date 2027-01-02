@@ -542,10 +542,16 @@ class TokenBucket implements StrategyMeter {
   }
 
   clone(): StrategyMeter {
-    const copy = new TokenBucket(1, this.#per, this.maxCost, this.#origin, 0);
+    const copy = new TokenBucket(
+      1,
+      this.#per,
+      this.maxCost,
+      this.#origin,
+      0,
+      this.#past,
+    );
     copy.#msPerToken = this.#msPerToken;
     copy.#fullAt = this.#fullAt;
-    copy.#past = this.#past;
     return copy;
   }
 }

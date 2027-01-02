@@ -43,7 +43,11 @@ export type ProviderParts<Mode extends "accurate" | "loose"> = Readonly<{
 /** Builds the public provider: scopes, snapshots, events and an orderly close. */
 export function createProvider<Mode extends "accurate" | "loose">(
   parts: ProviderParts<Mode>,
-): SynchronizationProvider & Readonly<{ mode: Mode }> {
+): SynchronizationProvider &
+  Readonly<{
+    mode: Mode;
+    close: () => LimitfulPromise<void, SynchronizationCloseError>;
+  }> {
   const { capabilities, membership, mode } = parts;
   const events = new EventHub<SynchronizationEvent>(parts.onListenerError);
   /** Claims without an answer, and those of them that were already given back. */

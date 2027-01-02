@@ -27,9 +27,13 @@ export function readDecision(answer: unknown): ClaimDecision {
   throw new TypeError("The synchronization scope gave no valid decision.");
 }
 
-/** Reads the answer to a release, and throws if it failed. */
+/** Reads the answer to a release, and throws if it has to be repeated. */
 export function readRelease(answer: unknown): void {
-  readResult(answer);
+  const { error, ok } = fieldsOf(answer);
+  // A provider that closes gives back every claim itself.
+  const isClosed =
+    ok === false && fieldsOf(error)["type"] === "synchronization-closed";
+  if (!isClosed) readResult(answer);
 }
 
 function readResult(answer: unknown): Fields {

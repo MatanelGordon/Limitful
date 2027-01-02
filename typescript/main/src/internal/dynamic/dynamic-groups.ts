@@ -28,6 +28,7 @@ import type { Destination, Refusal, Route } from "../wrap.js";
 import { GlobalLimit } from "./global-limit.js";
 import { Group, shareClock } from "./group.js";
 import type { GroupPolicy, PolicySource } from "./group-policy.js";
+import type { OpenReturns } from "../synchronization/claim-returns.js";
 import { combineSynchronization } from "./synchronization-summary.js";
 
 export type DynamicGroupsOptions = Readonly<{
@@ -77,6 +78,11 @@ export class DynamicGroups {
   readonly #timers: TimeQueue;
   /** The same for work that must not keep a process running. */
   readonly #backgroundTimers: TimeQueue;
+  /**
+   * A group that is evicted stays open until its scope has taken every claim
+   * back. Only closing the owner ends that sooner.
+   */
+  readonly #openReturns: OpenReturns = { count: 0, isPatient: true };
   /** Keys whose group is being configured and built right now. */
   readonly #resolving = new Set<string>();
   readonly #nextGroupNumber = createCounter();
@@ -312,6 +318,7 @@ export class DynamicGroups {
         shared: { effects: this.#effects, counts: this.#counts },
         globalLimit: this.#globalLimit,
         claimantId: `${this.id}/${this.#nextGroupNumber()}`,
+        openReturns: this.#openReturns,
         lastInstances: this.#lastInstances.get(key),
       });
     } finally {
@@ -394,6 +401,7 @@ export class DynamicGroups {
 
   #beginClose(mode: CloseMode): void {
     this.#expiries.clear();
+    this.#openReturns.isPatient = false;
     this.#enter(mode === "drain" ? "draining" : "cancelling");
     for (const listener of this.#closingListeners) listener();
     this.#closingListeners.clear();

@@ -137,6 +137,66 @@ const ONE_CREDIT: readonly (readonly [string, ThroughputRule])[] = [
   ["minimum spacing", { ...LOOSE, minimumStartSpacing: minutes(1) }],
 ];
 
+/** Whether a rule allows `LOOSE`. One costly claim would start under any rule. */
+const allowsNine = async (
+  scope: SynchronizationScope,
+  claim: (cost: number) => SynchronizationClaim,
+): Promise<boolean> =>
+  (await isGranted(scope, claim(8))) && (await isGranted(scope, claim(1)));
+
+/**
+ * Two rules of which neither allows less than the other in every way, and what
+ * both allow: starts at one time, and in two minutes.
+ */
+const MIXED_RULES = [
+  {
+    name: "spacing and a lower limit",
+    first: { ...PER_MINUTE, limit: 100, minimumStartSpacing: seconds(1) },
+    second: { ...PER_MINUTE, limit: 50 },
+    cost: 1,
+    atOnce: 1,
+    inTwoMinutes: 100,
+  },
+  {
+    name: "a slow bucket and a small window",
+    first: {
+      limit: 1,
+      per: minutes(1),
+      strategy: { type: "token-bucket", capacity: 100 },
+    },
+    second: PER_MINUTE,
+    cost: 1,
+    atOnce: 2,
+    inTwoMinutes: 4,
+  },
+  {
+    name: "spacing and a limit for costly jobs",
+    first: { ...PER_MINUTE, limit: 10, minimumStartSpacing: seconds(10) },
+    second: { ...PER_MINUTE, limit: 8 },
+    cost: 5,
+    atOnce: 1,
+    inTwoMinutes: 2,
+  },
+  {
+    name: "a quota and a burst limit",
+    first: {
+      ...LOOSE,
+      quota: { type: "reset", capacity: 3, credits: 3, every: minutes(2) },
+    },
+    second: PER_MINUTE,
+    cost: 1,
+    atOnce: 2,
+    inTwoMinutes: 3,
+  },
+] as const satisfies readonly Readonly<{
+  name: string;
+  first: ThroughputRule;
+  second: ThroughputRule;
+  cost: number;
+  atOnce: number;
+  inTwoMinutes: number;
+}>[];
+
 /**
  * The part of the synchronization contract that every provider has to keep.
  * It needs a healthy backend that no other test uses, and one live process
@@ -306,7 +366,7 @@ export function describeSynchronizationProvider(
 
     // SP-015
     it.each(ONE_CREDIT)(
-      "applies the stricter %s of two controllers, whatever their epochs",
+      "applies the lower %s of two controllers, whatever their epochs",
       async (_name, strict) => {
         const { advance, scope } = await setup();
         const first = ruled("strict", strict, 1);
@@ -334,7 +394,21 @@ export function describeSynchronizationProvider(
       scope.forgetRule("next");
       await ask(scope, ruled("last", LOOSE, 1)(1));
       await advance(60_000);
-      expect(await isGranted(scope, ruled("last", LOOSE, 1)(9))).toBe(true);
+      expect(await allowsNine(scope, ruled("last", LOOSE, 1))).toBe(true);
+    });
+
+    // SP-015: an old process may still be sending when it is already gone
+    it("does not bring a rule back with a claim that comes late", async () => {
+      const { advance, scope } = await setup();
+      const one = { ...PER_MINUTE, limit: 1 };
+      await take(scope, ruled("open", LOOSE, 1)(1));
+      await take(scope, ruled("closed", LOOSE, 1)(1));
+      scope.forgetRule("closed");
+      scope.forgetRule("never seen");
+      await ask(scope, ruled("closed", one, 2)(1));
+      await ask(scope, ruled("never seen", one, 1)(1));
+      await advance(60_000);
+      expect(await allowsNine(scope, ruled("open", LOOSE, 1))).toBe(true);
     });
 
     // SP-015
@@ -343,15 +417,77 @@ export function describeSynchronizationProvider(
       const one = { ...PER_MINUTE, limit: 1 };
       await take(scope, ruled("a", one, 1)(1));
       expect(await isGranted(scope, ruled("b", one, 1)(1))).toBe(false);
-      scope.forgetRule("a");
+      await advance(60_000);
+      expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(true);
+      // The other one has not made a claim since its update.
+      expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(false);
       await advance(60_000);
       expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(true);
       expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(false);
-      // The other one has not made a claim since its update, and need not.
-      scope.forgetRule("b");
-      expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(false);
+      await ask(scope, ruled("b", LOOSE, 2)(1));
       await advance(60_000);
-      expect(await isGranted(scope, ruled("a", LOOSE, 2)(9))).toBe(true);
+      expect(await allowsNine(scope, ruled("a", LOOSE, 2))).toBe(true);
+    });
+
+    // SP-015
+    it.each(MIXED_RULES)(
+      "grants only what every rule allows: $name",
+      async ({ atOnce, cost, first, inTwoMinutes, second }) => {
+        const { advance, scope } = await setup();
+        const claims = [ruled("first", first, 1), ruled("second", second, 1)];
+        const granted: number[] = [];
+        for (let elapsed = 0; elapsed < 120; elapsed++) {
+          let starts = 0;
+          for (let isOver = false; !isOver;) {
+            isOver = true;
+            for (const claim of claims) {
+              if (!(await isGranted(scope, claim(cost)))) continue;
+              starts++;
+              isOver = false;
+            }
+          }
+          granted.push(starts);
+          await advance(1_000);
+        }
+        expect(Math.max(...granted)).toBe(atOnce);
+        expect(granted.reduce((sum, it) => sum + it)).toBe(inTwoMinutes);
+      },
+    );
+
+    // SP-015
+    it("counts earlier starts under the rule of a new controller", async () => {
+      const { scope } = await setup();
+      await take(scope, ruled("first", { ...PER_MINUTE, limit: 5 }, 1)(3));
+      const second = ruled("second", { ...PER_MINUTE, limit: 4 }, 1);
+      expect(await isGranted(scope, second(1))).toBe(true);
+      expect(await isGranted(scope, second(1))).toBe(false);
+    });
+
+    it("returns the credits of a release under every rule", async () => {
+      const { scope } = await setup();
+      const first = ruled("first", { ...PER_MINUTE, limit: 3 }, 1);
+      const second = ruled("second", PER_MINUTE, 1);
+      await giveBack(scope, await take(scope, second(1)));
+      const claim = await take(scope, first(2));
+      expect(await isGranted(scope, second(1))).toBe(false);
+      await giveBack(scope, claim);
+      await giveBack(scope, claim);
+      expect(await isGranted(scope, second(2))).toBe(true);
+      expect(await isGranted(scope, first(1))).toBe(false);
+    });
+
+    it("lets time pay for a job that costs more than another rule ever allows", async () => {
+      const { advance, scope } = await setup();
+      const first = ruled("first", LOOSE, 1);
+      const second = ruled("second", { ...PER_MINUTE, limit: 3 }, 1);
+      await ask(scope, first(1));
+      await ask(scope, second(1));
+      await advance(60_000);
+      expect(await isGranted(scope, first(6))).toBe(true);
+      await advance(119_000);
+      expect(await isGranted(scope, second(1))).toBe(false);
+      await advance(1_000);
+      expect(await isGranted(scope, second(1))).toBe(true);
     });
 
     it.each(FIVE_CREDITS)(
@@ -396,8 +532,8 @@ export function describeSynchronizationProvider(
       let signals = 0;
       scope.onChange(() => signals++);
       await ask(scope, task(1));
-      await provider.close().orThrow();
-      await provider.close().orThrow();
+      valueOf(await provider.close());
+      valueOf(await provider.close());
       expect(provider.snapshot().state).toBe("closed");
       expect(signals).toBeGreaterThan(0);
       expect(await scope.claim(task(1), { signal })).toMatchObject({
@@ -425,7 +561,7 @@ export function describeSynchronizationProvider(
     });
 
     // SP-015, SP-029
-    it("applies the stricter rule across processes", async (context) => {
+    it("applies the rules of all processes", async (context) => {
       const { advance, peer, scope } = await setup();
       if (peer === undefined) return context.skip();
       const other = peer.scope("orders");

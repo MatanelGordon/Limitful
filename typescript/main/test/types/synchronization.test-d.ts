@@ -2,6 +2,7 @@
 import {
   createRateController,
   type SynchronizationCapability,
+  type SynchronizationProvider,
   type SynchronizationScope,
 } from "../../src/index.js";
 
@@ -55,6 +56,24 @@ class TableScope implements SynchronizationScope {
 }
 
 createRateController({ concurrency: 1, synchronization: new TableScope() });
+
+/** The same for a provider, whose `close` needs nothing that Limitful creates. */
+export const provider: SynchronizationProvider = {
+  mode: "accurate",
+  capabilities: new TableScope().capabilities,
+  scope: () => new TableScope(),
+  snapshot: () => ({
+    state: "open",
+    mode: "accurate",
+    health: "healthy",
+    instances: 1,
+  }),
+  subscribe: () => () => {},
+  close: async () => ({
+    ok: false,
+    error: { type: "synchronization-close-failed", cause: "no connection" },
+  }),
+};
 
 // A promise of anything else is not an answer.
 // @ts-expect-error A claim resolves to a result with a decision.

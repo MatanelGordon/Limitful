@@ -149,6 +149,7 @@ export class FakeRedis {
     switch (operation) {
       case "claim": {
         const { request } = claimOf(...(rest as ClaimOperands));
+        if (rest[1] === "0") limit.forgetRule(rest[0] as string);
         this.#starts.set(rest[3] as string, { request, coordinated: true });
         const decision = valueOf(await limit.claim(request, { signal }));
         if (decision.type === "granted") return [1, 0];
@@ -170,9 +171,7 @@ export class FakeRedis {
         }
         break;
       case "forget":
-        for (const [controller = ""] of chunk(rest, 2)) {
-          limit.forgetRule(controller);
-        }
+        for (const controller of rest) limit.forgetRule(controller);
         break;
     }
     return [1, 0];

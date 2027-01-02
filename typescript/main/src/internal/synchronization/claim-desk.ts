@@ -11,7 +11,7 @@ import type {
 import type { Effects } from "../effects.js";
 import type { Job } from "../job.js";
 import type { EventBody } from "../reporter.js";
-import { ClaimReturns } from "./claim-returns.js";
+import { ClaimReturns, type OpenReturns } from "./claim-returns.js";
 import { LocalLimit } from "./local-limit.js";
 import { readDecision, readRelease, SHORTEST_DELAY } from "./read-answer.js";
 
@@ -23,6 +23,8 @@ export type ClaimSource = Readonly<{
   heldWhileRunning: boolean;
   /** The `controllerId` of every claim. No other scheduler may have the same one. */
   claimantId: string;
+  /** Shared by controllers that belong together. */
+  openReturns?: OpenReturns | undefined;
   /** How many processes shared the limit when someone last knew. */
   lastInstances?: number | undefined;
   describe: (
@@ -70,8 +72,8 @@ const ASK_AGAIN = askAgainAfter(0);
  */
 const MOST_FAILED_RELEASES = 1_024;
 
-/** How long closing waits for answers, once no job is left. */
-const LONGEST_WAIT = 2_000;
+/** How long closing, and a job that may only start at once, wait for an answer. */
+export const LONGEST_WAIT = 2_000;
 
 /**
  * Asks a scope for permission and gives it back, whatever the scope does.
@@ -89,7 +91,10 @@ export class ClaimDesk {
   readonly #hooks: Hooks;
   readonly #local: LocalLimit;
   readonly #returns: ClaimReturns;
+  readonly #openReturns: OpenReturns;
   readonly #stopping = new AbortController();
+  /** Aborts when nobody waits any longer for the releases under way. */
+  #releasing = new AbortController();
   /** Claims without an answer. */
   readonly #asked = new Set<SynchronizationClaim>();
   readonly #stopListening: () => void;
@@ -121,10 +126,12 @@ export class ClaimDesk {
     this.#local = new LocalLimit(
       (limit) => limit / (this.#look().instances ?? 1),
     );
+    this.#openReturns = source.openReturns ?? { count: 0, isPatient: false };
     this.#returns = new ClaimReturns({
       clock,
+      tally: this.#openReturns,
       release: async (claim) => {
-        const { signal } = new AbortController();
+        const { signal } = this.#releasing;
         readRelease(await scope.release(claim, { signal }));
       },
       onFailure: (error) => this.#fail("release", error),
@@ -132,21 +139,26 @@ export class ClaimDesk {
       onAnswer: hooks.onAnswer,
     });
     this.#announcedHealth = this.snapshot().health;
-    const onSignal = (): void => {
-      this.#signals++;
-      this.#announceHealth();
-      this.#returns.hurry();
-      hooks.onCapacity();
-    };
-    this.#local.onChange(onSignal);
-    this.#stopListening = scope.onChange(onSignal);
+    this.#local.onChange(() => this.#onSignal(false));
+    this.#stopListening = scope.onChange(() =>
+      // Scopes also signal because of what this controller gives back. That says
+      // nothing about the backend, and happens all the time.
+      this.#onSignal(!this.#returns.isAsking),
+    );
   }
 
-  /** True while the scope owes an answer, or has refused to take a claim back. */
-  get isBusy(): boolean {
-    return (
-      this.deciding.size > 0 || this.#unsent > 0 || !this.#returns.isSettled
-    );
+  #onSignal(isNews: boolean): void {
+    this.#signals++;
+    const { health } = this.#lastSeen;
+    this.#announceHealth();
+    const isBack = health === "degraded" && this.#lastSeen.health === "healthy";
+    if (isNews || isBack) this.#returns.hurry();
+    this.#hooks.onCapacity();
+  }
+
+  /** True while the scope owes an answer to a claim, or a grant is about to be given back. */
+  get isDeciding(): boolean {
+    return this.deciding.size > 0 || this.#unsent > 0;
   }
 
   /** What the scope said last, without asking it again. */
@@ -215,11 +227,15 @@ export class ClaimDesk {
    */
   finish(): boolean {
     if (this.#isFinished) return true;
-    const isBusy = this.deciding.size > 0 || this.#unsent > 0;
-    if (!isBusy && this.#returns.finish()) {
+    const isPatient = this.#openReturns.isPatient;
+    if (
+      !this.isDeciding &&
+      (isPatient ? this.#returns.isSettled : this.#returns.finish())
+    ) {
       this.#giveUp();
       return true;
     }
+    if (isPatient) return false;
     this.#waitTimer ??= this.#source.clock.setTimer(() => {
       this.#giveUp();
       this.#hooks.onAnswer();
@@ -233,6 +249,9 @@ export class ClaimDesk {
     this.#waitTimer?.cancel();
     this.#returns.stop();
     this.stop();
+    this.#releasing.abort();
+    // What is given back from now on still has to reach the scope.
+    this.#releasing = new AbortController();
     for (const request of this.#asked) {
       this.#release({ request, claim: { request, coordinated: false } });
     }
@@ -243,24 +262,19 @@ export class ClaimDesk {
     this.#stopping.abort();
   }
 
-  /** Tells the scope that the rule of this controller has changed or is gone. */
-  forgetRule(): void {
-    this.#effects.push(() => {
-      try {
-        this.#source.scope.forgetRule(this.#source.claimantId);
-      } catch (error) {
-        this.#fail("forget-rule", error);
-      }
-    });
+  /** Leaves the scope, which then no longer counts the rule of this controller. */
+  disconnect(): void {
+    const { claimantId, scope } = this.#source;
+    this.#tell("forget-rule", () => scope.forgetRule(claimantId));
+    this.#tell("disconnect", this.#stopListening);
   }
 
-  disconnect(): void {
-    this.forgetRule();
+  #tell(operation: "forget-rule" | "disconnect", call: () => void): void {
     this.#effects.push(() => {
       try {
-        this.#stopListening();
+        call();
       } catch (error) {
-        this.#fail("disconnect", error);
+        this.#fail(operation, error);
       }
     });
   }
@@ -276,7 +290,7 @@ export class ClaimDesk {
 
   async #decide(request: SynchronizationClaim): Promise<Permission> {
     const { signal } = this.#stopping;
-    if (this.#returns.openCount >= MOST_FAILED_RELEASES) {
+    if (this.#openReturns.count >= MOST_FAILED_RELEASES) {
       return this.#decideLocally(request, undefined);
     }
     this.#asked.add(request);

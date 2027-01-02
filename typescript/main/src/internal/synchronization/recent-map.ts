@@ -7,6 +7,12 @@ export class RecentMap<Value> {
     this.#capacity = capacity;
   }
 
+  copy(): RecentMap<Value> {
+    const copy = new RecentMap<Value>(this.#capacity);
+    for (const [key, value] of this.#entries) copy.#entries.set(key, value);
+    return copy;
+  }
+
   get(key: string): Value | undefined {
     return this.#entries.get(key);
   }
