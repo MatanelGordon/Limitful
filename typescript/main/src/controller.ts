@@ -130,7 +130,11 @@ export type ConfigurationWarning = Readonly<{
 }>;
 
 export type QueueOptions = Readonly<{
-  /** The most calls that may wait in the queue. Defaults to 1024. */
+  /**
+   * The most calls that may wait in the queue. Defaults to 1024. With
+   * `synchronization`, calls that a scope sends back to the queue may exceed it,
+   * by no more than the limit of the controller.
+   */
   maxQueued?: number | undefined;
   /** Defaults to rejecting calls while the queue is full. */
   overflow?: Overflow | undefined;
