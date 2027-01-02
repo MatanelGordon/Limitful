@@ -51,6 +51,7 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
       });
       for (const id of ids(1, 4)) void submit(id);
       void accumulator.flush();
+      await settle();
       expect(batches.calls).toEqual([[1, 2, 3]]);
       expect(accumulator.snapshot()).toMatchObject({
         queued: 1,
@@ -83,6 +84,7 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
       });
       void accumulator.submit(item(1));
       void accumulator.submit(item(2));
+      await settle();
       expect(batches.calls).toEqual([[1]]);
       await clock.advance(1_000);
       expect(batches.calls).toEqual([[1], [2]]);
@@ -451,6 +453,7 @@ describe("callers that waited for a batch the controller held back", () => {
     async (mode) => {
       const { accumulator, batches, clock, submit } = waiting();
       const results = ids(1, 5).map((id) => submit(id));
+      await settle();
       const closed = accumulator.close({ mode });
       await batches.finishAll();
       await closed.orThrow();
@@ -570,6 +573,7 @@ describe("a controller that breaks the contract", () => {
     const { batches, submit } = setupBySize({
       controller: controllerThat(async (call) => {
         void call();
+        await settle();
         return { ok: true };
       }),
       maxBatchSize: 1,
@@ -601,6 +605,7 @@ describe("the signal of a batch", () => {
         clock,
       });
       void submit(1);
+      await settle();
       if (by === "shutdown") void accumulator.close({ mode: "cancel-pending" });
       else await clock.advance(1_000);
       const { batchId } = batches.contexts[0] ?? {};
@@ -616,12 +621,12 @@ describe("the signal of a batch", () => {
     const early = setupBySize({
       controller: controllerThat(async (call) => {
         void call();
+        await settle();
         return { ok: true };
       }),
       maxBatchSize: 1,
     });
-    void early.submit(1);
-    await settle();
+    expect((await early.submit(1)).ok).toBe(false);
     expect(reasonOf(early.batches)).toMatchObject({
       error: { type: "batch-stopped", by: "controller" },
     });

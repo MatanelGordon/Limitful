@@ -90,8 +90,11 @@ export class TimeQueue {
       timer: this.#clock.setTimer(
         () => {
           this.#armed = undefined;
-          this.#onWake();
-          this.#arm();
+          try {
+            this.#onWake();
+          } finally {
+            this.#arm();
+          }
         },
         delay,
         { background: this.#background },

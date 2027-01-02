@@ -3,7 +3,7 @@ import { createRateController, milliseconds } from "../src/index.js";
 import { setupBatches } from "./support/batches.js";
 import { countedSignal } from "./support/counted-signal.js";
 import { recordEvents } from "./support/tasks.js";
-import { VirtualClock } from "./support/virtual-clock.js";
+import { settle, VirtualClock } from "./support/virtual-clock.js";
 
 const randomFrom = (seed: number) => {
   let state = seed;
@@ -72,7 +72,8 @@ describe("random traffic", () => {
           accumulator.snapshot();
         expect(queued).toBeLessThanOrEqual(maxQueued);
         expect(waitingForQueue).toBeLessThanOrEqual(maxWaiting);
-        expect(inFlightBatches).toBe(batches.running);
+        // A batch has its slot a microtask before its function is called.
+        expect(inFlightBatches).toBeGreaterThanOrEqual(batches.running);
         expect(inFlightBatches).toBeLessThanOrEqual(isControlled ? 1 : slots);
         expect(queuedWeight).toBeGreaterThanOrEqual(queued);
       };
@@ -90,6 +91,10 @@ describe("random traffic", () => {
         else if (what === 11) void accumulator.flush();
         else if (what === 12) signals[random(signals.length)]?.abort.abort();
         check();
+        if (random(2) === 0) continue;
+        await settle();
+        check();
+        expect(accumulator.snapshot().inFlightBatches).toBe(batches.running);
       }
       const closed = accumulator.close({
         mode: seed % 5 === 0 ? "cancel-pending" : "drain",
@@ -106,6 +111,7 @@ describe("random traffic", () => {
         if (call.length > 1) expect(weight).toBeLessThanOrEqual(MAX_WEIGHT);
       }
       const counts = { succeeded: 0, other: 0 };
+      let uncalled = 0;
       for (const [id, pending] of results) {
         const result = await pending;
         if (result.ok) {
@@ -123,7 +129,9 @@ describe("random traffic", () => {
             (error.stage === "executing" ||
               error.stage === "execution" ||
               error.stage === "batch-execution"));
-        expect(started.includes(id)).toBe(hasRun);
+        // If everyone leaves right after the start of a batch, its function is not called.
+        if (hasRun && !started.includes(id)) uncalled++;
+        else expect(started.includes(id)).toBe(hasRun);
       }
       expect(counts.succeeded).toBeGreaterThan(20);
       expect(counts.other).toBeGreaterThan(20);
@@ -136,6 +144,9 @@ describe("random traffic", () => {
         waitingForQueue: 0,
       });
       const { cancelled, failed, rejected, succeeded, timedOut } = totals;
+      const begun = events.filter((it) => it.type === "batch-started").length;
+      expect(totals.batches).toBe(calls.length);
+      expect(uncalled > 0).toBe(begun > calls.length);
       expect(succeeded).toBe(counts.succeeded);
       expect(cancelled + failed + rejected + timedOut).toBe(counts.other);
       const ended = events.flatMap((it) =>

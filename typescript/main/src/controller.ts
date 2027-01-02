@@ -209,6 +209,7 @@ export type ControllerState = "running" | "draining" | "cancelling" | "closed";
 export type JobTotals = Readonly<{
   /** Calls that started or entered the queue. */
   accepted: number;
+  /** Calls that had their turn. Rarely, one ends right then, before its task is called. */
   started: number;
   succeeded: number;
   failed: number;
@@ -240,13 +241,18 @@ type JobEnvelope = EventEnvelope &
 /** Events every controller emits. */
 export type ControllerEvent =
   | (JobEnvelope & Readonly<{ type: "job-queued"; queueDepth: number }>)
-  | (JobEnvelope & Readonly<{ type: "job-started"; queuedForMs: number }>)
+  | (JobEnvelope &
+      Readonly<{
+        /** The call has its turn. Its task is called right after, unless the call ends first. */
+        type: "job-started";
+        queuedForMs: number;
+      }>)
   | (JobEnvelope &
       Readonly<{
         /** The caller has its outcome. A timed-out or cancelled task may still be running. */
         type: "job-finished";
         outcome: "succeeded" | "failed" | "cancelled" | "timed-out";
-        /** Time since the task started, or 0 if it never did. */
+        /** Time since `job-started`, or 0 without one. */
         durationMs: number;
         error?:
           | LimitfulError
@@ -331,7 +337,10 @@ export interface Controller<
 
   /** Whether a call would start immediately. Reserves nothing. */
   canStartNow(...call: Admission): boolean;
-  /** When a call would start, if that can be computed. Reserves nothing. */
+  /**
+   * When a call would start, if that can be computed. Reserves nothing. It does
+   * not look at `queueWaitTimeout`, which may end the wait of the call first.
+   */
   estimateStart(...call: Admission): StartEstimate;
   /** An immutable view of the current state. */
   snapshot(): Snapshot;

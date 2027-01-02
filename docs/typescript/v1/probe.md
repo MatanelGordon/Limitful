@@ -60,7 +60,10 @@ React, you can therefore pass them on:
 `timeout` follow if you left them to their defaults.
 
 Every read runs in the [async context](./controller.md#request-context) in which the
-probe was created, not in that of the request that asked for the value first.
+probe was created, not in that of the request that asked for the value first. So
+create probes outside of request handling, for example when your program starts. One
+created inside a request keeps the context of that request for as long as it lives, and
+every read runs in it.
 
 ## Retries and timeouts
 

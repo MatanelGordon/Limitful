@@ -51,8 +51,9 @@ await upload({ asset }, { cost: asset.estimatedCredits });
 ```
 
 - `cost` is a whole number of at least 1.
-- Credits are spent when the task starts, and never given back. The other service
-  may have counted the call already. A call that never starts spends nothing.
+- Credits are spent when a call has its turn, just before its task is called, and
+  never given back. The other service may have counted the call already. A call that
+  never starts spends nothing.
 - A cost that could never start gives `invalid-call-options` at once. The most a
   call can cost is the bucket's `capacity`, or `limit` for the two windows, and
   never more than the `capacity` of a quota.
@@ -76,6 +77,11 @@ const controller = createThroughputController({
 
 Both count from the actual start. After a delay, missed starts are not made up in
 a burst.
+
+Timers fire at whole milliseconds, so `smooth` does make up for a delay of less than
+1 ms. Above 1,000 credits per second, several starts share a millisecond: with
+10,000 per second, up to 11 can start at once. In a busy process timers fire later
+than that, and `smooth` then stays below `limit`.
 
 ## Add a quota
 
@@ -160,6 +166,10 @@ it is.
 - After a longer `per` or another `strategy`, starts that had stopped counting may
   count again. If the exact times are no longer known, they all count from the last
   one. New starts can then wait for up to one period, but never come too early.
+- After a switch to a token bucket, it holds what the earlier starts would have left
+  of a full one. A bucket that you update keeps its tokens instead.
+- The distance to the last start follows the new `smooth` and `minimumStartSpacing`
+  at once.
 - A lower limit or a lower `maxQueued` never removes a queued job.
 - `initialTokens` has no effect in an update.
 - `expectedGeneration` is optional. It refuses the update if someone else has
@@ -189,7 +199,8 @@ Plus the [queue options](./controller.md#queue-and-admission) and the
 Here time decides when a call starts, so
 [`estimateStart()`](./controller.md#ask-before-you-call) can usually compute it. It
 assumes that the jobs queued now all keep their place, except those that expire
-first. With more than about 1,000 jobs ahead, the estimate is `unknown`.
+first. With more than about 1,000 jobs ahead, the estimate is `unknown`. So it is if
+the rounding of timers decides whether a job ahead meets its own deadline.
 
 For the same reason a `startDeadline` that the queued jobs make impossible is
 refused at once with `deadline-unreachable`. A later cancellation, `update()` or

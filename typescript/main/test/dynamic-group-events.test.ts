@@ -14,6 +14,7 @@ import {
   TTL,
 } from "./support/dynamic-groups.js";
 import { ScriptedScope } from "./support/scripted-scope.js";
+import { collectUncaught } from "./support/uncaught.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
 
 const named = (event: DynamicGroupEvent): string =>
@@ -23,6 +24,35 @@ const groupsOfRefusals = (events: readonly DynamicGroupEvent[]) =>
   events.flatMap((it) =>
     it.type === "job-rejected" ? [[it.reason, it.group]] : [],
   );
+
+type Run = (request: Request) => PromiseLike<unknown>;
+
+/** The clock of the group "broken" stops working in its first task, after `beforehand`. */
+function setupBroken(beforehand: (run: Run) => void = () => {}) {
+  const own = new VirtualClock();
+  let isBroken = false;
+  const broken: Clock = {
+    now: () => {
+      if (isBroken) throw new Error("no time");
+      return own.now();
+    },
+    setTimer: (callback, delay) => own.setTimer(callback, delay),
+  };
+  const { controller } = setup({
+    groupBy: ({ tenant }) => (tenant === "nobody" ? (5 as never) : tenant),
+    configureGroup: (key) =>
+      key === "broken" ? { ...rate(), clock: broken } : rate(),
+  });
+  const started: string[] = [];
+  const run = controller.wrap(({ tenant }: Request): void => {
+    started.push(tenant);
+    if (tenant !== "broken") return;
+    beforehand(run);
+    isBroken = true;
+    throw new Error("boom");
+  });
+  return { controller, run, started };
+}
 
 describe("the order of events", () => {
   // DGC-021
@@ -125,32 +155,33 @@ describe("the order of events", () => {
   });
 
   // INV-15: a failing task, or here a clock, is isolated to itself
-  it("keeps the work of other groups when the clock of one throws", async () => {
-    const own = new VirtualClock();
-    let isBroken = false;
-    const broken: Clock = {
-      now: () => {
-        if (isBroken) throw new Error("no time");
-        return own.now();
-      },
-      setTimer: (callback, delay) => own.setTimer(callback, delay),
-    };
-    const { controller } = setup({
-      configureGroup: (key) =>
-        key === "broken" ? { ...rate(), clock: broken } : rate(),
+  describe("keeps the work of other groups when the clock of one throws", () => {
+    it("while the caller is still in its call", async () => {
+      // "b" is still to start when the clock throws.
+      const { run, started } = setupBroken((it) => void it(call(2, "b")));
+      expect(() => void run(call(1, "broken"))).toThrow("no time");
+      await settle();
+      expect(started).toEqual(["broken", "b"]);
     });
-    const started: string[] = [];
-    const run = controller.wrap(({ tenant }: Request): void => {
-      started.push(tenant);
-      if (tenant !== "broken") return;
-      // This one is still to start when the clock throws.
-      void run(call(2, "b"));
-      isBroken = true;
-      throw new Error("boom");
+
+    it("after the caller has left, as an uncaught exception", async () => {
+      const { controller, run, started } = setupBroken();
+      controller.subscribe((event) => {
+        if (event.type !== "job-rejected") return;
+        // Both tasks run once all listeners are done.
+        void run(call(2, "broken"));
+        void run(call(3, "b"));
+      });
+      const uncaught = collectUncaught();
+      try {
+        void run(call(1, "nobody"));
+        await settle();
+      } finally {
+        uncaught.stop();
+      }
+      expect(uncaught.errors).toEqual([new Error("no time")]);
+      expect(started).toEqual(["broken", "b"]);
     });
-    expect(() => void run(call(1, "broken"))).toThrow("no time");
-    await settle();
-    expect(started).toEqual(["broken", "b"]);
   });
 });
 

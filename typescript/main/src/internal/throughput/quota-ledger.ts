@@ -15,8 +15,19 @@ export class QuotaLedger {
     subtract(bringUpTo(at, ledger, this.#quota), cost),
   );
 
-  constructor(quota: Quota, now: number, balance = initialBalance(quota)) {
+  #lastSpendAt: number;
+  /** The last start from before the balance was taken over or adjusted. */
+  #takenOverAt: number;
+
+  constructor(
+    quota: Quota,
+    now: number,
+    balance = initialBalance(quota),
+    lastSpendAt = -Infinity,
+  ) {
     this.#quota = quota;
+    this.#lastSpendAt = lastSpendAt;
+    this.#takenOverAt = lastSpendAt;
     this.#ledger = {
       balance: Math.min(balance, quota.capacity),
       appliedAt: now,
@@ -51,7 +62,9 @@ export class QuotaLedger {
     const ledger = this.#apply(now);
     // Once the quota is full, nothing that came before makes a difference.
     if (ledger.balance >= this.capacity) this.#log.clear();
-    this.#log.add(ledger, cost, now);
+    // A refund names only a time, and must not give back what was not taken here.
+    if (now !== this.#takenOverAt) this.#log.add(ledger, cost, now);
+    this.#lastSpendAt = now;
     this.#ledger = subtract(ledger, cost);
   }
 
@@ -74,7 +87,12 @@ export class QuotaLedger {
       quota.type !== "manual" &&
       old.type === quota.type &&
       old.every === quota.every;
-    return new QuotaLedger(quota, keepsInterval ? appliedAt : now, balance);
+    return new QuotaLedger(
+      quota,
+      keepsInterval ? appliedAt : now,
+      balance,
+      this.#lastSpendAt,
+    );
   }
 
   add(credits: number): void {
@@ -88,6 +106,7 @@ export class QuotaLedger {
     };
     // The log cannot repeat an adjustment.
     this.#log.clear();
+    this.#takenOverAt = this.#lastSpendAt;
   }
 
   clone(): QuotaLedger {

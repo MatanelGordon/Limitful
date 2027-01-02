@@ -1,4 +1,4 @@
-import type { Clock, ClockTimer } from "../clock.js";
+import type { Clock } from "../clock.js";
 import type {
   CloseOptions,
   ControllerSnapshot,
@@ -29,12 +29,14 @@ import {
 import { identityOf, JobRunner } from "./job-runner.js";
 import { Lane, type LaneOptions } from "./lane.js";
 import { cancelled, timedOut, waitingStageOf } from "./outcomes.js";
+import { Pause } from "./pause.js";
 import {
   type CallIdentity,
   type EventBody,
   type JobEventBody,
   Reporter,
 } from "./reporter.js";
+import { RoundedRehearsal } from "./rounded-rehearsal.js";
 import { SharedSignals } from "./shared-signals.js";
 import { StartOrder } from "./start-order.js";
 import {
@@ -55,6 +57,8 @@ export type SchedulerOptions = Readonly<{
   shared?: Readonly<{ effects: Effects; counts: Counts }> | undefined;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
+  /** Jobs of one lane can take what jobs of another wait for. */
+  lanesShareLimit?: boolean;
   /** What each start and end is announced as, next to the common events. */
   announces?: "slots" | "credits" | undefined;
   /** Starts committed before control returns to the event loop. Defaults to no limit. */
@@ -69,10 +73,12 @@ export type SchedulerOptions = Readonly<{
 /**
  * The bounded queue and state machine behind every controller.
  *
- * State changes are synchronous and finish before any outside code runs. Tasks
- * and event listeners run afterwards, as effects in commit order. They may call
- * back into the scheduler. So may the group and key selectors of `map` items,
- * which are the one kind of outside code that runs during a change.
+ * State changes are synchronous and finish before any outside code runs. Event
+ * listeners run afterwards, as effects in commit order. So do tasks whose caller
+ * is still in its call. A task that waited follows one microtask later, so a
+ * younger one may overtake it. All of them may call back into the scheduler, and
+ * so may the group and key selectors of `map` items, which are the one kind of
+ * outside code that runs during a change.
  */
 export class Scheduler {
   readonly lanes: readonly Lane[];
@@ -81,7 +87,7 @@ export class Scheduler {
   readonly #options: SchedulerOptions;
   readonly #effects: Effects;
   readonly #counts: Counts;
-  readonly #order = new StartOrder();
+  readonly #order: StartOrder;
   readonly #reporter: Reporter;
   readonly #runner: JobRunner;
   readonly #closed = deferResult<void, never>();
@@ -103,12 +109,13 @@ export class Scheduler {
   #isStale = false;
   /** A job was let in since `onIdle` was last called. */
   #hasWorked = false;
-  /** Set while other work on the event loop goes first, before more jobs start. */
-  #pause: ClockTimer | undefined;
+  /** Between two batches of starts. */
+  readonly #pause: Pause;
   #wakeUp: TimeEntry | undefined;
 
   constructor(options: SchedulerOptions) {
     this.#options = options;
+    this.#order = new StartOrder(options.lanesShareLimit ?? false);
     this.#effects = options.shared?.effects ?? new Effects();
     this.#counts = options.shared?.counts ?? new Counts();
     this.#reporter = new Reporter(
@@ -122,6 +129,7 @@ export class Scheduler {
       (lane, index) => new Lane(lane, index, this.#counts),
     );
     this.timers = new TimeQueue(options.clock, () => this.wake());
+    this.#pause = new Pause(options.clock, () => this.wake());
     this.#runner = new JobRunner(options, {
       now: () => options.clock.now(),
       lanes: this.lanes,
@@ -203,6 +211,7 @@ export class Scheduler {
   reconfigure(apply: () => void, event: () => EventBody): void {
     this.#change(() => {
       apply();
+      this.#order.forgetHorizon();
       this.#unblockLanes();
       this.#reporter.emit(event);
     });
@@ -427,12 +436,15 @@ export class Scheduler {
     if (this.#claims !== undefined) return undefined;
     // A call without a place in the queue has no place to count from.
     if (!lane.hasRoom || lane.waiting.length > 0) return undefined;
+    if (this.#order.isBeyondHorizon(lane, band, giveUpAt)) return undefined;
     const now = this.now;
     // Only the ceiling makes it certain that a deadline cannot be met.
-    const trial = this.#options.gate.trial?.(now, giveUpAt < Infinity);
-    return trial === undefined
-      ? undefined
-      : this.#order.rehearse(lane, { band, cost }, trial, now, giveUpAt);
+    const newTrial = () => this.#options.gate.trial?.(now, giveUpAt < Infinity);
+    const trial = newTrial();
+    if (trial === undefined) return undefined;
+    const rounded = new RoundedRehearsal(newTrial, now);
+    const call = { band, cost };
+    return this.#order.rehearse(lane, call, trial, rounded, now, giveUpAt);
   }
 
   #enqueue(job: Job, lane: Lane): void {
@@ -475,7 +487,7 @@ export class Scheduler {
       // A late timer must not let an expired job start.
       this.timers.runDue();
       this.#admitWaiting();
-      if (this.#pause !== undefined) return Infinity;
+      if (this.#pause.isOn) return Infinity;
       const now = this.now;
       const next = this.#order.next(this.lanes, this.#options.gate, now);
       if (next.job === undefined) return next.wakeAt;
@@ -483,14 +495,7 @@ export class Scheduler {
         this.#cancel(next.job, "caller");
         continue;
       }
-      if (budget-- <= 0) {
-        // Its own clock timer: an entry in `timers` would be due at the next pump.
-        this.#pause = this.#options.clock.setTimer(() => {
-          this.#pause = undefined;
-          this.wake();
-        }, 0);
-        return Infinity;
-      }
+      if (budget-- <= 0 && this.#pause.start()) return Infinity;
       this.#start(next.job, now);
     }
   }
@@ -517,6 +522,11 @@ export class Scheduler {
   #reserve(job: Job, lane: Lane, now: number): void {
     job.reservedAt = now;
     this.#options.gate.reserve(lane.index, job.cost, now);
+  }
+
+  #rollBack(job: Job, lane: Lane): void {
+    this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
+    this.#order.uncountStart(job, lane);
   }
 
   /** Keeps one timer entry for the earliest time a queued job could start. */
@@ -555,6 +565,7 @@ export class Scheduler {
 
   #leaveQueue(job: Job, lane: Lane): void {
     lane.queued--;
+    this.#order.forgetHorizon();
     if (job.stage === "claiming") lane.claiming--;
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
     this.timers.remove(job.timer);
@@ -595,20 +606,19 @@ export class Scheduler {
     this.timers.runDue();
     if (!job.settled && job.isAborted) this.#cancel(job, "caller");
     if (permission.type === "denied") {
-      this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
+      this.#rollBack(job, lane);
       lane.block(job.cost, permission, this.now);
       if (job.isLastChance) this.expire(job);
       if (job.settled) return;
       job.stage = "queued";
       lane.claiming--;
       lane.restore(job);
-      this.#order.returnTurn(job, lane);
       return;
     }
     lane.countGrant();
     job.grant = permission.grant;
     if (job.settled) {
-      this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
+      this.#rollBack(job, lane);
       this.#returnClaim(job);
     } else {
       this.#leaveQueue(job, lane);
@@ -678,7 +688,7 @@ export class Scheduler {
     if (this.#hasJobs || this.#claims?.finish() === false) return;
     this.#claims?.disconnect();
     this.timers.clear();
-    this.#pause?.cancel();
+    this.#pause.cancel();
     this.#enter("closed");
     this.#closed.settle(succeed(undefined));
   }
