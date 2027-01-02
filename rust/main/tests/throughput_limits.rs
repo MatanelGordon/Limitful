@@ -4,14 +4,20 @@
 
 mod common;
 
-use std::{convert::Infallible, future::pending, time::Duration};
+use std::{
+    convert::Infallible,
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use common::{LateClock as StepClock, Log, MS, must_not_run, ok, settle};
 use futures::{FutureExt, StreamExt};
 use limitful::{
-    CancelStage, Clock, ConfigError, Error, JobHandle, JobOptions, Overflow, Pacing, Quota,
-    QuotaAdjustment, Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController,
-    ThroughputStrategy, ThroughputUpdate, TimeoutStage, UpdateError,
+    CancelStage, CancellationToken, Clock, ConfigError, ControllerEvent, Error, JobHandle,
+    JobOptions, Overflow, Pacing, Quota, QuotaAdjustment, Shutdown, Start, StartDeadline,
+    ThroughputBuilder, ThroughputController, ThroughputStrategy, ThroughputUpdate, TimeoutStage,
+    UpdateError,
 };
 use tokio::time::Instant;
 
@@ -695,4 +701,108 @@ async fn the_longest_period_is_the_one_the_message_names() {
         }
         other => panic!("expected an error, got {other:?}"),
     }
+}
+
+// TC-018 is blocked; Rust's documented choice: a job that already waits for an
+// adjustment does not hide a cheaper one that the update would strand
+#[tokio::test(start_paused = true)]
+async fn a_job_waiting_for_an_adjustment_does_not_hide_a_stranded_one() {
+    let reset = |credits| Quota::Reset {
+        capacity: 10,
+        credits,
+        every: SECOND,
+    };
+    let pace = per_second(100, FIXED).quota(reset(5)).build().unwrap();
+    pace.run_with(cost(5), ok()).await.unwrap(); // the balance is spent
+    let cheap = pace.spawn_with(cost(4), ok());
+    let costly = pace.spawn_with(cost(8), ok());
+    let smaller = ThroughputUpdate::new(100, SECOND, FIXED).quota(reset(2));
+    let refused = pace.update(smaller).await;
+    let Err(UpdateError::Invalid { option, reason }) = refused else {
+        panic!("a reset to 2 credits never starts a job that costs 4: {refused:?}");
+    };
+    assert_eq!(option, "quota");
+    assert!(reason.contains('4') && reason.contains('2'), "{reason}");
+    cheap.await.unwrap();
+    drop(costly);
+}
+
+/// A clock one of whose readings reaches the controller late, as when a thread
+/// is preempted between reading the time and taking the lock.
+#[derive(Clone)]
+struct LateReading {
+    clock: StepClock,
+    late: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Clock for LateReading {
+    fn now(&self) -> Instant {
+        let late = self.late.lock().unwrap().take();
+        late.unwrap_or_else(|| self.clock.now())
+    }
+
+    fn sleep_until(&self, until: Instant) -> limitful::BoxFuture<'static, ()> {
+        self.clock.sleep_until(until)
+    }
+}
+
+// TC-002: a submission that read the time before a snapshot or an estimate did
+// does not start inside a period that these have already looked past
+#[tokio::test]
+async fn a_look_at_the_controller_is_not_undone_by_an_older_reading() {
+    let looks: [fn(&ThroughputController); 2] = [
+        |pace| {
+            let _ = pace.snapshot();
+        },
+        |pace| {
+            let _ = pace.estimated_start_at(&JobOptions::new());
+        },
+    ];
+    for look in looks {
+        let clock = LateReading {
+            clock: StepClock::new(),
+            late: Arc::default(),
+        };
+        let period = SECOND * 10;
+        let pace = ThroughputController::builder(1, period, SLIDING)
+            .clock(clock.clone())
+            .build()
+            .unwrap();
+        let starts = Log::default();
+        let sink = starts.clone();
+        let _subscription = pace.subscribe(move |event| {
+            if let ControllerEvent::CreditsSpent { occurred_at, .. } = event {
+                sink.push(*occurred_at);
+            }
+        });
+        assert_eq!(start_now(&pace, 1), 1);
+        clock.clock.jump(period.saturating_sub(MS));
+        let read_earlier = clock.now();
+        clock.clock.jump(MS * 500);
+        look(&pace);
+        *clock.late.lock().unwrap() = Some(read_earlier);
+        pace.spawn(ok()).detach();
+        let starts = starts.all();
+        assert_eq!(starts.len(), 2);
+        assert!(
+            starts[1] - starts[0] >= period,
+            "{:?}",
+            starts[1] - starts[0]
+        );
+    }
+}
+
+// TC-018 is blocked; Rust's documented choice: a job that will never run stands
+// in no update's way, also before its caller has taken it out
+#[tokio::test]
+async fn a_cancelled_job_does_not_refuse_an_update() {
+    let clock = StepClock::new();
+    let pace = per_second(5, FIXED).clock(clock.clone()).build().unwrap();
+    assert_eq!(start_now(&pace, 20), 5);
+    let token = CancellationToken::new();
+    let queued = pace.spawn_with(cost(5).cancellation(token.clone()), ok());
+    token.cancel();
+    let lower = ThroughputUpdate::new(2, SECOND, FIXED);
+    assert_eq!(pace.update(lower).now_or_never(), Some(Ok(2)));
+    drop(queued);
 }

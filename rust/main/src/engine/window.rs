@@ -61,13 +61,21 @@ pub(super) struct Reign {
     pub(super) first: bool,
 }
 
+/// Credits that a window counts when nobody knows how many there were: no
+/// limit has room beside them, also not one raised later.
+const UNKNOWN: u32 = u32::MAX;
+
 /// What a strategy remembers about past starts.
 #[derive(Debug, Clone)]
 pub(super) enum Window {
-    /// Credits spent since the window's start.
     Fixed {
         start: Instant,
+        /// Credits spent since the window's start.
         used: u32,
+        /// Credits spent before the first window opened that count against it.
+        /// A later switch does not hand them on: they are part of what it
+        /// assumes about the rules before this one.
+        carried: u32,
     },
     Sliding(Log),
     Bucket(Bucket),
@@ -79,6 +87,7 @@ impl Window {
             ThroughputStrategy::FixedWindow => Self::Fixed {
                 start: now,
                 used: 0,
+                carried: 0,
             },
             ThroughputStrategy::SlidingWindow => Self::Sliding(Log::new(rule.per)),
             ThroughputStrategy::TokenBucket { capacity, start } => Self::Bucket(Bucket {
@@ -88,16 +97,30 @@ impl Window {
         }
     }
 
+    /// How many entries a sliding window holds.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        match self {
+            Self::Sliding(log) => log.entries.len(),
+            Self::Fixed { .. } | Self::Bucket(_) => 0,
+        }
+    }
+
     /// Forgets what no longer matters. `longest` is the longest period still in use.
     pub(super) fn roll(&mut self, rule: Rule, longest: Duration, now: Instant) {
         match self {
-            Self::Fixed { start, used } => {
+            Self::Fixed {
+                start,
+                used,
+                carried,
+            } => {
                 let passed = now.saturating_duration_since(*start).as_nanos();
                 let per = rule.per.as_nanos().max(1);
                 if passed >= per {
                     // Windows stay aligned to the first one, however late this runs.
                     *start = now - nanos(passed % per);
                     *used = 0;
+                    *carried = 0;
                 }
             }
             Self::Sliding(log) => log.forget(longest, now),
@@ -120,7 +143,9 @@ impl Window {
 
     pub(super) fn available(&self, rule: Rule, now: Instant) -> u32 {
         match self {
-            Self::Fixed { used, .. } => rule.limit.saturating_sub(*used),
+            Self::Fixed { used, carried, .. } => {
+                rule.limit.saturating_sub(used.saturating_add(*carried))
+            }
             Self::Sliding(log) => rule.limit.saturating_sub(log.spent(rule.per, now)),
             Self::Bucket(bucket) => bucket.tokens(rule),
         }
@@ -141,9 +166,15 @@ impl Window {
     /// what this one remembers, so a switch is never a fresh allowance.
     ///
     /// A sliding window may reach back further than that. There it counts the
-    /// most that the old rule can have let start while it was in force, and a
-    /// full window of its own for the time of any rule before: nobody remembers
-    /// what that one let start.
+    /// most that the old rule can have let start while it was in force, and
+    /// [`UNKNOWN`] for the time of any rule before: nobody remembers what that
+    /// one let start.
+    ///
+    /// Counts go into a sliding window as they are, never cut to the new limit:
+    /// a limit raised later reads them again. A fixed window reads a count only
+    /// against its own limit, which nothing raises while it is in force, and an
+    /// assumed count stands there for one full window at most: blocking for a
+    /// whole long period on a number that nobody saw helps no one.
     pub(super) fn hand_over(
         &self,
         (old, reign): (Rule, Reign),
@@ -181,19 +212,24 @@ impl Window {
             Self::Fixed { .. } => {}
         }
         if !reign.first && !before_reign.is_zero() {
-            next.carry(new, new.limit, reign.since);
+            next.carry(new, UNKNOWN, reign.since);
         }
         match self {
-            Self::Fixed { start, used } => {
+            Self::Fixed { start, used, .. } => {
                 // One full limit for every earlier window of the old rule.
                 let windows = ruled(*start).as_nanos().div_ceil(nanos_of(old.per));
                 let before = clamp(windows.saturating_mul(u128::from(old.limit)));
-                next.carry(new, before.min(new.limit), *start);
-                next.carry(new, *used, now);
+                next.carry(new, before, *start);
+                next.hand_in(new, *used, now);
             }
             Self::Sliding(log) => {
+                let most = if new.is_sliding() {
+                    UNKNOWN
+                } else {
+                    log.most_at_once(old)
+                };
                 for &(at, cost) in &log.entries {
-                    next.carry(new, cost, at);
+                    next.carry(new, cost.min(most), at);
                 }
             }
             Self::Bucket(bucket) => {
@@ -208,20 +244,32 @@ impl Window {
                     _ => old.max_cost(),
                 };
                 let added = (span.as_nanos() * u128::from(old.limit)).div_ceil(nanos_of(old.per));
-                let most = held.saturating_add(clamp(added));
-                next.carry(new, most.saturating_sub(bucket.tokens(old)), now);
+                // Cut to fit only at the end: the sum may pass the largest number
+                // while what is gone from it does not.
+                let most = added.saturating_add(u128::from(held));
+                let spent = most.saturating_sub(u128::from(bucket.tokens(old)));
+                next.carry(new, clamp(spent), now);
             }
         }
         next
     }
 
+    /// [`carry`](Self::carry) for what a fixed window before has counted in its
+    /// current span: starts that were seen, and a sliding window notes how many.
+    fn hand_in(&mut self, rule: Rule, cost: u32, at: Instant) {
+        if let Self::Sliding(log) = self {
+            log.handed = cost;
+        }
+        self.carry(rule, cost, at);
+    }
+
     /// Counts a start made under the old rule against a window that opens later.
     pub(super) fn carry(&mut self, rule: Rule, cost: u32, at: Instant) {
         match self {
-            Self::Fixed { start, used } => {
+            Self::Fixed { start, carried, .. } => {
                 // Only starts less than one period before the window count.
                 if start.saturating_duration_since(at) < rule.per {
-                    *used = used.saturating_add(cost);
+                    *carried = carried.saturating_add(cost);
                 }
             }
             Self::Sliding(log) => log.push(at, cost),
@@ -250,6 +298,8 @@ pub(super) struct Log {
     /// Starts before this moment were made under another strategy, and the log
     /// did not see them all. `None` means it saw every start.
     era: Option<Instant>,
+    /// The starts that a fixed window before had counted when it handed over.
+    handed: u32,
 }
 
 impl Log {
@@ -262,7 +312,16 @@ impl Log {
             lost: None,
             widest: None,
             era: None,
+            handed: 0,
         }
+    }
+
+    /// The most that one entry can hold of starts that were seen: a full window
+    /// of the loosest rule read from this log, or what was handed to it. An entry
+    /// with more is an assumption.
+    fn most_at_once(&self, rule: Rule) -> u32 {
+        let widest = self.widest.map_or(0, |widest| widest.limit);
+        rule.limit.max(widest).max(self.handed)
     }
 
     fn push(&mut self, at: Instant, cost: u32) {
@@ -369,7 +428,7 @@ impl Log {
 
     /// Makes way for a rule that replaces `old` now. If its period is longer, its
     /// window reaches back to starts that are forgotten: it counts the most that
-    /// the rules so far allowed there, and a full window where it cannot know.
+    /// the rules so far allowed there, and [`UNKNOWN`] where it cannot know.
     pub(super) fn reach_back(&mut self, old: Rule, new: Rule, now: Instant) {
         let widest = self.widest.map_or(old, |seen| Rule {
             limit: seen.limit.max(old.limit),
@@ -391,9 +450,22 @@ impl Log {
                 unseen.min(lost.saturating_duration_since(first))
             })),
         };
-        let assumed = known.map_or(new.limit, |span| widest.most_within(span).min(new.limit));
+        let assumed = known.map_or(UNKNOWN, |span| widest.most_within(span));
+        self.assume(lost, assumed);
+    }
+
+    /// Counts `assumed` credits at `lost`, the latest start that was forgotten.
+    /// What is already counted there or before is part of them, so one entry
+    /// takes their place: a run of updates does not grow the log.
+    fn assume(&mut self, lost: Instant, assumed: u32) {
+        let mut counted = 0_u64;
+        while let Some(&(_, cost)) = self.entries.front().filter(|&&(at, _)| at <= lost) {
+            self.entries.pop_front();
+            counted += u64::from(cost);
+        }
+        let assumed = assumed.max(u32::try_from(counted).unwrap_or(u32::MAX));
         self.entries.push_front((lost, assumed));
-        self.total += u64::from(assumed);
+        self.total = self.total - counted + u64::from(assumed);
     }
 }
 

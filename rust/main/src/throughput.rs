@@ -364,9 +364,12 @@ impl ThroughputController {
     /// window, or else until every sliding limit still enforced has run out, and
     /// counts the starts the old strategy still remembers. A new sliding window
     /// that reaches back further assumes the most the old rule allowed there
-    /// while it was in force, a full window where a rule before it was, and
-    /// nothing before the controller was built. Sending the same change again
-    /// does not put that moment off.
+    /// while it was in force, and nothing before the controller was built.
+    /// Where a rule before that one was in force, nobody knows how much started:
+    /// nothing starts until that time is one new period old, also if a further
+    /// update raises the limit meanwhile. A fixed window that takes over from a
+    /// sliding one counts such a number as one full window of the sliding rules
+    /// at most. Sending the same change again does not put that moment off.
     ///
     /// The generation counts accepted updates, so it goes up at once. The
     /// snapshot's `limit`, `per` and `strategy` are the rule in force, which is
@@ -436,7 +439,7 @@ impl ThroughputController {
                 quota: update.quota,
             };
             next.update(&change, parts.now);
-            let stranded = parts.largest_queued.and_then(|cost| credits.strands(&next, cost));
+            let stranded = credits.strands(&next, &parts.queued_costs);
             if let Some((cost, option, most)) = stranded {
                 let reason = format!(
                     "a queued job costs {cost} and could no longer start by waiting: at most {most} credits would ever be available at once"

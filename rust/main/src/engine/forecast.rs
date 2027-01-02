@@ -5,7 +5,7 @@
 //! start, and drops a job when its own time runs out. It changes nothing.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque, btree_set},
+    collections::{BTreeSet, HashMap, HashSet, btree_set},
     iter::Peekable,
     time::Duration,
 };
@@ -73,17 +73,20 @@ where
     for seq in &line.cancelled {
         queue.remove(*seq);
     }
-    let outside = line.outside.iter();
-    let newcomer = question.newcomer.map(|_| NEWCOMER);
+    let mut outside = line.outside.clone();
+    for seq in &line.cancelled {
+        outside.remove(*seq);
+    }
+    // It arrived last, and its number is the highest.
+    if question.newcomer.is_some() {
+        outside.push(NEWCOMER);
+    }
     let mut replay = Replay {
         line,
         question,
         credits: line.credits.clone(),
         queue,
-        outside: outside
-            .filter(|seq| !settled.contains(seq))
-            .chain(newcomer)
-            .collect(),
+        outside,
         settled,
         entered: HashMap::new(),
         entries: BTreeSet::new(),
@@ -153,7 +156,7 @@ struct Replay<'a, W> {
     question: Question,
     credits: Credits,
     queue: Queue,
-    outside: VecDeque<u64>,
+    outside: Room,
     /// Jobs whose timeout in the engine no longer counts: they started, left, or
     /// entered the queue, which gave them another.
     settled: HashSet<u64>,
@@ -189,7 +192,7 @@ impl<W: Fn(u64) -> Option<Waiter>> Replay<'_, W> {
         self.wake = None;
         loop {
             let head = self.queue.head();
-            if let Some(seq) = head.or_else(|| self.outside.front().copied()) {
+            if let Some(seq) = head.or_else(|| self.outside.first()) {
                 let Some(waiter) = self.waiter(seq).filter(|_| !self.is_stale(seq, now)) else {
                     self.remove(seq);
                     continue;
@@ -201,7 +204,7 @@ impl<W: Fn(u64) -> Option<Waiter>> Replay<'_, W> {
                         if head.is_some() {
                             self.queue.pop();
                         } else {
-                            self.outside.pop_front();
+                            self.outside.remove(seq);
                         }
                         self.settle(seq);
                         if seq == self.question.target {
@@ -226,9 +229,10 @@ impl<W: Fn(u64) -> Option<Waiter>> Replay<'_, W> {
         if self.queue.len() >= self.line.max_queued {
             return false;
         }
-        let Some(seq) = self.outside.pop_front() else {
+        let Some(seq) = self.outside.first() else {
             return false;
         };
+        self.outside.remove(seq);
         self.settle(seq);
         let Some(waiter) = self.waiter(seq).filter(|_| !self.is_stale(seq, now)) else {
             return true;
@@ -287,7 +291,7 @@ impl<W: Fn(u64) -> Option<Waiter>> Replay<'_, W> {
     /// Takes a job out of the line.
     fn remove(&mut self, seq: u64) {
         if !self.queue.remove(seq) {
-            self.outside.retain(|&each| each != seq);
+            self.outside.remove(seq);
         }
         self.settle(seq);
     }
@@ -385,6 +389,43 @@ mod tests {
         let (start, steps) = behind(100_000, Some(SECOND * 3));
         assert!(start.is_some_and(|at| at > SECOND * 3), "{start:?}");
         assert!(steps <= 10, "{steps} steps behind a longer line");
+    }
+
+    // QA-020 at scale (D-166): a caller whose time runs out in a forecast costs
+    // no walk through the waiting room
+    #[test]
+    fn callers_that_give_up_do_not_walk_the_waiting_room() {
+        const CALLERS: u64 = 400_000;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let now = Instant::now();
+            let gives_up = now + SECOND * 60;
+            let mut queue = Queue::default();
+            queue.push(0, 0);
+            let mut outside = Room::default();
+            (1..=CALLERS).for_each(|seq| outside.push(seq));
+            let expiries = (1..=CALLERS).map(|seq| (gives_up, seq)).collect();
+            let line = Line {
+                credits: &credits(1, now),
+                queue: &queue,
+                outside: &outside,
+                expiries: &expiries,
+                max_queued: 1,
+                queue_wait_timeout: None,
+                cancelled: Vec::new(),
+                waiter: |seq| Some(waiter((seq > 0).then_some(gives_up))),
+            };
+            let question = Question {
+                target: NEWCOMER,
+                newcomer: Some(waiter(None)),
+                now,
+                limit: None,
+            };
+            let _ = done.send(forecast(&line, question).0.map(|at| at - now));
+        });
+        // A hang guard: a walk for each caller takes minutes.
+        let start = finished.recv_timeout(Duration::from_secs(40));
+        assert_eq!(start, Ok(Some(SECOND * 62)));
     }
 
     // JO-018 with D-115: a job ahead that runs out of time before it starts, or
