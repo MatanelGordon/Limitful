@@ -134,6 +134,24 @@ async fn listeners_may_reenter_and_panic() {
     assert_eq!(limit.snapshot().listener_panics, 1);
 }
 
+// OB-003: what a listener captured is the caller's code too. A destructor that
+// panics when the listener detaches itself harms neither the job nor delivery
+#[tokio::test]
+async fn a_listener_whose_destructor_panics_is_isolated() {
+    let limit = RateController::builder(1).build().unwrap();
+    common::listen_once_then_explode(&limit);
+    let job = tokio::spawn({
+        let limit = limit.clone();
+        async move { limit.run(ok()).await }
+    });
+    assert!(matches!(job.await, Ok(Ok(()))), "the job is not harmed");
+    assert_eq!(limit.snapshot().in_flight, 0, "its slot is back");
+    assert_eq!(limit.snapshot().listener_panics, 1);
+    let events = record(&limit);
+    limit.run(ok()).await.unwrap();
+    assert_eq!(events.outcomes().len(), 1, "events are still delivered");
+}
+
 #[tokio::test]
 async fn work_may_borrow_and_need_not_be_send() {
     let limit = RateController::builder(1).build().unwrap();

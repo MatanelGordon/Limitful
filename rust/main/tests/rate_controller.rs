@@ -3,9 +3,17 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    pin::pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
-use common::{Log, Meter, hold, ok, record};
+use common::{Log, Meter, forever, hold, ok, record, runtime};
 use futures::{future::join_all, poll};
 use limitful::{
     CapacityReason, ConfigError, ControllerEvent, Error, JobOutcome, ManualClock, RateController,
@@ -137,6 +145,89 @@ async fn samples_move_the_value_in_bounded_steps() {
     assert_eq!(limit.snapshot().sampler_panics, 1);
 }
 
+// RC-004: jobs submitted while the first sample is being taken wait for its
+// value instead of starting at the full ceiling
+#[test]
+fn nothing_starts_before_the_first_sample() {
+    let (entered, has_entered) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let limit = RateController::builder(8)
+        .concurrency_sampler(move |_| {
+            entered.send(()).ok();
+            held.lock().unwrap().recv().ok(); // returns once `release` is dropped
+            Some(1)
+        })
+        .clock(ManualClock::new())
+        .build()
+        .unwrap();
+    let first = std::thread::spawn({
+        let limit = limit.clone();
+        move || {
+            runtime(false).block_on(async {
+                let mut job = pin!(limit.run(forever()));
+                assert!(poll!(job.as_mut()).is_pending());
+            });
+        }
+    });
+    has_entered.recv().unwrap(); // the first submitter is inside the sampler
+    runtime(false).block_on(async {
+        let mut jobs: Vec<_> = (0..5).map(|_| Box::pin(limit.run(forever()))).collect();
+        for job in &mut jobs {
+            assert!(poll!(job.as_mut()).is_pending());
+        }
+        let during = limit.snapshot();
+        assert_eq!((during.in_flight, during.queued), (0, 5));
+        assert!(!limit.can_start_now(&limitful::JobOptions::new()));
+        drop(release);
+        first.join().unwrap();
+        let after = limit.snapshot();
+        assert_eq!((after.in_flight, after.queued), (1, 4));
+        assert_eq!(after.effective_concurrency, 1);
+    });
+}
+
+// OB-007 after shutdown: a closed controller takes no sample and announces none
+#[tokio::test]
+async fn nothing_is_sampled_after_closing() {
+    let clock = ManualClock::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let build = || {
+        let calls = Arc::clone(&calls);
+        RateController::builder(1)
+            .concurrency_sampler(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .clock(clock.clone())
+            .build()
+            .unwrap()
+    };
+    let limit = build();
+    let events = record(&limit);
+    limit.run(ok()).await.unwrap();
+    clock.advance(SECOND).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the first job, then the interval"
+    );
+    limit.close(Shutdown::Drain);
+    limit.closed().await;
+    clock.advance(SECOND * 5).await;
+    let closed = |event: &ControllerEvent| matches!(event, ControllerEvent::ControllerStateChanged { to, .. } if *to == limitful::ControllerState::Closed);
+    assert!(
+        events.all().last().is_some_and(closed),
+        "{:?}",
+        events.all().last()
+    );
+
+    let unused = build();
+    unused.close(Shutdown::Drain);
+    assert_eq!(unused.run(ok()).await, Err(Error::Closed));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 // RC-005, RC-013: a finished job hands its slot to the next; N = 1 serializes
 #[tokio::test]
 async fn a_finished_job_admits_the_next() {
@@ -186,6 +277,18 @@ async fn a_panic_releases_the_slot() {
     assert_eq!(*panicked.into_panic().downcast::<&str>().unwrap(), "boom");
     assert_eq!(events.outcomes()[0].1, JobOutcome::Panicked);
     limit.run(ok()).await.unwrap();
+}
+
+// RC-007: work that panics in its destructor after it finished is reported as
+// a panic, not as a cancellation nobody asked for
+#[tokio::test]
+async fn work_that_panics_in_its_destructor_is_reported_as_panicked() {
+    let limit = RateController::builder(1).build().unwrap();
+    let events = record(&limit);
+    let job = limit.spawn(common::ExplodesWhenDropped(common::Bomb));
+    assert!(tokio::spawn(job).await.unwrap_err().is_panic());
+    assert_eq!(events.outcomes()[0].1, JobOutcome::Panicked);
+    assert_eq!(limit.snapshot().in_flight, 0);
 }
 
 // RC-011: the snapshot matches what can be observed

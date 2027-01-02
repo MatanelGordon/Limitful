@@ -485,8 +485,9 @@ Timeouts are per stage and configured on the controller, never as one bare
 
 A `deadline` is checked twice: at submission, where a controller rejects only
 when it can **prove** the start is too late (`DeadlineUnreachable`), and again
-just before launch, where an expired deadline is a `QueueWait` timeout. A
-`RateController` never rejects on a guess.
+just before launch, where an expired deadline is a `QueueWait` timeout, also
+for a caller that is still waiting for queue room. A `RateController` never
+rejects on a guess.
 
 ## Errors and outcomes
 
@@ -618,6 +619,11 @@ pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Opt
 `estimated_start_at` returns `None` when no honest estimate exists — always
 the case for a `RateController` without history — and never a made-up number
 ([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
+
+`can_start_now` is `false` for options that submission would refuse: a
+`deadline` that has passed, or a token that has fired. `estimated_start_at`
+does not look at the deadline, so it still reports a start that lies after it;
+that is what lets you tell a client how long to wait.
 
 ## Snapshots and events
 

@@ -5,13 +5,13 @@ mod common;
 
 use std::{convert::Infallible, future::pending, pin::pin, time::Duration};
 
-use common::{Log, MS, must_not_run, ok, record};
-use futures::{future::join_all, poll};
+use common::{LateClock, Log, MS, must_not_run, ok, record, runtime, was_queued};
+use futures::{FutureExt, future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, ConfigError, ControllerEvent, ControllerState, Error,
-    EstimateBasis, JobOptions, ManualClock, Pacing, Quota, QuotaAdjustment, QuotaAdjustmentError,
-    Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController, ThroughputStrategy,
-    ThroughputUpdate, TimeoutStage, UpdateError,
+    EstimateBasis, JobOptions, ManualClock, Overflow, Pacing, Quota, QuotaAdjustment,
+    QuotaAdjustmentError, Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController,
+    ThroughputStrategy, ThroughputUpdate, TimeoutStage, UpdateError,
 };
 use tokio::time::Instant;
 
@@ -246,6 +246,60 @@ async fn one_timer_serves_the_whole_queue() {
     drop(jobs);
 }
 
+// TC-019 across runtimes: the one timer is a task of one runtime, and a job
+// queued on another runtime still starts once the first is gone
+#[test]
+fn a_queued_job_starts_after_the_timers_runtime_is_dropped() {
+    let hour = SECOND * 3600;
+    let pace = ThroughputController::builder(1, hour, FIXED)
+        .build()
+        .unwrap();
+    let first = runtime(false);
+    first.block_on(async {
+        pace.run(ok()).await.unwrap();
+        let mut queued = pin!(pace.run(ok()));
+        assert!(poll!(queued.as_mut()).is_pending()); // the timer now belongs to `first`
+    });
+    let second = runtime(true);
+    let mut waiting = Box::pin(pace.run(ok()));
+    second.block_on(async { assert!(poll!(waiting.as_mut()).is_pending()) });
+    drop(first);
+    let outcome = second.block_on(async { tokio::time::timeout(hour * 3, waiting).await });
+    assert_eq!(outcome, Ok(Ok(())));
+}
+
+// TC-019 across runtimes: with a credit gate only time starts a job, so a timer
+// that went with its runtime is replaced at once, not at the next commit
+#[test]
+fn queued_jobs_survive_the_runtime_that_owned_the_timer() {
+    let clock = ManualClock::new();
+    let pace = per_second(1, FIXED).clock(clock.clone()).build().unwrap();
+    // One thread each, so that `advance` returns only after the woken tasks ran.
+    let (first, second) = (runtime(false), runtime(false));
+    let mut older = Box::pin(pace.run(ok()));
+    first.block_on(async {
+        pace.run(ok()).await.unwrap();
+        assert!(poll!(older.as_mut()).is_pending()); // waits for the next window
+        common::settle().await; // the timer runs as a task of `first`, and sleeps
+    });
+    let queued = {
+        let _inside = second.enter();
+        pace.spawn(ok())
+    };
+    // Nothing is submitted or finished from here on: only a timer starts jobs.
+    drop(first);
+    let started = second.block_on(async {
+        clock.advance(SECOND * 2).await; // one window for each waiting job
+        queued.now_or_never()
+    });
+    assert_eq!(
+        started,
+        Some(Ok(())),
+        "still queued after its window opened"
+    );
+    assert_eq!(pace.snapshot().queued, 0);
+}
+
 // TC-020: a listener may read the controller while the scheduler is at work
 #[tokio::test(start_paused = true)]
 async fn listeners_may_read_the_controller() {
@@ -264,6 +318,113 @@ async fn listeners_may_read_the_controller() {
     pace.run(ok()).await.unwrap();
     pace.run(ok()).await.unwrap();
     assert_eq!(seen.all(), [(1, None, 1), (1, None, 0)]);
+}
+
+// OB-003 for throughput limits: a listener whose destructor panics when it
+// detaches itself harms neither the job nor delivery
+#[tokio::test(start_paused = true)]
+async fn a_listener_whose_destructor_panics_is_isolated() {
+    let pace = per_second(5, FIXED).build().unwrap();
+    common::listen_once_then_explode(&pace);
+    let job = tokio::spawn({
+        let pace = pace.clone();
+        async move { pace.run(ok()).await }
+    });
+    assert!(matches!(job.await, Ok(Ok(()))), "the job is not harmed");
+    assert_eq!(pace.snapshot().listener_panics, 1);
+    let events = record(&pace);
+    pace.run(ok()).await.unwrap();
+    assert_eq!(events.outcomes().len(), 1, "events are still delivered");
+}
+
+// RC-007 for throughput limits: work that panics in its destructor after it
+// finished is reported as a panic
+#[tokio::test(start_paused = true)]
+async fn work_that_panics_in_its_destructor_is_reported_as_panicked() {
+    let pace = per_second(5, FIXED).build().unwrap();
+    let events = record(&pace);
+    let job = pace.spawn(common::ExplodesWhenDropped(common::Bomb));
+    assert!(tokio::spawn(job).await.unwrap_err().is_panic());
+    assert_eq!(events.outcomes()[0].1, limitful::JobOutcome::Panicked);
+    assert_eq!(pace.snapshot().in_flight, 0);
+}
+
+// QA-007 for throughput limits: a caller cancelled outside the queue does not
+// enter it when room appears
+#[tokio::test]
+async fn a_cancelled_waiter_never_enters_the_queue() {
+    let clock = ManualClock::new();
+    let pace = per_second(1, FIXED)
+        .max_queued(2)
+        .overflow(Overflow::Wait { max_waiting: 1 })
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&pace);
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let queued = [pace.spawn(ok()), pace.spawn(ok())];
+    let token = CancellationToken::new();
+    let options = JobOptions::new().id("waiter").cancellation(token.clone());
+    let mut waiter = pin!(pace.run_with(options, must_not_run()));
+    assert!(poll!(waiter.as_mut()).is_pending());
+    assert_eq!(pace.snapshot().waiting_for_queue, 1);
+    token.cancel();
+    clock.advance(SECOND).await; // one queued job starts, which makes room
+    let stage = CancelStage::PreAdmission;
+    assert_eq!(waiter.await, Err(Error::Cancelled { stage }));
+    assert!(!was_queued(&events, "waiter"));
+    clock.advance(SECOND).await;
+    assert!(join_all(queued).await.iter().all(Result::is_ok));
+}
+
+// QA-013 for throughput limits: a caller whose pre-admission timeout has passed
+// does not enter the queue when room appears, even if the timer is late
+#[tokio::test]
+async fn an_expired_waiter_never_enters_the_queue() {
+    let clock = LateClock::new();
+    let pace = ThroughputController::builder(1, SECOND * 3600, FIXED)
+        .max_queued(2)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&pace);
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let mut leaving = Box::pin(pace.run(ok()));
+    let mut staying = pin!(pace.run(ok()));
+    let mut waiter = pin!(pace.run_with(JobOptions::new().id("waiter"), must_not_run()));
+    for job in [leaving.as_mut(), staying.as_mut()] {
+        assert!(poll!(job).is_pending());
+    }
+    assert!(poll!(waiter.as_mut()).is_pending());
+    clock.jump(SECOND * 10); // and the timer, which cannot wake, has not looked
+    drop(leaving); // makes room
+    let stage = TimeoutStage::PreAdmission;
+    let outcome = poll!(waiter.as_mut()); // polled once: a job that got in would wait for ever
+    assert_eq!(
+        outcome,
+        std::task::Poll::Ready(Err(Error::TimedOut { stage }))
+    );
+    assert!(!was_queued(&events, "waiter"));
+}
+
+// JO-029 with D-037 for throughput limits: a cancelled twin does not block its key
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_twin_does_not_block_its_key() {
+    let pace = per_second(1, FIXED).build().unwrap();
+    let charge = pace
+        .wrap(|n: u32| async move { Ok::<_, ()>(n) })
+        .deduplicate_by(u32::to_string);
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let ahead = pace.spawn(ok()); // keeps the twin from the head of the queue
+    let first = charge.spawn(7);
+    first.cancel();
+    let second = charge.spawn(7);
+    let stage = CancelStage::Queued;
+    assert_eq!(first.await, Err(Error::Cancelled { stage }));
+    assert_eq!(second.await, Ok(7));
+    ahead.await.unwrap();
 }
 
 // TC-021: a drain keeps to the limit
@@ -344,6 +505,63 @@ async fn estimates_match_and_hopeless_deadlines_are_refused() {
         .unwrap();
     assert_eq!(zero.elapsed(), SECOND * 3);
     join_all(queued).await;
+}
+
+// JO-013 for throughput limits: a job whose deadline has passed or whose token
+// has fired cannot start now. The estimate still says when the controller
+// would start the job, also when that is after its deadline
+#[tokio::test(start_paused = true)]
+async fn a_job_that_would_be_refused_cannot_start_now() {
+    let pace = per_second(1, FIXED).build().unwrap();
+    let passed = JobOptions::new().deadline(StartDeadline::at(Instant::now() - SECOND));
+    assert!(pace.can_start_now(&JobOptions::new()));
+    assert!(!pace.can_start_now(&passed));
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(!pace.can_start_now(&JobOptions::new().cancellation(token)));
+
+    pace.run(ok()).await.unwrap(); // spends this window's credit
+    let tight = JobOptions::new().deadline(StartDeadline::within(MS * 100));
+    assert!(!pace.can_start_now(&tight));
+    let estimate = pace.estimated_start_at(&tight).unwrap();
+    assert_eq!(
+        estimate.starts_in(),
+        SECOND,
+        "after the deadline, and said so"
+    );
+    assert_eq!(
+        pace.run_with(tight, must_not_run()).await,
+        Err(Error::DeadlineUnreachable)
+    );
+}
+
+// JO-020 outside the queue, for throughput limits: the caller's deadline is a
+// queue-wait limit wherever the job waits
+#[tokio::test]
+async fn a_deadline_outside_the_queue_is_a_queue_wait_timeout() {
+    let clock = ManualClock::new();
+    let quota = Quota::Manual {
+        capacity: 1,
+        initial_credits: 1,
+    };
+    let pace = per_second(100, FIXED)
+        .quota(quota)
+        .max_queued(0)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND * 5)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    pace.run(ok()).await.unwrap(); // spends the quota: nobody can say when the next job starts
+    let deadline = JobOptions::new().deadline(StartDeadline::within(SECOND));
+    let late = pace.spawn_with(deadline, must_not_run());
+    let patient = pace.spawn(must_not_run());
+    assert_eq!(pace.snapshot().waiting_for_queue, 2);
+    clock.advance(SECOND).await;
+    let timed_out = |stage| Err(Error::TimedOut { stage });
+    assert_eq!(late.await, timed_out(TimeoutStage::QueueWait));
+    clock.advance(SECOND * 4).await;
+    assert_eq!(patient.await, timed_out(TimeoutStage::PreAdmission));
 }
 
 // A manual quota: no invented estimate, and an adjustment starts what waits
