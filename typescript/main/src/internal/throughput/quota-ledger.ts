@@ -122,6 +122,15 @@ export class QuotaLedger {
     this.#takenOverAt = this.#lastSpendAt;
   }
 
+  /** Whether both have as much left, and get more at the same time. */
+  isLevelWith(other: QuotaLedger, now: number): boolean {
+    const mine = this.#apply(now);
+    const theirs = other.#apply(now);
+    return (
+      mine.balance === theirs.balance && mine.appliedAt === theirs.appliedAt
+    );
+  }
+
   clone(): QuotaLedger {
     const { appliedAt, balance } = this.#ledger;
     return new QuotaLedger(this.#quota, appliedAt, balance, this.#lastSpendAt);

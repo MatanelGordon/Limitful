@@ -175,15 +175,20 @@ export class SharedMeter {
   }
 
   /**
-   * A new rule has no more left of its quota than a rule that is in force, or
-   * one that went before it.
+   * A new rule has as much left of its quota as the rules in force that have it.
+   * What it copied may be of another quota, so theirs counts, also if it is
+   * more. It has no more than a rule that went before it.
    */
   #takeOver(meter: ThroughputMeter, now: number): void {
     const key = meter.quota?.key;
     if (key === undefined) return;
+    let least: QuotaLedger | undefined;
     for (const { quota } of this.#sharing(key)) {
-      if (quota !== undefined) meter.restoreQuota(quota.clone(), now);
+      if (quota && !(least && least.balance(now) <= quota.balance(now))) {
+        least = quota;
+      }
     }
+    if (least !== undefined) meter.shareQuota(least, now);
     const spent = this.#spent.get(key);
     if (spent === undefined) return;
     this.#spent.delete(key);
