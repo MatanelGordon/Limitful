@@ -38,7 +38,7 @@ from .._synchronization import (
 from .._synchronization._share import LooseShare
 from .._time import Clock, resolve_clock
 from ._meter import build_gate
-from ._metered import MeteredScheduler, require_possible
+from ._metered import MeteredScheduler, require_possible, utilization
 
 T = TypeVar("T")
 I = TypeVar("I")  # noqa: E741  # the stub's name for the item type of `map`
@@ -221,23 +221,12 @@ class ThroughputController(QueueController):
             self._gate.set_effective_limit(self._clock.now(), limit)
 
     def _utilization(self) -> float:
-        """The share of the enforced rate in use: 1.0 when only the rate holds the head."""
-        now = self._clock.now()
-        gate = self._gate
-        effective = gate.effective_limit
-        available = gate.available_credits(now)
-        bucket = gate.strategy if isinstance(gate.strategy, TokenBucket) else None
-        cost = self._metered.head_cost()
-        if cost is not None:
-            quota = gate.quota_snapshot(now)
-            if quota is None or quota.balance >= cost:
-                # A window starts a job above the effective rate only when it is empty.
-                needed = cost if bucket is not None else min(cost, effective)
-                if self._options.smooth or available < needed:
-                    return 1.0
-        # A bucket stores up to its capacity whatever the rate is.
-        full = effective if bucket is None else bucket.capacity
-        return min(1.0, max(0.0, 1.0 - available / full))
+        return utilization(
+            self._gate,
+            head_cost=self._metered.head_cost(),
+            smooth=self._options.smooth,
+            now=self._clock.now(),
+        )
 
     def _begin_close(self, mode: CloseMode) -> None:
         with nullcontext() if self._adaptive is None else self._adaptive.closing():

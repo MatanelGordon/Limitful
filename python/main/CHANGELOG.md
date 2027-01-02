@@ -14,9 +14,9 @@ Nothing has been released yet. The first version will contain:
   `limitful.testing`.
 - `InMemorySynchronization`, and the Redis providers in `limitful[redis]` (concurrency
   claims only).
-- `synchronization=` on `RateController` (any scope) and `ThroughputController` (loose
-  scopes only). The group controllers refuse it.
+- `synchronization=` on `RateController` and `GroupedRateController`, and on
+  `ThroughputController` (loose scopes only). `DynamicGroupController` refuses it.
 - A Prometheus collector in `limitful[prometheus]`.
 
-Not included: `ParallelWorkers`, an OpenTelemetry extra, adaptive limits on group
-controllers, and `map` on group controllers.
+Not included: `ParallelWorkers`, an OpenTelemetry extra, adaptive limits on
+`GroupedRateController`, and `map` on group controllers.

@@ -65,7 +65,7 @@ class AdaptiveEngine:
         ceiling: int,
         classify: Callable[[Exception], OutcomeClass] | None = None,
     ) -> None:
-        _require_policy(policy)
+        require_policy(policy)
         if classify is not None and not callable(classify):
             raise TypeError(f"classify must be a function or None, got {type(classify).__name__}")
         if is_async(classify):
@@ -236,7 +236,7 @@ class AdaptiveEngine:
         return self._move(target, f"{what}-failed", error)
 
 
-def _require_policy(policy: object) -> None:
+def require_policy(policy: object) -> None:
     usable = {
         "__call__": callable(policy),
         "nominal": hasattr(policy, "nominal"),

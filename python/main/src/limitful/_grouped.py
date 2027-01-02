@@ -45,7 +45,8 @@ from ._scheduler import (
     wrapped_calls,
 )
 from ._snapshots import GroupedSnapshot, RateControllerSnapshot, SyncStatus
-from ._synchronization import SynchronizationScope
+from ._synchronization import GROUPED_CAPABILITIES, SynchronizationScope, require_capabilities
+from ._synchronization._driver import ClaimDriver
 from ._time import Clock
 
 T = TypeVar("T")
@@ -73,6 +74,12 @@ class GroupedRateController(ControllerResource):
     global slot goes to the group whose queued work has waited longest. A job's
     priority orders it inside its own group.
 
+    With `synchronization=`, the limits are shared through that scope: a job
+    starts only once the scope has granted it a place in its group and under the
+    ceiling, and waits in its queue until then. If the backend fails, this
+    controller runs on its share of both. The scope's provider is borrowed and
+    never closed.
+
     Do not await `aclose` from inside one of its own jobs: without a grace period
     the drain would wait for that job, which is waiting for the drain.
     """
@@ -94,8 +101,23 @@ class GroupedRateController(ControllerResource):
             if global_concurrency is None
             else ConcurrencyGate(require_int(global_concurrency, "global_concurrency", minimum=1))
         )
+        claims: dict[str, ClaimDriver] = {}
         if synchronization is not None:
-            raise ValueError("synchronization= is not supported for grouped controllers yet")
+            require_capabilities(
+                synchronization, GROUPED_CAPABILITIES, utility="GroupedRateController"
+            )
+            # One driver per group: a group the scope refuses must not stall the others.
+            claims = {
+                key: ClaimDriver(
+                    synchronization,
+                    limit=group.concurrency,
+                    group=key,
+                    global_limit=global_concurrency,
+                    running=self._running_under_ceiling,
+                )
+                for key, group in declared.items()
+            }
+        self._claims = claims
         super().__init__(
             kind="grouped-rate-controller",
             name=name,
@@ -111,6 +133,10 @@ class GroupedRateController(ControllerResource):
         )
         self._limits = {key: ConcurrencyGate(group.concurrency) for key, group in declared.items()}
         self._queues = {key: self._queue_for(key, group) for key, group in declared.items()}
+        for key, driver in claims.items():
+            driver.follow(
+                self._queues[key], dispatcher=self._dispatcher, hub=self._hub, source=self.name
+            )
         self._options = GroupedRateControllerOptions(
             groups=declared,
             default_group=self._default_group,
@@ -129,14 +155,23 @@ class GroupedRateController(ControllerResource):
             queue_wait_timeout=group.queue_wait_timeout,
             execution_timeout=group.execution_timeout,
         )
+        claims = self._claims.get(key)
         return Scheduler(
             self._dispatcher,
             self._hub,
             settings,
             source=self.name,
-            gates=(self._limits[key],),
+            gates=(self._limits[key],) if claims is None else (self._limits[key], claims),
             group=key,
         )
+
+    def _running_under_ceiling(self) -> int:
+        return sum(queue.in_flight for queue in self._queues.values())
+
+    async def _wait_closed(self) -> None:
+        await super()._wait_closed()
+        for claims in self._claims.values():
+            await claims.aclose()
 
     def _schedulers(self) -> Sequence[Scheduler]:
         return tuple(self._queues.values())
@@ -273,6 +308,7 @@ class GroupedRateController(ControllerResource):
     def _group_snapshot(self, key: str) -> RateControllerSnapshot:
         queue = self._queues[key]
         limit = self._limits[key].limit
+        claims = self._claims.get(key)
         return RateControllerSnapshot(
             name=self.name,
             state=self._state,
@@ -281,7 +317,9 @@ class GroupedRateController(ControllerResource):
             waiting_for_queue=queue.waiting_for_queue,
             max_queued=queue.settings.max_queued,
             totals=queue.totals(),
-            synchronization=SyncStatus("local", "healthy", 1, limit),
+            synchronization=(
+                SyncStatus("local", "healthy", 1, limit) if claims is None else claims.status(limit)
+            ),
             concurrency=self._options.groups[key].concurrency,
             effective_concurrency=limit,
         )

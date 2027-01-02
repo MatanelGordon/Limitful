@@ -170,7 +170,7 @@ def test_both_policies_hold_the_shared_child_options() -> None:
 
 
 # Nothing enforces these yet, so a value must be refused rather than stored.
-@pytest.mark.parametrize("option", ["adaptive", "synchronization"])
+@pytest.mark.parametrize("option", ["synchronization"])
 def test_an_option_nothing_enforces_yet_is_refused(option: str) -> None:
     message = f"{option}= is not supported for dynamic groups yet"
     with pytest.raises(ValueError, match=message):

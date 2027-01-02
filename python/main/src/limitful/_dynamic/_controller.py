@@ -7,6 +7,7 @@ jobs run. Nothing is ever submitted to a scheduler outside `_enter`.
 """
 
 import asyncio
+import contextlib
 import functools
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Hashable
@@ -453,7 +454,11 @@ class DynamicGroupController(ControllerResource):
         if self._expiry is not None:
             self._expiry.cancel()
             self._expiry = None
-        super()._begin_close(mode)
+        with contextlib.ExitStack() as closing:
+            for _, child in self._table.children():
+                if child.driver is not None:
+                    closing.enter_context(child.driver.closing())
+            super()._begin_close(mode)
 
     async def _wait_closed(self) -> None:
         # An eager task factory runs this inside whatever asked for the shutdown, which
