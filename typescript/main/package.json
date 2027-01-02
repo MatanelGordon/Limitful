@@ -1,7 +1,7 @@
 {
   "name": "limitful",
   "version": "0.0.0",
-  "description": "Limitful load-leveling utilities — TypeScript implementation",
+  "description": "Limit, queue, batch, retry and poll asynchronous work: concurrency and rate limits, per tenant or shared",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -14,8 +14,18 @@
   },
   "keywords": [
     "rate-limiting",
+    "rate-limiter",
     "load-leveling",
-    "concurrency"
+    "concurrency",
+    "throttle",
+    "queue",
+    "token-bucket",
+    "sliding-window",
+    "retry",
+    "backoff",
+    "batch",
+    "multi-tenant",
+    "typescript"
   ],
   "type": "module",
   "types": "./dist/index.d.ts",
