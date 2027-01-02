@@ -20,11 +20,13 @@ use std::{
     time::Duration,
 };
 
-use common::{LateClock, Log, Meter, PATIENCE, forever, ok, record, runtime, threads, within};
+use common::{
+    LateClock, Log, Meter, PATIENCE, forever, ok, record, runtime, settle, threads, within,
+};
 use futures::FutureExt;
 use limitful::{
     BoxFuture, CancelStage, Clock, ControllerEvent, ControllerState, DynamicGroupController, Error,
-    GroupPolicy, ManualClock, Shutdown, TokioClock,
+    GroupPolicy, ManualClock, Shutdown, ThroughputStrategy, TokioClock,
 };
 use tokio::time::Instant;
 
@@ -310,4 +312,53 @@ fn a_capacity_refusal_is_never_announced_after_the_end() {
         assert!(only_the_refused_job, "after `Closed`: {after:?}");
         assert_eq!(tenants.snapshot().refusals, 0, "no group slot was refused");
     });
+}
+
+/// One start an hour and ten queue places for every key, and a second for
+/// running work to end in once shutdown began.
+fn an_hourly_job<K>(_: &K) -> GroupPolicy {
+    GroupPolicy::throughput(1, SECOND * 3600, ThroughputStrategy::FixedWindow)
+        .max_queued(10)
+        .graceful_shutdown_period(SECOND)
+        .into()
+}
+
+/// A drain from one runtime while a group's queued job sits on another that
+/// nobody drives: `closed` must end at the end of the grace period.
+fn a_drain_with_a_job_on_an_idle_runtime(wait_first: bool) {
+    let tenants = DynamicGroupController::builder(an_hourly_job::<Key>)
+        .idle_time_to_live(TTL)
+        .max_active_groups(4)
+        .build()
+        .unwrap();
+    let (idle, main) = (runtime(false), runtime(true));
+    // The first job uses the hour up; the second waits, and is never polled.
+    let queued = idle.block_on(async {
+        tenants.run("a", ok()).await.unwrap();
+        let job = tenants.group("a").spawn(ok());
+        settle().await;
+        job
+    });
+    main.block_on(async {
+        let mut closed = std::pin::pin!(tenants.closed());
+        if wait_first {
+            assert!(futures::poll!(closed.as_mut()).is_pending());
+        }
+        tenants.close(Shutdown::Drain);
+        let ended = tokio::time::timeout(TTL, closed).await;
+        assert!(ended.is_ok(), "never closed");
+    });
+    drop((queued, idle));
+}
+
+// DGC-018, D-248 across runtimes: `closed` times the grace period of the groups
+#[test]
+fn a_grace_period_ends_for_groups_whose_jobs_sit_on_an_idle_runtime() {
+    within(PATIENCE, || a_drain_with_a_job_on_an_idle_runtime(false));
+}
+
+// DGC-018: also for a caller that asked for `closed` before the shutdown began
+#[test]
+fn a_grace_period_ends_for_a_caller_that_waited_for_the_groups() {
+    within(PATIENCE, || a_drain_with_a_job_on_an_idle_runtime(true));
 }

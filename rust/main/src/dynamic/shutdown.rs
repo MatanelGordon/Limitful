@@ -3,15 +3,18 @@
 
 use std::{
     collections::HashMap,
+    future::{Future, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    pin::pin,
     sync::{Arc, atomic::Ordering},
+    task::Poll,
 };
 
 use asyncband::completion::Completer;
 use tokio::time::Instant;
 
 use super::registry::{Creation, Group, Owner};
-use crate::{ControllerState, DynamicKey, Shutdown};
+use crate::{ControllerState, DynamicKey, Shutdown, engine::Engine};
 
 /// What the end of a shutdown leaves to be done with no lock held.
 struct Finished<K> {
@@ -57,11 +60,7 @@ impl<K: DynamicKey> Owner<K> {
             };
             // No group is added from here on: that needs the lock held here,
             // and finds the new phase.
-            let engines: Vec<_> = {
-                let live = self.live();
-                let groups = live.groups.values();
-                groups.map(|group| Arc::clone(&group.engine)).collect()
-            };
+            let engines = self.engines();
             if target == ControllerState::Cancelling {
                 // The children are told one after the other, and a slot that one
                 // gives back must not start a job in the next. So all of them stop
@@ -74,6 +73,7 @@ impl<K: DynamicKey> Owner<K> {
             }
             if target != phase {
                 self.enter(target, now);
+                self.closing.notify_waiters();
             }
             let nothing_to_wait_for = first && engines.is_empty();
             if first && !nothing_to_wait_for {
@@ -118,9 +118,51 @@ impl<K: DynamicKey> Owner<K> {
         self.end(finished);
     }
 
+    /// Resolves once every group has closed.
+    ///
+    /// The caller times the groups' shutdown as well: every job of a group may
+    /// sit on a runtime that nobody drives, and then no timer task acts.
     pub(super) async fn closed(&self) {
         // The completer lives in `self`, so it cannot be abandoned while we wait.
-        let _ = self.closed.wait().await;
+        let mut done = pin!(self.closed.wait());
+        // Listen before looking, so that no close slips in between.
+        let mut begun = pin!(self.closing.notified());
+        begun.as_mut().enable();
+        if self.is_open() {
+            let over = poll_fn(|cx| {
+                if done.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(true)
+                } else {
+                    begun.as_mut().poll(cx).map(|()| false)
+                }
+            })
+            .await;
+            if over {
+                return;
+            }
+        }
+        // Groups are made until the close, so they are listed only after it.
+        let engines = self.engines();
+        let groups = engines.iter().map(|engine| Box::pin(engine.closed()));
+        let mut groups: Vec<_> = groups.collect();
+        poll_fn(|cx| {
+            groups.retain_mut(|group| group.as_mut().poll(cx).is_pending());
+            done.as_mut().poll(cx).map(|_| ())
+        })
+        .await;
+    }
+
+    fn is_open(&self) -> bool {
+        matches!(
+            self.live().phase,
+            ControllerState::Created | ControllerState::Running
+        )
+    }
+
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        let live = self.live();
+        let groups = live.groups.values();
+        groups.map(|group| Arc::clone(&group.engine)).collect()
     }
 
     /// Every child has closed. Call it with `creation` held and `live` not.

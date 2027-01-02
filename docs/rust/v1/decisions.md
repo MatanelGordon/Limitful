@@ -2030,8 +2030,9 @@ shows the explicit bounded-channel bridge and its loss accounting. `tracing`,
 
 ### Why
 
-- **Nothing can be lost.** A callback runs right after the state change, so no
-  event waits in a buffer. A channel or a stream needs a buffer between the
+- **Nothing can be lost.** A callback runs right after the state change. Events
+  committed while another thread is delivering wait in that thread's queue,
+  which has no bound. A channel or a stream needs a buffer between the
   commit and the reader: bounded, it drops events when the reader is slow
   (broadcast reports them as `Lagged`); unbounded, it grows. For
   `DeferredRetryQueue`, whose `Finished` event *is* the outcome, a dropped

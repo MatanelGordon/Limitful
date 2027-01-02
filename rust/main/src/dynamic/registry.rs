@@ -21,6 +21,7 @@ use std::{
 };
 
 use asyncband::completion::{Completer, Completion};
+use tokio::sync::Notify;
 
 use super::{creation::Pending, policy::GroupPolicy, sweep::Sweep};
 use crate::{
@@ -46,6 +47,8 @@ pub(super) struct Owner<K> {
     pub(super) me: Weak<Self>,
     pub(super) config: Config<K>,
     pub(super) closed: Completion<()>,
+    /// Wakes the callers of `closed` when a shutdown begins.
+    pub(super) closing: Notify,
     /// Set when pending work is being cancelled: every child reads it.
     pub(super) cancelling: Arc<AtomicBool>,
     live: RwLock<Live<K>>,
@@ -121,6 +124,7 @@ impl<K: DynamicKey> Owner<K> {
             me: me.clone(),
             config,
             closed,
+            closing: Notify::new(),
             cancelling: Arc::default(),
             live: RwLock::new(Live {
                 phase: ControllerState::Created,
