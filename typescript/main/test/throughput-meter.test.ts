@@ -11,6 +11,13 @@ import { randomFrom } from "./support/random.js";
 const meterOf = (strategy: ThroughputStrategy, limit = 2) =>
   new ThroughputMeter({ limit, per: milliseconds(1_000), strategy }, 0);
 
+const quotaOf = (capacity: number): Quota => ({
+  type: "reset",
+  capacity,
+  credits: capacity,
+  every: milliseconds(1_000),
+});
+
 /** The clock reading of a real process, where doubles are coarse. */
 const EPOCH = 1_800_000_000_000;
 
@@ -175,6 +182,24 @@ describe("refunding when the allowance was full in between", () => {
     meter.spend(1, 500);
     meter.refund(1, 500);
     expect(meter.available(500)).toBe(1);
+  });
+
+  it("gives a smaller quota back no credits that it did not take", () => {
+    const rule = { limit: 99, per: milliseconds(1_000), strategy: bucket };
+    const old = new ThroughputMeter(
+      { ...rule, strategy: { ...bucket, capacity: 50 }, quota: quotaOf(10) },
+      0,
+    );
+    old.spend(3, 0);
+    // Seven are left, and the new quota holds five. So the three cost it nothing.
+    const meter = old.replaceRule({ ...old.rule, quota: quotaOf(5) }, 0);
+    meter.spend(4, 0);
+    meter.refund(3, 0);
+    expect(meter.quota?.balance(0)).toBe(1);
+    // Its own later starts can be refunded as before.
+    meter.spend(1, 10);
+    meter.refund(1, 10);
+    expect(meter.quota?.balance(10)).toBe(1);
   });
 
   it("does not count a start that never was after a change to a window", () => {
