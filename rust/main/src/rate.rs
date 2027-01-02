@@ -14,6 +14,12 @@ use crate::{
 /// Keeps at most `N` jobs in flight and the rest in a bounded queue.
 ///
 /// Clones are handles to the same controller and share its slots and queue.
+/// Build it once and keep it: a controller built per request limits nothing.
+///
+/// A job takes a slot when it starts and gives it back when its work has
+/// ended, whatever way it ended. It never retries, and it limits by
+/// concurrency only: for starts per period use a
+/// [`ThroughputController`](crate::ThroughputController).
 ///
 /// ```
 /// use limitful::RateController;
@@ -38,6 +44,17 @@ impl RateController {
     ///
     /// That number is a ceiling nothing exceeds. Zero is refused by
     /// [`build`](RateBuilder::build).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::RateController;
+    ///
+    /// // 16 database connections in use at most, and 500 callers in line.
+    /// let limit = RateController::builder(16).max_queued(500).build()?;
+    /// assert_eq!(limit.snapshot().concurrency, 16);
+    /// # Ok::<(), limitful::ConfigError>(())
+    /// ```
     pub fn builder(concurrency: usize) -> RateBuilder {
         RateBuilder {
             concurrency,
@@ -55,7 +72,35 @@ impl RateController {
 
     /// Attaches a listener until the returned [`Subscription`] is dropped.
     ///
-    /// Listeners run one at a time, in commit order, with no lock held.
+    /// Listeners run one at a time, in commit order, with no lock held. They
+    /// are called synchronously by a thread that is changing the controller,
+    /// so keep them quick. One that panics is isolated and counted in
+    /// [`RateSnapshot::listener_panics`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{ControllerEvent, RateController};
+    /// use std::sync::{Arc, Mutex};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let limit = RateController::builder(8).build()?;
+    /// let started = Arc::new(Mutex::new(Vec::new()));
+    /// let sink = Arc::clone(&started);
+    /// let subscription = limit.subscribe(move |event| {
+    ///     if let ControllerEvent::JobStarted { job_id, .. } = event {
+    ///         sink.lock().unwrap().push(job_id.to_string());
+    ///     }
+    /// });
+    ///
+    /// let options = limitful::JobOptions::new().id("report-42");
+    /// limit.run_with(options, async { Ok::<_, std::io::Error>(()) }).await?;
+    /// assert_eq!(*started.lock().unwrap(), ["report-42"]);
+    /// drop(subscription); // detaches the listener
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn subscribe(
         &self,
         listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,
@@ -64,6 +109,18 @@ impl RateController {
     }
 
     /// The controller's state now, as a value that never changes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{ControllerState, RateController};
+    ///
+    /// let limit = RateController::builder(8).max_queued(100).build()?;
+    /// let now = limit.snapshot();
+    /// assert_eq!(now.state, ControllerState::Created); // no job yet
+    /// assert_eq!((now.concurrency, now.in_flight, now.queued), (8, 0, 0));
+    /// # Ok::<(), limitful::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn snapshot(&self) -> RateSnapshot {
         let reading = self.engine.read();
@@ -90,6 +147,10 @@ impl RateController {
     /// [`Error::Closed`](crate::Error::Closed).
     ///
     /// A later `CancelPending` escalates a drain. Any other repeat does nothing.
+    ///
+    /// Callers waiting for room in a full queue get `Error::Closed` as well.
+    /// See [`Shutdown`] for what each mode does with queued and running jobs,
+    /// and [`closed`](Self::closed) to wait for the end.
     pub fn close(&self, mode: Shutdown) {
         self.engine.close(mode);
     }
@@ -99,6 +160,23 @@ impl RateController {
     /// # Cancel safety
     ///
     /// Dropping it stops the wait, not the shutdown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{RateController, Shutdown};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let limit = RateController::builder(8).build()?;
+    /// limit.close(Shutdown::Drain);
+    /// // Bound the wait yourself: a drain takes as long as the accepted work.
+    /// let drained = tokio::time::timeout(Duration::from_secs(25), limit.closed()).await;
+    /// assert!(drained.is_ok());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn closed(&self) {
         self.engine.closed().await;
     }
@@ -127,6 +205,27 @@ impl fmt::Debug for RateController {
 }
 
 /// Configures a [`RateController`].
+///
+/// Every option has a default, so `RateController::builder(n).build()` is a
+/// complete controller: a queue of 1,024 jobs that rejects when full, and no
+/// timeouts.
+///
+/// ```
+/// use limitful::{Overflow, RateController};
+/// use std::time::Duration;
+///
+/// let limit = RateController::builder(32)
+///     .name("payments")
+///     .max_queued(2_000)
+///     .overflow(Overflow::Wait { max_waiting: 500 })
+///     .pre_admission_timeout(Duration::from_secs(1))
+///     .queue_wait_timeout(Duration::from_secs(2))
+///     .execution_timeout(Duration::from_secs(10))
+///     .graceful_shutdown_period(Duration::from_secs(20))
+///     .build()?;
+/// # let _ = limit;
+/// # Ok::<(), limitful::ConfigError>(())
+/// ```
 #[must_use = "a builder does nothing until `build`"]
 pub struct RateBuilder {
     concurrency: usize,
@@ -156,6 +255,30 @@ impl RateBuilder {
     /// `1..=concurrency`; `None` keeps the current one. It runs on the timer, so
     /// it must be quick and do no I/O. A panic keeps the current value and is
     /// counted in the snapshot.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::RateController;
+    /// use std::sync::{
+    ///     Arc,
+    ///     atomic::{AtomicBool, Ordering},
+    /// };
+    ///
+    /// // Your own task keeps this flag up to date.
+    /// let replica_lagging = Arc::new(AtomicBool::new(false));
+    /// let lagging = Arc::clone(&replica_lagging);
+    ///
+    /// let limit = RateController::builder(64) // the ceiling; the sampler only goes below it
+    ///     .concurrency_sampler(move |sample| {
+    ///         let wanted = if lagging.load(Ordering::Relaxed) { 8 } else { sample.concurrency };
+    ///         Some(wanted)
+    ///     })
+    ///     .max_scaling_delta(8) // move by at most 8 per sample
+    ///     .build()?;
+    /// # let _ = limit;
+    /// # Ok::<(), limitful::ConfigError>(())
+    /// ```
     pub fn concurrency_sampler(
         mut self,
         sampler: impl Fn(&SampleContext) -> Option<usize> + Send + Sync + 'static,
@@ -164,31 +287,39 @@ impl RateBuilder {
         self
     }
 
-    /// How often the sampler runs. The default is one second.
+    /// How often the sampler runs. The default is one second. It needs a
+    /// [`concurrency_sampler`](Self::concurrency_sampler), and zero is refused
+    /// by [`build`](Self::build).
     pub fn sample_interval(mut self, interval: Duration) -> Self {
         self.sample_interval = Some(interval);
         self
     }
 
-    /// The largest change one sample may make. The default is one.
+    /// The largest change one sample may make. The default is one. It needs a
+    /// [`concurrency_sampler`](Self::concurrency_sampler), and zero is refused
+    /// by [`build`](Self::build).
     pub fn max_scaling_delta(mut self, delta: usize) -> Self {
         self.max_scaling_delta = Some(delta);
         self
     }
 
-    /// Reads time from `clock` instead of tokio's.
+    /// Reads time from `clock` instead of tokio's. Tests pass a
+    /// [`ManualClock`](crate::ManualClock) to step through timeouts.
     pub fn clock(mut self, clock: impl Clock) -> Self {
         self.clock = Arc::new(clock);
         self
     }
 
-    /// Names the controller in events. Generated when not set.
+    /// Names the controller in events, as `controller_id`. Generated when not
+    /// set.
     pub fn name(mut self, name: impl Into<Arc<str>>) -> Self {
         self.name = Some(name.into());
         self
     }
 
-    /// Attaches a listener that sees every event from the first one.
+    /// Attaches a listener that sees every event from the first one. It stays
+    /// for the controller's life; use [`RateController::subscribe`] for one
+    /// that can be detached.
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
         self.listener = Some(Arc::new(listener));
         self
@@ -198,7 +329,15 @@ impl RateBuilder {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Invalid`] names the first option that cannot be used.
+    /// [`ConfigError::Invalid`] names the first option that cannot be used:
+    ///
+    /// - a `concurrency` of zero;
+    /// - a timeout, a grace period or a `sample_interval` of zero;
+    /// - `pre_admission_timeout` with `Overflow::Reject`, under which nobody
+    ///   waits;
+    /// - a `max_scaling_delta` of zero;
+    /// - `sample_interval` or `max_scaling_delta` without a
+    ///   `concurrency_sampler`.
     pub fn build(self) -> Result<RateController, ConfigError> {
         if self.concurrency == 0 {
             return Err(ConfigError::invalid("concurrency", "must be at least 1"));
@@ -261,6 +400,9 @@ pub struct Totals {
 }
 
 /// A [`RateController`]'s state at one moment.
+///
+/// It is a plain value: reading it holds no lock, and it does not change when
+/// the controller does. [`RateController::snapshot`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RateSnapshot {
