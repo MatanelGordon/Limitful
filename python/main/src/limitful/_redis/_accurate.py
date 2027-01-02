@@ -100,6 +100,8 @@ class _AccurateScope(RedisScope):
         self._faulty_since = 0.0
         # Claims of cancelled callers that are still being taken back, by claim id.
         self._undoing: dict[str, asyncio.Task[None]] = {}
+        # The claim call a caller is waiting for, by claim id.
+        self._asking: dict[str, asyncio.Task[Answer]] = {}
         # Removals not yet sent, by the keys they are removed from.
         self._batches: dict[tuple[str, ...], _Batch] = {}
         # What ran here at the last recovery that capped it, by group.
@@ -348,12 +350,16 @@ class _AccurateScope(RedisScope):
         arguments: list[str | int] = [membership.lease_ms, held.member, *limits]
         call = self._provider.spawn(self._provider.send_claim(self, held.keys, arguments))
         call.add_done_callback(lambda _: self._provider.calls.give_back())
+        self._asking[claim_id] = call
         try:
             await asyncio.wait((call,))
         except asyncio.CancelledError:
             undo = self._provider.spawn(self._undo(call, claim_id, held))
             self._undoing[claim_id] = undo
             raise
+        finally:
+            if self._asking.get(claim_id) is call:
+                del self._asking[claim_id]
         if self._provider.is_closed:
             self._discard(claim_id, held)
             raise ControllerClosedError(source=self._provider.name)
@@ -363,6 +369,10 @@ class _AccurateScope(RedisScope):
         """Take back what a cancelled caller's claim may still get."""
         try:
             await asyncio.wait((call,))
+            # A retry made before this cancellation was seen is out already. Its
+            # answer decides: removing now could take back what it is granted.
+            while (retry := self._asking.get(claim_id)) is not None:
+                await asyncio.wait((retry,))
             removal = self._discard(claim_id, held)
             if removal is not None:
                 await asyncio.wait((removal,))

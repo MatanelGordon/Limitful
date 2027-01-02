@@ -265,10 +265,7 @@ class World:
         elif roll < 0.75 and self.calls:
             rng.choice(self.calls).cancel()
         elif roll < 0.85:
-            # Not from a rejection: a drain turns its waiting room away in a loop that an
-            # eager escalation breaks with a `KeyError` (reported, not fixed in this change).
-            if not isinstance(event, JobRejected):
-                self.close("drain" if rng.random() < 0.5 else "cancel-pending")
+            self.close("drain" if rng.random() < 0.5 else "cancel-pending")
         elif roll < 0.92:
             self.controller.snapshot()
         elif self.gates:

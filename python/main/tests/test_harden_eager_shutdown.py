@@ -45,7 +45,11 @@ async def eager() -> AsyncIterator[None]:
 
 
 Controller = (
-    RateController | GroupedRateController | DynamicGroupController | AsyncAccumulator[str, str]
+    RateController
+    | ThroughputController
+    | GroupedRateController
+    | DynamicGroupController
+    | AsyncAccumulator[str, str]
 )
 Call = Callable[[str, str], Coroutine[Any, Any, str]]
 
@@ -285,6 +289,8 @@ async def test_an_accumulator_listener_may_escalate_during_close(
 
     assert closing.done()
     closing.result()
+    assert acted and acted[0].done()
+    acted[0].result()
     assert all(call.done() for call in calls)
     assert work.ran == ["A"]
     assert controller.snapshot().totals.rejected == 2

@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import heapq
 import itertools
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from typing import Protocol
 
 from .._time import Clock
@@ -154,7 +154,7 @@ class Dispatcher:
         self.pump_changed()
 
     @contextlib.contextmanager
-    def held(self) -> Iterator[None]:
+    def held(self) -> Generator[None, None, None]:
         """Start and admit nothing inside the block; call `pump` after it.
 
         For a change that announces job after job, as a shutdown does: a listener
