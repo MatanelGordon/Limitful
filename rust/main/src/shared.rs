@@ -586,15 +586,22 @@ impl<T, E> Attached<T, E> {
                 };
             }
         }
-        if let Poll::Ready(outcome) = self.ending.as_mut().poll(cx) {
-            return Poll::Ready(outcome);
-        }
+        let ending = self.ending.as_mut().poll(cx);
         let cancelled = self.cancelled.as_mut();
-        if cancelled.is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready()) {
-            let stage = job.stage();
-            return Poll::Ready(Err(Error::Cancelled { stage }));
+        let cancelled = cancelled.is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready());
+        // Accepted, and never started: a job refused at submission keeps its
+        // refusal, as a plain call does.
+        let never_ran = watch.is_some_and(|job| job.started().is_none());
+        match ending {
+            // A token is its caller's own: if the job never started, what became
+            // of it for the others does not answer a caller who cancelled.
+            Poll::Ready(outcome) if !(cancelled && never_ran) => Poll::Ready(outcome),
+            _ if cancelled => {
+                let stage = job.stage();
+                Poll::Ready(Err(Error::Cancelled { stage }))
+            }
+            _ => Poll::Pending,
         }
-        Poll::Pending
     }
 }
 

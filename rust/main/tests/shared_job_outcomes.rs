@@ -181,6 +181,34 @@ async fn a_job_refused_for_its_group_is_not_joined() {
     );
 }
 
+// JO-034 with D-252: a caller's own cancellation is its outcome, whatever the
+// other callers' deadlines made of a job that never started
+#[tokio::test]
+async fn a_cancelled_caller_is_not_told_of_anothers_deadline() {
+    let clock = ManualClock::new();
+    let limit = RateController::builder(1)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let load = share(&limit, loader());
+    let token = CancellationToken::new();
+    let options = JobOptions::new().cancellation(token.clone());
+    let mut cancelled = pin!(load.call_with(1, options));
+    assert!(poll!(cancelled.as_mut()).is_pending());
+    let mut hurried = pin!(load.call_with(1, within(SECOND)));
+    assert!(poll!(hurried.as_mut()).is_pending());
+    token.cancel();
+    // Neither caller is polled until the slot frees, after the deadline.
+    clock.advance(SECOND * 2).await;
+    held.finish(()).await;
+    settle().await;
+    let stage = TimeoutStage::QueueWait;
+    assert_eq!(hurried.await, Err(Error::TimedOut { stage }));
+    let stage = CancelStage::Queued;
+    assert_eq!(cancelled.await, Err(Error::Cancelled { stage }));
+}
+
 fn room_for_one() -> RateController {
     RateController::builder(1)
         .max_queued(0)
