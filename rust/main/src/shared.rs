@@ -16,7 +16,7 @@ use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
-    BoxFuture, CancelStage, Error, JobId, JobOptions, Run, StartDeadline, TimeoutStage,
+    BoxFuture, CancelStage, Clock, Error, JobId, JobOptions, Run, StartDeadline, TimeoutStage,
     engine::{Admission, Request, Watch},
     error::Refusal,
     wrap::KeyFn,
@@ -100,6 +100,20 @@ where
     ///
     /// Nothing happens before the first poll. The job runs as a tokio task, and
     /// the function is called once it is admitted.
+    ///
+    /// # Errors
+    ///
+    /// The returned future resolves to the outcome that every caller of the job
+    /// shares: the function's error as [`Error::Task`] holding an `Arc<E>`, or
+    /// what kept the job from finishing, such as [`Error::QueueFull`],
+    /// [`Error::TimedOut`] or [`Error::Closed`]. Polled outside a tokio runtime,
+    /// it resolves to [`Error::InvalidJobOptions`], because there is nowhere to
+    /// run the job.
+    ///
+    /// # Panics
+    ///
+    /// The returned future panics if the function panicked: the panic is raised
+    /// again in every caller. It also panics if it is polled after completion.
     pub fn call(&self, input: I) -> CoalescedCall<T, E> {
         self.call_with(input, JobOptions::new())
     }
@@ -107,9 +121,22 @@ where
     /// [`call`](Self::call) with an id, a start deadline and a cancellation token
     /// of this caller's own.
     ///
-    /// A caller whose deadline passes before the job starts leaves with
-    /// [`Error::TimedOut`], and the job stays for the others. A priority or a cost
-    /// is [`Error::InvalidJobOptions`]: one job cannot have two of either.
+    /// # Errors
+    ///
+    /// As for [`call`](Self::call), and these are this caller's alone, while the
+    /// job stays for the others:
+    ///
+    /// - [`Error::InvalidJobOptions`] for a priority or a cost: one job cannot
+    ///   have two of either.
+    /// - [`Error::DeadlineUnreachable`] if the job provably starts after this
+    ///   caller's deadline. A job that has already started meets every deadline.
+    /// - [`Error::TimedOut`] if the deadline passes before the job starts.
+    /// - [`Error::Cancelled`] once this caller's token fires, with the stage the
+    ///   job is in.
+    ///
+    /// # Panics
+    ///
+    /// As for [`call`](Self::call).
     pub fn call_with(&self, input: I, options: JobOptions) -> CoalescedCall<T, E> {
         let this = self.clone();
         CoalescedCall {
@@ -140,64 +167,80 @@ where
                 reason: "a shared job runs as a task; call it from inside a tokio runtime".into(),
             });
         };
-        if cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(Error::Cancelled {
-                stage: CancelStage::PreAdmission,
-            });
+        if let Some(token) = cancellation.as_ref().filter(|token| token.is_cancelled()) {
+            return Err(self.cancelled_before(caller_id, token.clone()));
         }
         let key = (self.key)(&input);
         let Ok(jobs) = Arc::clone(&self.jobs).downcast::<Jobs<T, E>>() else {
             unreachable!("`new` fixed the outcome types of this function")
         };
 
+        let clock = Arc::clone(self.admission.clock());
         let (seat, completer) = jobs.sit(&key, &caller_id);
         let job = Arc::clone(&seat.job);
-        let mut caller = Some(Caller(seat));
-        let start_by = deadline.and_then(|deadline| deadline.resolve(self.admission.clock().now()));
+        let mut start_by = deadline.and_then(|deadline| deadline.resolve(clock.now()));
         if let Some(completer) = completer {
+            let free = FreeKey(seat.again());
             let publisher = Publisher {
-                seat: Seat {
-                    jobs,
-                    key,
-                    job: Arc::clone(&job),
-                },
+                seat: seat.again(),
                 completer: Some(completer),
             };
+            let mut caller = Some(Caller(seat));
             let f = self.f;
-            let work = async move { f(input).await };
+            let work = async move {
+                // Dropped when the work ends, however it ends, and so before the
+                // job is announced finished.
+                let _free = free;
+                f(input).await
+            };
             let start = Start {
                 admission: self.admission.clone(),
                 name: self.name,
                 runtime,
             };
             start.run(publisher, &mut caller, work, deadline);
-        } else {
-            let hopeless = start_by.is_some_and(|start_by| {
-                job.watch
-                    .get()
-                    .is_some_and(|watch| !watch.may_start_by(start_by))
-            });
-            if hopeless {
-                drop(caller);
-                return refuse(Error::DeadlineUnreachable);
-            }
-            self.admission
-                .announce_coalesced(self.name.clone(), job.id.clone(), caller_id);
+            let Some(caller) = caller else {
+                return Err(Error::DeadlineUnreachable);
+            };
+            return Ok(Attached::new(caller, cancellation, start_by, &*clock));
         }
-        let Some(caller) = caller else {
-            return Err(Error::DeadlineUnreachable);
+        let caller = Caller(seat);
+        let watch = job.watch.get();
+        if watch.is_some_and(|watch| watch.started().is_some()) {
+            // A job that has started meets every deadline, even one already past.
+            start_by = None;
+        }
+        let hopeless = start_by
+            .is_some_and(|start_by| watch.is_some_and(|watch| !watch.may_start_by(start_by)));
+        if hopeless {
+            drop(caller);
+            return refuse(Error::DeadlineUnreachable);
+        }
+        self.admission
+            .announce_coalesced(self.name.clone(), job.id.clone(), caller_id);
+        Ok(Attached::new(caller, cancellation, start_by, &*clock))
+    }
+
+    /// Refuses a call whose token had fired before it began. The engine announces
+    /// it as it announces a plain call: a job that ended before it was admitted.
+    fn cancelled_before(self, caller_id: JobId, token: CancellationToken) -> Refusal {
+        let stage = CancelStage::PreAdmission;
+        let request = Request {
+            options: JobOptions {
+                id: Some(caller_id),
+                cancellation: Some(token),
+                ..JobOptions::new()
+            },
+            task_name: self.name,
+            dedupe: None,
+            deadline_only_checked: false,
         };
-        let ending = Arc::clone(&job);
-        let clock = self.admission.clock();
-        Ok(Attached {
-            ending: Box::pin(async move { ending.outcome().await }),
-            cancelled: cancellation.map(|token| Box::pin(token.cancelled_owned())),
-            deadline: start_by.map(|at| (at, clock.sleep_until(at))),
-            caller,
-        })
+        // A job whose token has fired is never accepted; if it were, dropping it
+        // here would take it out again.
+        match self.admission.admit(request) {
+            Err(refusal) => refusal,
+            Ok(_) => Error::Cancelled { stage },
+        }
     }
 }
 
@@ -328,6 +371,15 @@ struct Seat<T, E> {
 }
 
 impl<T, E> Seat<T, E> {
+    /// The same place once more, for another holder.
+    fn again(&self) -> Self {
+        Self {
+            jobs: Arc::clone(&self.jobs),
+            key: self.key.clone(),
+            job: Arc::clone(&self.job),
+        }
+    }
+
     /// Takes one caller off the job. The last one cancels it.
     fn leave(&self) {
         {
@@ -363,6 +415,17 @@ impl<T, E> Seat<T, E> {
     }
 }
 
+/// Frees the job's key when dropped. The work holds it, so a call made once the
+/// work is over starts a new job, even a call made by a listener that hears
+/// the job finish.
+struct FreeKey<T, E>(Seat<T, E>);
+
+impl<T, E> Drop for FreeKey<T, E> {
+    fn drop(&mut self) {
+        self.0.remove();
+    }
+}
+
 /// Ends the shared job exactly once. Dropping it unpublished, as when the runtime
 /// shuts down, leaves every caller with a cancellation.
 struct Publisher<T, E> {
@@ -372,7 +435,8 @@ struct Publisher<T, E> {
 
 impl<T, E> Publisher<T, E> {
     fn publish(&mut self, ending: Ending<T, E>) {
-        // First off the map: a call from now on must not see an old outcome.
+        // First off the map, if the job never ran: a call from now on must not
+        // see an old outcome.
         self.seat.remove();
         if let Some(completer) = self.completer.take() {
             let _ = completer.complete(ending);
@@ -391,10 +455,19 @@ impl<T: Clone, E> Shared<T, E> {
         match self.ending.wait().await {
             Ok(Ending::Outcome(outcome)) => outcome.clone(),
             Ok(Ending::Panicked(message)) => repeat_panic(message.as_deref()),
+            // The task went away with its runtime, in whatever stage the job was.
             Err(_) => Err(Error::Cancelled {
-                stage: CancelStage::Executing,
+                stage: self.stage(),
             }),
         }
+    }
+}
+
+impl<T, E> Shared<T, E> {
+    /// The stage that a caller leaving now is in.
+    fn stage(&self) -> CancelStage {
+        let watch = self.watch.get();
+        watch.map_or(CancelStage::PreAdmission, Watch::stage)
     }
 }
 
@@ -411,6 +484,9 @@ fn repeat_panic(message: Option<&str>) -> ! {
 ///
 /// Dropping it detaches this caller only. When the last caller is gone, the job is
 /// cancelled: removed if it is queued, its work dropped if it is running.
+///
+/// If the runtime that runs the job shuts down, the callers that remain get
+/// [`Error::Cancelled`] with the stage the job was in.
 #[must_use = "futures do nothing unless awaited"]
 pub struct CoalescedCall<T, E> {
     state: State<T, E>,
@@ -439,9 +515,27 @@ impl<T, E> Drop for Caller<T, E> {
     }
 }
 
+impl<T: Clone + Send + Sync + 'static, E: Send + Sync + 'static> Attached<T, E> {
+    fn new(
+        caller: Caller<T, E>,
+        cancellation: Option<CancellationToken>,
+        start_by: Option<Instant>,
+        clock: &dyn Clock,
+    ) -> Self {
+        let job = Arc::clone(&caller.0.job);
+        Self {
+            ending: Box::pin(async move { job.outcome().await }),
+            cancelled: cancellation.map(|token| Box::pin(token.cancelled_owned())),
+            deadline: start_by.map(|at| (at, clock.sleep_until(at))),
+            caller,
+        }
+    }
+}
+
 impl<T, E> Attached<T, E> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<T, E>> {
-        let watch = self.caller.0.job.watch.get();
+        let job = &self.caller.0.job;
+        let watch = job.watch.get();
         if let Some((start_by, sleep)) = &mut self.deadline {
             let started = watch.and_then(Watch::started);
             let missed = match started {
@@ -464,7 +558,7 @@ impl<T, E> Attached<T, E> {
         }
         let cancelled = self.cancelled.as_mut();
         if cancelled.is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready()) {
-            let stage = watch.map_or(CancelStage::PreAdmission, Watch::stage);
+            let stage = job.stage();
             return Poll::Ready(Err(Error::Cancelled { stage }));
         }
         Poll::Pending
@@ -485,7 +579,7 @@ impl<T, E> Future for CoalescedCall<T, E> {
             }
         }
         let State::Attached(attached) = &mut self.state else {
-            return crate::run::polled_after_completion();
+            polled_after_completion()
         };
         let polled = attached.poll(cx);
         if polled.is_ready() {
@@ -493,6 +587,12 @@ impl<T, E> Future for CoalescedCall<T, E> {
         }
         polled
     }
+}
+
+/// The caller broke the `Future` contract, as with any `async` block.
+#[allow(clippy::panic)]
+fn polled_after_completion() -> ! {
+    panic!("`CoalescedCall` polled after completion")
 }
 
 impl<T, E> fmt::Debug for CoalescedCall<T, E> {

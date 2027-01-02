@@ -338,16 +338,19 @@ impl SettingsService {
   that caller its cancelled outcome. When the last caller leaves, the job is
   cancelled: removed if queued, its work future dropped if running
   ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
-- **Nothing is cached.** Once the outcome is delivered, the next call with the
-  key starts a new job. A panic in the job is raised again in every attached
-  caller.
+- **Nothing is cached.** Once the work has ended, the next call with the key
+  starts a new job, even a call made by a listener that hears `JobFinished`. A
+  panic in the job is raised again in every attached caller.
 - **Each caller keeps its own `deadline`, `id` and `cancellation`**, the first
   caller included ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
   A caller whose deadline passes before the job starts leaves with
   `TimedOut { stage: QueueWait }`, or `DeadlineUnreachable` when that is
   provable at submission. The job stays for the others; when the last caller
   leaves, the job is cancelled. A job that has already started meets every
-  joining caller's deadline.
+  joining caller's deadline, even one that is already past.
+- **A token that has already fired** gives `Cancelled { stage: PreAdmission }`
+  and one `JobFinished` event under the caller's id, as for a plain call. The
+  caller never attaches.
 - **`priority` and `cost` are rejected** with `Error::InvalidJobOptions`: one
   job cannot have two of either.
 - **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper

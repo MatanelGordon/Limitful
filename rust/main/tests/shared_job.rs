@@ -5,7 +5,7 @@ mod common;
 
 use std::{pin::pin, sync::Arc, time::Duration};
 
-use common::{Log, MS, hold, ok, record};
+use common::{Log, MS, Meter, hold, ok, record};
 use futures::{FutureExt, future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, Coalesced, ControllerEvent, Error, JobOptions, ManualClock,
@@ -303,19 +303,31 @@ fn outside_a_runtime_the_call_is_refused() {
     assert!(matches!(outcome, Err(Error::InvalidJobOptions { .. })));
 }
 
+// JO-031, JO-036, RC-001 on several threads: every call starts a job or joins
+// one, every job ends, and the limit holds throughout
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_callers_never_hang() {
+    const CALLS: u32 = 4_000;
     let limit = RateController::builder(3)
         .max_queued(10_000)
         .build()
         .unwrap();
+    let events = record(&limit);
+    let (meter, runs) = (Meter::default(), Log::default());
     let load = limit
-        .wrap(|n: u32| async move {
-            tokio::task::yield_now().await;
-            Ok::<_, ()>(n)
+        .wrap({
+            let (meter, runs) = (meter.clone(), runs.clone());
+            move |n: u32| {
+                let (meter, runs) = (meter.clone(), runs.clone());
+                async move {
+                    runs.push(n);
+                    meter.measure(tokio::task::yield_now()).await;
+                    Ok::<_, ()>(n)
+                }
+            }
         })
         .share_job_by(ToString::to_string);
-    let calls = (0..4_000_u32).map(|n| {
+    let calls = (0..CALLS).map(|n| {
         let call = load.call(n % 5);
         tokio::spawn(async move {
             if n % 3 == 0 {
@@ -327,7 +339,36 @@ async fn concurrent_callers_never_hang() {
             assert_eq!(call.await, Ok(n % 5));
         })
     });
-    assert!(join_all(calls).await.iter().all(Result::is_ok));
+    // A hang fails the test instead of blocking it.
+    let patience = Duration::from_secs(120);
+    let calls = tokio::time::timeout(patience, join_all(calls)).await;
+    assert!(calls.expect("a caller hangs").iter().all(Result::is_ok));
     limit.close(Shutdown::Drain);
-    limit.closed().await;
+    let closed = tokio::time::timeout(patience, limit.closed()).await;
+    closed.expect("a job never ended");
+
+    let count = |wanted: fn(&ControllerEvent) -> bool| {
+        let events = events.all();
+        events.iter().filter(|event| wanted(event)).count()
+    };
+    let joined = || count(|event| matches!(event, ControllerEvent::CallCoalesced { .. }));
+    let accounted = || events.outcomes().len() + joined();
+    // Another thread may still be handing the last events to the listener.
+    let all_told = async {
+        while accounted() < CALLS as usize {
+            tokio::task::yield_now().await;
+        }
+    };
+    let all_told = tokio::time::timeout(patience, all_told).await;
+    all_told.expect("a job or a join per call");
+    let started = count(|event| matches!(event, ControllerEvent::JobStarted { .. }));
+    let jobs = events.outcomes().len();
+    assert_eq!(jobs + joined(), CALLS as usize, "a job or a join per call");
+    assert!(started <= jobs, "{started} starts of {jobs} jobs");
+    let runs = runs.all().len();
+    assert!(
+        (5..=started).contains(&runs),
+        "{runs} runs, {started} starts"
+    );
+    assert!((1..=3).contains(&meter.peak()), "peak {}", meter.peak());
 }
