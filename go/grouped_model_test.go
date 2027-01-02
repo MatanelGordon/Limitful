@@ -24,12 +24,18 @@ type groupModel struct {
 	check  func(quiet bool) // of the snapshot; quiet means that nothing can move
 	limits map[string]int   // of each key
 	global int              // or zero
+	rated  string           // the key of a throughput group, or empty
 
 	groups map[string]*meter
 	all    meter
 	mu     sync.Mutex
 	trials map[string]*trial
+	starts []time.Time // of rated
 }
+
+// A rated group starts two jobs in every ratedPeriod, which is longer than most
+// times to live.
+const ratedPeriod = 10 * time.Millisecond
 
 func newGroupModel(t *testing.T, limits map[string]int, global int) *groupModel {
 	m := &groupModel{t: t, limits: limits, global: global, groups: map[string]*meter{}, trials: map[string]*trial{}}
@@ -62,6 +68,11 @@ func (m *groupModel) run(ctx context.Context, cancel context.CancelFunc, key str
 	go func() {
 		tr.err = m.gate(key).DoWith(ctx, job, func(ctx context.Context) error {
 			tr.ran.Add(1)
+			if key == m.rated {
+				m.mu.Lock()
+				m.starts = append(m.starts, time.Now())
+				m.mu.Unlock()
+			}
 			m.all.during(func() { m.groups[key].during(func() { work(ctx) }) })
 			return nil
 		})
@@ -76,8 +87,13 @@ func (m *groupModel) finish() {
 		m.t.Errorf("%d still running, peak %d of %d", running, peak, m.global)
 	}
 	for key, group := range m.groups {
-		if running, peak, _ := group.read(); running != 0 || peak > m.limits[key] {
+		if running, peak, _ := group.read(); running != 0 || key != m.rated && peak > m.limits[key] {
 			m.t.Errorf("group %s: %d still running, peak %d of %d", key, running, peak, m.limits[key])
+		}
+	}
+	for i := 2; i < len(m.starts); i++ {
+		if distance := m.starts[i].Sub(m.starts[i-2]); distance < ratedPeriod {
+			m.t.Errorf("group %s: a third start %v after the first", m.rated, distance)
 		}
 	}
 	for id, tr := range m.trials {
@@ -133,6 +149,9 @@ func (m *groupModel) dynamic(groupOptions []limitful.RateOption, options []limit
 		all = append(all, o)
 	}
 	c, err := limitful.NewDynamicGroupControllerFunc(sameKey, func(key string) limitful.GroupConfig {
+		if key == m.rated {
+			return limitful.ThroughputGroup(2, ratedPeriod, limitful.SlidingWindow(), limitful.MaxQueued(queued))
+		}
 		return limitful.ConcurrencyGroup(m.limits[key], limitful.MaxQueued(queued), groupOptions...)
 	}, timeToLive, maxGroups, all...)
 	if err != nil {
@@ -201,6 +220,9 @@ func playGroups(t *testing.T, script []byte) {
 			for _, o := range queue {
 				options = append(options, o)
 			}
+			if setup&128 != 0 {
+				m.rated = keys[0]
+			}
 			m.dynamic(options, owner, queued, time.Duration(1+next()%10)*time.Millisecond, 1+next()%len(keys))
 		}
 
@@ -254,8 +276,9 @@ func playGroups(t *testing.T, script []byte) {
 //
 // GRC-001, GRC-002, DGC-011, DGC-017, DGC-018, INV-2: whatever happens in
 // whatever order, no group and not all groups together run more jobs than they
-// may, an evicted key never gets a second allowance, no group sleeps while it
-// could run, and every job has one outcome that says truly whether it ran.
+// may, no key starts faster than its rate, also when its group was evicted in
+// between, no group sleeps while it could run, and every job has one outcome
+// that says truly whether it ran.
 func FuzzGroups(f *testing.F) {
 	random := rand.New(rand.NewPCG(3, 4))
 	for range 400 {

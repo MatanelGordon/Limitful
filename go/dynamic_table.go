@@ -168,7 +168,15 @@ func (t *groupTable[K]) evictable(g *dynamicGroup[K], now time.Time) time.Time {
 	if g.pins.Load() > 0 || !g.engine.empty() {
 		return now.Add(t.timeToLive)
 	}
-	return g.idleSince.Add(t.timeToLive)
+	due := g.idleSince.Add(t.timeToLive)
+	if spent, ok := g.engine.gate.(*credits); ok {
+		// A new group would hand out again what this one has just spent. The gate
+		// answers on the group's clock, so only the difference counts here.
+		theirs := g.engine.config.clock.Now()
+		restored, _ := spent.restoredAt(theirs) // always known without a ManualQuota
+		due = later(due, now.Add(restored.Sub(theirs)))
+	}
+	return due
 }
 
 // clear forgets every group after the shutdown.
@@ -186,6 +194,7 @@ func (t *groupTable[K]) snapshot() DynamicSnapshot {
 		QueueSnapshot:     t.owner.load,
 		ActiveGroups:      len(t.groups),
 		ConcurrencyGroups: t.kinds[concurrencyGroup],
+		ThroughputGroups:  t.kinds[throughputGroup],
 		PeakActiveGroups:  t.peak,
 		EvictedGroups:     t.evicted,
 		RefusedJobs:       t.refused,
@@ -194,6 +203,8 @@ func (t *groupTable[K]) snapshot() DynamicSnapshot {
 	}
 	if limit := t.owner.config.globalConcurrency; limit > 0 {
 		s.Bound, s.MaxInFlight = BoundConfigured, limit
+	} else if s.ThroughputGroups > 0 {
+		s.Bound, s.MaxInFlight = Unbounded, 0
 	}
 	return s
 }

@@ -1,0 +1,131 @@
+package limitful_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	limitful "github.com/MatanelGordon/Limitful/go"
+)
+
+// perSecond is the policy of n credits per second.
+func perSecond(n int, options ...limitful.ThroughputOption) limitful.GroupConfig {
+	return limitful.ThroughputGroup(n, time.Second, limitful.SlidingWindow(), limitful.MaxQueued(20), options...)
+}
+
+// DGC-025, DGC-031: a period makes a throughput group, whose limit is a number
+// of credits. Each key has its own.
+// DGC-020: the snapshot counts both kinds of group.
+// DGC-019: and says that nothing bounds the running jobs.
+func TestThroughputGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		seen := &recorder{}
+		c, err := limitful.NewDynamicGroupControllerFunc(sameKey, func(id string) limitful.GroupConfig {
+			if id == "slots" {
+				return slotsFor(3)
+			}
+			return perSecond(2)
+		}, time.Minute, 10, limitful.WithObserver(seen.observe))
+		if err != nil {
+			t.Fatal(err)
+		}
+		begin := time.Now()
+		starts := map[string]chan time.Duration{"a": make(chan time.Duration, 10), "b": make(chan time.Duration, 10)}
+		for range 3 {
+			for key, started := range starts {
+				submit(t.Context(), c.For(key), func(context.Context) error { started <- time.Since(begin); return nil })
+			}
+		}
+		elapse(time.Hour)
+		for key, started := range starts {
+			if a, b, late := <-started, <-started, <-started; a != 0 || b != 0 || late != time.Second {
+				t.Errorf("%s: started at %v, %v and %v", key, a, b, late)
+			}
+		}
+		cost := limitful.JobOptions{Cost: new(3)}
+		wantRefusal(t, c.For("a").DoWith(t.Context(), cost, mustNotRun(t)), limitful.ErrInvalidJobOptions, "")
+		wantNil(t, c.For("a").DoWith(t.Context(), limitful.JobOptions{Cost: new(2)}, nothing))
+		wantNil(t, c.For("slots").Do(t.Context(), nothing))
+		s := c.Snapshot()
+		if s.ThroughputGroups != 1 || s.ConcurrencyGroups != 1 || s.Bound != limitful.Unbounded || s.MaxInFlight != 0 {
+			t.Errorf("unexpected snapshot %+v", s)
+		}
+		c.Close(limitful.Drain)
+		if created := seen.of(limitful.GroupCreated); created[0].Reason != "throughput" {
+			t.Errorf("unexpected creation %+v", created[0])
+		}
+		if spent := seen.of(limitful.CreditsSpent); len(spent) != 7 || spent[0].Group == "" {
+			t.Errorf("%d events about credits, first %+v", len(spent), spent)
+		}
+	})
+}
+
+// DGC-018: the global ceiling bounds throughput groups too, and a job that the
+// rate has held back gets its place by age, with no one to wake it but the
+// clock or the end of a job in another group.
+func TestThroughputGroupUnderTheCeiling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := limitful.NewDynamicGroupControllerFunc(sameKey, func(id string) limitful.GroupConfig {
+			if id == "rated" {
+				return perSecond(1)
+			}
+			return slotsFor(5)
+		}, time.Minute, 10, limitful.WithGlobalConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := make(startLog, 10)
+		wantNil(t, c.For("rated").Do(t.Context(), nothing))
+		submit(t.Context(), c.For("rated"), started.job("rated"))
+		synctest.Wait()
+		busy := hold(t.Context(), c.For("busy"))
+		submit(t.Context(), c.For("busy"), started.job("busy"))
+		elapse(time.Hour) // the rate lets the first one go, the ceiling does not
+		started.want(t)
+		busy.finish(nil)
+		synctest.Wait()
+		started.want(t, "rated", "busy")
+
+		submit(t.Context(), c.For("rated"), started.job("by the clock"))
+		synctest.Wait()
+		started.want(t)
+		elapse(time.Second)
+		synctest.Wait()
+		started.want(t, "by the clock")
+		c.Close(limitful.Drain)
+	})
+}
+
+// A key does not get a new allowance by being forgotten: its group stays until
+// its past starts no longer count.
+func TestSpentGroupIsKept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hourly := limitful.ThroughputGroup(1, time.Hour, limitful.SlidingWindow(), limitful.MaxQueued(1))
+		c := newTenants(t, hourly, time.Minute, 1)
+		wantNil(t, c.For("a").Do(t.Context(), nothing))
+		elapse(time.Hour - 1)
+		wantRefusal(t, c.For("b").Do(t.Context(), mustNotRun(t)), limitful.ErrGroupCapacityReached, "")
+		elapse(1)
+		wantNil(t, c.For("b").Do(t.Context(), nothing))
+		c.Close(limitful.Drain)
+	})
+}
+
+// DGC-010: a job that waits for the rate keeps its group.
+func TestQueuedRatedJobKeepsItsGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hourly := limitful.ThroughputGroup(1, time.Hour, limitful.SlidingWindow(), limitful.MaxQueued(1))
+		c := newTenants(t, hourly, time.Nanosecond, 1)
+		wantNil(t, c.For("a").Do(t.Context(), nothing))
+		queued := submit(t.Context(), c.For("a"), nothing)
+		elapse(time.Hour / 2)
+		err := c.For("b").Do(t.Context(), mustNotRun(t))
+		if !errors.Is(err, limitful.ErrGroupCapacityReached) {
+			t.Errorf("got %v", err)
+		}
+		wantNil(t, <-queued)
+		c.Close(limitful.Drain)
+	})
+}

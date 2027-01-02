@@ -559,6 +559,11 @@ func TestDynamicConfiguration(t *testing.T) {
 		"own observer":       {sameKey, slotsFor(1, limitful.WithObserver(func(limitful.Event) {})), 1, 1, nil, "WithObserver"},
 		"wait, no bound":     {sameKey, slotsFor(1, limitful.WithOverflow(limitful.Wait)), 1, 1, nil, "WithMaxWaiting"},
 		"no global slots":    {sameKey, valid, 1, 1, limitful.WithGlobalConcurrency(0), "WithGlobalConcurrency"},
+		"no period":          {sameKey, limitful.ThroughputGroup(1, 0, limitful.FixedWindow(), limitful.MaxQueued(1)), 1, 1, nil, "per"},
+		"no strategy":        {sameKey, limitful.ThroughputGroup(1, 1, limitful.ThroughputStrategy{}, limitful.MaxQueued(1)), 1, 1, nil, "strategy"},
+		"no rate bound":      {sameKey, limitful.ThroughputGroup(1, 1, limitful.FixedWindow(), limitful.QueueBound{}), 1, 1, nil, "MaxQueued"},
+		"manual quota":       {sameKey, limitful.ThroughputGroup(1, 1, limitful.FixedWindow(), limitful.MaxQueued(1), limitful.WithQuota(limitful.ManualQuota(1))), 1, 1, nil, "WithQuota"},
+		"own rate observer":  {sameKey, limitful.ThroughputGroup(1, 1, limitful.FixedWindow(), limitful.MaxQueued(1), limitful.WithObserver(func(limitful.Event) {})), 1, 1, nil, "WithObserver"},
 		"two things at once": {sameKey, slotsFor(0, limitful.WithMaxQueued(5)), 1, 1, nil, "WithMaxQueued"},
 	} {
 		options := []limitful.DynamicOption{limitful.WithGracefulShutdownPeriod(1)}
@@ -624,4 +629,29 @@ func submitAndFree(t *testing.T, c *tenants, running *heldJob) error {
 	synctest.Wait()
 	running.finish(nil)
 	return <-outcome
+}
+
+// OB-001: a subscription hears about every group and ends with the shutdown.
+func TestDynamicSubscription(t *testing.T) {
+	c := newTenants(t, slotsFor(1), time.Minute, 2)
+	sub := c.Subscribe(10)
+	wantNil(t, c.For("a").Do(t.Context(), nothing))
+	c.Close(limitful.Drain)
+	var kinds []string
+	for e := range sub.Events {
+		kinds = append(kinds, e.Kind.String()+" "+e.Group)
+	}
+	if got := strings.Join(kinds, ", "); got != "group-created a, item-complete a" {
+		t.Errorf("heard %s", got)
+	}
+}
+
+func TestConcurrencyBoundNames(t *testing.T) {
+	for bound, want := range map[limitful.ConcurrencyBound]string{
+		limitful.BoundConfigured: "configured", limitful.BoundComputed: "computed", limitful.Unbounded: "unbounded", 9: "concurrency-bound(9)",
+	} {
+		if got := bound.String(); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
 }
