@@ -1,10 +1,11 @@
-"""A listener that acts on a controller while its shutdown is announcing jobs.
+"""A listener that acts on a controller while its shutdown is announced: state, then jobs.
 
 Only `asyncio.eager_task_factory` (3.12+) lets one: a listener is a plain
 function, so a coroutine it starts runs inside it only there.
 """
 
 import asyncio
+import functools
 from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
@@ -22,11 +23,15 @@ from limitful import (
     JobFinished,
     JobRejected,
     LimitfulEvent,
+    LimitfulWarning,
+    ManualQuota,
     RateController,
     SlidingWindow,
+    StateChanged,
     ThroughputController,
     Wait,
 )
+from limitful._resource import CloseMode
 from limitful.testing import ManualClock, settle
 
 
@@ -114,6 +119,10 @@ async def close_and_collect(
     return {
         call.get_name(): call.exception() if call.exception() else call.result() for call in calls
     }
+
+
+def state_is(current: str) -> Callable[[LimitfulEvent], bool]:
+    return lambda event: isinstance(event, StateChanged) and event.current == current
 
 
 def spawn(call: Call, names: str, group: str = "a") -> "list[asyncio.Task[str]]":
@@ -294,3 +303,252 @@ async def test_an_accumulator_listener_may_escalate_during_close(
     assert all(call.done() for call in calls)
     assert work.ran == ["A"]
     assert controller.snapshot().totals.rejected == 2
+
+
+# T1: the same, while a drain escalates. Only `_escalate_close`'s own hold covers it.
+
+
+async def test_a_config_change_from_a_listener_while_a_drain_escalates_starts_nothing() -> None:
+    controller = ThroughputController(3, 10.0, strategy=SlidingWindow(), clock=ManualClock())
+    ran: list[str] = []
+
+    async def job(name: str) -> str:
+        ran.append(name)
+        return name
+
+    await controller.run(job, "A", cost=2)
+    first = asyncio.create_task(controller.run(job, "B", cost=2))
+    second = asyncio.create_task(controller.run(job, "C", cost=1))
+    await settle()
+    drain = asyncio.create_task(controller.aclose())
+    await settle()
+    acted = once_on(controller, cancelled, lambda: controller.update(max_queued=10))
+
+    await controller.aclose(mode="cancel-pending")
+    await drain
+    await settle()
+
+    assert acted and acted[0].done()
+    assert ran == ["A"]
+    assert [type(call.exception()) for call in (first, second)] == [JobCancelledError] * 2
+
+
+# R1: `StateChanged` comes before the shutdown hook, so its listeners act on full queues.
+
+
+def one_credit(**options: Any) -> ThroughputController:
+    return ThroughputController(
+        100,
+        10.0,
+        strategy=SlidingWindow(),
+        quota=ManualQuota(capacity=10, initial_credits=1),
+        clock=ManualClock(),
+        **options,
+    )
+
+
+@pytest.mark.parametrize("work", ["run", "slot"])
+@pytest.mark.parametrize("draining_first", [False, True])
+@pytest.mark.parametrize("grace", [None, 30.0])
+async def test_quota_added_on_cancelling_starts_no_queued_work(
+    grace: float | None, draining_first: bool, work: str
+) -> None:
+    controller = one_credit(graceful_shutdown_period=grace)
+    ran: list[str] = []
+
+    async def job(name: str) -> str:
+        ran.append(name)
+        return name
+
+    async def block(name: str) -> str:
+        async with controller.slot():
+            return await job(name)
+
+    use = block if work == "slot" else lambda name: controller.run(job, name)
+    await use("A")  # the whole quota
+    queued = asyncio.create_task(use("B"))
+    await settle()
+    drain = asyncio.create_task(controller.aclose()) if draining_first else None
+    await settle()
+    acted = once_on(controller, state_is("cancelling"), lambda: controller.adjust_quota(5))
+
+    await controller.aclose(mode="cancel-pending")
+    if drain is not None:
+        await drain
+    await settle()
+
+    assert acted and acted[0].done()
+    assert ran == ["A"]
+    assert type(queued.exception()) is JobCancelledError
+
+
+async def test_a_config_change_on_draining_admits_no_waiting_caller() -> None:
+    controller = ThroughputController(
+        1,
+        10.0,
+        strategy=SlidingWindow(),
+        max_queued=1,
+        overflow=Wait(max_waiting=2),
+        clock=ManualClock(),
+    )
+
+    async def job(name: str) -> str:
+        return name
+
+    await controller.run(job, "A")
+    calls = spawn(lambda name, _: controller.run(job, name), "BCD")
+    await settle()  # B is queued, C and D wait outside the queue
+    acted = once_on(controller, state_is("draining"), lambda: controller.update(max_queued=10))
+
+    closing = asyncio.create_task(controller.aclose())
+    await settle()
+
+    assert acted and acted[0].done()
+    assert (controller.snapshot().queued, controller.snapshot().waiting_for_queue) == (1, 0)
+    assert [type(call.exception()) for call in calls[1:]] == [ControllerClosedError] * 2
+    await controller.aclose(mode="cancel-pending")
+    await closing
+
+
+async def test_quota_added_on_draining_still_starts_the_queued_job() -> None:
+    # What the listener asked for is held back, not lost: the drain runs it.
+    controller = one_credit()
+    ran: list[str] = []
+
+    async def job(name: str) -> str:
+        ran.append(name)
+        return name
+
+    await controller.run(job, "A")
+    queued = asyncio.create_task(controller.run(job, "B"))
+    await settle()
+    once_on(controller, state_is("draining"), lambda: controller.adjust_quota(5))
+
+    closing = asyncio.create_task(controller.aclose())
+    await settle()
+
+    assert closing.done() and queued.done()
+    assert (ran, queued.result()) == (["A", "B"], "B")
+
+
+# R2: a submission from that listener is refused, as after it.
+
+
+def submitter(kind: str) -> tuple[Controller, Callable[[str], Coroutine[Any, Any, str]], list[str]]:
+    ran: list[str] = []
+
+    async def job(name: str) -> str:
+        ran.append(name)
+        return name
+
+    async def in_slot(controller: "RateController | ThroughputController", name: str) -> str:
+        async with controller.slot():
+            return await job(name)
+
+    if kind.startswith("rate"):
+        rate = RateController(5, graceful_shutdown_period=30.0)
+        if kind == "rate-slot":
+            return rate, functools.partial(in_slot, rate), ran
+        return rate, lambda name: rate.run(job, name), ran
+    if kind.startswith("throughput"):
+        throughput = ThroughputController(
+            5, 10.0, strategy=SlidingWindow(), graceful_shutdown_period=30.0, clock=ManualClock()
+        )
+        if kind == "throughput-slot":
+            return throughput, functools.partial(in_slot, throughput), ran
+        return throughput, lambda name: throughput.run(job, name), ran
+    if kind == "grouped":
+        grouped_one = GroupedRateController(
+            groups={"a": Group(concurrency=5)}, graceful_shutdown_period=30.0
+        )
+        return grouped_one, lambda name: grouped_one.run(job, name, group="a"), ran
+    dynamic_one = DynamicGroupController(
+        configure_group=lambda _: GroupConfig.rate(5, max_queued=5),
+        idle_time_to_live=10.0,
+        max_active_groups=2,
+        graceful_shutdown_period=30.0,
+    )
+    return dynamic_one, lambda name: dynamic_one.run(job, name, group="a"), ran
+
+
+@pytest.mark.parametrize(
+    ("mode", "state"), [("drain", "draining"), ("cancel-pending", "cancelling")]
+)
+@pytest.mark.parametrize(
+    "kind", ["rate", "rate-slot", "throughput", "throughput-slot", "grouped", "dynamic"]
+)
+async def test_a_submission_from_a_state_listener_is_refused(
+    kind: str, mode: CloseMode, state: str
+) -> None:
+    controller, submit, ran = submitter(kind)
+    refusals: list[str] = []
+
+    def record(event: LimitfulEvent) -> None:
+        if isinstance(event, JobRejected):
+            refusals.append(event.reason)
+
+    controller.subscribe(record)
+    acted = once_on(controller, state_is(state), lambda: submit("late"))
+
+    await controller.aclose(mode=mode)
+    await settle()
+
+    assert ran == []
+    assert type(acted[0].exception()) is ControllerClosedError
+    assert refusals == ["controller-closed"]
+
+
+async def test_a_shared_call_from_a_state_listener_does_not_attach() -> None:
+    controller = RateController(1)
+    gate = asyncio.Event()
+
+    async def job(name: str) -> str:
+        await gate.wait()
+        return name
+
+    shared = controller.wrap(job, share_job_by=lambda name: name)
+    running = asyncio.create_task(shared("A"))
+    await settle()
+    acted = once_on(controller, state_is("draining"), lambda: shared("A"))
+
+    closing = asyncio.create_task(controller.aclose())
+    await settle()
+    gate.set()
+    await closing
+
+    assert await running == "A"
+    assert type(acted[0].exception()) is ControllerClosedError
+
+
+# R1 in the accumulator: `flush` launches a batch, which makes room in the queue.
+
+
+async def test_a_flush_on_draining_admits_no_waiting_caller() -> None:
+    work = Work()
+    work.gate.set()
+
+    async def upper(items: "list[str]") -> "list[str | Exception]":
+        await work.job("".join(items))
+        return [*items]
+
+    # Only a queue smaller than a batch can be full while a batch slot is free.
+    with pytest.warns(LimitfulWarning, match="can never fill"):
+        controller: AsyncAccumulator[str, str] = AsyncAccumulator(
+            upper,  # type: ignore[arg-type]  # a list is a Sequence
+            max_batch_size=5,
+            accumulation_interval=1.0,
+            max_queued=2,
+            overflow=Wait(max_waiting=2),
+            clock=ManualClock(),
+        )
+    calls = spawn(lambda name, _: controller.submit(name), "ABCD")
+    await settle()  # A and B wait for the window, C and D outside the queue
+    acted = once_on(controller, state_is("draining"), controller.flush)
+
+    await controller.aclose()
+    await settle()
+
+    assert acted and acted[0].done()
+    acted[0].result()
+    assert work.ran == ["AB"]
+    assert [type(call.exception()) for call in calls[2:]] == [ControllerClosedError] * 2

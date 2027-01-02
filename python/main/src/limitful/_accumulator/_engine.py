@@ -284,6 +284,10 @@ class Engine(Running[I]):
         admitted. One that is refused, times out or is cancelled before that is not.
         """
         self._bind_loop()
+        if self._announcing:
+            # Only an eager task started by a `StateChanged` listener gets here. A batch
+            # launched now would admit callers that the shutdown is about to turn away.
+            await asyncio.sleep(0)
         forming = self._forming
         if not forming.queue and not forming.waiting and not self._batches:
             return

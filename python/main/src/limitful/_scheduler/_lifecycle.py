@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 
+from .._events import ResourceState
 from .._resource import CloseMode, Resource
 from .._time import Clock, optional_seconds
 from ._dispatcher import Dispatcher
@@ -36,6 +37,15 @@ class ControllerResource(Resource):
 
     def _schedulers(self) -> Sequence[Scheduler]:
         raise NotImplementedError
+
+    def _announce(self, current: ResourceState) -> None:
+        # `StateChanged` comes before the shutdown hook, so its listeners must already
+        # find the queues refusing work, and nothing they change may start or admit a
+        # job. The hook pumps afterwards.
+        for scheduler in self._schedulers():
+            scheduler.stop_accepting()
+        with self._dispatcher.held():
+            super()._announce(current)
 
     def _begin_close(self, mode: CloseMode) -> None:
         self._close_began = self._clock.now()
