@@ -39,16 +39,20 @@ class ControllerResource(Resource):
 
     def _begin_close(self, mode: CloseMode) -> None:
         self._close_began = self._clock.now()
-        for scheduler in self._schedulers():
-            scheduler.close()
-        if mode == "cancel-pending":
-            self._cancel_pending()
-        else:
-            self._start_grace()
+        # A listener of the events below may pump (an eager task it starts can
+        # escalate or change a limit); nothing moves until every queue has closed.
+        with self._dispatcher.held():
+            for scheduler in self._schedulers():
+                scheduler.close()
+            if mode == "cancel-pending":
+                self._cancel_pending()
+            else:
+                self._start_grace()
         self._dispatcher.pump()
 
     def _escalate_close(self) -> None:
-        self._cancel_pending()
+        with self._dispatcher.held():
+            self._cancel_pending()
         self._dispatcher.pump()
 
     async def _wait_closed(self) -> None:
