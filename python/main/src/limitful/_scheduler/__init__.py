@@ -70,6 +70,12 @@ the caller's own task sets `cancellable_by_shutdown = False`). `Scheduler.submit
 takes `on_dequeue` and `Scheduler.refuse` rejects, both for deduplication.
 `Scheduler.join` counts callers and cancels only when the last one leaves, for
 call coalescing.
+
+Surfaces over a scheduler
+-------------------------
+Each is handed the `Scheduler` to use, so it serves one queue or many: `CallerSlot`
+(`slot()`), `MapScope` (`map`) and `wrapped_calls` (what one `wrap` does with its
+`deduplicate_by` or `share_job_by`).
 """
 
 from ._dispatcher import Dispatcher
@@ -77,13 +83,19 @@ from ._execution import TaskExecution
 from ._gates import TIME_SLACK, Blocked, ConcurrencyGate, Gate, Request
 from ._jobs import CancelReason, Execution, Finished, Job, JobState
 from ._lifecycle import ControllerResource
+from ._map import MapScope, require_max_pending
 from ._scheduler import Query, Scheduler
 from ._settings import QueueSettings, queue_settings
+from ._sharing import WrappedCalls, wrapped_calls
+from ._slot import SLOT_TASK_NAME, CallerExecution, CallerSlot
 from ._surface import Decorator, QueueController, require_function, task_name_of
 
 __all__ = [
+    "SLOT_TASK_NAME",
     "TIME_SLACK",
     "Blocked",
+    "CallerExecution",
+    "CallerSlot",
     "CancelReason",
     "ConcurrencyGate",
     "ControllerResource",
@@ -94,13 +106,17 @@ __all__ = [
     "Gate",
     "Job",
     "JobState",
+    "MapScope",
     "Query",
     "QueueController",
     "QueueSettings",
     "Request",
     "Scheduler",
     "TaskExecution",
+    "WrappedCalls",
     "queue_settings",
     "require_function",
+    "require_max_pending",
     "task_name_of",
+    "wrapped_calls",
 ]
