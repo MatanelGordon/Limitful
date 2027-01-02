@@ -27,6 +27,11 @@ accurate provider atomically claims each launch while healthy. A loose one
 applies a finite local allocation and can temporarily overshoot as membership
 changes. Neither is a durable broker.
 
+A job waits for the scope's answer before it starts, and counts as queued
+meanwhile. Queues, priorities and timeouts stay local to each instance. The
+advisory reads change too: `CanStartNow` knows only this instance's side, and
+`EstimatedStartAt` reports nothing, because another instance may take the slot.
+
 The public `SynchronizationProvider` interface has these methods:
 
 | Method | Result | Use |
