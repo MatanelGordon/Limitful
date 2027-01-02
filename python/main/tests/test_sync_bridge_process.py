@@ -188,8 +188,8 @@ print(bridge.call(double, 1), flush=True)
 
 
 def test_close_registered_with_atexit_drains_at_exit() -> None:
-    # The fallback sync.md suggests. Python is already shutting down by then, and the
-    # loop has used its default executor, which `close()` still has to shut down.
+    # Not what sync.md advises (test_sync_bridge_exit.py shows why), but people do it:
+    # `close()` must still finish although Python has shut the used executor down.
     script = """
 import asyncio
 import atexit

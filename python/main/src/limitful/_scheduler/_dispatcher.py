@@ -21,6 +21,8 @@ class Member(Protocol):
 
     def candidate(self, now: float) -> Job | None: ...
 
+    def next_turn(self) -> int: ...
+
     def reserve(self, job: Job, gates: tuple[Gate, ...]) -> None: ...
 
     def admit_waiting(self) -> list[Job]: ...
@@ -47,7 +49,7 @@ class Dispatcher:
     """Starts the jobs of one or more schedulers that share `gates`.
 
     Schedulers that share a gate must share a dispatcher: whenever capacity
-    changes, every one of them is considered, longest-queued head first.
+    changes, every one of them is considered, oldest turn first.
     """
 
     def __init__(self, clock: Clock, *, gates: Sequence[Gate] = ()) -> None:
@@ -141,6 +143,7 @@ class Dispatcher:
             now = self.clock.now()
             wake_at: float | None = None
             best: tuple[Member, Job] | None = None
+            best_turn = 0
             for member in list(self._queued):
                 job = member.candidate(now)
                 if job is None:
@@ -148,14 +151,16 @@ class Dispatcher:
                 blocked = first_refusal(member.gates, job, now)
                 if blocked is not None:
                     wake_at = _earliest(wake_at, blocked.until)
-                elif best is None or job.sequence < best[1].sequence:
-                    best = (member, job)
+                elif best is None or member.next_turn() < best_turn:
+                    best, best_turn = (member, job), member.next_turn()
             if best is None:
                 return wake_at
             member, job = best
+            if job.state is not JobState.QUEUED:
+                continue  # a timeout's listener withdrew it while later queues were read
             blocked = first_refusal(self.gates, job, now)
             if blocked is not None:
-                # Never skip the longest-queued head for a cheaper one behind it.
+                # Never skip the queue whose turn it is for a cheaper job of another.
                 return _earliest(wake_at, blocked.until)
             if job.state is not JobState.QUEUED:
                 continue  # a listener ended it while the others were looked at

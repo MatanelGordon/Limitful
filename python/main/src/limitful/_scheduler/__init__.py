@@ -24,17 +24,18 @@ Gates
 A `Gate` is one limit. `check` is pure and answers `None` (granted) or
 `Blocked(until)`; `commit` takes the capacity; `release` runs when the work has
 ended; `cancel` undoes a commit that never launched; `earliest_start` gives a
-certain lower bound, or `None`. To add a limit, write a gate and pass it in
+lower bound, or `None`. To add a limit, write a gate and pass it in
 `gates=`. `Blocked(until=t)` makes the dispatcher arm one wake-up timer for the
 earliest such time. After changing a gate from outside (a new limit), call
 `Dispatcher.pump()`.
 
 The pump
 --------
-Synchronous, never nested, run after every state change. Among the schedulers'
-head jobs that their own gates grant, it takes the one queued longest, then asks
-the shared gates. If they refuse, it stops: a costlier head is never skipped.
-Then it admits waiting callers into free places and repeats.
+Synchronous, never nested, run after every state change. Among the schedulers
+whose head job their own gates grant, it takes the one with the oldest turn (every
+queued job earns its scheduler one, see `_ready`), then asks the shared gates. If
+they refuse, it stops: a costlier head is never skipped. Then it admits waiting
+callers into free places and repeats.
 
 Sharing a gate
 --------------
@@ -73,7 +74,7 @@ call coalescing.
 
 from ._dispatcher import Dispatcher
 from ._execution import TaskExecution
-from ._gates import Blocked, ConcurrencyGate, Gate, Request
+from ._gates import TIME_SLACK, Blocked, ConcurrencyGate, Gate, Request
 from ._jobs import CancelReason, Execution, Finished, Job, JobState
 from ._lifecycle import ControllerResource
 from ._scheduler import Query, Scheduler
@@ -81,6 +82,7 @@ from ._settings import QueueSettings, queue_settings
 from ._surface import Decorator, QueueController, require_function, task_name_of
 
 __all__ = [
+    "TIME_SLACK",
     "Blocked",
     "CancelReason",
     "ConcurrencyGate",
