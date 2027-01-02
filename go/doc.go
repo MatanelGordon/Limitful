@@ -56,7 +56,7 @@
 //
 // [WithAdaptive] lets an [AdaptiveCapacityPolicy], such as
 // [DefaultOverclockPolicy], move a limit below the fixed ceiling that the
-// controller was given. [WithSynchronization] shares a limit with everything that
+// controller or a group of it was given. [WithSynchronization] shares a limit with everything that
 // uses the same [SynchronizationScope]. [InMemorySynchronization] does that inside
 // one process, and the module github.com/MatanelGordon/Limitful/go/redis between
 // processes. Both are off unless you ask for them.

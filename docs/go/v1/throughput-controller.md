@@ -29,9 +29,10 @@ sliding windows count the trailing period; a token bucket stores replenished
 credits up to its capacity. None limits outstanding callbacks. Smoothing,
 minimum spacing and optional quota are **additional** gates, not strategies.
 
-A sliding window is exact for 4096 distinct start times per period. A busier one
-may delay a job by up to 1/4096 of the period, and never starts one early.
-`ThroughputStrategy` has `Kind()` and `Capacity()`, for a
+A sliding window is exact for 1024 distinct start times per period. A busier one
+may delay a job by up to 1/1024 of the period, and never starts one early.
+`ThroughputStrategy` has `Kind()`, which returns `FixedWindowKind`,
+`SlidingWindowKind` or `TokenBucketKind`, and `Capacity()`, for a
 [synchronization provider](synchronization-provider.md) that must apply it.
 
 A call counts from the moment the controller starts it, just before your function
@@ -117,14 +118,16 @@ func translations() (*limitful.ThroughputController, error) {
 | `WithClock`, `WithSynchronization`, `WithObserver` | [shared types](controller.md#common-options-and-defaults) | system, none, none | Time source, coordination, raw events |
 | `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
 | `WithOverflow`, stage options | [shared types](controller.md#common-options-and-defaults) | `Reject`, no waiting timers, no execution timeout | Same queue rules |
-| `WithAdaptive` | `AdaptiveCapacityPolicy` | off | Moves the rate below `limit`, which stays [the ceiling](adaptive-capacity-policy.md) |
+| `WithAdaptive` | `AdaptiveCapacityPolicy` | off | Moves the rate below `limit`, which stays [the ceiling](adaptive-capacity-policy.md). See [what a moved limit means for a rate](adaptive-capacity-policy.md#what-a-moved-limit-means-for-a-rate) |
 
 A token bucket and every quota start full. `AdjustQuota(delta int) error` adds
 credits, or takes them away, and starts the queued jobs that this allows:
 
 - A manual quota has no upper bound: the balance may exceed the initial number,
   and a job that costs more than the balance queues until you add credits. A
-  refilling or resetting quota stops at its capacity.
+  refilling or resetting quota stops at its capacity, and what does not fit is
+  lost without an error. The `Previous` and `Current` of `QuotaAdjusted` tell
+  how much was added.
 - Taking away more than the balance changes nothing and returns
   `ErrInvalidConfig`. So does a controller without a quota.
 - It works during a drain, and returns `ErrClosed` after the shutdown.
@@ -214,8 +217,12 @@ timeout also removes a job queued there.
 ## Observability
 
 `Snapshot().QueuedCost` distinguishes a large export from a small one.
+`.CreditsLeft` is the highest cost that the strategy and the quota cover now,
+and `.QuotaBalance` is the balance of the quota, or zero without one.
+
 Watch `CreditsSpent`, `EligibilityDelayed` and `QuotaAdjusted` via
-[events](observability.md).
+[events](observability.md). The events of jobs that start at once may arrive
+in any order, so feed a gauge from the snapshot, not from the last event.
 
 ## Testing
 

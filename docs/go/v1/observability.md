@@ -12,7 +12,7 @@ returned, including those whose [caller has already left](controller.md#who-stop
 | `CapacitySnapshot` | `Nominal`, `Effective`, `Minimum`, `Maximum`, `Reason string` |
 | `WorkerSnapshot` | Embedded `CapacitySnapshot`, `Workers`, `DesiredWorkers` |
 | `RateSnapshot` | Embedded `QueueSnapshot` and `WorkerSnapshot` |
-| `ThroughputSnapshot` | Embedded `QueueSnapshot` and `CapacitySnapshot` |
+| `ThroughputSnapshot` | Embedded `QueueSnapshot` and `CapacitySnapshot`, `CreditsLeft`, `QuotaBalance` |
 | `GroupedSnapshot` | Embedded `QueueSnapshot` and `Groups map[string]GroupSnapshot`, each an embedded `QueueSnapshot` and `Allocation` |
 | `DynamicSnapshot` | Embedded `QueueSnapshot`, `ActiveGroups`, `ConcurrencyGroups`, `ThroughputGroups`, `PeakActiveGroups`, `EvictedGroups` and `RefusedJobs` (`uint64`), `Bound ConcurrencyBound`, `MaxInFlight` |
 | `BatchSnapshot`, `WeightedSnapshot` | Queue fields, `BatchSize`, `InFlightBatches`; weighted embeds `BatchSnapshot` and adds `QueuedWeight` |
@@ -78,7 +78,9 @@ Neither replaces the caller result except for [deferred retry](retry-decorator.m
 `Stage Stage`, `Err error`, `ControllerID`, `JobID`, `TaskName`, `Group`, `WorkerID`, `BatchID`, `Reason`
 (strings), `Size`, `Attempts`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
 applicable. Every submission emits exactly one `ItemComplete`, a refusal
-included, with a nil error for success. Only a nil context or function is
+included, with a nil error for success. The `Stage` of an accumulator's item
+whose batch never started is `PreAdmission`, `QueueWait` or `Queued`, never
+empty. Only a nil context or function is
 refused without an event. `RetryFinished` carries `Attempts`.
 `CallCoalesced` reports a call that [joined another's job](controller.md#share-one-job-between-identical-calls);
 it can arrive after that job's `ItemComplete`.

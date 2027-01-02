@@ -237,6 +237,13 @@ An estimate has `At time.Time` and `Kind` (`EstimateComputed` or `EstimateStatis
 Busy rate gates generally return absence. A positive answer can go stale
 before submission. No query claims a slot or performs remote I/O.
 
+A throughput gate computes the time by playing through the start of every job
+ahead. It reports absence behind more than 512 queued jobs, and with a full
+queue. Behind hundreds of jobs one call takes about 0.1 ms and holds up
+submissions meanwhile, so do not ask for every request you reject under load.
+The estimate ignores the job's own `Deadline` and `WithQueueWaitTimeout`:
+compare the time with them yourself.
+
 ## Common options and defaults
 
 `NewRateController(concurrency int, options ...RateOption)` and

@@ -41,10 +41,20 @@ controller, take the same options and behave the same
 `ThroughputGroup` supplies a positive period and a mandatory strategy (D-230).
 
 **Eviction.** A key's idle time starts when its last queued or running job has
-ended. After `idleTimeToLive` the key may go, the next time any job is submitted:
-nothing runs in the background. A key with work is never evicted. A throughput
-key also stays while its past starts still count against its limit, so leaving
-and coming back buys no fresh allowance. When all `maxActiveGroups` keys are in
+ended, and starts over with every job for the key, also a refused one. After
+`idleTimeToLive` the key may go, the next time any job is submitted: nothing
+runs in the background for an idle key. A key whose group has `WithSample`
+goes instead of its next sample, and one with `WithAdaptive` may also go at an
+evaluation of its policy. A key with work is never evicted. A throughput key
+also stays while its past starts still count against its limit, so leaving and
+coming back buys no fresh allowance.
+
+An [adaptive](adaptive-capacity-policy.md#groups) key whose policy is still
+moving its limit stays too, for up to five minutes beyond its idle time: a key
+comes back with the normal limit, so removing it would undo a reduction that
+the policy is still working back from. A limit that has settled low does not
+keep its key, and a policy that never settles or never returns cannot keep one
+longer than that. When all `maxActiveGroups` keys are in
 use or not idle long enough, a job for a new key gets `ErrGroupCapacityReached`.
 Close the owner to close all children.
 
@@ -140,8 +150,8 @@ func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], erro
 | `idleTimeToLive`, `maxActiveGroups` | `time.Duration`, `int` | required | Positive and finite |
 | Constructor options | `...DynamicOption` | none | Owner settings |
 | `WithGlobalConcurrency` | `int` | absent | Across both kinds of child. `Warnings() []ConfigWarning` reports a `group` limit above it; the policies of `configureGroup` are not known there |
-| `ConcurrencyGroup` | `limit int, maxQueued QueueBound, ...RateOption` | no period | Rate child including worker sampling |
-| `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, maxQueued QueueBound, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child. `ManualQuota` is invalid, because nothing could refill it |
+| `ConcurrencyGroup` | `limit int, maxQueued QueueBound, ...RateOption` | no period | Rate child including worker sampling and [adaptation](adaptive-capacity-policy.md#groups) |
+| `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, maxQueued QueueBound, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child, which can [adapt](adaptive-capacity-policy.md#groups) too. `ManualQuota` is invalid, because nothing could refill it |
 | `MaxQueued(n)` of a child | `QueueBound` | required | Per-key backlog. Leaving it out, passing a bare number or swapping it with the limit does not compile; a zero `QueueBound{}` is invalid. A `WithMaxQueued` among a child's options contradicts it and is invalid, as are `WithObserver` and `WithGracefulShutdownPeriod`, which belong to the owner. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
 | `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every child, counted from the owner's first [`Close`](controller.md#shutdown) |
 | `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Child may override clock; per-key distributed scope layout [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items) |
@@ -234,7 +244,9 @@ the configured ceiling, the sum of the present keys' limits, or `Unbounded` when
 throughput key exists without a ceiling.
 
 `GroupCreated` (its `Reason` is `concurrency` or `throughput`), `GroupEvicted` and
-`GroupCapacityReached` report each change. Raw keys are not safe metric labels.
+`GroupCapacityReached` report each change. An adaptive group's
+`CapacityChanged` and `CapacityRejected` events carry its `Group`, which is the
+only place a single key's limit shows. Raw keys are not safe metric labels.
 
 ## Testing
 

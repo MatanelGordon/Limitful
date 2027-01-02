@@ -173,7 +173,7 @@ func refresh(paced *limitful.ThroughputController, syncPage func(context.Context
 | `WithStartupSampling` | `StartupSampling` | `SamplingImmediate` | `SamplingDeferred` waits a period |
 | `WithMaxScalingDelta` | `int` | 1 | Changes per sample |
 | `WithClock` | `Clock` | system | Timer source |
-| `WithSynchronization`, `WithAdaptive`, `WithClassify`, `WithSafety` | | | Not supported by workers yet: refused with `ErrInvalidConfig` |
+| `WithSynchronization`, `WithAdaptive`, `WithClassify`, `WithSafety` | | | Refused with `ErrInvalidConfig`: only `WithSample` sets the number of workers, and workers belong to one process. To share a limit, call a synchronized controller inside `work` |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
 
 ## Errors and outcomes

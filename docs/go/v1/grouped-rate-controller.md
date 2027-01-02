@@ -35,6 +35,10 @@ job that was queued first among those whose group has a free slot, so a full
 group doesn't block its siblings. A job takes its group slot and its global slot
 together.
 
+With [`WithAdaptive`](adaptive-capacity-policy.md#groups) on a group, its own
+concurrency is the ceiling and its policy chooses the limit below it. Each
+group adapts to the outcomes of its own jobs; the global ceiling does not move.
+
 ## Recipes
 
 ### Run a payment
@@ -115,7 +119,7 @@ func previews() (*limitful.GroupedRateController[bool], error) {
 | --- | --- | --- | --- |
 | `groups` | `[]Group[I]` | required | From `NewGroup(name string, concurrency int, match func(I) bool, ...GroupOption)`. An empty or duplicate name, a non-positive concurrency, a nil predicate or a zero `Group[I]{}` fails `New` with `ErrInvalidConfig` |
 | `MaxQueued(n)` on `NewGroup` | `QueueBound` | 1024 | Finite backlog for that group |
-| Other `GroupOption`s | on `NewGroup` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers and sampling; clock, observation, coordination and shutdown belong to the owner |
+| Other `GroupOption`s | on `NewGroup` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers, sampling and [adaptation](adaptive-capacity-policy.md#groups) (`WithAdaptive`, `WithClassify`, `WithSafety`); clock, observation, coordination and shutdown belong to the owner |
 | Constructor options | `...GroupedOption` | none | Owner settings below |
 | `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares. A group limit above it can never be used in full: `New` accepts that, and `Warnings() []ConfigWarning` names the group |
 | `WithDefaultGroup` | `string` | absent | Name of an existing fallback group |
@@ -187,7 +191,8 @@ func reconcile(ctx context.Context, c *limitful.GroupedRateController[string], r
 
 `Snapshot().InFlight` and `.Queued` count all groups together.
 `Snapshot().Groups[name]` has the same counters for one group, and its
-`Allocation`: the jobs it may run at once now. `ItemComplete` includes `Group`.
+`Allocation`: the jobs it may run at once now. `ItemComplete`, and the capacity
+events of an adaptive group, include `Group`.
 
 ## Testing
 
