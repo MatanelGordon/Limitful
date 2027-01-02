@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/MatanelGordon/Limitful/go"
@@ -67,6 +68,7 @@ func newEventStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[eve
 		limitful.WithOverflow(limitful.Wait), limitful.WithMaxWaiting(256),
 		limitful.WithPreAdmissionTimeout(time.Second),
 		limitful.WithBatchExecutionTimeout(10 * time.Second),
+		limitful.WithGracefulShutdownPeriod(20 * time.Second), // the host kills after 30 s
 		limitful.WithObserver(func(e limitful.Event) {
 			if e.Kind == limitful.MaxBatch {
 				log.Debug("full batch", "size", e.Size)
@@ -117,8 +119,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// channels.md § Shut down on a process signal: the first signal drains, a
+	// second Ctrl+C cancels what is left.
+	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-signals
+		stop()
+		for s := range signals {
+			if s == os.Interrupt {
+				signal.Stop(signals) // a third press ends the process
+				store.Close(limitful.CancelPending)
+				return
+			}
+		}
+	}()
 
 	// Many producers, each blocked in Submit while its row is batched.
 	var producers sync.WaitGroup

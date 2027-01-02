@@ -25,6 +25,7 @@ func (c *RateController) EstimatedStartAt(job JobOptions) (StartEstimate, bool) 
 func (c *RateController) Close(mode ShutdownMode)            { panic("unimplemented") }
 func (c *RateController) Done() <-chan struct{}              { panic("unimplemented") }
 func (c *RateController) Snapshot() RateSnapshot             { panic("unimplemented") }
+func (c *RateController) Warnings() []ConfigWarning          { panic("unimplemented") }
 func (c *RateController) Subscribe(buffer int) *Subscription { panic("unimplemented") }
 
 // ThroughputStrategy is a positional constructor argument.
@@ -62,6 +63,7 @@ func (c *ThroughputController) AdjustQuota(delta int) error        { panic("unim
 func (c *ThroughputController) Close(mode ShutdownMode)            { panic("unimplemented") }
 func (c *ThroughputController) Done() <-chan struct{}              { panic("unimplemented") }
 func (c *ThroughputController) Snapshot() ThroughputSnapshot       { panic("unimplemented") }
+func (c *ThroughputController) Warnings() []ConfigWarning          { panic("unimplemented") }
 func (c *ThroughputController) Subscribe(buffer int) *Subscription { panic("unimplemented") }
 
 var (

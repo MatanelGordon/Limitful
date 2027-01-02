@@ -5,15 +5,25 @@ import (
 	"time"
 )
 
-// Group is one static lane (grouped-rate-controller.md). A zero MaxQueued
-// means the default bound of 1024 (GO-004).
-type Group[I any] struct {
-	Name        string
-	Concurrency int
-	MaxQueued   int
-	Match       func(I) bool
-	Options     []GroupOption
+// Group is one static lane (grouped-rate-controller.md). Build it with
+// NewGroup (D-255).
+type Group[I any] struct{ _ [0]func(I) }
+
+func NewGroup[I any](name string, concurrency int, match func(I) bool, options ...GroupOption) Group[I] {
+	panic("unimplemented")
 }
+
+// QueueBound is a labelled queue bound (D-265). It is a struct, so a bare
+// number does not compile in its place.
+type QueueBound struct{ _ [0]func() }
+
+// MaxQueued is required by ConcurrencyGroup and ThroughputGroup and optional on
+// NewGroup.
+func MaxQueued(n int) QueueBound { panic("unimplemented") }
+
+func (b QueueBound) groupOption() option { panic("unimplemented") }
+
+var _ GroupOption = QueueBound{}
 
 // GroupGate is the borrowed view returned by For.
 type GroupGate struct{}
@@ -41,14 +51,14 @@ func (c *GroupedRateController[I]) Subscribe(buffer int) *Subscription { panic("
 // GroupConfig configures one dynamic child (dynamic-group-controller.md).
 type GroupConfig struct{}
 
-// ConcurrencyGroup and ThroughputGroup take the child's queue bound
-// positionally: it has no default because the key cap multiplies it (D-246).
+// ConcurrencyGroup and ThroughputGroup require the child's queue bound: it has
+// no default because the key cap multiplies it (D-246, D-265).
 // A WithMaxQueued among the options contradicts it and fails validation.
-func ConcurrencyGroup(limit, maxQueued int, options ...RateOption) GroupConfig {
+func ConcurrencyGroup(limit int, maxQueued QueueBound, options ...RateOption) GroupConfig {
 	panic("unimplemented")
 }
 
-func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, maxQueued int, options ...ThroughputOption) GroupConfig {
+func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, maxQueued QueueBound, options ...ThroughputOption) GroupConfig {
 	panic("unimplemented")
 }
 
