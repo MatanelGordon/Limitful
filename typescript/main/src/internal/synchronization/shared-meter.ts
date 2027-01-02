@@ -24,7 +24,7 @@ export class SharedMeter {
     string,
     Readonly<{ rule: EnforcedRule; epoch: number }>
   >();
-  /** What rules that are gone had left of their quotas, by the quota. */
+  /** What is left of quotas that no rule in force has, by the quota. */
   readonly #spent = new RecentMap<QuotaLedger>(REMEMBERED_QUOTAS);
   /** Controllers that have left. A claim of theirs may still be under way. */
   readonly #gone = new RecentMap<true>(REMEMBERED_CONTROLLERS);
@@ -118,16 +118,29 @@ export class SharedMeter {
 
   /** Ends the rules that no controller has, but not what they spent of a quota. */
   #dropUnused(now: number): void {
-    for (const { users, meter } of this.#rules) {
-      const { quota } = meter;
-      if (users > 0 || quota === undefined) continue;
+    const gone = this.#rules.filter((it) => it.users <= 0);
+    this.#rules = this.#rules.filter((it) => it.users > 0);
+    for (const {
+      meter: { quota },
+    } of gone) {
+      if (quota === undefined) continue;
+      const staying = this.#sharing(quota.key);
+      // A rule may have been charged less for a large job than one that goes.
+      for (const meter of staying) meter.restoreQuota(quota.clone(), now);
+      if (staying.length > 0) continue;
       const known = this.#spent.get(quota.key);
-      // The least is left. A copy, because a newer rule may go on with this one.
+      // The least is left.
       if (known === undefined || quota.balance(now) <= known.balance(now)) {
         this.#spent.set(quota.key, quota.clone());
       }
     }
-    this.#rules = this.#rules.filter((it) => it.users > 0);
+  }
+
+  /** The meters of the rules in force that have this quota. */
+  #sharing(key: string): ThroughputMeter[] {
+    return this.#rules.flatMap(({ meter }) =>
+      meter.quota?.key === key ? [meter] : [],
+    );
   }
 
   /** Worked out before anything changes, because `share` is user code. */
@@ -161,11 +174,18 @@ export class SharedMeter {
     return next;
   }
 
-  /** A new rule has no more left of its quota than a rule that went before it. */
+  /**
+   * A new rule has no more left of its quota than a rule that is in force, or
+   * one that went before it.
+   */
   #takeOver(meter: ThroughputMeter, now: number): void {
     const key = meter.quota?.key;
-    const spent = key === undefined ? undefined : this.#spent.get(key);
-    if (key === undefined || spent === undefined) return;
+    if (key === undefined) return;
+    for (const { quota } of this.#sharing(key)) {
+      if (quota !== undefined) meter.restoreQuota(quota.clone(), now);
+    }
+    const spent = this.#spent.get(key);
+    if (spent === undefined) return;
     this.#spent.delete(key);
     meter.restoreQuota(spent, now);
   }

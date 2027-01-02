@@ -20,8 +20,10 @@ import { defineScript } from "./script.js";
  *
  * The state hash has one field per distinct rule in force, `rule|` and its text,
  * with the numbers of that rule. The last one stays when its controller leaves.
- * What a rule that goes has spent of a quota stays in a field \`quota|\` and the
- * quota, until it is whole again. A rule with that quota takes it over.
+ * A rule with a quota has no more of it left than any other rule with that quota,
+ * in force or gone. What a rule that goes has spent stays with those in force. If
+ * there is none, it is kept in a field \`quota|\` and the quota until it is whole
+ * again, and the next rule with that quota takes it over.
  *
  * Times are the server time in microseconds, plus an `offset` that grows when
  * the server clock is set back by more than a lease.
@@ -35,7 +37,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "f7dae777fc56218511d39c0fa49b5fe6e5c8526b",
+  "baae770195e342f93c175486dda29e88114e8f14",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -369,28 +371,51 @@ local function countUsers()
   return users
 end
 
--- Keeps what a rule that goes has spent of its quota. The least is left.
+-- Lowers a rule to what another one with the same quota has left.
+local function lower(rule, other)
+  advanceQuota(rule)
+  advanceQuota(other)
+  if other.balance < rule.balance then
+    -- Earlier starts are not part of it, so a refund must not add to it.
+    rule.balance, rule.applied, rule.quoted =
+      other.balance, other.applied, state.last
+  end
+end
+
+-- The rules in force that have this quota.
+local function sharing(quota)
+  local rules = {}
+  for _, rule in pairs(inForce) do
+    if rule.quota ~= 'none' and quotaOf(rule) == quota then
+      rules[#rules + 1] = rule
+    end
+  end
+  return rules
+end
+
+-- Keeps what a rule that goes has spent of its quota. The rules in force with
+-- that quota go on with it. Without one, it is kept for the next that comes.
 local function leave(rule)
   if rule.quota == 'none' then return end
-  advanceQuota(rule)
   local quota = quotaOf(rule)
+  local rules = sharing(quota)
+  for _, other in ipairs(rules) do lower(other, rule) end
+  if #rules > 0 then return end
+  advanceQuota(rule)
   local known = spent[quota]
   if known then advanceQuota(known) end
   if not known or rule.balance <= known.balance then spent[quota] = rule end
 end
 
--- A new rule has no more left of its quota than a rule that went before it.
+-- A new rule has no more left of its quota than a rule that is in force, or one
+-- that went before it.
 local function takeOver(rule)
   if rule.quota == 'none' then return end
   local quota = quotaOf(rule)
+  for _, other in ipairs(sharing(quota)) do lower(rule, other) end
   local gone = spent[quota]
   if not gone then return end
-  advanceQuota(gone)
-  if gone.balance < rule.balance then
-    -- Earlier starts are not part of it, so a refund must not add to it.
-    rule.balance, rule.applied, rule.quoted =
-      gone.balance, gone.applied, state.last
-  end
+  lower(rule, gone)
   spent[quota] = nil
   redis.call('HDEL', STATE, 'quota|' .. quota)
 end
@@ -405,9 +430,10 @@ local function dropUnused()
   end
   if not isAnyUsed then return end
   for _, wire in ipairs(unused) do
-    leave(inForce[wire])
+    local rule = inForce[wire]
     inForce[wire] = nil
     redis.call('HDEL', STATE, 'rule|' .. wire)
+    leave(rule)
   end
 end
 
