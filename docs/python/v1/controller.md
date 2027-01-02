@@ -198,9 +198,14 @@ asyncio.run(main())
 ```
 
 `slot()` applies the same admission (queue, overflow, `deadline`,
-`queue_wait_timeout`) and the same `execution_timeout` to the block. The block
-runs in **your** task, so cancelling your task interrupts it, as with
-`async with asyncio.Semaphore(...)`. A job submitted with `run` or `wrap` runs
+`queue_wait_timeout`) to the block. The block runs in **your** task, so
+cancelling your task interrupts it, as with `async with asyncio.Semaphore(...)`.
+The controller never interrupts it, so `execution_timeout` cannot stop it: a
+block that outlasts it keeps its slot until it ends, is reported as
+`JobFinished(outcome="timed-out")`, and then raises
+`TimedOutError(stage="execution")` (an exception the block raised itself is kept
+instead). To stop the block, put `async with asyncio.timeout(...)` inside it. A
+job submitted with `run` or `wrap` runs
 in a task the controller owns: cancelling you cancels it too, but you are
 released at once while it unwinds
 ([cancellation](#cancellation-and-deadlines)). Shutdown differs as well: a
