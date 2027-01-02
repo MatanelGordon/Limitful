@@ -30,6 +30,7 @@ type fakeRedis struct {
 	isDown   bool          // for new clients
 	hanging  chan struct{} // commands wait for it to close, if not nil
 	commands []string
+	calls    [][]string                    // script calls with their arguments
 	wrong    map[string]func(*server.Peer) // replies to calls with this text
 	late     string                        // calls with this text wait for arrive
 	arrive   chan struct{}
@@ -62,6 +63,9 @@ func (r *fakeRedis) observe(peer *server.Peer, command string, args ...string) b
 	text := strings.Join(call, " ")
 	r.mu.Lock()
 	r.commands = append(r.commands, text)
+	if command == "EVALSHA" {
+		r.calls = append(r.calls, call)
+	}
 	hanging := r.hanging
 	if r.late != "" && strings.Contains(text, r.late) {
 		hanging = r.arrive
@@ -188,6 +192,29 @@ func (r *fakeRedis) delay(text string) (arrive func()) {
 		r.late = ""
 		close(arrived)
 	})
+}
+
+// deliverAgain runs the latest script call that contains text once more, as
+// when a client repeats a request whose answer got lost.
+func (r *fakeRedis) deliverAgain(text string) {
+	r.t.Helper()
+	r.mu.Lock()
+	var request []any
+	for _, call := range r.calls {
+		if strings.Contains(strings.Join(call, " "), text) {
+			request = nil
+			for _, argument := range call {
+				request = append(request, argument)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if request == nil {
+		r.t.Fatalf("no call with %q", text)
+	}
+	if err := r.client().Do(context.Background(), request...).Err(); err != nil {
+		r.t.Fatal(err)
+	}
 }
 
 // answer makes every script call that contains text get this reply.

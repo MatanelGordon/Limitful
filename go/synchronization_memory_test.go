@@ -1,6 +1,7 @@
 package limitful_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -43,18 +44,30 @@ func joinSync(t *testing.T, p *limitful.InMemorySynchronization, clock limitful.
 	return peer
 }
 
-// slotClaim returns a new concurrency claim for one instance's part of limit.
-func slotClaim(limit, divisor int) limitful.SynchronizationClaim {
-	return limitful.SynchronizationClaim{
-		ID: strconv.FormatUint(lastClaimID.Add(1), 10), Limit: limit, Cost: 1, Divisor: divisor,
-	}
+// slotClaim returns a new concurrency claim.
+func slotClaim(limit int) limitful.SynchronizationClaim {
+	return limitful.SynchronizationClaim{ID: strconv.FormatUint(lastClaimID.Add(1), 10), Limit: limit, Cost: 1}
 }
 
 // rateClaim returns a new claim on a sliding rate per minute.
-func rateClaim(cost, limit, divisor int) limitful.SynchronizationClaim {
-	claim := slotClaim(limit, divisor)
+func rateClaim(cost, limit int) limitful.SynchronizationClaim {
+	claim := slotClaim(limit)
 	claim.Cost, claim.Per, claim.Strategy = cost, time.Minute, limitful.SlidingWindow()
 	return claim
+}
+
+// partOf is a scope of which every claim gets one of several parts.
+type partOf struct {
+	*limitful.InMemoryScope
+	divisor int
+}
+
+func (s partOf) Claim(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
+	return s.ClaimPart(ctx, claim, s.divisor)
+}
+
+func partScope(p *limitful.InMemorySynchronization, name string, divisor int) partOf {
+	return partOf{p.Scope(name).(*limitful.InMemoryScope), divisor}
 }
 
 func askScope(t *testing.T, scope limitful.SynchronizationScope, claim limitful.SynchronizationClaim) limitful.ClaimDecision {
@@ -104,11 +117,19 @@ func TestInMemorySynchronizationValidatesItsOptions(t *testing.T) {
 		t.Errorf("Join after Close: %v", err)
 	}
 	scope := p.Scope("orders").(*limitful.InMemoryScope)
-	if err := scope.Adopt(slotClaim(1, 1)); !errors.Is(err, limitful.ErrClosed) {
+	if err := scope.Adopt(slotClaim(1), 1); !errors.Is(err, limitful.ErrClosed) {
 		t.Errorf("Adopt after Close: %v", err)
 	}
-	if err := scope.Adopt(limitful.SynchronizationClaim{}); !errors.Is(err, limitful.ErrInvalidConfig) {
+	if err := scope.Adopt(limitful.SynchronizationClaim{}, 1); !errors.Is(err, limitful.ErrInvalidConfig) {
 		t.Errorf("Adopt of nothing: %v", err)
+	}
+	for _, divisor := range []int{0, -1} {
+		if err := scope.Adopt(slotClaim(1), divisor); !errors.Is(err, limitful.ErrInvalidConfig) {
+			t.Errorf("Adopt with divisor %d: %v", divisor, err)
+		}
+		if _, err := scope.ClaimPart(t.Context(), slotClaim(1), divisor); !errors.Is(err, limitful.ErrInvalidConfig) {
+			t.Errorf("ClaimPart with divisor %d: %v", divisor, err)
+		}
 	}
 	if !p.Snapshot().Degraded {
 		t.Error("a closed provider shares nothing and has to say so")
@@ -143,9 +164,9 @@ func TestHungInstanceIsRemovedAndComesBack(t *testing.T) {
 	hungClock := limitfultest.NewManualClock(syncStart)
 	other, hung := joinSync(t, p, clock), joinSync(t, p, hungClock)
 	scope, hungScope := p.Scope("orders"), hung.Scope("orders")
-	running := mustClaim(t, hungScope, slotClaim(2, 1))
-	ended := mustClaim(t, hungScope, slotClaim(2, 1))
-	mustDeny(t, scope, slotClaim(2, 1))
+	running := mustClaim(t, hungScope, slotClaim(2))
+	ended := mustClaim(t, hungScope, slotClaim(2))
+	mustDeny(t, scope, slotClaim(2))
 	notified := 0
 	defer scope.Notify(func() { notified++ })()
 
@@ -160,25 +181,25 @@ func TestHungInstanceIsRemovedAndComesBack(t *testing.T) {
 	if notified != 1 {
 		t.Errorf("notified %d times, want once", notified)
 	}
-	mine := mustClaim(t, scope, slotClaim(2, 1))
+	mine := mustClaim(t, scope, slotClaim(2))
 
 	mustRelease(t, hungScope, ended) // ends while nobody counts it
 	hungClock.Advance(10 * time.Second)
 	if live := p.Snapshot().LiveInstances; live != 3 {
 		t.Fatalf("%d live instances after the return, want 3", live)
 	}
-	mustDeny(t, scope, slotClaim(2, 1)) // its running job counts again
+	mustDeny(t, scope, slotClaim(2)) // its running job counts again
 	mustRelease(t, hungScope, running)
-	mustClaim(t, scope, slotClaim(2, 1))
+	mustClaim(t, scope, slotClaim(2))
 	mustRelease(t, scope, mine)
 }
 
 func TestReturningInstanceCountsItsJobsBeforeItGetsMore(t *testing.T) {
 	p, clock := newSync(t)
 	hung := joinSync(t, p, limitfultest.NewManualClock(syncStart))
-	mustClaim(t, hung.Scope("orders"), slotClaim(1, 1))
+	mustClaim(t, hung.Scope("orders"), slotClaim(1))
 	clock.Advance(time.Minute)
-	mustDeny(t, hung.Scope("orders"), slotClaim(1, 1))
+	mustDeny(t, hung.Scope("orders"), slotClaim(1))
 	if live := p.Snapshot().LiveInstances; live != 2 {
 		t.Errorf("%d live instances, want 2", live)
 	}
@@ -197,25 +218,26 @@ func TestHeartbeatsEndWithTheLastPeer(t *testing.T) {
 func TestCloseReleasesOnlyItsOwnClaims(t *testing.T) {
 	p, clock := newSync(t)
 	peer := joinSync(t, p, clock)
-	mustClaim(t, p.Scope("orders"), slotClaim(2, 1))
-	mustClaim(t, peer.Scope("orders"), slotClaim(2, 1))
+	mustClaim(t, p.Scope("orders"), slotClaim(2))
+	mustClaim(t, peer.Scope("orders"), slotClaim(2))
 	peer.Close()
-	mustClaim(t, p.Scope("orders"), slotClaim(2, 1))
-	mustDeny(t, p.Scope("orders"), slotClaim(2, 1))
+	mustClaim(t, p.Scope("orders"), slotClaim(2))
+	mustDeny(t, p.Scope("orders"), slotClaim(2))
 }
 
 func TestPartOfAConcurrencyLimit(t *testing.T) {
 	for _, tt := range []struct{ limit, divisor, want int }{
-		{10, 0, 10}, {10, 1, 10}, {10, 3, 3}, {10, 10, 1}, {2, 5, 1},
+		{10, 1, 10}, {10, 3, 3}, {10, 10, 1}, {2, 5, 1},
 	} {
 		p, _ := newSync(t)
+		scope := partScope(p, "orders", tt.divisor)
 		for range tt.want {
-			mustClaim(t, p.Scope("orders"), slotClaim(tt.limit, tt.divisor))
+			mustClaim(t, scope, slotClaim(tt.limit))
 		}
-		mustDeny(t, p.Scope("orders"), slotClaim(tt.limit, tt.divisor))
-		grouped := slotClaim(100, tt.divisor)
+		mustDeny(t, scope, slotClaim(tt.limit))
+		grouped := slotClaim(100)
 		grouped.Group, grouped.GlobalConcurrency = "a", tt.limit
-		mustDeny(t, p.Scope("orders"), grouped)
+		mustDeny(t, scope, grouped)
 	}
 }
 
@@ -224,65 +246,82 @@ func TestPartOfAConcurrencyLimit(t *testing.T) {
 func TestPartOfARate(t *testing.T) {
 	t.Run("rounds down", func(t *testing.T) {
 		p, clock := newSync(t)
-		scope := p.Scope("search")
+		scope := partScope(p, "search", 3)
 		for range 3 {
-			mustClaim(t, scope, rateClaim(1, 10, 3))
+			mustClaim(t, scope, rateClaim(1, 10))
 		}
-		if wait := mustDeny(t, scope, rateClaim(1, 10, 3)); wait != time.Minute {
+		if wait := mustDeny(t, scope, rateClaim(1, 10)); wait != time.Minute {
 			t.Errorf("wait %v, want a minute", wait)
 		}
-		mustClaim(t, scope, rateClaim(1, 10, 1)) // a smaller divisor allows more
+		mustClaim(t, p.Scope("search"), rateClaim(1, 10)) // a smaller divisor allows more
 		clock.Advance(time.Minute)
-		mustClaim(t, scope, rateClaim(3, 10, 3))
+		mustClaim(t, scope, rateClaim(3, 10))
 	})
 	t.Run("starts a large job alone", func(t *testing.T) {
 		p, clock := newSync(t)
-		scope := p.Scope("search")
-		first := mustClaim(t, scope, rateClaim(1, 10, 4))
-		mustDeny(t, scope, rateClaim(5, 10, 4))
+		scope := partScope(p, "search", 4)
+		first := mustClaim(t, scope, rateClaim(1, 10))
+		mustDeny(t, scope, rateClaim(5, 10))
 		if err := scope.Withdraw(t.Context(), first); err != nil {
 			t.Fatal(err)
 		}
-		mustClaim(t, scope, rateClaim(5, 10, 4)) // 20 of 10 credits: two minutes
-		if wait := mustDeny(t, scope, rateClaim(1, 10, 4)); wait != 2*time.Minute {
+		mustClaim(t, scope, rateClaim(5, 10)) // 20 of 10 credits: two minutes
+		if wait := mustDeny(t, scope, rateClaim(1, 10)); wait != 2*time.Minute {
 			t.Errorf("wait %v, want two minutes", wait)
 		}
 		clock.Advance(2 * time.Minute)
-		mustClaim(t, scope, rateClaim(1, 10, 4))
+		mustClaim(t, scope, rateClaim(1, 10))
 	})
+}
+
+// SP-006, SP-008: a claim that comes twice is counted once.
+func TestRepeatedClaimCountsOnce(t *testing.T) {
+	for name, claim := range map[string]func() limitful.SynchronizationClaim{
+		"slots":   func() limitful.SynchronizationClaim { return slotClaim(2) },
+		"credits": func() limitful.SynchronizationClaim { return rateClaim(1, 2) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := newSync(t)
+			scope, first := p.Scope("orders"), claim()
+			mustClaim(t, scope, first)
+			mustClaim(t, scope, first)
+			mustClaim(t, scope, claim())
+			mustDeny(t, scope, claim())
+		})
+	}
 }
 
 func TestAdoptedClaimsCountBeyondTheLimit(t *testing.T) {
 	p, clock := newSync(t)
-	scope := p.Scope("orders").(*limitful.InMemoryScope)
+	scope := partScope(p, "orders", 2)
 	var running []limitful.SynchronizationClaim
 	for range 3 {
-		claim := slotClaim(4, 2)
+		claim := slotClaim(4)
 		running = append(running, claim)
 		for range 2 { // repeating changes nothing
-			if err := scope.Adopt(claim); err != nil {
+			if err := scope.Adopt(claim, 2); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	mustClaim(t, scope, running[0]) // is known as granted
-	mustDeny(t, scope, slotClaim(4, 2))
+	mustDeny(t, scope, slotClaim(4))
 	for _, claim := range running[:2] {
 		mustRelease(t, scope, limitful.GrantedClaim{Claim: claim})
 	}
-	mustClaim(t, scope, slotClaim(4, 2))
+	mustClaim(t, scope, slotClaim(4))
 
-	search := p.Scope("search").(*limitful.InMemoryScope)
-	started := rateClaim(1, 4, 2)
+	search := partScope(p, "search", 2)
+	started := rateClaim(1, 4)
 	for range 2 {
-		if err := search.Adopt(started); err != nil {
+		if err := search.Adopt(started, 2); err != nil {
 			t.Fatal(err)
 		}
 	}
-	mustClaim(t, search, rateClaim(1, 4, 2))
-	mustDeny(t, search, rateClaim(1, 4, 2))
+	mustClaim(t, search, rateClaim(1, 4))
+	mustDeny(t, search, rateClaim(1, 4))
 	clock.Advance(time.Minute)
-	mustClaim(t, search, rateClaim(2, 4, 2))
+	mustClaim(t, search, rateClaim(2, 4))
 }
 
 // SP-012, SP-015: a newer configuration raises a limit, but never makes credit
@@ -294,11 +333,11 @@ func TestNewConfigurationOfARate(t *testing.T) {
 			t.Run(fmt.Sprintf("%v to %v", from.Kind(), to.Kind()), func(t *testing.T) {
 				p, clock := newSync(t)
 				scope := p.Scope("search")
-				old := rateClaim(2, 2, 1)
+				old := rateClaim(2, 2)
 				old.Strategy = from
 				mustClaim(t, scope, old)
 				raised := func(cost int) limitful.SynchronizationClaim {
-					claim := rateClaim(cost, 4, 1)
+					claim := rateClaim(cost, 4)
 					claim.Strategy, claim.Epoch = to, 1
 					if to.Capacity() > 0 {
 						claim.Strategy = limitful.TokenBucket(4)
@@ -314,8 +353,8 @@ func TestNewConfigurationOfARate(t *testing.T) {
 	}
 	t.Run("lower", func(t *testing.T) {
 		p, _ := newSync(t)
-		mustClaim(t, p.Scope("search"), rateClaim(3, 9, 1))
-		lowered := rateClaim(1, 3, 1)
+		mustClaim(t, p.Scope("search"), rateClaim(3, 9))
+		lowered := rateClaim(1, 3)
 		lowered.Epoch = 1
 		mustDeny(t, p.Scope("search"), lowered)
 	})
@@ -333,19 +372,19 @@ func TestNotifyTellsEveryWatcherInTurn(t *testing.T) {
 	}
 	stopA, stopB := watch("a"), watch("b")
 	defer stopB()
-	mustRelease(t, scope, mustClaim(t, scope, slotClaim(1, 1)))
+	mustRelease(t, scope, mustClaim(t, scope, slotClaim(1)))
 	if len(order) != 0 {
 		t.Errorf("notified %v although nobody was denied", order)
 	}
 	for range 2 {
-		held := mustClaim(t, scope, slotClaim(1, 1))
-		mustDeny(t, scope, slotClaim(1, 1))
+		held := mustClaim(t, scope, slotClaim(1))
+		mustDeny(t, scope, slotClaim(1))
 		mustRelease(t, scope, held)
 	}
 	stopA()
 	stopA()
-	held := mustClaim(t, scope, slotClaim(1, 1))
-	mustDeny(t, scope, slotClaim(1, 1))
+	held := mustClaim(t, scope, slotClaim(1))
+	mustDeny(t, scope, slotClaim(1))
 	mustRelease(t, scope, held)
 	if want := []string{"a", "b", "b", "a", "b"}; !reflect.DeepEqual(order, want) {
 		t.Errorf("order %v, want %v", order, want)
@@ -374,7 +413,7 @@ func TestLimitHoldsUnderConcurrentUse(t *testing.T) {
 			scope := peer.Scope("orders")
 			defer scope.Notify(func() { scope.Snapshot() })()
 			for range 500 {
-				decision, err := scope.Claim(t.Context(), slotClaim(limit, 1))
+				decision, err := scope.Claim(t.Context(), slotClaim(limit))
 				if err != nil {
 					t.Error(err)
 					return
@@ -422,12 +461,12 @@ func ExampleInMemorySynchronization() {
 
 func TestWithdrawingALargeJobEndsItsWaitToo(t *testing.T) {
 	p, _ := newSync(t)
-	scope := p.Scope("search")
-	large := mustClaim(t, scope, rateClaim(5, 10, 4)) // costs two minutes
+	scope := partScope(p, "search", 4)
+	large := mustClaim(t, scope, rateClaim(5, 10)) // costs two minutes
 	if err := scope.Withdraw(t.Context(), large); err != nil {
 		t.Fatal(err)
 	}
-	mustClaim(t, scope, rateClaim(1, 10, 4))
+	mustClaim(t, scope, rateClaim(1, 10))
 }
 
 // SP-015: a newer configuration without a ceiling does not turn an old one
@@ -435,11 +474,11 @@ func TestWithdrawingALargeJobEndsItsWaitToo(t *testing.T) {
 func TestOldCeilingOutlivesAConfigurationWithoutOne(t *testing.T) {
 	p, _ := newSync(t)
 	scope := p.Scope("orders")
-	newer := slotClaim(5, 1)
+	newer := slotClaim(5)
 	newer.Epoch = 2
 	mustClaim(t, scope, newer)
 	older := func() limitful.SynchronizationClaim {
-		claim := slotClaim(5, 1)
+		claim := slotClaim(5)
 		claim.Epoch, claim.GlobalConcurrency = 1, 3
 		return claim
 	}

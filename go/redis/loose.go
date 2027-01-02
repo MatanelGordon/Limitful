@@ -24,6 +24,7 @@ type LooseRedisSynchronization struct {
 
 	sampling  sync.Mutex // guards the fields below
 	instances int        // as last sampled, or zero
+	resized   bool       // instances changed since the last notification
 	sampledAt time.Time
 }
 
@@ -82,19 +83,17 @@ func (p *LooseRedisSynchronization) Subscribe(buffer int) *limitful.Subscription
 // Close refuses further claims. The healthcheck and the client stay open.
 func (p *LooseRedisSynchronization) Close() {
 	p.shutdown(
+		func() { p.healthcheck.leave(p) },
 		func() {
-			p.healthcheck.leave(p)
-			p.watchers.signal()
-		},
-		func() {
-			p.local.Close()
+			p.local.Close() // calls every function registered with Notify
 			p.events.Close()
 		},
 	)
 }
 
 // reconcile takes over the number of instances when a sample is due. Redis
-// knows nothing of this synchronizer, so there is nothing else to do.
+// knows nothing of this synchronizer, so there is nothing else to do. Claims
+// may be waiting for this heartbeat to end, so notify tells the watchers.
 func (p *LooseRedisSynchronization) reconcile() error {
 	p.sampling.Lock()
 	due := p.instances == 0 || p.healthcheck.clock.Now().Sub(p.sampledAt) >= p.resampleEvery
@@ -106,14 +105,19 @@ func (p *LooseRedisSynchronization) reconcile() error {
 }
 
 func (p *LooseRedisSynchronization) notify(e limitful.Event) {
-	if e.Kind == 0 {
-		return
-	}
 	if e.Kind == limitful.Recovered {
 		p.sample()
 	}
-	p.events.Emit(relay(e))
-	p.watchers.signal()
+	p.sampling.Lock()
+	resized := p.resized
+	p.resized = false
+	p.sampling.Unlock()
+	if e.Kind != 0 {
+		p.events.Emit(relay(e))
+	}
+	if e.Kind != 0 || resized {
+		p.watchers.signal()
+	}
 }
 
 // sample takes over the last known number of instances.
@@ -123,12 +127,9 @@ func (p *LooseRedisSynchronization) sample() {
 		return
 	}
 	p.sampling.Lock()
-	changed := instances != p.instances
+	defer p.sampling.Unlock()
+	p.resized = p.resized || instances != p.instances
 	p.instances, p.sampledAt = instances, p.healthcheck.clock.Now()
-	p.sampling.Unlock()
-	if changed {
-		p.watchers.signal()
-	}
 }
 
 func (p *LooseRedisSynchronization) sampled() int {
@@ -167,7 +168,7 @@ func (s *looseScope) Claim(ctx context.Context, claim limitful.SynchronizationCl
 			return limitful.ClaimDecision{}, errClosed
 		}
 	}
-	return claimLocally(ctx, s.local, claim, p.healthcheck.divisor(claim, p.sampled()))
+	return s.local.ClaimPart(ctx, claim, p.healthcheck.divisor(claim, p.sampled()))
 }
 
 func (s *looseScope) Release(ctx context.Context, grant limitful.GrantedClaim) error {

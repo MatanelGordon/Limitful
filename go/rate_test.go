@@ -245,11 +245,8 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 			limitful.WithAdaptive(limitful.DefaultOverclockPolicy(0)),
 		}, "DefaultOverclockPolicy: nominal must be positive, got 0"},
 		{"policy on a shared limit", 1, []limitful.RateOption{
-			limitful.WithAdaptive(policy), limitful.WithSynchronization(unusedScope{}),
+			limitful.WithAdaptive(policy), limitful.WithSynchronization(newManualScope()),
 		}, "WithAdaptive: cannot be combined with WithSynchronization"},
-		{"synchronization", 1, []limitful.RateOption{
-			limitful.WithSynchronization(unusedScope{}),
-		}, "WithSynchronization: is not supported yet"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c, err := limitful.NewRateController(test.concurrency, test.options...)

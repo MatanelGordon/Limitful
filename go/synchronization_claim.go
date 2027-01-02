@@ -15,8 +15,6 @@ func (c SynchronizationClaim) Validate() error {
 		return invalid("claim GlobalConcurrency", "must not be negative, got %d", c.GlobalConcurrency)
 	case c.Cost <= 0:
 		return invalid("claim Cost", "must be positive, got %d", c.Cost)
-	case c.Divisor < 0:
-		return invalid("claim Divisor", "must not be negative, got %d", c.Divisor)
 	case c.Per < 0:
 		return invalid("claim Per", "must not be negative, got %v", c.Per)
 	}

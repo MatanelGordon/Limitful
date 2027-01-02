@@ -403,6 +403,36 @@ func TestLateCopyOfAClaimHoldsNothing(t *testing.T) {
 	}
 }
 
+// The news that claims were waiting for arrives while they still wait. A
+// callback that claims must not hold up what it waits for.
+func TestNotificationOfTheFirstHeartbeatMayClaim(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		r.hang()
+		for name, p := range map[string]limitful.SynchronizationProvider{"accurate": r.accurate(), "loose": r.loose()} {
+			scope := p.Scope("payments")
+			granted := 0
+			defer scope.Notify(func() {
+				if decide(t, scope, slot(100)).Granted != nil {
+					granted++
+				}
+			})()
+			defer func() {
+				if granted == 0 {
+					t.Errorf("%s: no notification", name)
+				}
+			}()
+		}
+		r.resume()
+		pass(time.Second)
+		r.healthcheck() // one more instance
+		pass(2 * time.Minute)
+		r.goDown()
+		pass(10 * time.Second)
+		r.comeBack()
+		pass(10 * time.Second)
+	})
+}
+
 // A callback may use the scope and may stop itself, and a callback that was
 // stopped is not called again.
 func TestNotificationsMayCallBack(t *testing.T) {

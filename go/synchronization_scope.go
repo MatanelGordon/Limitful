@@ -44,10 +44,10 @@ func newSharedScope() *sharedScope {
 // without a ceiling leaves nothing behind but spent credits.
 func (c SynchronizationClaim) holdsSlot() bool { return c.Per == 0 || c.GlobalConcurrency > 0 }
 
-// part returns this instance's part of a concurrency limit.
-func (c SynchronizationClaim) part(limit int) int { return max(1, limit/max(1, c.Divisor)) }
+// part returns what one of divisor instances may hold of a concurrency limit.
+func part(limit, divisor int) int { return max(1, limit/divisor) }
 
-func (s *sharedScope) claim(key claimKey, claim SynchronizationClaim, now time.Time) ClaimDecision {
+func (s *sharedScope) claim(key claimKey, claim SynchronizationClaim, divisor int, now time.Time) ClaimDecision {
 	if held, ok := s.held[key]; ok {
 		return ClaimDecision{Granted: &GrantedClaim{Claim: held}}
 	}
@@ -60,26 +60,26 @@ func (s *sharedScope) claim(key claimKey, claim SynchronizationClaim, now time.T
 	if ceiling > 0 && rule.GlobalConcurrency > 0 {
 		ceiling = rule.GlobalConcurrency
 	}
-	if claim.Per == 0 && len(group.held) >= claim.part(rule.Limit) ||
-		ceiling > 0 && len(s.held) >= claim.part(ceiling) {
+	if claim.Per == 0 && len(group.held) >= part(rule.Limit, divisor) ||
+		ceiling > 0 && len(s.held) >= part(ceiling, divisor) {
 		return s.deny(key, 0)
 	}
 	if claim.Per > 0 {
-		if wait := group.rate.wait(claim.charge(), now); wait > 0 {
+		if wait := group.rate.wait(claim.Cost*divisor, now); wait > 0 {
 			return s.deny(key, wait)
 		}
 	}
-	return s.grant(key, claim, group, now)
+	return s.grant(key, claim, divisor, group, now)
 }
 
-func (s *sharedScope) grant(key claimKey, claim SynchronizationClaim, group *sharedGroup, now time.Time) ClaimDecision {
+func (s *sharedScope) grant(key claimKey, claim SynchronizationClaim, divisor int, group *sharedGroup, now time.Time) ClaimDecision {
 	decision := ClaimDecision{Granted: &GrantedClaim{Claim: claim}}
 	if claim.holdsSlot() {
 		s.held[key] = claim
 		group.held[key] = struct{}{}
 	}
 	if claim.Per > 0 {
-		spent := group.rate.spend(claim.charge(), now)
+		spent := group.rate.spend(claim.Cost*divisor, now)
 		s.answers.add(key, claimAnswer{decision: decision, group: group, spent: spent})
 	}
 	return decision
@@ -93,7 +93,7 @@ func (s *sharedScope) deny(key claimKey, wait time.Duration) ClaimDecision {
 }
 
 // adopt records a grant that was decided elsewhere.
-func (s *sharedScope) adopt(key claimKey, claim SynchronizationClaim, now time.Time) {
+func (s *sharedScope) adopt(key claimKey, claim SynchronizationClaim, divisor int, now time.Time) {
 	if _, ok := s.held[key]; ok {
 		return
 	}
@@ -102,7 +102,7 @@ func (s *sharedScope) adopt(key claimKey, claim SynchronizationClaim, now time.T
 	}
 	group := s.group(claim.Group, now)
 	group.follow(claim, now)
-	s.grant(key, claim, group, now)
+	s.grant(key, claim, divisor, group, now)
 }
 
 // giveBack removes exactly this claim, and its credits too if its job never

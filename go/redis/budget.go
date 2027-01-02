@@ -35,8 +35,7 @@ type accurateBudget struct {
 	mu           sync.Mutex
 	starts       map[string]*start   // by member
 	removed      map[string]*removal // by member: what Redis may still hold
-	denials      denialLog
-	rules        map[string]rule // the newest configuration used, by group
+	rules        map[string]rule     // the newest configuration used, by group
 	sweepAt      int
 	sweepRulesAt int
 	awaited      bool // a claim was denied since the last signal
@@ -110,9 +109,6 @@ func (b *accurateBudget) decide(ctx context.Context, claim limitful.Synchronizat
 			}
 			continue
 		}
-		if known, ok := b.recall(claim); ok {
-			return known, nil
-		}
 		if state != healthy {
 			if decision, decided, err := b.decideLocally(claim, doubtUntil); decided { //nolint:contextcheck // never blocks
 				return decision, err
@@ -128,9 +124,12 @@ func (b *accurateBudget) decide(ctx context.Context, claim limitful.Synchronizat
 			continue
 		}
 		if !granted {
-			return b.deny(claim, retryAfter), nil
+			if !doubtUntil.IsZero() {
+				b.undo(claim, doubtUntil) //nolint:contextcheck // must finish although ctx ends
+			}
+			return b.deny(retryAfter), nil
 		}
-		return b.accept(claim), nil
+		return b.accept(claim, doubtUntil), nil
 	}
 }
 
@@ -146,37 +145,22 @@ func (b *accurateBudget) wait(ctx context.Context, settled <-chan struct{}) erro
 	}
 }
 
-// recall returns the decision on a claim that is being repeated.
-func (b *accurateBudget) recall(claim limitful.SynchronizationClaim) (limitful.ClaimDecision, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	member := b.member(claim)
-	if s := b.starts[member]; s != nil {
-		return limitful.ClaimDecision{Granted: &limitful.GrantedClaim{Claim: s.claim}}, true
-	}
-	retryAfter, denied := b.denials.get(member)
-	return limitful.ClaimDecision{RetryAfter: retryAfter}, denied
-}
-
-func (b *accurateBudget) accept(claim limitful.SynchronizationClaim) limitful.ClaimDecision {
+func (b *accurateBudget) accept(claim limitful.SynchronizationClaim, doubtUntil time.Time) limitful.ClaimDecision {
 	h := b.provider.healthcheck
 	if holdsSlot(claim) {
 		b.mu.Lock()
-		b.starts[b.member(claim)] = &start{claim: claim, at: h.clock.Now(), slot: true, known: true}
+		b.starts[b.member(claim)] = &start{claim: claim, at: h.clock.Now(), slot: true, known: true, doubtUntil: doubtUntil}
 		b.mu.Unlock()
 	}
 	// If Redis is lost, this instance's part has to include what it runs.
-	counted := claim
-	counted.Divisor = h.Snapshot().LimitDivisor
-	_ = b.local.Adopt(counted) // fails only for claims refused before
+	_ = b.local.Adopt(claim, h.Snapshot().LimitDivisor) // fails only for claims refused before
 	return limitful.ClaimDecision{Granted: &limitful.GrantedClaim{Claim: claim}}
 }
 
-func (b *accurateBudget) deny(claim limitful.SynchronizationClaim, retryAfter time.Duration) limitful.ClaimDecision {
+func (b *accurateBudget) deny(retryAfter time.Duration) limitful.ClaimDecision {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.awaited = true
-	b.denials.add(b.member(claim), retryAfter)
 	return limitful.ClaimDecision{RetryAfter: retryAfter}
 }
 
@@ -189,7 +173,7 @@ func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, doub
 	// Checked under the lock that a reconciliation takes: either it sees the
 	// start below, or this sees that the recovery has begun.
 	state, _, settled := h.state()
-	if state == healthy || !isClosed(settled) || b.starts[member] != nil {
+	if state == healthy || !isClosed(settled) {
 		b.mu.Unlock()
 		return decision, false, nil
 	}
@@ -199,7 +183,7 @@ func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, doub
 	b.use(claim)
 	b.mu.Unlock()
 
-	decision, err = claimLocally(context.Background(), b.local, claim, h.divisor(claim, h.Snapshot().LiveInstances))
+	decision, err = b.local.ClaimPart(context.Background(), claim, h.divisor(claim, h.Snapshot().LiveInstances))
 	if decision.Granted != nil {
 		return decision, true, nil
 	}
@@ -382,35 +366,4 @@ func isClosed(c <-chan struct{}) bool {
 	default:
 		return false
 	}
-}
-
-// denialLog keeps the latest denials for a repeated claim. Its zero value is
-// empty.
-type denialLog struct {
-	after map[string]time.Duration
-	ring  []string
-	next  int
-}
-
-const rememberedDenials = 1024
-
-func (l *denialLog) get(member string) (time.Duration, bool) {
-	after, ok := l.after[member]
-	return after, ok
-}
-
-func (l *denialLog) add(member string, after time.Duration) {
-	if l.after == nil {
-		l.after = make(map[string]time.Duration)
-	}
-	if _, repeated := l.after[member]; !repeated {
-		if len(l.ring) < rememberedDenials {
-			l.ring = append(l.ring, member)
-		} else {
-			delete(l.after, l.ring[l.next])
-			l.ring[l.next] = member
-			l.next = (l.next + 1) % rememberedDenials
-		}
-	}
-	l.after[member] = after
 }

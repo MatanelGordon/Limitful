@@ -7,6 +7,27 @@ type jobList struct {
 	len         int
 }
 
+// insert puts j at the place it had among the jobs of the list, which are in
+// order of their places.
+func (l *jobList) insert(j *job) {
+	next := l.first
+	for next != nil && next.place < j.place {
+		next = next.next
+	}
+	if next == nil {
+		l.add(j)
+		return
+	}
+	j.prev, j.next = next.prev, next
+	if next.prev == nil {
+		l.first = j
+	} else {
+		next.prev.next = j
+	}
+	next.prev = j
+	l.len++
+}
+
 func (l *jobList) add(j *job) {
 	j.prev, j.next = l.last, nil
 	if l.last == nil {
@@ -53,9 +74,10 @@ func bandOf(priority int) int {
 // jobQueue decides which admitted job starts next: the first of the highest
 // band, and every eighth time the oldest of all.
 type jobQueue struct {
-	bands [frontBand + 1]jobList
-	len   int
-	cost  int
+	bands    [frontBand + 1]jobList
+	claiming jobList // jobs that a scope is asked about, which next skips
+	len      int     // of all lists
+	cost     int
 	// starts counts jobs started from the queue since the last one that was
 	// chosen for its age.
 	starts int
@@ -68,9 +90,25 @@ func (q *jobQueue) add(j *job) {
 }
 
 func (q *jobQueue) remove(j *job) {
-	q.bands[j.band].remove(j)
+	if j.state == jobClaiming {
+		q.claiming.remove(j)
+	} else {
+		q.bands[j.band].remove(j)
+	}
 	q.len--
 	q.cost -= j.cost
+}
+
+// setAside takes j out of its band until putBack or remove. It keeps its room.
+func (q *jobQueue) setAside(j *job) {
+	q.bands[j.band].remove(j)
+	q.claiming.add(j)
+}
+
+// putBack returns a job that was set aside to its place.
+func (q *jobQueue) putBack(j *job) {
+	q.claiming.remove(j)
+	q.bands[j.band].insert(j)
 }
 
 // next returns the job that starts next, or nil. It stays queued: until
@@ -89,6 +127,11 @@ func (q *jobQueue) next() *job {
 
 // countStart records that the job next returned has started.
 func (q *jobQueue) countStart() { q.starts = (q.starts + 1) % fairStartInterval }
+
+// uncountStart takes one countStart back, because the job did not start.
+func (q *jobQueue) uncountStart() {
+	q.starts = (q.starts + fairStartInterval - 1) % fairStartInterval
+}
 
 func (q *jobQueue) oldest() *job {
 	var oldest *job

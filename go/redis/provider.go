@@ -1,7 +1,6 @@
 package redis
 
 import (
-	"context"
 	"sync"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
@@ -121,23 +120,5 @@ func checkClaim(name string, claim limitful.SynchronizationClaim) error {
 	if name == "" {
 		return invalid("scope name", "must not be empty")
 	}
-	if err := claim.Validate(); err != nil {
-		return err
-	}
-	if claim.Divisor > 1 {
-		return invalid("claim Divisor", "is chosen by the provider, got %d", claim.Divisor)
-	}
-	return nil
-}
-
-// claimLocally asks for this instance's part of a limit. The grant carries the
-// claim as the caller made it.
-func claimLocally(ctx context.Context, local *limitful.InMemoryScope, claim limitful.SynchronizationClaim, divisor int) (limitful.ClaimDecision, error) {
-	divided := claim
-	divided.Divisor = divisor
-	decision, err := local.Claim(ctx, divided)
-	if decision.Granted != nil {
-		decision.Granted = &limitful.GrantedClaim{Claim: claim}
-	}
-	return decision, err
+	return claim.Validate()
 }

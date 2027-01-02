@@ -281,7 +281,7 @@ func (b *accurateBudget) slotKeys(claim limitful.SynchronizationClaim) []string 
 type batches map[limitful.SynchronizationClaim][]string
 
 func (m batches) add(claim limitful.SynchronizationClaim, member string) {
-	claim.ID, claim.Cost, claim.Divisor = "", 0, 0
+	claim.ID, claim.Cost = "", 0
 	m[claim] = append(m[claim], member)
 }
 

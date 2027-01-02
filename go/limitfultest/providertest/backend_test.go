@@ -56,7 +56,7 @@ func (b *backend) outage(t *testing.T, down bool) {
 		i.down, i.live = down, i.members()
 		if !down && !i.loose {
 			for key, claim := range i.counted {
-				if err := i.SynchronizationProvider.Scope(key.scope).(*limitful.InMemoryScope).Adopt(claim); err != nil {
+				if err := i.SynchronizationProvider.Scope(key.scope).(*limitful.InMemoryScope).Adopt(claim, 1); err != nil {
 					t.Error(err)
 				}
 			}
@@ -123,14 +123,13 @@ func (s *scope) Snapshot() limitful.ProviderSnapshot { return s.owner.Snapshot()
 
 func (s *scope) Claim(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
 	now := s.Snapshot()
-	part := claim
-	part.Divisor = now.LiveInstances
+	divisor := max(now.LiveInstances, 1) // none is left after Close
 	var decision limitful.ClaimDecision
 	var err error
 	if s.owner.loose || now.Degraded {
-		decision, err = s.local.Claim(ctx, part)
+		decision, err = s.local.ClaimPart(ctx, claim, divisor)
 	} else if decision, err = s.SynchronizationScope.Claim(ctx, claim); decision.Granted != nil {
-		err = s.local.Adopt(part)
+		err = s.local.Adopt(claim, divisor)
 	}
 	if decision.Granted == nil || err != nil {
 		return decision, err
@@ -138,7 +137,7 @@ func (s *scope) Claim(ctx context.Context, claim limitful.SynchronizationClaim) 
 	s.owner.mu.Lock()
 	defer s.owner.mu.Unlock()
 	s.owner.counted[countedKey{s.Name(), claim.ID}] = claim
-	return limitful.ClaimDecision{Granted: &limitful.GrantedClaim{Claim: claim}}, nil
+	return decision, nil
 }
 
 func (s *scope) Release(ctx context.Context, grant limitful.GrantedClaim) error {

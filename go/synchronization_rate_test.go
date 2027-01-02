@@ -207,8 +207,8 @@ func TestSpentRateIsNotForgotten(t *testing.T) {
 	now := time.Unix(1_000, 0)
 	for _, strategy := range []ThroughputStrategy{FixedWindow(), SlidingWindow(), TokenBucket(2)} {
 		scope := newSharedScope()
-		claim := SynchronizationClaim{ID: "1", Limit: 2, Cost: 1, Per: time.Second, Strategy: strategy, Divisor: 4}
-		if scope.claim(claimKey{id: "1"}, claim, now).Granted == nil {
+		claim := SynchronizationClaim{ID: "1", Limit: 2, Cost: 1, Per: time.Second, Strategy: strategy}
+		if scope.claim(claimKey{id: "1"}, claim, 4, now).Granted == nil {
 			t.Fatal("denied")
 		}
 		// One start costs four of two credits, which takes two periods.

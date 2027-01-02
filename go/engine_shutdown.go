@@ -56,9 +56,15 @@ func (e *engine) closeDoors(fx *effects) {
 }
 
 func (e *engine) cancelQueued(now time.Time, fx *effects) {
-	for j := e.queue.oldest(); j != nil; j = e.queue.oldest() {
+	cancel := func(j *job) {
 		e.withdraw(j)
 		e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: Queued, Cause: ErrClosed}, now, fx)
+	}
+	for j := e.queue.claiming.first; j != nil; j = e.queue.claiming.first {
+		cancel(j)
+	}
+	for j := e.queue.oldest(); j != nil; j = e.queue.oldest() {
+		cancel(j)
 	}
 	e.pump(now, fx)
 }
