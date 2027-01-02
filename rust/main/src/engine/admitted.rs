@@ -10,7 +10,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{Engine, Request, State, Step, Ticket, alarm::Alarm};
+use super::{Effects, Engine, Request, State, Step, Ticket, alarm::Alarm};
 use crate::{CancelStage, Clock, ControllerEvent, JobId, JobOutcome, RejectReason, error::Refusal};
 
 /// A job the engine accepted, held by the future that runs it.
@@ -61,8 +61,7 @@ impl Admitted {
         let here = runtime_here();
         if here.is_some() && here != self.home {
             self.home = here;
-            let seq = ticket.seq;
-            self.engine.commit(|_, state, _| state.rehome(seq));
+            self.engine.rehome(ticket.seq);
         }
         let mut step = Poll::Pending;
         for _ in 0..2 {
@@ -234,6 +233,39 @@ impl Admission for Engine {
 }
 
 impl Engine {
+    /// Starts, queues, parks or refuses a new job. The callers of a shared job
+    /// that was accepted get their look at it here, under the lock, so before
+    /// any listener hears of it.
+    pub(super) fn admit(
+        &self,
+        state: &mut State,
+        effects: &mut Effects,
+        request: Request,
+        can_time: bool,
+    ) -> Result<Arc<Ticket>, Refusal> {
+        let callers = request.callers.clone();
+        let ticket = self.place(state, effects, request, can_time)?;
+        if let (Some(callers), Some(engine)) = (callers, self.me.upgrade()) {
+            let ticket = Arc::clone(&ticket);
+            callers.accepted(Watch { engine, ticket });
+        }
+        Ok(ticket)
+    }
+
+    /// A job is polled on another runtime than before: that one serves it now.
+    /// If the job needs a timer, that runtime is asked whether it has one.
+    fn rehome(&self, seq: u64) {
+        // The clock is the caller's code: it is asked with no lock held.
+        let needs = self.timed
+            || self
+                .lock()
+                .jobs
+                .get(&seq)
+                .is_some_and(|job| job.start_by.is_some());
+        let timed = needs && self.times_here();
+        self.commit(|_, state, _| state.rehome(seq, timed));
+    }
+
     /// Announces a refusal and returns it.
     pub(super) fn reject(
         &self,

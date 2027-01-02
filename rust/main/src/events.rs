@@ -398,6 +398,13 @@ impl fmt::Debug for Subscription {
 
 pub(crate) type Listener<V> = Arc<dyn Fn(&V) + Send + Sync>;
 
+/// A job that had to wait and starts now. It does not run until the listeners
+/// were told so.
+pub(crate) trait Start: Send + Sync {
+    /// Lets the job run, and returns who to wake for that.
+    fn release(&self) -> Option<Waker>;
+}
+
 /// A number for the calling thread, never zero and never used twice. Its
 /// thread-local has nothing to destroy, so it also works while a thread is
 /// being torn down.
@@ -469,8 +476,8 @@ struct HubState<V> {
 }
 
 struct Lane<V> {
-    /// Starts of jobs that are asleep, with who to wake. They go first.
-    starts: VecDeque<(u64, V, Waker)>,
+    /// Starts of jobs that wait for the listeners. They go first.
+    starts: VecDeque<(u64, V, Arc<dyn Start>)>,
     queue: VecDeque<(u64, V)>,
     delivering: bool,
     holds: usize,
@@ -495,9 +502,9 @@ impl<V> Lane<V> {
         self.starts.is_empty() && self.queue.is_empty() && !self.delivering && self.holds == 0
     }
 
-    fn next(&mut self) -> Option<(u64, V, Option<Waker>)> {
+    fn next(&mut self) -> Option<(u64, V, Option<Arc<dyn Start>>)> {
         let start = self.starts.pop_front();
-        let start = start.map(|(number, event, wake)| (number, event, Some(wake)));
+        let start = start.map(|(number, event, job)| (number, event, Some(job)));
         start.or_else(|| {
             let next = self.queue.pop_front();
             next.map(|(number, event)| (number, event, None))
@@ -615,29 +622,26 @@ impl<V: Send + 'static> Hub<V> {
         }
     }
 
-    /// [`push`](Self::push) for the start of a job. `wake`, if the job is
-    /// asleep, happens as soon as this thread has told the listeners. Both go
-    /// ahead of what else the thread has queued, so that a listener that is
-    /// slow with another job's end does not keep this one asleep. Returns
-    /// `wake` when nobody listens, for the caller to wake the job.
+    /// [`push`](Self::push) for the start of a job that had to wait: `job` is
+    /// released, and woken, as soon as this thread has told the listeners. Both
+    /// go ahead of what else the thread has queued, so that a listener that is
+    /// slow with another job's end does not keep this one waiting. When nobody
+    /// listens the job is released at once, and this returns who to wake, for
+    /// the caller to do once it holds no lock.
     pub(crate) fn push_start(
         &self,
         event: impl FnOnce() -> V,
-        wake: Option<Waker>,
+        job: Arc<dyn Start>,
     ) -> Option<Waker> {
         if self.listening.load(Ordering::Acquire) == 0 {
-            return wake;
+            return job.release();
         }
-        let Some(wake) = wake else {
-            self.push(event);
-            return None;
-        };
         let event = event();
         let mine = this_thread();
         let mut state = self.lock();
         let number = state.number();
         let lane = state.lanes.entry(mine).or_default();
-        lane.starts.push_back((number, event, wake));
+        lane.starts.push_back((number, event, job));
         None
     }
 
@@ -679,18 +683,22 @@ impl<V: Send + 'static> Hub<V> {
         }
         // Nothing below unwinds: whatever is the caller's code is caught.
         loop {
-            let (number, event, wake, listeners) = {
+            let (number, event, job, listeners) = {
                 let mut state = self.lock();
-                let Some((number, event, wake)) = state.lanes.get_mut(&mine).and_then(Lane::next)
+                let Some((number, event, job)) = state.lanes.get_mut(&mine).and_then(Lane::next)
                 else {
                     state.lanes.remove(&mine);
                     return;
                 };
-                (number, event, wake, state.listeners.clone())
+                (number, event, job, state.listeners.clone())
             };
             self.call(&event, listeners);
-            if let Some(wake) = wake {
-                shielded(move || wake.wake());
+            if let Some(job) = job {
+                shielded(move || {
+                    if let Some(waker) = job.release() {
+                        waker.wake();
+                    }
+                });
             }
             self.lock().undelivered.remove(&number);
             shielded(move || drop(event));

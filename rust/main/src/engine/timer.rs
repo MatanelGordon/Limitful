@@ -6,7 +6,9 @@
 //! its future is polled, and no job that waits has a sleep of its own. Only
 //! running work also times itself (see `alarm`).
 //!
-//! Every runtime with a job here has a task of its own, and each of them does
+//! Every runtime with a job here has a task of its own, once one of its jobs
+//! needed a timer: only such a job has shown that the runtime has a time
+//! driver, and a task that sleeps where there is none panics. Each task does
 //! the same work for everybody. A job counts for the runtime that polls it. So
 //! a runtime that nobody drives, or whose thread is blocked, delays no timeout
 //! of a job that is polled elsewhere, and a runtime that goes away takes only
@@ -44,6 +46,8 @@ struct Home {
     task: Option<Task>,
     /// A task here was dropped without a panic: the runtime has shut down.
     gone: bool,
+    /// A job that needs a timer came from here, so tasks may sleep here.
+    timed: bool,
 }
 
 struct Task {
@@ -69,7 +73,9 @@ impl Launch {
 
 impl Timers {
     /// Notes a job submitted from the current runtime, if there is one.
-    pub(super) fn enter(&mut self) -> Option<Id> {
+    /// `timed` says that the job needs a timer, which the caller has made sure
+    /// this runtime has.
+    pub(super) fn enter(&mut self, timed: bool) -> Option<Id> {
         let handle = Handle::try_current().ok()?;
         let id = handle.id();
         let home = self.homes.entry(id).or_insert_with(|| Home {
@@ -77,11 +83,14 @@ impl Timers {
             jobs: 0,
             task: None,
             gone: false,
+            timed: false,
         });
         if std::mem::take(&mut home.gone) {
             // The number now names a runtime that is alive: a job just came from it.
             home.handle = handle;
+            home.timed = false;
         }
+        home.timed |= timed;
         home.jobs += 1;
         Some(id)
     }
@@ -98,8 +107,8 @@ impl Timers {
         }
     }
 
-    /// Makes sure that on every runtime with a job here a task wakes no later
-    /// than `due`. Returns the tasks to start. With nothing due, the tasks that
+    /// Makes sure that on every runtime with a job here, and a time driver
+    /// known, a task wakes no later than `due`. Returns the tasks to start. With nothing due, the tasks that
     /// still wait for something are told to look and end.
     pub(super) fn arm(&mut self, due: Option<Instant>, engine: &Weak<Engine>) -> Vec<Launch> {
         let mut launches = Vec::new();
@@ -114,7 +123,7 @@ impl Timers {
                     task.until = due;
                     task.wake.notify_one();
                 }
-                None if home.jobs == 0 || home.gone => {}
+                None if home.jobs == 0 || home.gone || !home.timed => {}
                 None => {
                     self.generation += 1;
                     let wake = Arc::new(Notify::new());
@@ -283,7 +292,7 @@ mod tests {
     /// Notes a job that comes from `runtime`.
     fn enter(timers: &mut Timers, runtime: &Runtime) -> Id {
         let _inside = runtime.enter();
-        timers.enter().expect("inside a runtime")
+        timers.enter(true).expect("inside a runtime")
     }
 
     /// The runtimes on which a task is to start, and the generation of each.
@@ -299,7 +308,7 @@ mod tests {
         let (first, second) = (runtime(), runtime());
         let (mut timers, nobody) = (Timers::default(), Weak::new());
         let due = Instant::now() + Duration::from_secs(60);
-        assert_eq!(timers.enter(), None, "no runtime here");
+        assert_eq!(timers.enter(true), None, "no runtime here");
         let a = enter(&mut timers, &first);
         assert!(timers.arm(None, &nobody).is_empty(), "nothing is due");
         assert_eq!(started(&timers.arm(Some(due), &nobody)), [(a, 1)]);
@@ -343,6 +352,22 @@ mod tests {
             "nothing is due"
         );
         assert!(timers.homes.is_empty());
+    }
+
+    // QA-014 across runtimes: a runtime whose jobs need no timer has not shown
+    // that it has a time driver, and gets no task until one of them does
+    #[test]
+    fn a_runtime_gets_a_task_once_a_job_needed_a_timer_there() {
+        let first = runtime();
+        let (mut timers, nobody) = (Timers::default(), Weak::new());
+        let due = Instant::now() + Duration::from_secs(60);
+        let a = {
+            let _inside = first.enter();
+            timers.enter(false).expect("inside a runtime")
+        };
+        assert!(timers.arm(Some(due), &nobody).is_empty());
+        assert_eq!(enter(&mut timers, &first), a);
+        assert_eq!(started(&timers.arm(Some(due), &nobody)), [(a, 1)]);
     }
 
     // A runtime that shut down gets no second task, until a job comes from a

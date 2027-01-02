@@ -22,7 +22,7 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | `max_queued` and the bounded waiting room | The lengths of the engine's queue and of its ordered set of waiting callers | `engine/queue.rs`, `engine/schedule.rs` |
 | Priority, first in first out, no starvation | An ordered set by priority and age, with a count of the starts that overtook the oldest job | `engine/queue.rs` |
 | Execution timeouts of running work | Its own future waits for the moment too, on the runtime that polls it, and then asks the engine | `engine/alarm.rs`, `engine/admitted.rs` |
-| Stage timeouts, start deadlines, pacing, the grace period, sampling | A timer task of the engine on each runtime that has a job in it, started when something becomes due | `engine/timer.rs` |
+| Stage timeouts, start deadlines, pacing, the grace period, sampling | A timer task of the engine on each runtime that has a job in it which needs a timer, started when something becomes due | `engine/timer.rs` |
 | One winner between a start, a timeout and a cancellation | Every change of a job's phase happens under the engine's lock | `engine/ticket.rs` |
 | `close(mode)` | A lifecycle state in the engine | `engine/shutdown.rs` |
 | `closed()` | Asyncband `completion` | `engine/mod.rs`, `dynamic/registry.rs`, `accumulator/core.rs` |
@@ -104,7 +104,10 @@ open. A `RateController` refuses an explicit `cost`.
 ## Timers
 
 **The engine's timers.** An engine keeps one timer task on each runtime that
-has a job in it, found by the runtime's id. The task waits for the earliest
+has a job in it which needs a timer, or has had one, found by the runtime's id.
+Only such a job has shown that the runtime has a time driver. A job needs a
+timer when it has a deadline, or when its controller has a timeout, a grace
+period, a sampler or a throughput limit. The task waits for the earliest
 moment at which time changes something: a start deadline or a stage timeout,
 the moment credits allow the next start, the end of the grace period, or the
 next sample. A job that waits therefore has no sleep of its own, and a queued

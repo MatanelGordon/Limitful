@@ -7,7 +7,7 @@ use std::{
     future::{Future, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
 };
 
@@ -57,8 +57,6 @@ struct Shared<T, E> {
     cancellation: CancellationToken,
     /// Who is attached. The engine reads it before it starts the job.
     callers: Arc<Callers>,
-    /// Set once the job is accepted.
-    watch: OnceLock<Watch>,
 }
 
 impl<I, F> Coalesced<I, F> {
@@ -227,7 +225,7 @@ where
                 clock.as_deref(),
             ));
         }
-        let watch = job.watch.get();
+        let watch = job.callers.watch();
         let waits = watch.filter(|watch| watch.started().is_none());
         if watch.is_some() && waits.is_none() {
             // A job that has started meets every deadline, even one already past.
@@ -322,11 +320,9 @@ impl Start {
         match admitted {
             Err(refusal) => publisher.publish(Ending::Outcome(Err(refusal.widen()))),
             Ok(admitted) => {
-                if let Some(watch) = admitted.watch() {
-                    let _ = job.watch.set(watch);
-                }
-                // Whoever joined before the watch existed could not tell the engine.
-                if let Some(watch) = job.watch.get().filter(|job| job.started().is_none()) {
+                // Whoever joined before the engine took the job in could not tell it.
+                let watch = job.callers.watch();
+                if let Some(watch) = watch.filter(|job| job.started().is_none()) {
                     watch.review();
                 }
                 let token = job.cancellation.clone();
@@ -393,7 +389,6 @@ impl<T, E> Jobs<T, E> {
             ending,
             cancellation: CancellationToken::new(),
             callers: Arc::default(),
-            watch: OnceLock::new(),
         });
         let first = job.callers.attach(start_by, cancellation.cloned());
         let caller = Caller {
@@ -441,7 +436,7 @@ impl<T, E> Seat<T, E> {
         // A job that has not started hears of it now: it leaves the queue at once
         // if nobody wants it any more, and otherwise its deadline follows those
         // who are left.
-        let watch = self.job.watch.get();
+        let watch = self.job.callers.watch();
         if let Some(job) = watch.filter(|job| job.started().is_none()) {
             job.review();
         }
@@ -509,7 +504,7 @@ impl<T: Clone, E> Shared<T, E> {
 impl<T, E> Shared<T, E> {
     /// The stage that a caller leaving now is in.
     fn stage(&self) -> CancelStage {
-        let watch = self.watch.get();
+        let watch = self.callers.watch();
         watch.map_or(CancelStage::PreAdmission, Watch::stage)
     }
 }
@@ -592,7 +587,7 @@ impl<T: Clone + Send + Sync + 'static, E: Send + Sync + 'static> Attached<T, E> 
 impl<T, E> Attached<T, E> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<T, E>> {
         let job = &self.caller.seat.job;
-        let watch = job.watch.get();
+        let watch = job.callers.watch();
         if let Some((start_by, sleep)) = &mut self.deadline {
             let mut started = watch.and_then(Watch::started);
             let due = started.is_none() && sleep.as_mut().poll(cx).is_ready();

@@ -17,8 +17,8 @@ use crate::{
 const MAX_STARTS: usize = 256;
 
 impl Engine {
-    /// Starts, queues, parks or refuses a new job.
-    pub(super) fn admit(
+    /// [`admit`](Self::admit) without what it tells the callers of a shared job.
+    pub(super) fn place(
         &self,
         state: &mut State,
         effects: &mut Effects,
@@ -53,8 +53,8 @@ impl Engine {
             }
         }
         let accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
-        let cost = match accepted {
-            Ok(cost) => cost,
+        let (cost, timed) = match accepted {
+            Ok(accepted) => accepted,
             Err(refusal) => {
                 // An unreachable deadline only sends the first caller of a
                 // shared job away: the job is then submitted once more.
@@ -67,6 +67,7 @@ impl Engine {
         };
 
         let seq = next_seq();
+        effects.newcomer = Some(seq);
         let ticket = Ticket::new(seq, job_id, task_name);
         let job = Job {
             ticket: Arc::clone(&ticket),
@@ -90,7 +91,7 @@ impl Engine {
             });
         }
 
-        state.admit_job(seq, job);
+        state.admit_job(seq, job, timed);
         // A shared job takes its deadline from its callers, who may all be gone.
         if self.settle_callers(state, effects, seq, false) {
             return Err(ticket.refusal());
@@ -143,7 +144,8 @@ impl Engine {
         Err(self.reject(state, id, name, refusal))
     }
 
-    /// Everything that can refuse a job before the queue is looked at.
+    /// Everything that can refuse a job before the queue is looked at. Returns
+    /// the job's cost, and whether it needs a timer.
     fn check(
         &self,
         state: &mut State,
@@ -151,7 +153,7 @@ impl Engine {
         dedupe: Option<&super::DedupeKey>,
         start_by: Option<Instant>,
         can_time: bool,
-    ) -> Result<u32, Refusal> {
+    ) -> Result<(u32, bool), Refusal> {
         if state.phase != ControllerState::Running {
             return Err(Error::Closed);
         }
@@ -185,7 +187,7 @@ impl Engine {
                 return Err(Error::DeadlineUnreachable);
             }
         }
-        Ok(cost)
+        Ok((cost, timed))
     }
 
     /// Applies everything that became due, in the order in which it became
@@ -374,22 +376,28 @@ impl Engine {
         if let Some(key) = key {
             state.keys.remove(&key);
         }
-        // Before the expiry is set: that takes the waker of a job that is
-        // asleep, to re-arm its timer, and this one is to be woken only once
-        // its start has been announced.
-        let wake = ticket.start(now);
+        // A job that had to wait is held back until the listeners were told
+        // (D-268). The job being submitted never waited: its future is still in
+        // this call, and it may run at once, inside a listener as well.
+        let waited = effects.newcomer != Some(seq);
+        // Before the expiry is set, which wakes running work to re-arm its
+        // timer: this job is woken only once its start has been announced.
+        ticket.start(now, waited);
         state.set_expiry(effects, seq, expiry);
-        let unheard = self.announce_start(state, wake, |controller_id, occurred_at| {
-            ControllerEvent::JobStarted {
-                controller_id,
-                occurred_at,
-                task_name: ticket.task_name.clone(),
-                group: self.settings.group.clone(),
-                job_id: ticket.job_id.clone(),
-                queued_for,
-            }
-        });
-        effects.wakers.extend(unheard);
+        let started = |controller_id, occurred_at| ControllerEvent::JobStarted {
+            controller_id,
+            occurred_at,
+            task_name: ticket.task_name.clone(),
+            group: self.settings.group.clone(),
+            job_id: ticket.job_id.clone(),
+            queued_for,
+        };
+        if waited {
+            let unheard = self.announce_start(state, Arc::clone(&ticket), started);
+            effects.wakers.extend(unheard);
+        } else {
+            self.announce(state, started);
+        }
     }
 
     /// Puts a job in the queue and starts its queue-wait clock.
@@ -604,9 +612,10 @@ impl State {
         effects.wakers.extend(job.ticket.set_due(expiry));
     }
 
-    /// Takes a job in, and notes the runtime it came from.
-    fn admit_job(&mut self, seq: u64, mut job: Job) {
-        job.runtime = self.timers.enter();
+    /// Takes a job in, and notes the runtime it came from. `timed` says that
+    /// the job needs a timer, so that runtime has been seen to have one.
+    fn admit_job(&mut self, seq: u64, mut job: Job, timed: bool) {
+        job.runtime = self.timers.enter(timed);
         if job.cancellation.is_some() || job.callers.is_some() {
             self.revocable.insert(seq);
         }
@@ -614,9 +623,9 @@ impl State {
     }
 
     /// The job is polled on another runtime now: that one serves it.
-    pub(super) fn rehome(&mut self, seq: u64) {
+    pub(super) fn rehome(&mut self, seq: u64, timed: bool) {
         if let Some(job) = self.jobs.get_mut(&seq) {
-            let before = std::mem::replace(&mut job.runtime, self.timers.enter());
+            let before = std::mem::replace(&mut job.runtime, self.timers.enter(timed));
             self.timers.leave(before);
         }
     }

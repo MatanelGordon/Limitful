@@ -7,6 +7,7 @@ mod policy;
 mod registry;
 mod shutdown;
 mod sweep;
+mod woken;
 
 use std::{fmt, future::Future, hash::Hash, sync::Arc, time::Duration};
 
@@ -320,6 +321,9 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     ///
     /// Each thread calls the listeners for what it did, with no lock held, so
     /// calls may overlap and events may arrive out of order.
+    ///
+    /// The controller's timer tasks call them too, for a timed start, a timeout
+    /// or a sample. While a listener runs on one, that task times nothing.
     pub fn subscribe(
         &self,
         listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,
