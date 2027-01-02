@@ -8,6 +8,7 @@ from ._accumulator import (
     AsyncAccumulator,
     Compensation,
     WeightedAsyncAccumulator,
+)
 from ._adaptive import (
     AdaptiveCapacityPolicy,
     AdaptiveSample,
@@ -101,11 +102,10 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
 
 __all__ = [
     "AccumulatorSnapshot",
-    "AdaptivePolicyFailed",
-    "AffectedItem",
     "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
     "AdaptiveSample",
+    "AffectedItem",
     "AlreadyQueuedError",
     "AsyncAccumulator",
     "AttemptFailed",
