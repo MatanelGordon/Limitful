@@ -94,7 +94,7 @@ func (w *fixedWindow) resize(now time.Time, limit int) {
 
 // slidingPrecision is the number of start times that a sliding window keeps
 // exactly, and the number of steps a busier period is divided into.
-const slidingPrecision = 4096
+const slidingPrecision = 1024
 
 // slidingWindow logs every start of the last period. Starts at one instant
 // share an entry. Once the log is long, so do starts within one step of the
@@ -132,13 +132,14 @@ func (w *slidingWindow) expire(now time.Time) {
 func (w *slidingWindow) fits(now time.Time, cost int) time.Time {
 	w.expire(now)
 	cost = min(cost, w.limit)
-	var at time.Time
-	free := w.limit - w.used
-	for i := 0; cost > free && i < len(w.log); i++ {
-		free += w.log[i].cost
-		at = w.log[i].at.Add(w.per)
+	free, freed := w.limit-w.used, 0 // entries that have to expire
+	for ; cost > free && freed < len(w.log); freed++ {
+		free += w.log[freed].cost
 	}
-	return at
+	if freed == 0 {
+		return time.Time{}
+	}
+	return w.log[freed-1].at.Add(w.per)
 }
 
 func (w *slidingWindow) spend(now time.Time, cost int) {
@@ -211,8 +212,7 @@ func (b *tokenBucket) fits(now time.Time, cost int) time.Time {
 	if cost <= b.tokens {
 		return time.Time{}
 	}
-	wait, _ := divideUp(cost-b.tokens, b.per, b.part, b.limit)
-	return now.Add(wait)
+	return now.Add(divideUp(cost-b.tokens, b.per, b.part, b.limit))
 }
 
 func (b *tokenBucket) spend(now time.Time, cost int) {
@@ -237,23 +237,23 @@ func (b *tokenBucket) resize(now time.Time, limit int) {
 	b.limit = limit
 }
 
-// divideUp returns (cost*per - less) / limit, rounded up to a whole nanosecond,
-// and by how much it was rounded up, in units of 1/limit nanoseconds. less must
-// not exceed the product. More than a Duration holds becomes its maximum.
-func divideUp(cost int, per time.Duration, less uint64, limit int) (time.Duration, uint64) {
+// divideUp returns (cost*per - less) / limit, rounded up to a whole nanosecond.
+// less must not exceed the product. More than a Duration holds becomes its
+// maximum.
+func divideUp(cost int, per time.Duration, less uint64, limit int) time.Duration {
 	hi, lo := bits.Mul64(uint64(cost), uint64(per))
 	lo, borrow := bits.Sub64(lo, less, 0)
 	hi -= borrow
 	by := uint64(limit)
 	if hi >= by {
-		return math.MaxInt64, 0
+		return math.MaxInt64
 	}
 	whole, rest := bits.Div64(hi, lo, by)
 	if whole >= math.MaxInt64 {
-		return math.MaxInt64, 0
+		return math.MaxInt64
 	}
-	if rest == 0 {
-		return time.Duration(whole), 0
+	if rest > 0 {
+		whole++
 	}
-	return time.Duration(whole + 1), by - rest
+	return time.Duration(whole)
 }

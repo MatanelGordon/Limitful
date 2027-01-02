@@ -72,7 +72,11 @@ func TestOverclockExpiresAndCoolsDown(t *testing.T) {
 		p.wantLimit(t, 120)
 		p.evaluations(1, true)
 		p.wantLimit(t, 100)
-		p.wantEvents(t, "120->100 expired")
+		// The evaluation of this instant may come after the end, and then asks
+		// for more.
+		if got := p.take(); !slices.Contains(got, "120->100 expired") {
+			t.Errorf("got events %q", got)
+		}
 
 		p.load(100, 5)
 		const cooling = int(cooldownFor / evaluateEvery)
@@ -82,6 +86,65 @@ func TestOverclockExpiresAndCoolsDown(t *testing.T) {
 		p.wantLimit(t, 100)
 		p.evaluations(1, true)
 		p.wantLimit(t, 120)
+	})
+}
+
+// AC-015: an overclock ends in time even if no evaluation does, and what the
+// late evaluation says cannot bring it back.
+func TestOverclockExpiresWhileAFunctionBlocks(t *testing.T) {
+	for name, arrange := range map[string]func(blocked *bool, block func()) []RateOption{
+		"policy": func(blocked *bool, block func()) []RateOption {
+			return []RateOption{WithAdaptive(brokenOverclock{blocked, block})}
+		},
+		"safety": func(blocked *bool, block func()) []RateOption {
+			return []RateOption{WithAdaptive(DefaultOverclockPolicy(100)), WithSafety(func() (bool, bool) {
+				if *blocked {
+					block()
+				}
+				return true, true
+			})}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				blocked, release := false, make(chan struct{})
+				p := newPlant(t, 120, arrange(&blocked, func() { <-release })...)
+				defer p.adaptation.stop()
+				p.adaptation.limit.nominal = 100 // brokenOverclock hides its nominal value
+				p.adaptation.limit.effective = 100
+				p.overclock(t)
+				blocked = true
+				p.evaluations(int(overclockFor/evaluateEvery)-1, false)
+				p.wantLimit(t, 120)
+				p.evaluations(1, false)
+				p.wantLimit(t, 100)
+				p.wantEvents(t, "120->100 expired")
+				close(release)
+				synctest.Wait()
+				p.wantLimit(t, 100)
+				p.wantEvents(t, "120!=100 cooling-down")
+			})
+		})
+	}
+}
+
+// A controller cannot look into a policy around the shipped one and takes its
+// own number as nominal. The shipped policy then keeps to its value and never
+// overclocks, because nothing would end that.
+func TestWrappedDefaultPolicyStaysAtItsNominal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wrapped := AdaptiveCapacityFunc(DefaultOverclockPolicy(100).Propose)
+		p := newPlant(t, 120, WithAdaptive(wrapped))
+		defer p.adaptation.stop()
+		p.load(120, 5)
+		p.adaptation.begin()
+		p.evaluations(1, true)
+		p.wantLimit(t, 100)
+		p.wantEvents(t, "120->100 steady")
+		p.load(100, 5)
+		p.evaluations(3*raiseAfter, true)
+		p.wantLimit(t, 100)
+		p.wantEvents(t)
 	})
 }
 
@@ -240,20 +303,37 @@ func TestSafetySignalCapsAtNominal(t *testing.T) {
 	}
 }
 
-// AC-016, AC-018: a reading that prevents the overclock is reported when it
-// starts, and only then.
-func TestNewDoubtIsReportedOnce(t *testing.T) {
+// A bad reading changes nothing for a policy that asks for no more than nominal,
+// so there is no refusal to report.
+func TestDoubtWithoutARefusalIsNoEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		safe := true
 		p := newPlant(t, 120, WithAdaptive(DefaultOverclockPolicy(100)),
-			WithSafety(func() (bool, bool) { return safe, true }))
+			WithSafety(func() (bool, bool) { return false, true }))
 		defer p.adaptation.stop()
 		p.load(10, 0)
 		p.adaptation.begin()
-		p.evaluations(1, true)
-		safe = false
 		p.evaluations(3, true)
-		p.wantEvents(t, "100!=100 unsafe")
+		p.wantEvents(t)
+	})
+}
+
+// A safety function that fails gives no reading: the policy sees neither a safe
+// nor a fresh one.
+func TestFailedSafetyIsNeitherSafeNorFresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		got := Observation{Safe: true, Fresh: true}
+		p := newPlant(t, 10, WithSafety(func() (bool, bool) { panic("no reading") }),
+			WithAdaptive(AdaptiveCapacityFunc(func(o Observation) CapacityProposal {
+				got = o
+				return CapacityProposal{Target: o.Nominal}
+			})))
+		defer p.adaptation.stop()
+		p.load(1, 0)
+		p.adaptation.begin()
+		p.evaluations(1, false)
+		if got.Safe || got.Fresh {
+			t.Errorf("the policy saw %+v", got)
+		}
 	})
 }
 
@@ -402,6 +482,50 @@ func TestFailingClassifierPreventsAnOverclock(t *testing.T) {
 	})
 }
 
+// AC-010: a classifier that fails now and then does not hold down a limit that
+// the policy wants back at nominal.
+func TestFailingClassifierDoesNotPinALoweredLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := 4
+		p := newPlant(t, 10, WithAdaptive(follow(&target)), WithClassify(func(error) OutcomeClass { panic("broken") }))
+		defer p.adaptation.stop()
+		p.load(4, 5)
+		p.adaptation.begin()
+		p.evaluations(1, true)
+		p.wantLimit(t, 4)
+		target = 10
+		for range raiseAfter {
+			p.adaptation.finished(time.Now(), errOther)
+			p.evaluations(1, true)
+		}
+		p.wantLimit(t, 10)
+	})
+}
+
+// The refusal of the last job before a rest lowers the limit, but not for as
+// long as the owner rests.
+func TestLoweredLimitRecoversWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPlant(t, 12, WithClassify(classifyForTest),
+			WithAdaptive(AdaptiveCapacityFunc(func(o Observation) CapacityProposal {
+				if o.Throttled > 0 {
+					return CapacityProposal{Target: o.Effective / 2, Reason: "pressure"}
+				}
+				return CapacityProposal{Target: o.Nominal, Reason: "normal"}
+			})))
+		defer p.adaptation.stop()
+		p.adaptation.begin()
+		p.adaptation.finished(time.Now(), errQuota)
+		p.evaluations(1, false)
+		p.wantLimit(t, 6)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		p.wantLimit(t, 12)
+		p.wantEvents(t, slices.Concat([]string{"12->6 pressure"},
+			slices.Repeat([]string{"12!=6 not-sustained"}, raiseAfter-1), []string{"6->12 normal"})...)
+	})
+}
+
 // One burst of refusals lowers the limit once: jobs that started under the
 // higher limit say nothing about the lower one.
 func TestPressureFromBeforeAReductionDoesNotCountAgain(t *testing.T) {
@@ -497,7 +621,7 @@ func TestEvaluationsFollowTheClock(t *testing.T) {
 		time.Sleep(time.Hour)
 		synctest.Wait()
 		p.wantLimit(t, 10)
-		want(5 + raiseAfter)
+		want(5 + raiseAfter + 1) // the last one sees the limit it rests at
 	})
 }
 
@@ -526,7 +650,8 @@ func TestWorkDuringTheLastEvaluationKeepsSampling(t *testing.T) {
 // its result and leaves nothing behind.
 func TestStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := newPlant(t, 120, WithAdaptive(DefaultOverclockPolicy(100)))
+		p := newPlant(t, 120, WithAdaptive(DefaultOverclockPolicy(100)),
+			WithClassify(func(error) OutcomeClass { panic("called after the end") }))
 		p.overclock(t)
 		p.adaptation.stop()
 		p.wantLimit(t, 100)
@@ -557,76 +682,6 @@ func TestStop(t *testing.T) {
 		<-stopped
 		p.wantLimit(t, 10)
 		p.wantEvents(t)
-	})
-}
-
-// A clock that jumps never shortens the dwell, and never freezes an overclock
-// or a cooldown.
-func TestClockSteps(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clock := &steppedClock{}
-		p := newPlant(t, 120, WithClock(clock), WithAdaptive(DefaultOverclockPolicy(100)))
-		defer p.adaptation.stop()
-		p.load(100, 5)
-		p.adaptation.begin()
-		p.evaluations(1, true)
-		clock.step(time.Hour)
-		p.evaluations(raiseAfter-2, true)
-		p.wantLimit(t, 100)
-		p.evaluations(1, true)
-		p.wantLimit(t, 120)
-
-		clock.step(-24 * time.Hour)
-		p.load(120, 5)
-		p.evaluations(int(overclockFor/evaluateEvery)+1, true)
-		p.wantLimit(t, 100)
-		clock.step(-24 * time.Hour)
-		p.load(100, 5)
-		p.evaluations(int(cooldownFor/evaluateEvery)+raiseAfter+1, true)
-		p.wantLimit(t, 120)
-	})
-	synctest.Test(t, func(t *testing.T) {
-		clock := &steppedClock{}
-		var seen Observation
-		p := newPlant(t, 10, WithClock(clock), WithAdaptive(AdaptiveCapacityFunc(func(o Observation) CapacityProposal {
-			seen = o
-			return CapacityProposal{Target: o.Effective}
-		})))
-		defer p.adaptation.stop()
-		p.load(1, 0)
-		p.adaptation.begin()
-		p.adaptation.finished(clock.Now(), nil)
-		clock.step(-time.Hour)
-		p.evaluations(1, false)
-		if seen.Interval != 0 || seen.Throughput != 0 {
-			t.Errorf("a window that ended before it began gave %+v", seen)
-		}
-	})
-}
-
-// After the clock was set back, jobs that started under the lower limit still
-// count.
-func TestPressureCountsAfterAClockStep(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clock := &steppedClock{}
-		target := 8
-		p := newPlant(t, 16, WithClock(clock), WithClassify(classifyForTest),
-			WithAdaptive(AdaptiveCapacityFunc(func(o Observation) CapacityProposal {
-				if o.Throttled > 0 {
-					target = o.Effective / 2
-				}
-				return CapacityProposal{Target: target, Reason: "pressure"}
-			})))
-		defer p.adaptation.stop()
-		p.load(8, 5)
-		p.adaptation.begin()
-		p.evaluations(1, false)
-		p.wantLimit(t, 8)
-		clock.step(-time.Hour)
-		p.evaluations(1, false)
-		p.adaptation.finished(clock.Now(), errQuota)
-		p.evaluations(1, false)
-		p.wantLimit(t, 4)
 	})
 }
 

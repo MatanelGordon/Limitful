@@ -4,7 +4,7 @@ import "time"
 
 // maxForecast bounds the queued jobs that an answer plays through, because it
 // holds the engine's lock meanwhile.
-const maxForecast = 4096
+const maxForecast = 512
 
 // CanStartNow reports whether a job with these options would start at once. It
 // reserves nothing: the answer may be stale when it arrives, and two callers
@@ -16,13 +16,19 @@ func (c *ThroughputController) CanStartNow(job JobOptions) bool {
 
 // EstimatedStartAt returns when a job with these options would start if it were
 // submitted now and nothing else changed: no job is submitted or cancelled, no
-// quota adjusted, and the limit does not move. The estimate is computed from the rate and the jobs ahead,
-// leaving out those that time out first. It reserves nothing, and ignores the
-// job's own Deadline so that the caller can compare the two.
+// quota adjusted, and the limit does not move. The estimate is computed from the
+// rate and the jobs ahead, leaving out those that time out first. It reserves
+// nothing. It ignores what could end the wait of the job itself, its Deadline
+// and [WithQueueWaitTimeout], so that the caller can compare.
 //
 // It reports false when that time is unknown: a [ManualQuota] is used up, the
-// queue is full, more than 4096 jobs are ahead, the Cost is invalid, or the
+// queue is full, more than 512 jobs are ahead, the Cost is invalid, or the
 // controller is closing.
+//
+// A call plays through the start of every job ahead, and the controller neither
+// takes in nor starts a job meanwhile. Behind hundreds of jobs that takes about
+// 0.1 ms, many times as long as a submission, so do not ask for every request
+// that is rejected under load.
 func (c *ThroughputController) EstimatedStartAt(job JobOptions) (StartEstimate, bool) {
 	at, ok := c.forecast(job, false)
 	if !ok {
@@ -63,8 +69,9 @@ func (c *ThroughputController) forecast(job JobOptions, atOnce bool) (time.Time,
 		}
 		start, ok := startOf(gate, at, ahead.cost)
 		if expires := ahead.expires; !expires.IsZero() && (!ok || start.After(expires)) {
-			// It holds the queue up until it times out.
-			at = later(at, expires)
+			// It holds the queue up until it times out. Counted from now, because
+			// a caller's Deadline may have no monotonic reading.
+			at = later(at, now.Add(expires.Sub(now)))
 			continue
 		}
 		if !ok {

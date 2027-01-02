@@ -75,6 +75,9 @@ func WithClock(clock Clock) TimedOption {
 // call. It ends the goroutine that caused the event, which may be one that has
 // called Do or Close, and the other events of that moment are lost. In a test,
 // use t.Error.
+//
+// Do not close the observed controller from observe either: the shutdown waits
+// for the work that is reporting the event, and so for itself.
 func WithObserver(observe func(Event)) ObservedOption {
 	return option{"WithObserver", notNil(observe), func(c *config) { c.observer = observe }}
 }
@@ -92,18 +95,24 @@ func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 
 // WithAdaptive lets policy move the effective limit below the number given to
 // the constructor, which stays the hard ceiling.
+//
+// Do not close the controller from policy, or from the functions given to
+// [WithClassify] and [WithSafety]: the shutdown waits for them.
 func WithAdaptive(policy AdaptiveCapacityPolicy) AdaptiveOption {
 	return option{"WithAdaptive", notNil(policy), func(c *config) { c.adaptive = policy }}
 }
 
 // WithClassify gives failures a capacity meaning for [WithAdaptive]. Without
-// it every failure is a [TransientFailure], which has none.
+// it every failure is a [TransientFailure], which has none. It is not called
+// for a success or a cancellation. An error that matches [context.Canceled]
+// counts as a cancellation, whoever cancelled, unless the job timed out.
 func WithClassify(classify func(error) OutcomeClass) AdaptiveOption {
 	return option{"WithClassify", notNil(classify), func(c *config) { c.classify = classify }}
 }
 
 // WithSafety supplies cached downstream health to [WithAdaptive]. An unsafe or
-// stale reading returns the limit to nominal at once.
+// stale reading returns a higher limit to nominal at the next evaluation.
+// safety must return at once, as closing the controller waits for it.
 func WithSafety(safety func() (safe, fresh bool)) AdaptiveOption {
 	return option{"WithSafety", notNil(safety), func(c *config) { c.safety = safety }}
 }

@@ -28,6 +28,11 @@ type ThroughputSnapshot struct {
 	QueueSnapshot
 	// CapacitySnapshot describes the rate in force, in credits per period.
 	CapacitySnapshot
+	// CreditsLeft is the highest cost that the strategy and the quota cover now.
+	// A job may still have to wait for its distance to the last start.
+	CreditsLeft int
+	// QuotaBalance is the balance of [WithQuota], or zero without a quota.
+	QuotaBalance int
 }
 
 // NewThroughputController returns a controller that starts at most limit
@@ -38,9 +43,9 @@ type ThroughputSnapshot struct {
 //
 // The error matches [ErrInvalidConfig] when limit or per is not positive, the
 // strategy is missing, an option has an invalid value, or options contradict
-// each other. [WithSmooth], [WithMinimumStartSpacing], [WithQuota] and
-// [WithAdaptive] cannot be combined with [WithSynchronization]. A setup that
-// works but makes no sense is reported by [ThroughputController.Warnings].
+// each other. It refuses [WithSynchronization]: the rate is this controller's
+// own, and every instance of a program has its own. A setup that works but makes
+// no sense is reported by [ThroughputController.Warnings].
 //
 // [WithAdaptive] may lower the rate below limit. A job that costs more than a
 // lowered rate allows then starts when its window is empty, so that it never
@@ -54,7 +59,7 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 		return nil, err
 	}
 	if c.has("WithSynchronization") {
-		return nil, invalid("WithSynchronization", "is not supported yet")
+		return nil, invalid("WithSynchronization", "cannot be used here: a ThroughputController does not share its rate")
 	}
 	now := c.clock.Now()
 	gate, err := newThroughputGate(limit, per, strategy, c, now)
@@ -146,13 +151,17 @@ func (c *ThroughputController) submit(ctx context.Context, s submission) error {
 func (c *ThroughputController) emit(e Event) { c.hub.emit(e) }
 
 // AdjustQuota adds delta credits to the balance of [WithQuota], or takes -delta
-// away, and starts the queued jobs that this allows. An addition stops at the
-// capacity of a [RefillQuota] or [ResetQuota]. It works until a shutdown is
-// over, because a drain may need it.
+// away, and starts the queued jobs that this allows. It works until a shutdown
+// is over, because a drain may need it.
 //
-// The error matches [ErrInvalidConfig] when there is no quota or the balance is
-// smaller than what should be taken away, and [ErrClosed] after the shutdown.
-// The balance is then unchanged.
+// An addition stops at the capacity of a [RefillQuota] or [ResetQuota], and what
+// does not fit is lost without an error. The Previous and Current of the
+// [QuotaAdjusted] event tell how much was added; there is none if nothing was.
+//
+// The error matches [ErrInvalidConfig] when there is no quota, and also when the
+// balance is smaller than what should be taken away. The second may happen to a
+// correct program, because jobs spend the balance meanwhile. The error matches
+// [ErrClosed] after the shutdown. In each case the balance is unchanged.
 func (c *ThroughputController) AdjustQuota(delta int) error {
 	select {
 	case <-c.done:
@@ -232,7 +241,15 @@ func (c *ThroughputController) Snapshot() ThroughputSnapshot {
 	if c.adaptation != nil {
 		capacity = c.adaptation.snapshot()
 	}
-	return ThroughputSnapshot{QueueSnapshot: c.engine.snapshot(), CapacitySnapshot: capacity}
+	snapshot := ThroughputSnapshot{
+		QueueSnapshot:    c.engine.snapshot(),
+		CapacitySnapshot: capacity,
+		CreditsLeft:      c.credits.left(c.engine.config.clock.Now()),
+	}
+	if quota := c.credits.quota; quota != nil {
+		snapshot.QuotaBalance = quota.stored // left has brought it up to date
+	}
+	return snapshot
 }
 
 // Subscribe returns a stream of the controller's events that holds up to
@@ -252,16 +269,27 @@ func (c *ThroughputController) Subscribe(buffer int) *Subscription { return c.hu
 // of the same controller, or from its observer, policy, classifier or safety
 // function: it waits for them.
 func (c *ThroughputController) Close(mode ShutdownMode) {
+	// The steps are deferred, because shut and stop call the observer, which may
+	// leave through runtime.Goexit.
+	defer c.finish()
 	c.engine.shut(mode)
-	if c.closing.CompareAndSwap(false, true) {
-		if c.adaptation != nil {
-			c.adaptation.stop()
-		}
+}
+
+// finish waits for the end of the shutdown and, in the first call, brings it
+// about. It is not a sync.Once, for the reason given at RateController.finish.
+func (c *ThroughputController) finish() {
+	if !c.closing.CompareAndSwap(false, true) {
+		<-c.done
+		return
+	}
+	defer func() {
 		c.engine.wait()
 		c.hub.close()
 		close(c.done)
+	}()
+	if c.adaptation != nil {
+		c.adaptation.stop()
 	}
-	<-c.done
 }
 
 // Done returns a channel that is closed when [ThroughputController.Close] has

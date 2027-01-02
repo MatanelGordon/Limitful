@@ -53,8 +53,7 @@ type Observation struct {
 	// is the number of jobs completed per second, without cancelled ones and
 	// outcomes classified as [CallerError] or [Ignore].
 	Utilization, Throughput float64
-	// Interval is the time the counts cover. It is zero, and so is Throughput,
-	// if the clock was set back during it.
+	// Interval is the time the counts cover.
 	Interval time.Duration
 	// Safe and Fresh are the result of the [WithSafety] function. Both are
 	// true without one.
@@ -84,13 +83,20 @@ func (w ConfigWarning) String() string { return w.Setting + ": " + w.Message }
 // AdaptiveCapacityPolicy proposes a controller's effective limit from what the
 // controller observed. The controller's own number stays the hard ceiling: it
 // clamps every proposal. Both methods must be pure and fast, and may be called
-// concurrently.
+// concurrently. While Propose blocks, the limit stays as it is, except that an
+// overclock still ends in time, and closing the controller waits.
 //
-// The controller asks once per second while it has work. It follows a lower
-// target at once, and a higher one only after ten evaluations in a row have
-// asked for more. A policy that panics counts as one that asks for Nominal.
-// While the [WithSafety] reading is unsafe or stale, or an outcome could not be
-// classified, no target above Nominal is followed.
+// For now, the controller asks once per second while it has work or the limit
+// has yet to settle. It follows a lower target at once, and a higher one only
+// after ten evaluations in a row have asked for more. A policy that panics
+// counts as one that asks for Nominal. While the [WithSafety] reading is unsafe
+// or stale, or an outcome could not be classified, no target above Nominal is
+// followed.
+//
+// Each move of the limit is a [CapacityChanged] event and each refused target a
+// [CapacityRejected] one. Two that happen at the same moment may be delivered
+// in either order, so read the limit in force from the controller's Snapshot
+// method and not from the last event.
 type AdaptiveCapacityPolicy interface {
 	// Propose returns the limit the policy wants now.
 	Propose(Observation) CapacityProposal
