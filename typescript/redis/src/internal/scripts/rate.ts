@@ -20,16 +20,16 @@ import { defineScript } from "./script.js";
  *
  * The state hash has one field per distinct rule in force, `rule|` and its text,
  * with the numbers of that rule. The last one stays when its controller leaves.
- * A rule with a quota has no more of it left than any other rule with that quota,
- * in force or gone. What a rule that goes has spent stays with those in force. If
- * there is none, it is kept in a field \`quota|\` and the quota until it is whole
- * again, and the next rule with that quota takes it over.
+ * A rule that joins has as much of its quota left as those in force with it, and
+ * no more than one that is gone had. What a rule that goes has spent stays with
+ * those in force. If there is none, it is kept in a field \`quota|\` and the
+ * quota until it is whole again, for the next rule with that quota.
  *
  * Times are the server time in microseconds, plus an `offset` that grows when
  * the server clock is set back by more than a lease.
  *
- * The log is a sorted set by these times. It makes repeats
- * harmless and is the sliding window of every rule. Its members are
+ * The log is a sorted set by these times. It makes repeats harmless and is the
+ * sliding window of every rule. Its members are
  * `s|cost|id` for a start, and `m|cost|time` for older starts that were merged.
  * `used` of a rule is a sum over the log that saves reading all of it for every
  * start. What leaves the log is added to `past`, because a rule with a longer
@@ -37,7 +37,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "baae770195e342f93c175486dda29e88114e8f14",
+  "2d84669d88fb57e607b0f71d70f9a2ba24f95290",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -407,12 +407,19 @@ local function leave(rule)
   if not known or rule.balance <= known.balance then spent[quota] = rule end
 end
 
--- A new rule has no more left of its quota than a rule that is in force, or one
--- that went before it.
+-- A new rule has left what those in force have. Its copy may be of another
+-- quota, so theirs counts, also if more. What a gone rule had only lowers.
 local function takeOver(rule)
   if rule.quota == 'none' then return end
-  local quota = quotaOf(rule)
-  for _, other in ipairs(sharing(quota)) do lower(rule, other) end
+  local quota, least = quotaOf(rule), nil
+  for _, other in ipairs(sharing(quota)) do
+    if not least or other.balance < least.balance then least = other end
+  end
+  if least and (rule.balance ~= least.balance
+    or rule.applied ~= least.applied) then
+    rule.balance = math.huge -- so that theirs is taken, with its rhythm
+    lower(rule, least)
+  end
   local gone = spent[quota]
   if not gone then return end
   lower(rule, gone)

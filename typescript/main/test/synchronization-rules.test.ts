@@ -379,6 +379,60 @@ describe("a quota that rules of a scope share", () => {
     },
   );
 
+  // SP-015: a rule that joins with less than those of its quota costs them nothing
+  it.each(["the rule that joined", "the old rule"] as const)(
+    "keeps what is left after a copy of another quota, when %s leaves",
+    async (leaving) => {
+      const { drain, scope, take } = sharedScope();
+      const day = withQuota(daily);
+      const next = { ...day, limit: 200 };
+      const burst = withQuota({
+        type: "reset",
+        capacity: 5,
+        credits: 5,
+        every,
+      });
+      await take("day", day);
+      expect(await drain("burst", burst)).toBe(5);
+      await take("next", next);
+      const [gone, stays, rule] =
+        leaving === "the old rule"
+          ? (["day", "next", next] as const)
+          : (["next", "day", day] as const);
+      scope.forgetRule(gone);
+      scope.forgetRule("burst");
+      expect(await drain(stays, rule)).toBe(4);
+    },
+  );
+
+  // SP-015: after a rule without a quota, a refill quota begins with its initial credits
+  it.each(["the rule that joined", "the old rule"] as const)(
+    "keeps what is saved up after a rule without the quota, when %s leaves",
+    async (leaving) => {
+      const { clock, drain, scope, take } = sharedScope();
+      const day = withQuota({
+        type: "refill",
+        capacity: 10,
+        initialCredits: 0,
+        credits: 10,
+        every: seconds(40),
+      });
+      const next = { ...day, limit: 200 };
+      const few = { ...online, limit: 3 };
+      await take("day", day);
+      clock.skip(40_000);
+      await take("few", few);
+      await take("next", next);
+      const [gone, stays, rule] =
+        leaving === "the old rule"
+          ? (["day", "next", next] as const)
+          : (["next", "day", day] as const);
+      scope.forgetRule(gone);
+      scope.forgetRule("few");
+      expect(await drain(stays, rule)).toBe(8);
+    },
+  );
+
   // SP-015: whoever joins, leaves or changes, one period grants one quota
   it.each(Array.from({ length: 40 }, (_, seed) => seed + 1))(
     "grants no more than the quota in any order (seed %i)",
