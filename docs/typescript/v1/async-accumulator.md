@@ -92,8 +92,9 @@ const embeddings = createAsyncAccumulator(
 const vector = await embeddings.submit({ text: "hello" }).orThrow();
 ```
 
-- A batch never weighs more than `maxBatchWeight`. An item that does not fit goes
-  first in the next batch. Items are never split.
+- A batch never weighs more than `maxBatchWeight`. An item that does not fit opens
+  the next batch. That one starts at once if a slot is free, even if it is small.
+  Items are never split.
 - `maxBatchSize` is optional here. With both limits, the one reached first closes
   the batch.
 - `weight` runs once per item, when you submit it. It must return a whole number
@@ -154,6 +155,12 @@ The results go to the callers of `submit()`, also the failed ones. `flush()`
 itself fails only with `flush-cancelled`, if you pass a `signal` and it aborts.
 The batches then keep running.
 
+While all batch slots are busy, there is nothing to send yet. Items that arrive
+before a slot is free may still join the same batch.
+
+Never await `flush()` or `close()` inside the batch function. They wait for it to
+end, so neither would.
+
 ## Limit or retry the batches
 
 ```ts
@@ -172,6 +179,32 @@ borrows it and never closes it. If the controller refuses a batch, its items fai
 with `batch-failed`, and the `cause` says why. The same happens if it stops a
 running batch, for example because of its own `executionTimeout`.
 
+A batch that fails as a whole is a failed job for the controller, so it counts in its
+events and for an [adaptive policy](./adaptive-capacity-policy.md). A batch whose
+items fail one by one is a success. To tell failures apart, look into the
+`task-threw` error:
+
+```ts
+const databaseLimit = createRateController({
+  concurrency: 4,
+  adaptive: createDefaultOverclockPolicy({
+    nominal: 2,
+    classify: (outcome) => {
+      if (outcome.ok) return { type: "success" };
+      if (outcome.error.type !== "task-threw") return { type: "ignore" };
+      const thrown = outcome.error.cause;
+      return thrown instanceof LimitfulException &&
+        isTooManyRequests(thrown.cause)
+        ? { type: "throttled" }
+        : { type: "ignore" };
+    },
+  }),
+});
+```
+
+The exception holds the error of the batch in `error`, and what your function threw in
+`cause`.
+
 `withRetry` around the batch function repeats the whole batch if the function
 throws.
 
@@ -187,6 +220,9 @@ throws.
 
 One caller can never stop a batch that others wait for. A batch keeps its slot
 until the function has really ended.
+
+When the signal of a batch aborts, its `reason` is a `LimitfulException`. The `error`
+in it says why.
 
 ### Clean up after abandoned items
 
@@ -221,6 +257,7 @@ stopped. It receives:
 not have happened, so undoing it must be safe in both cases.
 
 If `compensate` throws, you get a `compensation-failed` event. It is not retried.
+Never await `close()` inside it, because `close()` waits for it.
 
 ## Shutdown
 
@@ -253,7 +290,7 @@ After `close()`, `submit()` fails with `controller-closed`.
 | `weight`, `maxBatchWeight` | none | See [weights](#limit-batches-by-weight). Set both or neither |
 | `overMax` | `{ type: "reject" }` | See [weights](#limit-batches-by-weight) |
 | `maxConcurrentBatches` | 1 | Batches that may run at the same time |
-| `maxQueued` | 1024 | Items that may wait for a batch |
+| `maxQueued` | 1024 | Items whose batch has not started, also if a `controller` holds it back |
 | `overflow` | `{ type: "reject" }` | As for [controllers](./controller.md#queue-and-admission) |
 | `queueWaitTimeout` | none | The longest wait for a batch |
 | `itemExecutionTimeout` | none | See [timeouts](#timeouts-and-cancellation) |
@@ -263,7 +300,8 @@ After `close()`, `submit()` fails with `controller-closed`.
 | `controller` | none | See [limits](#limit-or-retry-the-batches) |
 
 Also `gracefulShutdownPeriod`, `clock`, `onWarning` and `onListenerError`, as for
-[controllers](./controller.md#options-every-controller-takes).
+[controllers](./controller.md#options-every-controller-takes). `executionTimeout` is
+refused. Use one of the two timeouts in the table.
 
 `submit()` accepts an `id` and a `signal`.
 
@@ -281,7 +319,9 @@ Some settings work but probably do not do what you want. Read
 ## Snapshot and events
 
 `snapshot()` has `queued`, `queuedWeight`, `waitingForQueue`, `inFlightBatches`,
-`state` and `totals`. `subscribe()` delivers:
+`state` and `totals`. `inFlightBatches` counts only batches that have started. Items
+in a batch that the `controller` holds back are still `queued`. `subscribe()`
+delivers:
 
 | Event | When |
 | --- | --- |

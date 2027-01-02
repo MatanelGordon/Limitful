@@ -58,7 +58,7 @@ through the public API. Each test has its case IDs in a comment above it.
 | Retry | RD-001 through RD-017, RD-020 through RD-022 |
 | Queue and admission | QA-001 through QA-005, QA-007 through QA-017, QA-020 through QA-023 |
 | Lifecycle | LC-001 through LC-004, LC-006, LC-007, LC-010, LC-011 |
-| Synchronization | SP-001 through SP-011, SP-013 through SP-021, SP-024 through SP-030 |
+| Synchronization | SP-001 through SP-011, SP-013 through SP-021, SP-024 through SP-030, RDS-026 |
 | Adaptive capacity | AC-001 through AC-018, AC-022 through AC-026 |
 | Probe | PB-001 through PB-018 |
 | Observability | OB-001 through OB-006, OB-008 |
@@ -72,7 +72,7 @@ These Ready cases have no TypeScript test:
 
 - RC-003, RC-004 and LC-005 are about workers, which TypeScript does not have.
 - QA-024 is about deadlines that Go keeps apart from cancellation.
-- SP-012, SP-022, SP-023, SP-031 through SP-034 and the RDS cases need a provider with
+- SP-012, SP-022, SP-023, SP-031 through SP-034 and the other RDS cases need a provider with
   a backend.
 - LC-012 needs `@limitful/node`, which is not available yet. LC-013 has no test.
 - OB-007 and OB-012: the package has no sample event and no queued subscription.
