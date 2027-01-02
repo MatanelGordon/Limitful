@@ -183,7 +183,7 @@ func buildGrouped(t *testing.T, s *tape) {
 		done := submit(ctx, c.For("a"), nothing)
 		synctest.Wait()
 		cancel()
-		<-done
+		_ = <-done
 		c.Close(limitful.CancelPending)
 	}
 }
@@ -202,7 +202,7 @@ func buildDynamic(t *testing.T, s *tape) {
 		done := submit(ctx, c.For("a"), nothing)
 		synctest.Wait()
 		cancel()
-		<-done
+		_ = <-done
 		c.Close(limitful.CancelPending)
 	}
 }
@@ -283,7 +283,7 @@ func buildRetries(t *testing.T, s *tape) {
 	go func() { returned <- limitful.RetryDo(ctx, failOnce(), awaited...) }()
 	synctest.Wait()
 	cancel()
-	<-returned
+	_ = <-returned
 
 	q, err := limitful.NewDeferredRetryQueue(func(limitful.Event) {}, choose(s, deferredOptions)...)
 	if built(t, q, err) {
