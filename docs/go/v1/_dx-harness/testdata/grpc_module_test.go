@@ -31,7 +31,12 @@ func TestHandlerPanicIsLoggedAndHidden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, _ := rpc(c)
+	outgoing, err := limitful.NewRateController(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outgoing.Close(limitful.Drain)
+	s, _ := rpc(c, outgoing)
 	grpc_health_v1.RegisterHealthServer(s, brokenHealth{})
 	listener := bufconn.Listen(1 << 16)
 	go func() { _ = s.Serve(listener) }()

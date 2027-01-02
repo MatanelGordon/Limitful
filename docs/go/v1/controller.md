@@ -106,8 +106,9 @@ func tenantSettings(c limitful.Controller, load func(context.Context, string) (S
   reaches every caller too; it is not retried once per caller. Each join emits
   `CallCoalesced` with the shared job's ID.
 - Nothing is cached. Once the job has its outcome, the next call starts a new
-  one. While a controller drains, a call can still join a live job, because
-  that adds no work.
+  one.
+- Once `Close` has begun, every new call gets `ErrClosed`, even if a job with its
+  key still runs. Calls that joined before keep waiting for that job.
 - Every caller receives the same value, so treat it as read-only. The job sees
   the input and the context values of the call that started it, so the key must
   cover everything the result depends on, including a tenant or user taken
