@@ -142,9 +142,6 @@ func (c *ThroughputController) DoWith(ctx context.Context, job JobOptions, fn fu
 }
 
 func (c *ThroughputController) submit(ctx context.Context, s submission) error {
-	if c.adaptation != nil {
-		c.adaptation.begin()
-	}
 	return c.engine.do(ctx, s)
 }
 
@@ -262,7 +259,8 @@ func (c *ThroughputController) Subscribe(buffer int) *Subscription { return c.hu
 // queued jobs, no faster than the rate and the quota allow: with an empty
 // [ManualQuota] it waits for [ThroughputController.AdjustQuota].
 // [CancelPending] cancels them, and cancels the contexts of running jobs at
-// once unless [WithGracefulShutdownPeriod] gives them time.
+// once unless [WithGracefulShutdownPeriod] gives them time. The policy of
+// [WithAdaptive] has no say in a drain, which keeps a rate that was lowered.
 //
 // Close may be called again: CancelPending cuts a drain in progress short, and
 // every call returns when the one shutdown is over. Do not call it from a job

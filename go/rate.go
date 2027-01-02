@@ -118,9 +118,6 @@ func (c *RateController) DoWith(ctx context.Context, job JobOptions, fn func(con
 }
 
 func (c *RateController) submit(ctx context.Context, s submission) error {
-	if c.adaptation != nil {
-		c.adaptation.begin()
-	}
 	return c.engine.do(ctx, s)
 }
 
@@ -197,7 +194,8 @@ func (c *RateController) Subscribe(buffer int) *Subscription { return c.hub.subs
 // queued jobs, without a time limit. [CancelPending] cancels them, and cancels
 // the contexts of running jobs at once. [WithGracefulShutdownPeriod] gives
 // running jobs time in both modes. When it is over, their contexts end and the
-// jobs that a drain has not started are cancelled.
+// jobs that a drain has not started are cancelled. The policy of [WithAdaptive]
+// has no say in a drain, which keeps a limit that was lowered.
 //
 // Close may be called again: CancelPending cuts a drain in progress short, and
 // every call returns when the one shutdown is over. Do not call it from a job

@@ -90,6 +90,9 @@ func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 // WithAdaptive lets policy move the effective limit below the number given to
 // the constructor, which stays the hard ceiling.
 //
+// A shutdown stops the adaptation, so a drain runs at the limit in force when it
+// began, or at the nominal one if that is lower. See [AdaptiveCapacityPolicy].
+//
 // Do not close the controller from policy, or from the functions given to
 // [WithClassify] and [WithSafety]: the shutdown waits for them.
 func WithAdaptive(policy AdaptiveCapacityPolicy) AdaptiveOption {
@@ -100,6 +103,9 @@ func WithAdaptive(policy AdaptiveCapacityPolicy) AdaptiveOption {
 // it every failure is a [TransientFailure], which has none. It is not called
 // for a success or a cancellation. An error that matches [context.Canceled]
 // counts as a cancellation, whoever cancelled, unless the job timed out.
+//
+// classify must return at once: the caller of the failed job does not get its
+// outcome, and the job keeps its slot, until it has.
 func WithClassify(classify func(error) OutcomeClass) AdaptiveOption {
 	return option{"WithClassify", notNil(classify), func(c *config) { c.classify = classify }}
 }

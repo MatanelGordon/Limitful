@@ -133,8 +133,9 @@ func (a *adaptation) snapshot() CapacitySnapshot {
 	}
 }
 
-// begin is called for every submission. It starts the evaluations unless they
-// are going on already.
+// begin is called for every job that the owner takes in, under the owner's lock:
+// an evaluation then sees the job or comes before this call. It starts the
+// evaluations unless they are going on already.
 func (a *adaptation) begin() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -227,7 +228,6 @@ func (a *adaptation) count(startedAt time.Time, class OutcomeClass, failure erro
 // verdict is what the caller's functions said in one evaluation.
 type verdict struct {
 	window      adaptiveWindow
-	busy        bool
 	safe, fresh bool
 	safetyErr   error
 	proposal    CapacityProposal
@@ -246,15 +246,18 @@ func (a *adaptation) evaluate() {
 	a.mu.Unlock()
 	defer a.evaluations.Done()
 
+	// The steps below are deferred, and every failure is assumed until it did
+	// not happen, because runtime.Goexit skips everything else. Even the owner
+	// calls an observer when it starts jobs that are due.
+	busy, seen := true, 0
+	defer func() { a.rearm(busy, seen) }()
 	load := a.owner.adaptiveLoad()
 	window, o := a.observe(load)
-	// The steps below are deferred, and every failure is assumed until it did
-	// not happen, because runtime.Goexit skips everything else.
+	busy, seen = load.busy, o.Effective
 	v := verdict{
-		window: window, busy: load.busy, safe: true, fresh: true,
+		window: window, safe: true, fresh: true,
 		proposal: CapacityProposal{Target: o.Nominal, Reason: reasonPolicyFailed},
 	}
-	defer func() { a.rearm(v.busy, o.Effective) }()
 	defer func() { a.conclude(v) }()
 	if a.safety != nil {
 		v.safetyErr = errGoexit
