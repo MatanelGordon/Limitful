@@ -40,11 +40,18 @@ export class AccumulatorReporter {
     return Object.freeze({ ...this.#totals });
   }
 
-  /** `body` is only built if someone listens. */
+  /**
+   * `body` is only built if someone listens. A clock that throws costs the event,
+   * and never the state change that it is about.
+   */
   emit(body: () => WithoutTime<AccumulatorEvent>): void {
     if (!this.#events.active) return;
-    const event = { ...body(), occurredAt: this.#now() } as AccumulatorEvent;
-    this.#effects.push(() => this.#events.emit(event));
+    try {
+      const event = { ...body(), occurredAt: this.#now() } as AccumulatorEvent;
+      this.#effects.push(() => this.#events.emit(event));
+    } catch (error) {
+      this.#effects.push(() => this.#events.report(error));
+    }
   }
 
   accepted(jobId: string, queueDepth: number): void {

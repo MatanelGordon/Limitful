@@ -1,0 +1,97 @@
+import { describe, expect, it } from "vitest";
+import { createRateController } from "../src/index.js";
+import { setupBatches } from "./support/batches.js";
+import { countedSignal } from "./support/counted-signal.js";
+import { item, ManualTask } from "./support/tasks.js";
+import { settle, VirtualClock } from "./support/virtual-clock.js";
+
+function setupCalls() {
+  const controller = createRateController({
+    concurrency: 2,
+    clock: new VirtualClock(),
+  });
+  const task = new ManualTask();
+  const run = controller.wrap(task.run);
+  return {
+    source: controller,
+    submit: (id: number, signal: AbortSignal) => run(item(id), { signal }),
+    finish: async () => {
+      task.succeedAll();
+      await settle();
+    },
+    started: () => task.started.length,
+  };
+}
+
+function setupItems() {
+  const { accumulator, batches, submit } = setupBatches({ maxBatchSize: 2 });
+  let finished = 0;
+  return {
+    source: accumulator,
+    submit,
+    finish: () => batches.finish(finished++),
+    started: () => batches.calls.flat().length,
+  };
+}
+
+describe.each([
+  ["a controller", setupCalls],
+  ["an accumulator", setupItems],
+])("one signal for many calls of %s", (_, setup) => {
+  it("has one listener, which leaves with the last call", async () => {
+    const { finish, submit } = setup();
+    const shared = countedSignal();
+    const results = Array.from({ length: 6 }, (_it, id) =>
+      submit(id, shared.signal),
+    );
+    expect(shared.added()).toBe(1);
+    await finish();
+    expect(shared.removed()).toBe(0);
+    await finish();
+    await finish();
+    expect((await Promise.all(results)).every((it) => it.ok)).toBe(true);
+    expect(shared.removed()).toBe(1);
+
+    void submit(7, shared.signal);
+    expect(shared.added()).toBe(2);
+  });
+
+  // AA-013, AA-025, INV-7
+  it("cancels all of them in one change", async () => {
+    const { source, started, submit } = setup();
+    const shared = countedSignal();
+    const other = new AbortController();
+    const results = [0, 1, 2, 3, 4].map((id) => submit(id, shared.signal));
+    const kept = submit(5, other.signal);
+    const queuedAtEvent: number[] = [];
+    source.subscribe((event: Readonly<{ type: string }>) => {
+      if (event.type === "item-finished" || event.type === "job-finished") {
+        queuedAtEvent.push(source.snapshot().queued);
+      }
+    });
+    shared.abort.abort();
+    for (const result of await Promise.all(results)) {
+      expect(result).toMatchObject({
+        error: { type: "cancelled", reason: "caller" },
+      });
+    }
+    expect(queuedAtEvent).toEqual([1, 1, 1, 1, 1]);
+    expect(started()).toBe(2);
+    expect(shared.removedAfterAbort()).toBe(0);
+    other.abort();
+    expect((await kept).ok).toBe(false);
+  });
+
+  it("copes with a listener that gets there first", async () => {
+    const { source, submit } = setup();
+    const shared = countedSignal();
+    shared.signal.addEventListener("abort", () => {
+      void source.close({ mode: "cancel-pending" });
+    });
+    const results = [0, 1, 2, 3].map((id) => submit(id, shared.signal));
+    shared.abort.abort();
+    expect((await Promise.all(results)).some((it) => it.ok)).toBe(false);
+    expect(shared.removedAfterAbort()).toBe(0);
+    expect(source.snapshot().totals.cancelled).toBe(4);
+  });
+});

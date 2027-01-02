@@ -39,6 +39,7 @@ import { EventHub } from "../event-hub.js";
 import { createIdSource } from "../identity.js";
 import { JobList } from "../job-list.js";
 import type { Owner } from "../options.js";
+import { SharedSignals } from "../shared-signals.js";
 import { type TimeEntry, TimeQueue } from "../time-queue.js";
 import { BatchRunner } from "./batch-runner.js";
 import { FlushBarrier } from "./flush-barrier.js";
@@ -65,6 +66,11 @@ export class Batcher {
   readonly #timers: TimeQueue;
   readonly #reporter: AccumulatorReporter;
   readonly #runner: BatchRunner;
+  readonly #signals = new SharedSignals<Item>((items) =>
+    this.#change(() => {
+      for (const item of items) this.#cancel(item, "caller");
+    }),
+  );
   readonly #flushes = new FlushBarrier();
   readonly #queue = new JobList<Item>();
   /** Callers that wait for queue room. */
@@ -81,6 +87,7 @@ export class Batcher {
    */
   #window: TimeEntry | undefined;
   #windowElapsed = false;
+  #pumping = false;
 
   constructor(
     batch: BatchFunction<object, unknown, object>,
@@ -147,7 +154,6 @@ export class Batcher {
         signal: call.signal,
         deliver: settle,
         epoch: this.#flushes.join(),
-        onAbort: undefined,
         stage: "queued",
         settled: false,
         batch: undefined,
@@ -167,19 +173,12 @@ export class Batcher {
   }
 
   snapshot(): AccumulatorSnapshot {
-    let queued = this.#queue.length;
-    let queuedWeight = this.#queuedWeight;
-    for (const batch of this.#runner.batches) {
-      if (batch.startedAt !== undefined) continue;
-      queued += batch.pending;
-      queuedWeight += batch.pendingWeight;
-    }
     return Object.freeze({
       state: this.#state,
-      queued,
-      queuedWeight,
+      queued: this.#depth,
+      queuedWeight: this.#queuedWeight + this.#runner.heldWeight,
       waitingForQueue: this.#waiting.length,
-      inFlightBatches: this.#runner.batches.size,
+      inFlightBatches: this.#runner.running,
       totals: this.#reporter.totals(),
     });
   }
@@ -199,8 +198,13 @@ export class Batcher {
     return this.#owner.clock.now();
   }
 
+  /** Items that have not started, also those in a batch the controller holds back. */
+  get #depth(): number {
+    return this.#queue.length + this.#runner.heldItems;
+  }
+
   get #hasRoom(): boolean {
-    return this.#queue.length < this.#settings.queue.maxQueued;
+    return this.#depth < this.#settings.queue.maxQueued;
   }
 
   get #hasFreeSlot(): boolean {
@@ -276,11 +280,7 @@ export class Batcher {
   }
 
   #admit(item: Item): void {
-    const { signal } = item;
-    if (signal !== undefined) {
-      item.onAbort = () => this.#change(() => this.#cancel(item, "caller"));
-      signal.addEventListener("abort", item.onAbort, { once: true });
-    }
+    this.#signals.add(item.signal, item);
     if (!this.#hasRoom) {
       item.stage = "waiting";
       this.#waiting.append(item);
@@ -302,7 +302,7 @@ export class Batcher {
     this.#queue.append(item);
     this.#queuedWeight += item.weight;
     this.#armTimer(item, this.#settings.queue.queueWaitTimeout);
-    this.#reporter.accepted(item.id, this.#queue.length);
+    this.#reporter.accepted(item.id, this.#depth);
   }
 
   /** Ends the current waiting stage when its time is over. */
@@ -314,7 +314,20 @@ export class Batcher {
         : this.#timers.add(this.#now + timeout, () => this.#expire(item));
   }
 
+  /** Does nothing during another pump, which goes on until nothing more can start. */
   #pump(): void {
+    if (this.#pumping) return;
+    this.#pumping = true;
+    try {
+      this.#startBatches();
+    } finally {
+      // A clock that throws once must not stop the accumulator for good.
+      this.#pumping = false;
+    }
+    this.#finishClosing();
+  }
+
+  #startBatches(): void {
     // A late timer must not let an expired item start.
     this.#timers.runDue();
     this.#admitWaiting();
@@ -327,14 +340,18 @@ export class Batcher {
       this.#startBatch(this.#queue.first);
       this.#admitWaiting();
     }
-    this.#finishClosing();
   }
 
   #admitWaiting(): void {
     while (this.#hasRoom && this.#waiting.first !== undefined) {
       const item = this.#waiting.first;
-      this.#waiting.remove(item);
-      this.#enqueue(item);
+      if (item.signal?.aborted === true) {
+        // Its abort listener has not run yet.
+        this.#cancel(item, "caller");
+      } else {
+        this.#waiting.remove(item);
+        this.#enqueue(item);
+      }
     }
   }
 
@@ -371,6 +388,7 @@ export class Batcher {
       pendingWeight: weight,
       abort: new AbortController(),
       startedAt: undefined,
+      run: undefined,
       ended: false,
       interruptedBy: undefined,
       timers: [],
@@ -435,23 +453,14 @@ export class Batcher {
   #settle(item: Item, outcome: ItemOutcome): void {
     if (item.settled) return;
     item.settled = true;
-    this.#timers.remove(item.timer);
-    item.timer = undefined;
-    if (item.onAbort !== undefined) {
-      item.signal?.removeEventListener("abort", item.onAbort);
-      item.onAbort = undefined;
-    }
-    const { batch } = item;
-    if (batch !== undefined) {
-      batch.pending--;
-      batch.pendingWeight -= item.weight;
-      if (batch.pending === 0 && batch.startedAt === undefined) {
-        this.#runner.stop(batch, batch.interruptedBy ?? "abandoned");
-      }
-    }
-    this.#reporter.finished(item.id, outcome);
+    // First, because reporting reads the clock, and a clock may throw.
     item.deliver(outcome);
     this.#flushes.leave(item.epoch);
+    this.#timers.remove(item.timer);
+    item.timer = undefined;
+    this.#signals.remove(item.signal, item);
+    this.#runner.leave(item);
+    this.#reporter.finished(item.id, outcome);
   }
 
   #beginClose(mode: "drain" | "cancel-pending"): void {

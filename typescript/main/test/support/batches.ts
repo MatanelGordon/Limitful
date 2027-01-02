@@ -48,6 +48,11 @@ export class ManualBatches {
     });
   };
 
+  /** The calls that have not ended, oldest first. */
+  get open(): number[] {
+    return [...this.#open.keys()];
+  }
+
   /** Ends a call, by default with one success per item. */
   async finish(call: number, results?: readonly ItemResult[]): Promise<void> {
     const { inputs, resolve } = this.#take(call);
@@ -88,3 +93,18 @@ export function setupBatches(options: Partial<Options> = {}) {
     accumulator.submit(item(id), { id: `i${id}`, signal });
   return { accumulator, batches, clock, submit };
 }
+
+/** The same bound on the size of a batch, given as a size and as a constant weight of 1. */
+export const BOUNDS = [
+  { bound: "size", setup: setupBatches },
+  {
+    bound: "weight",
+    setup: ({ maxBatchSize = 3, ...rest }: Partial<Options> = {}) =>
+      setupBatches({
+        ...rest,
+        maxBatchSize: undefined,
+        weight: () => 1,
+        maxBatchWeight: maxBatchSize,
+      }),
+  },
+];

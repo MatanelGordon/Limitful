@@ -39,6 +39,7 @@ import {
   type JobEventBody,
   Reporter,
 } from "./reporter.js";
+import { SharedSignals } from "./shared-signals.js";
 import { StartOrder } from "./start-order.js";
 import {
   ClaimDesk,
@@ -85,6 +86,12 @@ export class Scheduler {
   readonly #reporter: Reporter;
   readonly #closed = deferResult<void, never>();
   readonly #closingListeners = new Set<() => void>();
+  readonly #signals = new SharedSignals<Job>((jobs, reason) =>
+    this.#effects.change(() => {
+      for (const job of jobs) this.#cancel(job, "caller", reason);
+      this.#scheduleDrain();
+    }),
+  );
   /** Asks a synchronization scope before every start. */
   readonly #claims: ClaimDesk | undefined;
   #state: ControllerState = "running";
@@ -197,7 +204,7 @@ export class Scheduler {
       this.#settle(job, { ok: false, error: refusal });
       return;
     }
-    this.#listenForAbort(job);
+    this.#signals.add(job.request.signal, job);
     if (this.#claims === undefined && this.#canStart(lane, job.cost)) {
       this.#reporter.countAccepted();
       this.#reserve(job, lane, this.now);
@@ -563,10 +570,7 @@ export class Scheduler {
     job.settled = true;
     this.timers.remove(job.timer);
     job.timer = undefined;
-    if (job.onAbort !== undefined) {
-      job.request.signal?.removeEventListener("abort", job.onAbort);
-      job.onAbort = undefined;
-    }
+    this.#signals.remove(job.request.signal, job);
     const { startedAt } = job;
     this.#reporter.finished(
       this.#identify(job),
@@ -612,13 +616,6 @@ export class Scheduler {
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
     this.timers.remove(job.timer);
     job.timer = undefined;
-  }
-
-  #listenForAbort(job: Job): void {
-    const { signal } = job.request;
-    if (signal === undefined) return;
-    job.onAbort = () => this.cancel(job, "caller", signal.reason);
-    signal.addEventListener("abort", job.onAbort, { once: true });
   }
 
   /** Ends the current waiting stage at its own timeout or the start deadline. */
