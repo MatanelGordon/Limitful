@@ -119,9 +119,9 @@ func sendFrame(ctx context.Context, a *limitful.WeightedAsyncAccumulator[[]byte,
 
 ## Errors and outcomes
 
-Handle an over-max refusal before considering a different upload route. Supply
-positive, representable weights; zero, negative and panicking weight policies
-remain [Undecided](../../utilities/weighted-async-accumulator.md#open-items).
+Handle an over-max refusal before considering a different upload route. An item
+that weighs less than one, or whose weight function panics, is refused with
+`ErrInvalidWeight` too.
 
 ```go
 package examples
