@@ -3,6 +3,7 @@ import type {
   SynchronizationScope,
 } from "../../synchronization/types.js";
 import { requireMethod } from "../validate.js";
+import { ignoreRejection } from "../user-values.js";
 
 /** What every shared limit needs to keep working when its backend is lost. */
 const ALWAYS = [
@@ -62,7 +63,9 @@ export function readScope(
   }
   const required: readonly SynchronizationCapability[] =
     mode === "accurate" ? [...ALWAYS, ...FOR_ACCURACY[limit]] : ALWAYS;
-  const missing = required.filter((it) => !capabilities.has(it));
+  const missing = required.filter(
+    (it) => !ignoreRejection(capabilities.has(it)),
+  );
   if (missing.length > 0) {
     throw new TypeError(
       `${path === "" ? "" : `${path}synchronization: `}${utility} cannot use the ${mode} synchronization scope "${name}", because it does not declare: ${missing.join(", ")}.`,

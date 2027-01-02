@@ -26,7 +26,7 @@ import { cancelled } from "./outcomes.js";
 import type { CallIdentity } from "./reporter.js";
 import type { Scheduler } from "./scheduler.js";
 import { createAbortCallbacks } from "./shared-signals.js";
-import { textOf } from "./user-values.js";
+import { ignoreRejection, textOf } from "./user-values.js";
 import { requireFunction } from "./validate.js";
 
 /** The queue one call goes to. */
@@ -377,7 +377,7 @@ function readDuplicatePolicy<Input extends object>(
     scope: ++lastScope,
     read: (input) => {
       try {
-        const value: unknown = select(input);
+        const value: unknown = ignoreRejection(select(input));
         return typeof value === "string"
           ? { ok: true, value }
           : { ok: false, reason: `${option} must return a string.` };

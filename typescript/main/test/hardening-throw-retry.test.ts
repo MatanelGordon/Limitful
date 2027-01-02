@@ -67,6 +67,7 @@ const REENTRIES: Readonly<Record<string, (world: World) => void>> = {
 const FAULTS: Readonly<Record<string, () => unknown>> = {
   throws: boom,
   "throws what is no error": throwBare,
+  rejects: () => Promise.reject(new Error("rejected")),
   ...Object.fromEntries(
     GARBAGE.map(({ name, value }) => [`returns ${name}`, () => value]),
   ),
@@ -286,7 +287,7 @@ describe.each(SHAPES)("%s", (shape) => {
     "task",
     "classify",
     "backoff",
-    ...(shape.endsWith("controller") ? (["random"] as const) : []),
+    "random",
     ...(isQueue ? (["onFinished", "listener"] as const) : []),
     "onEvent",
     "onListenerError",
@@ -296,7 +297,6 @@ describe.each(SHAPES)("%s", (shape) => {
     const isVoid = /^on|listener/.test(name);
     const faults = [
       ...Object.keys(isVoid ? VOID_FAULTS : FAULTS),
-      ...(name === "task" ? ["rejects"] : []),
       ...Object.keys(REENTRIES),
     ];
     it.each(faults)("that %s", async (fault) => {

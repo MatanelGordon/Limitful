@@ -16,6 +16,7 @@ import { type Correlated, correlate } from "./correlate.js";
 import type { Batch, Item, ItemOutcome } from "./items.js";
 import type { AccumulatorSettings } from "./options.js";
 import type { AccumulatorReporter } from "./reporter.js";
+import { ignoreRejection } from "../user-values.js";
 
 type Compensation = CompensationContext<object, unknown, object>;
 type ControlledRun = (
@@ -66,9 +67,11 @@ export class BatchRunner {
     this.#call = call;
     this.#settings = settings;
     this.#host = host;
-    this.#controlled = settings.controller?.wrap(
-      ({ batch }: Readonly<{ batch: Batch }>, { signal }) =>
-        this.#run(batch, signal),
+    this.#controlled = ignoreRejection(
+      settings.controller?.wrap(
+        ({ batch }: Readonly<{ batch: Batch }>, { signal }) =>
+          this.#run(batch, signal),
+      ),
     );
   }
 

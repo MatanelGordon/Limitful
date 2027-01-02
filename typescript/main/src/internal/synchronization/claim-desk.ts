@@ -20,6 +20,7 @@ import {
 } from "./claim-returns.js";
 import { LocalLimit } from "./local-limit.js";
 import { readDecision, readRelease, SHORTEST_DELAY } from "./read-answer.js";
+import { ignoreRejection } from "../user-values.js";
 
 /** Connects a scheduler to a synchronization scope. */
 export type ClaimSource = Readonly<{
@@ -151,10 +152,12 @@ export class ClaimDesk {
     });
     this.#announcedHealth = this.snapshot().health;
     this.#local.onChange(() => this.#onSignal(false));
-    this.#stopListening = scope.onChange(() =>
-      // Scopes also signal because of what this controller gives back. That says
-      // nothing about the backend, and happens all the time.
-      this.#onSignal(!this.#returns.isAsking),
+    this.#stopListening = ignoreRejection(
+      scope.onChange(() =>
+        // Scopes also signal because of what this controller gives back. That
+        // says nothing about the backend, and happens all the time.
+        this.#onSignal(!this.#returns.isAsking),
+      ),
     );
   }
 
@@ -390,7 +393,9 @@ export class ClaimDesk {
   /** What the scope says about itself, or what it said last if it cannot. */
   #look(): CoordinatedSnapshot {
     try {
-      const { health, instances } = this.#source.scope.snapshot();
+      const { health, instances } = ignoreRejection(
+        this.#source.scope.snapshot(),
+      );
       const isKnown = Number.isFinite(instances) && Number(instances) >= 1;
       this.#lastSeen = {
         ...this.#lastSeen,

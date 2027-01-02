@@ -252,6 +252,7 @@ describe.each(KINDS)("$name", (kind) => {
   > = {
     throws: boom,
     "throws what is no error": throwBare,
+    rejects: () => Promise.reject(new Error("rejected")),
     ...Object.fromEntries(
       GARBAGE.map(({ name, value }) => [`returns ${name}`, () => value]),
     ),

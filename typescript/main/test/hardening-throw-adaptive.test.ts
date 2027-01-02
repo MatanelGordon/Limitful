@@ -74,8 +74,6 @@ const FAULTS: Readonly<Record<string, () => unknown>> = {
   }),
 };
 
-// `classify` and `check` return values, so a type check refuses async ones.
-// What those do is reported, not fixed.
 const FUNCTIONS = ["decide", "classify", "safety", "check"] as const;
 
 const ADAPTIVE = KINDS.filter((kind) =>
@@ -89,13 +87,7 @@ const ADAPTIVE = KINDS.filter((kind) =>
 
 describe.each(ADAPTIVE)("$name", (kind) => {
   describe.each(FUNCTIONS)("%s", (name) => {
-    const faults = [
-      ...Object.keys(FAULTS).filter(
-        (it) =>
-          !((name === "classify" || name === "check") && it === "rejects"),
-      ),
-      ...Object.keys(REENTRIES),
-    ];
+    const faults = [...Object.keys(FAULTS), ...Object.keys(REENTRIES)];
     it.each(faults)("that %s", async (fault) => {
       const note = `${kind.name}: ${name} ${fault}`;
       const world = { isArmed: true } as World;

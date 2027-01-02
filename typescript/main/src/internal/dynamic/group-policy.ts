@@ -16,6 +16,7 @@ import {
   requireInteger,
   requireMethod,
 } from "../validate.js";
+import { ignoreRejection } from "../user-values.js";
 
 /** The checked configuration of one group. Any number of children can be made from it. */
 export type GroupPolicy = Readonly<{
@@ -67,7 +68,8 @@ export function readPolicySource<Input extends object, Key extends string>(
     return {
       warnings: [],
       has: () => true,
-      policyOf: (key) => readGroupPolicy(resolve(key), "", surroundings),
+      policyOf: (key) =>
+        readGroupPolicy(ignoreRejection(resolve(key)), "", surroundings),
     };
   }
   if (unknownGroup !== undefined && unknownGroup.type !== "reject") {

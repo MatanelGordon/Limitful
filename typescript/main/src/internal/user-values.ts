@@ -1,10 +1,11 @@
 /**
- * For what a function of the user returns, if nothing else reads it. A type check
- * lets an async function pass for a `void` one, and a promise that rejects with
- * nobody watching would end a Node process.
+ * Watches what a function of the user returned, and hands it back. An async
+ * function can pass where a plain one is expected, and a promise that rejects
+ * with nobody watching would end a Node process.
  */
-export function ignoreRejection(returned: unknown): void {
+export function ignoreRejection<Value>(returned: Value): Value {
   if (returned instanceof Promise) returned.catch(() => undefined);
+  return returned;
 }
 
 /** `String(value)`, for a value of the user that may refuse to become one. */

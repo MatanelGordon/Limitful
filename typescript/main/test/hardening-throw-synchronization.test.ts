@@ -151,12 +151,6 @@ function faulty(
 const FAULTS = [...Object.keys(ANSWERS), ...Object.keys(REENTRIES)];
 /** A release that says it worked, or that there is nothing to give back. */
 const SAYS_RELEASED = /^(grants|denies|resolves (ok|synchronization-closed))/;
-// `snapshot` and `onChange` return values, so a type check refuses async ones.
-// What those do is reported, not fixed.
-const faultsOf = (method: Method) =>
-  method === "snapshot" || method === "onChange"
-    ? FAULTS.filter((it) => it !== "rejects")
-    : FAULTS;
 
 async function check(
   kind: (typeof SHARED)[number],
@@ -196,7 +190,7 @@ async function check(
 
 describe.each(SHARED)("$name", (kind) => {
   describe.each(["claim", "release", "snapshot"] as const)("%s", (method) => {
-    it.each(faultsOf(method))("that %s", async (fault) => {
+    it.each(FAULTS)("that %s", async (fault) => {
       await check(kind, method, fault, false);
     });
   });
@@ -209,7 +203,7 @@ describe.each(SHARED)("$name", (kind) => {
   );
 
   describe.each(["forgetRule", "onChange"] as const)("%s", (method) => {
-    it.each(faultsOf(method))("that %s", async (fault) => {
+    it.each(FAULTS)("that %s", async (fault) => {
       await check(kind, method, fault, false);
     });
   });
@@ -259,6 +253,21 @@ describe.each(SHARED)("$name", (kind) => {
   );
 });
 
+describe("an async `has` of the capabilities of a scope", () => {
+  it("does not end the process when it rejects", async () => {
+    const scope = new ScriptedScope();
+    scope.capabilities = {
+      has: () => Promise.reject(new Error("has")),
+    } as unknown as ScriptedScope["capabilities"];
+    const controller = createRateController({
+      concurrency: 1,
+      synchronization: scope,
+    });
+    await controller.wrap(() => 1)({});
+    await controller.close().orThrow();
+  });
+});
+
 // A type check lets an async function pass for a `void` one.
 describe("an async method where a void one is expected", () => {
   it("has its rejection announced, for forgetRule and unsubscribe", async () => {
@@ -293,6 +302,7 @@ describe("a share function of the in-memory provider", () => {
   const faults: Readonly<Record<string, (room: Room) => unknown>> = {
     throws: boom,
     "throws what is no error": throwBare,
+    rejects: () => Promise.reject(new Error("rejected")),
     ...Object.fromEntries(
       GARBAGE.map(({ name, value: garbage }) => [
         `returns ${name}`,

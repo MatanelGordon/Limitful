@@ -149,6 +149,7 @@ export class DynamicGroups {
   /** Where calls with this key go. The group is created when one is submitted. */
   route(key: unknown, jobId: string): Route | Refusal {
     if (typeof key !== "string") {
+      ignoreRejection(key);
       const cause = new TypeError(
         `groupBy must return a string. Received ${typeof key}.`,
       );

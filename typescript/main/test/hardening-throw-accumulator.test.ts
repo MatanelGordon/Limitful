@@ -120,6 +120,11 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
     ),
     "returns no results": () => [],
     "returns nonsense results": () => [1, 2, 3],
+    // An async `map` without `Promise.all`.
+    "returns promises that reject": () => [
+      Promise.reject(new Error("first")),
+      Promise.reject(new Error("second")),
+    ],
     "returns results without values": () => [{ ok: true }],
     "returns too many results": () =>
       Array.from({ length: 9 }, () => ({ ok: true, value: 1 })),
@@ -201,18 +206,14 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
   const functionFaults: Readonly<Record<string, () => unknown>> = {
     throws: boom,
     "throws what is no error": throwBare,
+    rejects: () => Promise.reject(new Error("rejected")),
     ...Object.fromEntries(
       GARBAGE.map(({ name, value }) => [`returns ${name}`, () => value]),
     ),
   };
   const ALL = [...Object.keys(functionFaults), ...Object.keys(REENTRIES)];
 
-  // Reported, not fixed: `submit` throws for a weight that cannot be printed.
-  const weightFaults = ALL.filter(
-    (it) => !/without a prototype|toString throws/.test(it),
-  );
-
-  it.each(weightFaults)("a weight function that %s", async (fault) => {
+  it.each(ALL)("a weight function that %s", async (fault) => {
     const state = box();
     const weight = faulty(state, fault, functionFaults, () => 1);
     state.harness = new AccumulatorHarness({
@@ -373,5 +374,15 @@ describe("a controller of the user's own making", () => {
     expect([snapshot.queued, snapshot.inFlightBatches]).toEqual([0, 0]);
     expect(harness.peak).toBeLessThanOrEqual(2);
     await harness.close(`controller ${fault}`);
+  });
+
+  it("one whose wrap is async and rejects", async () => {
+    const harness = new AccumulatorHarness({
+      controller: { wrap: (() => Promise.reject(new Error("wrap"))) as never },
+    });
+    harness.submitAll();
+    await harness.drive();
+    harness.checkCalls("controller with an async wrap");
+    await harness.close("controller with an async wrap");
   });
 });

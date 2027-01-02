@@ -49,7 +49,7 @@ export function readPolicy(
 ): CheckedPolicy {
   requireFunction(`${path}adaptive`, policy);
   const settings = readSettings(policy.settings ?? {});
-  const warnings = policy.check?.(controller) ?? [];
+  const warnings = ignoreRejection(policy.check?.(controller)) ?? [];
   return {
     decide: policy,
     settings,

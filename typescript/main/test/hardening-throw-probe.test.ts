@@ -64,6 +64,7 @@ const REENTRIES: Readonly<Record<string, (world: World) => void>> = {
 const RETURNS: Readonly<Record<string, () => unknown>> = {
   throws: boom,
   "throws what is no error": throwBare,
+  rejects: () => Promise.reject(new Error("rejected")),
   ...Object.fromEntries(
     GARBAGE.map(({ name, value }) => [`returns ${name}`, () => value]),
   ),
@@ -231,11 +232,7 @@ async function run(name: Name, fault: string, event?: string): Promise<void> {
 describe.each(["read", "classify", "backoff", "random"] as const)(
   "%s",
   (name) => {
-    const faults = [
-      ...Object.keys(RETURNS),
-      ...(name === "read" ? ["rejects"] : []),
-      ...Object.keys(REENTRIES),
-    ];
+    const faults = [...Object.keys(RETURNS), ...Object.keys(REENTRIES)];
     it.each(faults)("that %s", async (fault) => {
       await run(name, fault);
     });
