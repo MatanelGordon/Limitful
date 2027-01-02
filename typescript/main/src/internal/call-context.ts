@@ -7,15 +7,27 @@
  * They need nothing from the runtime: a callback given to `then` runs in the
  * context in which `then` was called.
  */
-type Enter = (work: () => void) => void;
+type Work = () => void;
+type Enter = (work: Work) => void;
+
+/** Keeps what a broken clock throws out of promises. It is an uncaught exception, as in a timer. */
+const perform = (work: Work): void => {
+  try {
+    work();
+  } catch (error) {
+    queueMicrotask(() => {
+      throw error;
+    });
+  }
+};
 
 /** Returns a function that runs work once, in a later microtask, in the context of this moment. */
 function captureContext(): Enter {
   let enter!: Enter;
-  const entered = new Promise<() => void>((resolve) => {
+  const entered = new Promise<Work>((resolve) => {
     enter = resolve;
   });
-  void entered.then((work) => work());
+  void entered.then(perform);
   return enter;
 }
 
@@ -40,10 +52,10 @@ export class CallContext {
 /** The context in which something long-lived was created, for work that belongs to none of its callers. */
 export class HomeContext {
   #next = captureContext();
-  #pending: (() => void)[] = [];
+  #pending: Work[] = [];
 
-  /** Runs work in a later microtask. It must not throw. */
-  run(work: () => void): void {
+  /** Runs work in a later microtask. */
+  run(work: Work): void {
     this.#pending.push(work);
     if (this.#pending.length > 1) return;
     this.#next(() => {
@@ -51,7 +63,7 @@ export class HomeContext {
       this.#next = captureContext();
       const pending = this.#pending;
       this.#pending = [];
-      for (const it of pending) it();
+      for (const it of pending) perform(it);
     });
   }
 }

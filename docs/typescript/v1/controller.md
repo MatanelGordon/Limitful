@@ -349,9 +349,10 @@ export type TaskFailed<E extends object> = Readonly<{
 ```
 
 - `stage` says how far the job got. A job that was never `executing` or in
-  `execution` did not run. `pre-admission` is the wait for room in the queue, and
-  `queued` or `queue-wait` is the wait in it. A call whose signal had already
-  aborted is also cancelled at `pre-admission`.
+  `execution` did not run. One that was has nearly always run, but
+  [not for certain](#between-the-turn-and-the-task). `pre-admission` is the wait for
+  room in the queue, and `queued` or `queue-wait` is the wait in it. A call whose
+  signal had already aborted is also cancelled at `pre-admission`.
 - `reason` says who cancelled: the caller's signal, or the controller closing.
 - `deadline-unreachable` means that the start deadline certainly cannot be met.
   The call is then refused at once. A rate controller can know that only for a
@@ -395,6 +396,35 @@ Use the signal in your task, or the work goes on unseen. Either way the task
 keeps its slot until it has really ended. Otherwise more work than the limit
 could be running.
 
+### Between the turn and the task
+
+A call that had to wait gets its turn first: a slot, or its credits. Its task is
+called one microtask later, in the [context of its own caller](#request-context).
+The call counts as started from its turn on. If it ends in that short gap, its task
+is **never called**, and you see:
+
+| Where | What |
+| --- | --- |
+| The outcome | `cancelled` with stage `executing`, or `timed-out` with stage `execution` |
+| Events | `job-started` and `job-finished`, as for any job. Also `slot-acquired` and `slot-released`, or `credits-spent` |
+| `totals` | It counts in `started`, and in `cancelled` or `timedOut` |
+| The slot | Is free again right away, also in a shared limit |
+| Credits and quota | Stay spent |
+
+So these two stages say that the work may have happened, not that it did. This errs
+on the safe side: no limit is exceeded because of it.
+
+It takes code that runs in exactly that microtask, for example an `abort()` or a
+`close({ mode: "cancel-pending" })` right after an `adjustQuota()` that gave the call
+its credits. A `timed-out` also takes code that blocks for longer than the
+`executionTimeout`.
+
+A call that need not wait has no such gap. Its task is called before the call
+returns, unless you call from an event listener or from the synchronous part of
+another task. It can therefore overtake the task of a call that had its turn just
+before. But also without a wait, listeners of `job-started` run before the task. If one
+of them ends the call, the table applies.
+
 ## Request context
 
 A task runs in the async context of its own call, also if it had to wait. So a
@@ -403,7 +433,12 @@ or the trace of a library such as OpenTelemetry, stays with the right request.
 There is nothing to configure.
 
 - Every item of `map` runs in the context of the `map` call.
-- A job shared with `shareJobBy` runs in the context of the call that started it.
+- A job shared with `shareJobBy` runs in the context of the call that started it, also
+  if that caller has left and only later ones still wait.
+- Every attempt of [`withRetry`](./retry-decorator.md) runs in the context of its call.
+- A batch of an [accumulator](./async-accumulator.md#request-context) and a read of a
+  [probe](./probe.md#when-it-reads) belong to no single caller. They run in the context
+  in which the accumulator or the probe was created.
 - Event listeners run in the context of whatever caused the event. Use `jobId` there.
 
 ## Lifecycle
@@ -529,6 +564,11 @@ A `Clock` has `now()`, in milliseconds, and `setTimer(callback, delay)`, which
 returns an object with `cancel()`. Pass one to control time in your tests. The
 default clock never goes backwards, so a corrected system time cannot release
 work early.
+
+The task of a call that waited is called [a microtask after its
+turn](#between-the-turn-and-the-task). So after your test has fired a timer, let it
+`await` once before it looks at the task. The results of calls take a few microtasks
+more. Await the calls themselves for those.
 
 ## Composition rule
 

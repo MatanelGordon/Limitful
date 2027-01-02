@@ -8,6 +8,7 @@ import type {
 import type { Duration } from "../../duration.js";
 import { libraryError } from "../../errors.js";
 import { fail, LimitfulException, succeed } from "../../result.js";
+import { HomeContext } from "../call-context.js";
 import type { Effects } from "../effects.js";
 import type { TimeQueue } from "../time-queue.js";
 import { unfinishedWork } from "../unfinished-work.js";
@@ -51,6 +52,11 @@ export class BatchRunner {
   readonly #settings: AccumulatorSettings;
   readonly #host: RunnerHost;
   readonly #controlled: ControlledRun | undefined;
+  /**
+   * Batches belong to the accumulator. The caller who completes one does not lend
+   * it the context. Compensation follows its batch, so it stays at home too.
+   */
+  readonly #home = new HomeContext();
 
   constructor(
     call: BatchFunction<object, unknown, object>,
@@ -175,9 +181,11 @@ export class BatchRunner {
     try {
       this.#host.change(() => {
         this.#begin(batch);
-        this.#host.effects.push(() => {
-          this.#invoke(batch, signal).then(resolve, reject);
-        });
+        this.#host.effects.push(() =>
+          this.#home.run(() => {
+            this.#invoke(batch, signal).then(resolve, reject);
+          }),
+        );
       });
     } catch (cause) {
       reject(cause);
@@ -231,7 +239,7 @@ export class BatchRunner {
 
   /** Throws if the batch failed. */
   async #invoke(batch: Batch, signal: AbortSignal): Promise<void> {
-    // An event listener may have sent everyone away since the batch began.
+    // Everyone may have left since the batch began, for example in an event listener.
     if (batch.pending === 0) {
       this.#host.change(() => this.#end(batch, undefined));
       return;

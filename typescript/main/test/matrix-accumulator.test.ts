@@ -13,6 +13,7 @@ import {
   setupBatches,
 } from "./support/batches.js";
 import { type Item, recordEvents } from "./support/tasks.js";
+import { settle } from "./support/virtual-clock.js";
 
 /** Rows of docs/testing.md about accumulators that no other test proved in full. */
 
@@ -220,7 +221,7 @@ describe("weights", () => {
     weight: ({ id }: Item) => 1 + (id % 2),
     maxBatchWeight: 5,
   } as Options;
-  const start = (options: Options = {}) => {
+  const start = async (options: Options = {}) => {
     const setup = setupBatches({ ...weighted, ...options });
     const abort = new AbortController();
     const calls = [
@@ -228,13 +229,14 @@ describe("weights", () => {
       setup.submit(2, abort.signal),
       setup.submit(3),
     ];
+    await settle();
     expect(setup.batches.calls).toEqual([[1, 2, 3]]);
     return { ...setup, abort, calls };
   };
 
   // WAA-016: AA-035
   it("keep a batch running when one of its callers leaves", async () => {
-    const { abort, batches, calls } = start();
+    const { abort, batches, calls } = await start();
     abort.abort();
     expect(await calls[1]).toMatchObject({
       error: { type: "cancelled", stage: "executing" },
@@ -250,7 +252,9 @@ describe("weights", () => {
     ["itemExecutionTimeout", "execution", false],
     ["batchExecutionTimeout", "batch-execution", true],
   ] as const)("keep the meaning of %s", async (option, stage, isAborted) => {
-    const { batches, calls, clock } = start({ [option]: milliseconds(50) });
+    const { batches, calls, clock } = await start({
+      [option]: milliseconds(50),
+    });
     await clock.advance(50);
     for (const call of calls) {
       expect(await call).toMatchObject({ error: { type: "timed-out", stage } });
@@ -261,7 +265,7 @@ describe("weights", () => {
 
   // WAA-016: cancelling the whole accumulator
   it("stop with cancel-pending", async () => {
-    const { accumulator, batches, calls, submit } = start();
+    const { accumulator, batches, calls, submit } = await start();
     const queued = submit(4);
     const closing = accumulator.close({ mode: "cancel-pending" });
     expect(batches.contexts[0]?.signal.aborted).toBe(true);
@@ -281,7 +285,7 @@ describe("weights", () => {
   // WAA-016: one job per batch, whatever the batch weighs
   it("make each batch one job of a controller", async () => {
     const controller = createRateController({ concurrency: 1 });
-    const { accumulator, batches, submit } = start({
+    const { accumulator, batches, submit } = await start({
       controller,
       maxConcurrentBatches: 2,
     });
@@ -300,7 +304,7 @@ describe("weights", () => {
   // WAA-016: compensation runs once, for the callers that left
   it("compensate once per batch", async () => {
     const items: string[][] = [];
-    const { abort, batches, clock } = start({
+    const { abort, batches, clock } = await start({
       compensate: (context) => {
         items.push(context.items.map(({ jobId }) => jobId));
       },

@@ -39,7 +39,7 @@ on grouped controllers.
 | Event | Extra fields | When |
 | --- | --- | --- |
 | `job-queued` | `queueDepth` | A call enters the queue |
-| `job-started` | `queuedForMs` | The task starts |
+| `job-started` | `queuedForMs` | The call has its turn. Its task is called [right after](./controller.md#between-the-turn-and-the-task) |
 | `job-finished` | `outcome`, `durationMs`, `error?` | The caller has its outcome |
 | `job-rejected` | `reason` | The call was refused |
 | `call-coalesced` | `callId` | A call joined the job `jobId` through `shareJobBy` |
@@ -48,7 +48,11 @@ on grouped controllers.
 | `synchronization-failed` | `operation`, `error` | A synchronization scope broke its contract. `operation` is `claim`, `release`, `forget-rule` or `disconnect` |
 
 `job-finished` is about the **caller**. A task that timed out or was cancelled may
-still run. `durationMs` is 0 if the task never started.
+still run. `durationMs` counts from `job-started`, and is 0 without one.
+
+A call that ends right after its `job-started` may never have its task called. It
+still counts as started, and the other events follow as usual. See
+[between the turn and the task](./controller.md#between-the-turn-and-the-task).
 
 The `reason` of a rejection is the `type` of its [error](./controller.md#error-model).
 
@@ -56,13 +60,13 @@ Rate and grouped controllers add:
 
 | Event | Extra fields | When |
 | --- | --- | --- |
-| `slot-acquired`, `slot-released` | `inFlight` | A task starts or has really ended |
+| `slot-acquired`, `slot-released` | `inFlight` | A call has its turn, or its task has really ended |
 
 Throughput controllers add:
 
 | Event | Extra fields | When |
 | --- | --- | --- |
-| `credits-spent` | `cost` | A task starts |
+| `credits-spent` | `cost` | A call has its turn |
 | `eligibility-delayed` | `waitMs` | Queued work has to wait for the limit |
 | `quota-adjusted` | `balance`, `previousBalance` | `adjustQuota()` succeeded |
 | `configuration-updated` | `generation`, `previousGeneration` | `update()` succeeded |
@@ -100,7 +104,7 @@ Every controller snapshot has these fields:
 | `inFlight` | Tasks that have not ended, also if their caller has an outcome already |
 | `queued` | Calls in the queue |
 | `waitingForQueue` | Callers that wait for room in the queue |
-| `totals` | `accepted`, `started`, `succeeded`, `failed`, `rejected`, `cancelled` and `timedOut` since creation |
+| `totals` | `accepted`, `started`, `succeeded`, `failed`, `rejected`, `cancelled` and `timedOut` since creation. `started` counts the `job-started` events |
 | `synchronization` | How the limit is shared. `{ type: "none" }` for one process |
 
 The pages of the controllers list what they add. Snapshots and events are

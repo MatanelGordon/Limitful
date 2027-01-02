@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { seconds } from "../src/index.js";
 import { setupBatches } from "./support/batches.js";
 import { item, type Item } from "./support/tasks.js";
+import { settle } from "./support/virtual-clock.js";
 
 /** Items weigh as much as their id. Batches may weigh 10. */
 function setup(options: Parameters<typeof setupBatches>[0] = {}) {
@@ -26,6 +27,7 @@ describe("weighted batches", () => {
   it("weighs each item once and carries over what does not fit", async () => {
     const { accumulator, batches, submit, weighed } = setup();
     for (const id of [4, 5, 3, 7, 2]) void submit(id);
+    await settle();
     expect(batches.calls).toEqual([[4, 5]]);
     // WAA-011
     expect(accumulator.snapshot()).toMatchObject({
@@ -39,10 +41,11 @@ describe("weighted batches", () => {
     expect(weighed).toEqual([4, 5, 3, 7, 2]);
   });
 
-  it("starts at once when the weight is reached exactly", () => {
+  it("starts at once when the weight is reached exactly", async () => {
     const { batches, clock, submit } = setup();
     void submit(4);
     void submit(6);
+    await settle();
     expect(batches.calls).toEqual([[4, 6]]);
     expect(clock.pendingTimers).toBe(0);
   });

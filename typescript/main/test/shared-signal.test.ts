@@ -66,6 +66,7 @@ describe.each([
     const other = new AbortController();
     const results = [0, 1, 2, 3, 4].map((id) => submit(id, shared.signal));
     const kept = submit(5, other.signal);
+    await settle();
     const queuedAtEvent: number[] = [];
     source.subscribe((event: Readonly<{ type: string }>) => {
       if (event.type === "item-finished" || event.type === "job-finished") {
