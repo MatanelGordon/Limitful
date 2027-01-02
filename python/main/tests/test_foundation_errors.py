@@ -12,6 +12,7 @@ from limitful import (
     ContractViolationError,
     ControllerClosedError,
     DeadlineUnreachableError,
+    Err,
     GroupCapacityReachedError,
     GroupResolutionError,
     InvalidJobOptionsError,
@@ -20,12 +21,14 @@ from limitful import (
     LimitfulWarning,
     OverweightItemError,
     QueueFullError,
+    RateController,
     RejectedError,
     RetryExhaustedError,
     TaskFailedError,
     TimedOutError,
     UnmatchedGroupError,
     WaitingRoomFullError,
+    capture,
 )
 from limitful._errors import describe
 
@@ -355,3 +358,27 @@ def test_a_message_survives_a_value_whose_repr_raises(
     build: Callable[[], LimitfulError],
 ) -> None:
     assert str(build())
+
+
+class _ReprRaisesError(Exception):
+    def __repr__(self) -> str:
+        raise RuntimeError("repr")
+
+
+class _HugeReprError(Exception):
+    def __repr__(self) -> str:
+        return "x" * 1_000_000
+
+
+@pytest.mark.parametrize("cause", [_ReprRaisesError(), _HugeReprError()], ids=["raises", "huge"])
+async def test_capture_survives_a_job_exception_with_a_hostile_repr(cause: Exception) -> None:
+    async def job() -> None:
+        raise cause
+
+    async with RateController(1) as controller:
+        outcome = await capture(controller.run(job))
+
+    assert isinstance(outcome, Err) and isinstance(outcome.error, TaskFailedError)
+    assert outcome.error.cause is cause
+    assert str(outcome.error).startswith("the job failed: ")
+    assert len(str(outcome.error)) < 600

@@ -243,12 +243,12 @@ async def test_a_read_that_returns_after_its_timeout_is_still_a_timeout(
     probe = Probe(read, every=60.0, refresh_timeout=1.0, clock=clock)
     waiting = _refresh(probe)
     await clock.advance(1.0)
-    assert read.cancelled == 1 and not waiting.done()
+    # The caller is answered at the deadline, before the read has ended.
+    assert read.cancelled == 1 and isinstance(waiting.exception(), TimedOutError)
 
     read.finish.set()
     await settle()
 
-    assert isinstance(waiting.exception(), TimedOutError)
     assert probe.current() is None
     assert probe.snapshot().consecutive_failures == 1
 
