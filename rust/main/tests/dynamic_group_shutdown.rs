@@ -337,7 +337,7 @@ fn a_drain_with_a_job_on_an_idle_runtime(wait_first: bool) {
         tenants.run("a", ok()).await.unwrap();
         let job = tenants.group("a").spawn(ok());
         settle().await;
-        job
+        Some(job)
     });
     main.block_on(async {
         let mut closed = std::pin::pin!(tenants.closed());
