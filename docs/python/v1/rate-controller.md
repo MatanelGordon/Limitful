@@ -117,6 +117,7 @@ controller bound how many threads write at once.
 
 ```python
 import asyncio
+import contextlib
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -139,7 +140,9 @@ async def audit(actor: str, action: str) -> int:
     try:
         return await asyncio.shield(write)
     except asyncio.CancelledError:
-        await asyncio.wait({write})  # keep the slot until the thread really ends
+        while not write.done():  # a second cancellation must not free the slot either
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({write})
         raise
 
 
@@ -157,7 +160,9 @@ A thread cannot be cancelled. Cancelling `await asyncio.to_thread(...)` ends
 the `await` while the `INSERT` runs on, which would free the slot too early, so
 the job waits for its thread before it lets the cancellation through. A caller
 that is cancelled still hears at once; the slot is held until the thread ends,
-and the count of writer threads stays honest.
+and the count of writer threads stays honest. A write that fails after the
+cancellation is not reported to anyone unless you read `write.exception()`
+before the `raise`.
 
 ### Shed load in a web handler before it queues
 
@@ -169,7 +174,7 @@ maps those outcomes too, never letting them become a 500.
 ```python
 import asyncio
 
-from limitful import RateController, RejectedError, TimedOutError, Wait
+from limitful import JobCancelledError, RateController, RejectedError, TimedOutError, Wait
 
 
 async def generate_thumbnail(image_id: str) -> bytes:
@@ -185,6 +190,8 @@ async def thumbnail_endpoint(
     try:
         body = await controller.run(generate_thumbnail, image_id, deadline=1.0)
     except RejectedError:  # queue or waiting room full, deadline unreachable, shutting down
+        return 503, {"Retry-After": "2"}, b""
+    except JobCancelledError:  # shutdown stopped it, queued or mid-run
         return 503, {"Retry-After": "2"}, b""
     except TimedOutError as exc:
         if exc.stage == "execution":  # it started; the work may be half done
@@ -247,7 +254,7 @@ asyncio.run(main())
 | `pre_admission_timeout` | `float \| timedelta \| None` | `None` | Limit on waiting to enter a full queue (`Wait` overflow) |
 | `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Limit on time in the queue; the job is removed when it expires |
 | `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job's task when it expires |
-| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | Moves the effective limit, never above `concurrency` ([adaptive-capacity-policy.md](./adaptive-capacity-policy.md)) |
 | `classify` | `Callable[[Exception], OutcomeClass] \| None` | `None`: every failure is `"transient-failure"` | Feeds the adaptive policy only |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Share the ceiling across processes ([synchronization-provider.md](./synchronization-provider.md)) |
@@ -449,8 +456,9 @@ asyncio.run(main())
 `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`,
 `max_queued`, `totals` (`accepted`, `started`, `succeeded`, `failed`,
 `rejected`, `cancelled`, `timed_out`), and `synchronization`. Events:
-`JobQueued`, `JobStarted`, `JobFinished`, `JobRejected`, `StateChanged`,
-`EffectiveLimitChanged`. See [observability.md](./observability.md).
+`JobQueued`, `JobStarted`, `JobFinished`, `JobRejected`, `CallCoalesced`,
+`StateChanged`, `EffectiveLimitChanged`. See
+[observability.md](./observability.md).
 
 ## Testing
 

@@ -61,6 +61,46 @@ def key_of(text: str) -> str:
     return text
 
 
+class CompletePolicy:
+    """Every member of the policy protocol; the two below each miss one."""
+
+    nominal: int | None = None
+    evaluate_every = 1.0
+
+    def check(self, ceiling: int) -> Sequence[str]:
+        return ()
+
+    def initial_state(self) -> None:
+        return None
+
+    def __call__(self, state: None, sample: AdaptiveSample, /) -> tuple[None, CapacityProposal]:
+        return None, Keep("steady")
+
+
+class PolicyWithoutNominal:
+    evaluate_every = 1.0
+
+    def check(self, ceiling: int) -> Sequence[str]:
+        return ()
+
+    def initial_state(self) -> None:
+        return None
+
+    def __call__(self, state: None, sample: AdaptiveSample, /) -> tuple[None, CapacityProposal]:
+        return None, Keep("steady")
+
+
+class PolicyWithoutCheck:
+    nominal: int | None = None
+    evaluate_every = 1.0
+
+    def initial_state(self) -> None:
+        return None
+
+    def __call__(self, state: None, sample: AdaptiveSample, /) -> tuple[None, CapacityProposal]:
+        return None, Keep("steady")
+
+
 async def batch(items: Sequence[str]) -> list[int | Exception]:
     return [len(item) for item in items]
 
@@ -144,6 +184,17 @@ async def controls(http: httpx.AsyncClient) -> None:
     DefaultOverclockPolicy(nominal=2, maximum=4, enter_after=1.0, exit_after=1.0, max_duration=1.0, cooldown=1.0)  # expect-error
     adaptive_policy(keep, initial=None, nominal=4)
     adaptive_policy(keep, initial=None, maximum=4)  # expect-error
+    RateController(8, adaptive=CompletePolicy())
+    RateController(8, adaptive=PolicyWithoutNominal())  # expect-error
+    RateController(8, adaptive=PolicyWithoutCheck())  # expect-error
+
+    # The same two rules where they are easy to lose: a weighted accumulator has
+    # no shutdown period, and a dynamic group's wrapper has one duplicate policy.
+    WeightedAsyncAccumulator(batch, weight=len, max_batch_weight=10, over_max="reject", accumulation_interval=0.1)
+    WeightedAsyncAccumulator(batch, weight=len, max_batch_weight=10, over_max="reject", accumulation_interval=0.1, graceful_shutdown_period=1.0)  # expect-error
+    dynamic = DynamicGroupController(configure_group=configure, idle_time_to_live=1.0, max_active_groups=1)
+    _ = dynamic.wrap(length, group_by=key_of, share_job_by=key_of)
+    _ = dynamic.wrap(length, group_by=key_of, deduplicate_by=key_of, share_job_by=key_of)  # expect-error
 
     # Submission (controller.md § run): a function plus positional arguments; the
     # keywords are Limitful's. No coroutine objects, no job kwargs, no sync functions,

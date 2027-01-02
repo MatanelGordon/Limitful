@@ -119,7 +119,8 @@ class Resource(ABC):
         closer = self._ensure_closer()
         self._close_waiters += 1
         try:
-            # Not `shield`: from Python 3.14 it reports the task's failure itself.
+            # Not `asyncio.shield`: since Python 3.14 it reports the closer's failure to the
+            # loop itself once this caller has been cancelled, on top of our own report.
             await asyncio.wait((closer,))
             self._close_seen = True
             closer.result()

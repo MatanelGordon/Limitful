@@ -318,6 +318,7 @@ class ItemCarriedOver(LimitfulEvent):
 class CompensationFailed(LimitfulEvent):
     batch_id: str
     error: Exception
+    affected: tuple[object, ...]
 
 
 @dataclass(frozen=True, slots=True)
