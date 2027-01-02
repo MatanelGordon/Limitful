@@ -23,7 +23,14 @@ the `component` of every metric and span.
 
 The observer counts finished and refused jobs and measures how long they ran. To measure
 how long they waited, run them with `observer.Do(ctx, checkout, fn)` instead of
-`checkout.Do(ctx, fn)`, which adds a metric and a span for the wait.
+`checkout.Do(ctx, fn)`, which adds a metric and a span for the wait. To export how many
+jobs run and wait right now, register the queue once:
+
+```go
+err := observer.ObserveQueue(func() limitful.QueueSnapshot {
+	return checkout.Snapshot().QueueSnapshot
+})
+```
 
 Close the controllers first, so that the last events are recorded, then the observer,
 then your providers.
