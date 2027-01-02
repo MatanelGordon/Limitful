@@ -383,7 +383,10 @@ them. Two things follow from the controller being yours to close:
   other work. Items in no due batch are not touched: they wait for their
   window as before. Every batch that is already due still asks in turn, so
   while the controller goes on refusing, each full batch in a long queue fails
-  too, as does what a `flush` or a drain covers.
+  too, as does what a `flush` or a drain covers. A refusal also ends a
+  backlog: the items of a partial batch that was due only because it had waited
+  for a batching slot wait for their window again. A panic in a function behind
+  the controller does the same.
 - If the controller **stops a running batch** (its `execution_timeout`, or
   `close(Shutdown::CancelPending)` on the controller), the controller drops
   the batch future. Every caller still waiting gets the controller's error

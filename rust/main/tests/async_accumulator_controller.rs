@@ -7,7 +7,7 @@ mod accumulator_support;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -19,10 +19,10 @@ use accumulator_support::{
 };
 use futures::poll;
 use limitful::{
-    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, ControllerEvent,
-    DynamicGroupController, Error, GroupPolicy, JobOutcome, RateController, RejectReason, Retry,
-    Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
-    accumulator::CompensationReason,
+    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, BoxFuture, CancelStage, Clock,
+    ControllerEvent, DynamicGroupController, Error, GroupPolicy, JobOutcome, RateController,
+    RejectReason, Retry, Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
+    TokioClock, accumulator::CompensationReason,
 };
 use tokio::time::Instant;
 
@@ -334,6 +334,97 @@ async fn a_refusal_leaves_the_items_of_no_batch_queued() {
     let ran = within(all(behind), "the window").await;
     assert_eq!(ran, doubled(11..=15));
     assert_eq!(probe.seen.all(), [vec![11, 12, 13, 14, 15]]);
+}
+
+// R2S-5, AA-021, D-047: a refusal fails the due full batch of a backlog; the items of no full batch are no backlog any more and wait for their window
+#[tokio::test(start_paused = true)]
+async fn a_refusal_ends_a_backlog_for_the_items_of_no_full_batch() {
+    let limit = RateController::builder(1).build().unwrap();
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(WINDOW)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let origin = Instant::now();
+    let running = hand_over(&acc, [1, 2]).await;
+    probe.entered().await;
+    let mut full = hand_over(&acc, [3, 4, 5]).await;
+    let partial = full.split_off(2);
+    limit.close(Shutdown::Drain); // the running batch ends; the next is refused
+    probe.release(1);
+    assert_eq!(within(all(running), "batch 1").await, doubled([1, 2]));
+    let refused = within(all(full), "the full batch of the backlog").await;
+    assert_eq!(refused, [Err(Error::Closed), Err(Error::Closed)]);
+    assert_eq!(origin.elapsed(), Duration::ZERO);
+    assert_eq!(acc.snapshot().queued, 1, "item 5 waits for its window");
+    let last = within(all(partial), "the window of item 5").await;
+    assert_eq!(last, [Err(Error::Closed)]);
+    assert_eq!(origin.elapsed(), WINDOW);
+}
+
+/// A clock that panics for as long as it is armed.
+#[derive(Clone, Default)]
+struct Fused(Arc<AtomicBool>);
+
+impl Clock for Fused {
+    fn now(&self) -> Instant {
+        assert!(!self.0.load(Ordering::SeqCst), "the clock panics");
+        TokioClock.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        TokioClock.sleep_until(until)
+    }
+}
+
+// R2S-5, AA-021, D-047: a panic during an admission ends a backlog as a refusal does
+#[tokio::test(start_paused = true)]
+async fn a_panic_during_an_admission_ends_a_backlog() {
+    let fuse = Fused::default();
+    let limit = RateController::builder(1)
+        .clock(fuse.clone())
+        .build()
+        .unwrap();
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(WINDOW)
+        .controller(limit)
+        .build()
+        .unwrap();
+    // The controller's clock starts to panic once the first batch has ended.
+    let armed = fuse.clone();
+    let first = AtomicBool::new(true);
+    acc.subscribe(move |event| {
+        let ended = matches!(event, AccumulatorEvent::BatchFinished { .. });
+        if ended && first.swap(false, Ordering::SeqCst) {
+            armed.0.store(true, Ordering::SeqCst);
+        }
+    })
+    .detach();
+    let origin = Instant::now();
+    let running = hand_over(&acc, [1, 2]).await;
+    probe.entered().await;
+    let full = [3, 4].map(|n| tokio::spawn(acc.submit(n)));
+    let partial = tokio::spawn(acc.submit(5));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(acc.snapshot().queued, 3);
+    probe.release(2);
+    assert_eq!(within(all(running), "batch 1").await, doubled([1, 2]));
+    for caller in full {
+        let ended = within(caller, "the full batch of the backlog").await;
+        assert!(ended.unwrap_err().is_panic());
+    }
+    fuse.0.store(false, Ordering::SeqCst);
+    let last = within(partial, "the window of item 5").await;
+    assert_eq!(last.unwrap(), Ok(10));
+    assert_eq!(origin.elapsed(), WINDOW);
 }
 
 // R11-6, D-047: a task that is admitted and finds nothing due gives its slot back without starting what is queued before its window ends
