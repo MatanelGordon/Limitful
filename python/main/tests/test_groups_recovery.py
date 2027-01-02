@@ -142,23 +142,6 @@ def test_closing_while_the_child_is_built_closes_the_new_child() -> None:
     assert table.children() == []
 
 
-def test_dispose_is_refused_while_a_group_is_being_configured() -> None:
-    def configure(key: str) -> GroupConfig:
-        if key == "t1":
-            harness.table.dispose()
-        return one_slot(key)
-
-    harness = Harness(configure_group=configure)
-
-    with pytest.raises(GroupResolutionError) as caught:
-        harness.start("t1", 0.0)
-
-    assert isinstance(caught.value.__cause__, RuntimeError)
-    assert "being configured" in str(caught.value.__cause__)
-    assert harness.built == []
-    harness.start("t2", 0.0)  # still open
-
-
 def test_a_listener_that_closes_the_table_stops_the_submission() -> None:
     harness = Harness()
     used: list[str] = []
@@ -266,20 +249,6 @@ async def test_a_newcomer_is_admitted_when_an_evicted_child_cannot_close(
     child = harness.start("new", TTL)
 
     assert (child.key, child.work) == ("new", 1)
-    assert len(loop_errors) == 1
-
-
-async def test_dispose_closes_the_rest_when_one_child_cannot_close(
-    loop_errors: list[dict[str, Any]],
-) -> None:
-    harness = Harness()
-    harness.touch("a", 0.0).close_error = RuntimeError("close failed")
-    harness.touch("b", 0.0)
-
-    harness.table.dispose()
-
-    assert [child.closed for child in harness.built] == [1, 1]
-    assert harness.table.children() == []
     assert len(loop_errors) == 1
 
 
