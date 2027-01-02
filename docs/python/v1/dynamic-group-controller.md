@@ -71,7 +71,7 @@ is 40,000 calls in flight.
 
   | Limit | Time to recover |
   | --- | --- |
-  | `FixedWindow`, `SlidingWindow` | `per` |
+  | `FixedWindow`, `SlidingWindow` | `per`; with `adaptive=` and `smooth=True`, `limit * per`, the longest gap at one credit per period |
   | `TokenBucket` | `capacity * per / limit`; with `adaptive=`, `capacity * per`, the refill at one credit per period |
   | `minimum_start_spacing` | the spacing |
   | `RefillQuota` | `ceil(capacity / credits) * every` |

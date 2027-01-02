@@ -12,11 +12,13 @@ from limitful import (
     GroupCapacityReachedError,
     GroupConfig,
     GroupEvicted,
+    Keep,
     ManualQuota,
     RefillQuota,
     ResetQuota,
     SlidingWindow,
     TokenBucket,
+    adaptive_policy,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
 
@@ -51,6 +53,19 @@ RECOVERY: dict[str, tuple[float, dict[str, Any]]] = {
         {"quota": RefillQuota(capacity=5, initial_credits=5, credits=2, every=3.0)},
     ),
     "reset-quota": (6.0, {"quota": ResetQuota(capacity=5, credits=5, every=6.0)}),
+    # Adapted down to 1, a smooth gap of a cost-10 job is 10 periods, not one.
+    "adaptive-smooth-window": (
+        10.0,
+        {
+            "limit": 10,
+            "per": 1.0,
+            "strategy": FixedWindow(),
+            "smooth": True,
+            "adaptive": adaptive_policy(
+                lambda state, sample: (state, Keep()), initial=None, evaluate_every=30.0
+            ),
+        },
+    ),
 }
 
 
