@@ -149,7 +149,7 @@ use it. They are not published yet either.
 
 | Import path | For |
 | --- | --- |
-| `github.com/MatanelGordon/Limitful/go/redis` | One limit for several processes, through go-redis ([guide][redis]) |
+| `github.com/MatanelGordon/Limitful/go/redis` | One limit for several processes, through go-redis ([README](redis/README.md)) |
 | `github.com/MatanelGordon/Limitful/go/grpc` | gRPC interceptors ([README](grpc/README.md)) |
 | `github.com/MatanelGordon/Limitful/go/opentelemetry` | Metrics and spans ([README](opentelemetry/README.md)) |
 | `github.com/MatanelGordon/Limitful/go/prometheus` | Queue depth and running jobs as gauges ([README](prometheus/README.md)) |

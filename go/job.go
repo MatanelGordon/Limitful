@@ -115,7 +115,9 @@ func (k EstimateKind) String() string {
 // StartEstimate is when a job submitted now is expected to start. It is advice
 // and reserves nothing.
 type StartEstimate struct {
-	At   time.Time
+	// At is the expected time of the start on the controller's [Clock].
+	At time.Time
+	// Kind says how far At can be trusted.
 	Kind EstimateKind
 }
 

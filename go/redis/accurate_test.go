@@ -190,6 +190,40 @@ func TestCloseGivesBackEveryClaim(t *testing.T) {
 	})
 }
 
+// Whoever waits for capacity hears of Close once its claims are gone, and
+// before the events end.
+func TestCloseNotifiesBeforeTheEventsEnd(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		for name, p := range map[string]limitful.SynchronizationProvider{"accurate": r.accurate(), "loose": r.loose()} {
+			scope := p.Scope("payments")
+			take(t, scope, 3, slots(3))
+			events := p.Subscribe(4)
+			calls := 0
+			defer scope.Notify(func() {
+				calls++
+				if got := r.members(r.key("}:claims:")); len(got) != 0 {
+					t.Errorf("%s: claims left: %v", name, got)
+				}
+				if !scope.Snapshot().Degraded {
+					t.Errorf("%s: the scope seems healthy", name)
+				}
+				if _, err := scope.Claim(t.Context(), slot(3)); !errors.Is(err, limitful.ErrClosed) {
+					t.Errorf("%s: got %v", name, err)
+				}
+				select {
+				case e, open := <-events.Events:
+					t.Errorf("%s: got %+v, %v", name, e, open)
+				default:
+				}
+			})()
+			p.Close()
+			if _, open := <-events.Events; open || calls == 0 {
+				t.Errorf("%s: %d calls, events open: %v", name, calls, open)
+			}
+		}
+	})
+}
+
 // Applications with one scope for each tenant must not collect them forever.
 func TestUnusedScopesAreForgotten(t *testing.T) {
 	inBubble(t, func(t *testing.T, r *fakeRedis) {
@@ -270,27 +304,55 @@ func TestAccurateDescribesItself(t *testing.T) {
 	})
 }
 
-// SP-006, SP-008: repeating a claim returns the first answer, granted or
-// denied.
-// RDS-002: the repeated member is one member.
-func TestRepeatedClaimGetsTheSameAnswer(t *testing.T) {
+// SP-006, SP-008: a request that reaches Redis twice takes one slot, or its
+// credits once, and gives them back once.
+// RDS-002, RDS-003: a repeated member is one member, and removing it again
+// changes nothing.
+func TestDoubledRequestCountsOnce(t *testing.T) {
+	for name, next := range map[string]func() limitful.SynchronizationClaim{
+		"slot":    slots(2),
+		"fixed":   func() limitful.SynchronizationClaim { return rate(2, time.Hour, limitful.FixedWindow()) },
+		"sliding": func() limitful.SynchronizationClaim { return rate(2, time.Hour, limitful.SlidingWindow()) },
+		"bucket":  func() limitful.SynchronizationClaim { return rate(2, time.Hour, limitful.TokenBucket(2)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				scope := r.accurate().Scope("payments")
+				first := take(t, scope, 1, next)[0]
+				r.deliverAgain(" claim ")
+				rest := take(t, scope, 9, next)
+				if len(rest) != 1 {
+					t.Fatalf("%d more granted, want 1", len(rest))
+				}
+				if err := scope.Withdraw(t.Context(), first); err != nil {
+					t.Fatal(err)
+				}
+				r.deliverAgain("")
+				if got := len(take(t, scope, 9, next)); got != 1 {
+					t.Errorf("%d granted for the one given back, want 1", got)
+				}
+			})
+		})
+	}
+}
+
+// SP-008: a denial takes nothing, so its request may arrive again as well.
+func TestDoubledDenialTakesNothing(t *testing.T) {
 	inBubble(t, func(t *testing.T, r *fakeRedis) {
 		scope := r.accurate().Scope("payments")
-		claim, other := slot(1), slot(1)
-		first := decide(t, scope, claim)
-		if decide(t, scope, claim).Granted == nil || len(r.members(r.key("}:claims:"))) != 1 {
-			t.Error("a repeated claim is not the same claim")
-		}
-		denied := decide(t, scope, other)
-		release(t, scope, *first.Granted)
-		if again := decide(t, scope, other); again != denied {
-			t.Errorf("got %+v, first %+v", again, denied)
+		held := take(t, scope, 2, slots(2))
+		decide(t, scope, slot(2))
+		r.deliverAgain(" claim ")
+		release(t, scope, held...)
+		if got := len(take(t, scope, 9, slots(2))); got != 2 {
+			t.Errorf("%d granted, want 2", got)
 		}
 	})
 }
 
 // SP-015: an outdated instance never raises a limit, a newer configuration
-// applies at once, and in the end the one that is still used does.
+// applies at once, and it is forgotten only when nobody uses it and no slot is
+// held.
 func TestNewestSlotConfigurationApplies(t *testing.T) {
 	inBubble(t, func(t *testing.T, r *fakeRedis) {
 		at := func(epoch uint64, limit int) func() limitful.SynchronizationClaim {
@@ -301,8 +363,9 @@ func TestNewestSlotConfigurationApplies(t *testing.T) {
 			}
 		}
 		a, b := r.accurate(), r.accurate()
-		if got := len(take(t, a.Scope("payments"), 2, at(1, 4))); got != 2 {
-			t.Errorf("epoch 1: %d granted, want 2", got)
+		held := take(t, a.Scope("payments"), 2, at(1, 4))
+		if len(held) != 2 {
+			t.Errorf("epoch 1: %d granted, want 2", len(held))
 		}
 		if got := len(take(t, b.Scope("payments"), 99, at(2, 3))); got != 1 {
 			t.Errorf("epoch 2: %d more granted, want 1", got)
@@ -316,8 +379,40 @@ func TestNewestSlotConfigurationApplies(t *testing.T) {
 		}
 		b.Close()
 		pass(time.Minute)
-		if got := len(take(t, a.Scope("payments"), 99, at(1, 4))); got != 2 {
-			t.Errorf("%d more granted after the other instance left, want 2", got)
+		more := take(t, a.Scope("payments"), 99, at(1, 4))
+		if len(more) != 1 {
+			t.Errorf("%d more granted beside 2 held claims, want the 1 that epoch 2 allows", len(more))
+		}
+		release(t, a.Scope("payments"), append(held, more...)...)
+		pass(time.Minute)
+		if got := len(take(t, a.Scope("payments"), 99, at(1, 4))); got != 4 {
+			t.Errorf("%d granted once epoch 2 was forgotten, want 4", got)
 		}
 	})
+}
+
+// Instances of one epoch may disagree, as during a deployment. None gets more
+// than its own configuration allows, and the one that stays gets all of it.
+func TestConfigurationsOfOneEpoch(t *testing.T) {
+	for name, next := range map[string]func(limit int) func() limitful.SynchronizationClaim{
+		"slots": slots,
+		"credits": func(limit int) func() limitful.SynchronizationClaim {
+			return func() limitful.SynchronizationClaim { return rate(limit, time.Minute, limitful.SlidingWindow()) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				small, large := r.accurate(), r.accurate()
+				take(t, large.Scope("payments"), 2, next(6))
+				if got := len(take(t, small.Scope("payments"), 99, next(3))); got != 1 {
+					t.Errorf("the small limit allowed %d more, want 1", got)
+				}
+				small.Close()
+				pass(time.Minute)
+				if got := len(take(t, large.Scope("payments"), 99, next(6))); got < 4 || got > 6 {
+					t.Errorf("the large limit allowed %d more, want the rest", got)
+				}
+			})
+		})
+	}
 }

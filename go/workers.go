@@ -65,8 +65,10 @@ const (
 //
 // The error matches [ErrInvalidConfig]. [WithSampleInterval],
 // [WithSamplerTimeout], [WithStartupSampling] and [WithMaxScalingDelta] are
-// refused without WithSample. [WithAdaptive], [WithClassify], [WithSafety] and
-// [WithSynchronization] are not supported yet and always refused.
+// refused without WithSample. Always refused are [WithAdaptive], [WithClassify]
+// and [WithSafety], because only a sampler adjusts the number of workers, and
+// [WithSynchronization], because workers belong to one process. To share a limit
+// between processes, call a synchronized controller inside work.
 func NewParallelWorkers(work func(context.Context) error, maxWorkers int, options ...WorkerOption) (*ParallelWorkers, error) {
 	c, err := resolve(options, WorkerOption.workerOption)
 	if err != nil {
@@ -104,10 +106,13 @@ func checkWorkers(c *config, work func(context.Context) error, maxWorkers int) e
 	if problem := positive(maxWorkers); problem != "" {
 		return invalid("maxWorkers", "%s", problem)
 	}
-	for _, name := range []string{"WithAdaptive", "WithClassify", "WithSafety", "WithSynchronization"} {
+	for _, name := range []string{"WithAdaptive", "WithClassify", "WithSafety"} {
 		if c.has(name) {
-			return invalid(name, "not supported by ParallelWorkers yet")
+			return invalid(name, "not supported by ParallelWorkers, which takes its number of workers from WithSample")
 		}
+	}
+	if c.has("WithSynchronization") {
+		return invalid("WithSynchronization", "not supported by ParallelWorkers; call a synchronized controller inside work")
 	}
 	if c.minWorkers > maxWorkers {
 		return invalid("WithMinWorkers", "%d is more than maxWorkers, which is %d", c.minWorkers, maxWorkers)
@@ -178,7 +183,8 @@ func (p *ParallelWorkers) Close() {
 	<-p.done
 }
 
-// Done is closed when the pool has stopped and its last event is delivered.
+// Done returns a channel that is closed when the pool has stopped and its last
+// event is delivered.
 func (p *ParallelWorkers) Done() <-chan struct{} { return p.done }
 
 // Snapshot returns the pool's state now. Workers counts every worker that has

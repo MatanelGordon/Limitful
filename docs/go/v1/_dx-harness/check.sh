@@ -29,7 +29,6 @@ DXCHECK_GOFMT="$gofmt_bin" go test -count=1 ./tools/dxcheck
 exec go run ./tools/dxcheck \
 	-docs "$docs" \
 	-tests testdata \
-	-pending pending.txt \
 	-gen "$here/gen" \
 	-gofmt "$gofmt_bin" \
 	-newcomer newcomer

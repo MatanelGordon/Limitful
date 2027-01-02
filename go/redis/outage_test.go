@@ -133,6 +133,79 @@ func TestOutageLeavesEachInstanceItsPart(t *testing.T) {
 	})
 }
 
+// SP-012, SP-029, RDS-014: instances recover one after the other. What the later
+// one starts in between counts for the earlier one, which has the whole limit
+// again already.
+func TestInstancesRecoverOneByOne(t *testing.T) {
+	for name, next := range map[string]func() limitful.SynchronizationClaim{
+		"slots":   slots(8),
+		"credits": func() limitful.SynchronizationClaim { return rate(8, time.Hour, limitful.SlidingWindow()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				first, second := r.accurate(), r.accurate()
+				a, b := first.Scope("payments"), second.Scope("payments")
+				pass(10 * time.Second)
+				r.goDown()
+				running := take(t, a, 1, next) // notices the outage
+				pass(900 * time.Millisecond)
+				running = append(running, take(t, b, 1, next)...)
+				r.comeBack()
+				apart := false
+				for range 500 {
+					pass(10 * time.Millisecond)
+					if first.Snapshot().Degraded && second.Snapshot().Degraded {
+						continue
+					}
+					apart = apart || first.Snapshot().Degraded || second.Snapshot().Degraded
+					// Whoever has recovered may take everything, and the other one too.
+					for _, scope := range []limitful.SynchronizationScope{a, b} {
+						if !scope.Snapshot().Degraded {
+							running = append(running, take(t, scope, 99, next)...)
+						}
+					}
+					for _, scope := range []limitful.SynchronizationScope{a, b} {
+						running = append(running, take(t, scope, 99, next)...)
+					}
+				}
+				if len(running) != 8 {
+					t.Errorf("%d started, want the limit of 8", len(running))
+				}
+				if !apart {
+					t.Error("both recovered at once, so this test proves nothing")
+				}
+			})
+		})
+	}
+}
+
+// Work goes on while an instance reconciles: slots that become free are free at
+// once.
+func TestSlotsAreReusedWhileReconciling(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		scope := r.accurate().Scope("payments")
+		r.goDown()
+		pass(10 * time.Second)
+		r.comeBack()
+		rounds := 0
+		for range 500 {
+			pass(10 * time.Millisecond)
+			if !scope.Snapshot().Reconciling {
+				continue
+			}
+			rounds++
+			grants := take(t, scope, 99, slots(3))
+			if len(grants) != 3 {
+				t.Fatalf("round %d: %d granted, want 3", rounds, len(grants))
+			}
+			release(t, scope, grants...)
+		}
+		if rounds < 10 {
+			t.Errorf("%d rounds", rounds)
+		}
+	})
+}
+
 // A release during an outage reaches Redis with the recovery.
 func TestReleaseDuringAnOutageIsNotLost(t *testing.T) {
 	inBubble(t, func(t *testing.T, r *fakeRedis) {
@@ -352,4 +425,120 @@ func TestUnexpectedAnswers(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A request can reach Redis long after its claim was decided locally, and
+// even after that claim has ended. It must not keep capacity.
+func TestLateCopyOfAClaimHoldsNothing(t *testing.T) {
+	for name, tt := range map[string]struct {
+		claim func() limitful.SynchronizationClaim
+		end   func(limitful.SynchronizationScope, context.Context, limitful.GrantedClaim) error
+	}{
+		"released slot":     {slots(1), limitful.SynchronizationScope.Release},
+		"withdrawn credits": {func() limitful.SynchronizationClaim { return rate(1, time.Hour, limitful.SlidingWindow()) }, limitful.SynchronizationScope.Withdraw},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				scope := r.accurate().Scope("payments")
+				synctest.Wait()
+				arrive := r.delay(" claim ")
+				defer arrive()
+				decision := decide(t, scope, tt.claim())
+				if decision.Granted == nil {
+					t.Fatal("denied")
+				}
+				if err := tt.end(scope, t.Context(), *decision.Granted); err != nil {
+					t.Fatal(err)
+				}
+				pass(20 * time.Second)
+				if scope.Snapshot().Degraded {
+					t.Fatal("not recovered")
+				}
+				arrive()
+				synctest.Wait()
+				if decide(t, scope, tt.claim()).Granted != nil {
+					t.Fatal("the late copy took nothing, so this test proves nothing")
+				}
+				pass(10 * time.Second) // one heartbeat
+				if decide(t, scope, tt.claim()).Granted == nil {
+					t.Error("the late copy still counts")
+				}
+				pass(time.Minute)
+				r.heard()
+				pass(10 * time.Second)
+				for _, command := range r.heard() {
+					if strings.Contains(command, " refund ") || strings.HasPrefix(command, "ZREM ") {
+						t.Errorf("still removed long after: %s", command)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The news that claims were waiting for arrives while they still wait. A
+// callback that claims must not hold up what it waits for.
+func TestNotificationOfTheFirstHeartbeatMayClaim(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		r.hang()
+		for name, p := range map[string]limitful.SynchronizationProvider{"accurate": r.accurate(), "loose": r.loose()} {
+			scope := p.Scope("payments")
+			granted := 0
+			defer scope.Notify(func() {
+				if decide(t, scope, slot(100)).Granted != nil {
+					granted++
+				}
+			})()
+			defer func() {
+				if granted == 0 {
+					t.Errorf("%s: no notification", name)
+				}
+			}()
+		}
+		r.resume()
+		pass(time.Second)
+		r.healthcheck() // one more instance
+		pass(2 * time.Minute)
+		r.goDown()
+		pass(10 * time.Second)
+		r.comeBack()
+		pass(10 * time.Second)
+	})
+}
+
+// A callback may use the scope and may stop itself, and a callback that was
+// stopped is not called again.
+func TestNotificationsMayCallBack(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		for name, p := range map[string]limitful.SynchronizationProvider{"accurate": r.accurate(), "loose": r.loose()} {
+			scope := p.Scope("payments")
+			held := take(t, scope, 1, slots(1))
+			calls := 0
+			var stop, stopOther func()
+			stop = scope.Notify(func() {
+				calls++
+				stop()
+				stopOther()
+				if decide(t, scope, slot(1)).Granted == nil {
+					t.Errorf("%s: nothing was free", name)
+				}
+			})
+			stopOther = scope.Notify(func() {
+				calls++
+				stopOther()
+				stop()
+				if decide(t, scope, slot(1)).Granted == nil {
+					t.Errorf("%s: nothing was free", name)
+				}
+			})
+			if decide(t, scope, slot(1)).Granted != nil {
+				t.Errorf("%s: the limit is exceeded", name)
+			}
+			release(t, scope, held...)
+			pass(30 * time.Second)
+			if calls != 1 {
+				t.Errorf("%s: %d calls, want 1", name, calls)
+			}
+		}
+	})
 }

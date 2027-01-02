@@ -547,13 +547,13 @@ func TestInvalidWorkerConfig(t *testing.T) {
 		"delta, no sample": {work, 2, []limitful.WorkerOption{limitful.WithMaxScalingDelta(2)}, "WithMaxScalingDelta: "},
 		"adaptive": {work, 2, []limitful.WorkerOption{sample, limitful.WithAdaptive(limitful.AdaptiveCapacityFunc(
 			func(limitful.Observation) limitful.CapacityProposal { return limitful.CapacityProposal{} }))},
-			"WithAdaptive: not supported"},
+			"WithAdaptive: not supported by ParallelWorkers, which takes its number of workers from WithSample"},
 		"classify": {work, 2, []limitful.WorkerOption{limitful.WithClassify(
-			func(error) limitful.OutcomeClass { return limitful.Ignore })}, "WithClassify: not supported"},
+			func(error) limitful.OutcomeClass { return limitful.Ignore })}, "WithClassify: not supported by ParallelWorkers, which takes its number of workers from WithSample"},
 		"safety": {work, 2, []limitful.WorkerOption{limitful.WithSafety(
-			func() (bool, bool) { return true, true })}, "WithSafety: not supported"},
+			func() (bool, bool) { return true, true })}, "WithSafety: not supported by ParallelWorkers, which takes its number of workers from WithSample"},
 		"synchronization": {work, 2, []limitful.WorkerOption{limitful.WithSynchronization(unusedScope{})},
-			"WithSynchronization: not supported"},
+			"WithSynchronization: not supported by ParallelWorkers; call a synchronized controller inside work"},
 	} {
 		w, err := limitful.NewParallelWorkers(test.work, test.max, test.options...)
 		if w != nil || !errors.Is(err, limitful.ErrInvalidConfig) || !strings.Contains(err.Error(), test.want) {

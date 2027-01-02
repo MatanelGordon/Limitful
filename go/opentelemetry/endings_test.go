@@ -2,6 +2,7 @@ package opentelemetry_test
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"runtime"
 	"sync"
@@ -104,6 +105,29 @@ func TestTimeoutsOfARealJob(t *testing.T) {
 		})
 		wantCounts(t, "finished", sdk.counts("limitful.jobs.finished"), map[string]int{"component=checkout,outcome=timed_out": 2})
 		if got := sdk.seconds("limitful.job"); !maps.Equal(got, map[string]float64{"component=checkout": 3}) {
+			t.Errorf("running time: got %v", got)
+		}
+	})
+}
+
+// Nested gates are how a global limit and a tenant's are combined. A job that
+// ran and then returned the inner gate's refusal as it is did run.
+func TestRefusalByANestedControllerKeepsTheRunningTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sdk := newTelemetry(t)
+		o := sdk.observer("checkout")
+		outer, inner := newRate(t, 1, limitful.WithObserver(o.Observe)), newRate(t, 1)
+		inner.Close(limitful.Drain)
+		err := o.Do(t.Context(), outer, func(ctx context.Context) error {
+			time.Sleep(5 * time.Second)
+			return inner.Do(ctx, nothing)
+		})
+		if !errors.Is(err, limitful.ErrClosed) {
+			t.Errorf("got %v", err)
+		}
+		outer.Close(limitful.Drain)
+		wantCounts(t, "finished", sdk.counts("limitful.jobs.finished"), map[string]int{"component=checkout,outcome=failed": 1})
+		if got := sdk.seconds("limitful.job"); !maps.Equal(got, map[string]float64{"component=checkout": 5}) {
 			t.Errorf("running time: got %v", got)
 		}
 	})

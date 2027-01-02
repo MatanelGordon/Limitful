@@ -157,7 +157,7 @@ func (o *Observer) Observe(e limitful.Event) {
 		return
 	}
 	ctx := context.Background()
-	r := classify(e.Err)
+	r := classify(e.Err, e.Stage)
 	if r.reason != "" {
 		o.rejected.Add(ctx, 1, o.attributes(labels{task: e.TaskName, reason: r.reason}))
 		return
