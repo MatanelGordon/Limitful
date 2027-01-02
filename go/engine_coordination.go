@@ -79,16 +79,20 @@ func (c *coordination) retry() {
 }
 
 // look announces a change of the scope's health. One goroutine at a time does
-// it, so that the events keep the order of the changes.
+// it, so that the events keep the order of the changes. Close waits for it, and
+// once no job is left it is too late to announce anything.
 func (c *coordination) look() {
 	c.Lock()
 	c.stale = true
-	busy := c.looking
-	c.looking = true
-	c.Unlock()
-	if busy {
+	over := c.closing && c.load.Queued+c.load.InFlight == 0
+	if c.looking || over {
+		c.Unlock()
 		return
 	}
+	c.looking = true
+	c.obligations.Add(1)
+	c.Unlock()
+	defer c.obligations.Done()
 	gone := true
 	defer func() {
 		if gone { // an observer called runtime.Goexit

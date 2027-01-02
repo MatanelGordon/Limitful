@@ -63,8 +63,9 @@ type domain struct {
 	closing   bool
 	stopGrace func() bool
 
-	// obligations counts everything Close waits for: one for each outcome that
-	// has not been delivered and one for each function that has not returned.
+	// obligations counts everything Close waits for: one for each outcome or
+	// other event that has not been delivered and one for each function that has
+	// not returned.
 	// It grows only under the lock and, once closing, only while it is not zero.
 	obligations sync.WaitGroup
 }
@@ -165,6 +166,12 @@ func (fx *effects) apply() {
 	defer fx.settled.each(func(j *job) {
 		close(j.done)
 		j.engine.obligations.Done()
+	})
+	defer fx.delayed.each(func(j *job) { j.engine.obligations.Done() })
+	defer fx.started.each(func(j *job) {
+		if j.engine.credits != nil {
+			j.engine.obligations.Done()
+		}
 	})
 	fx.started.each((*job).announceSpent)
 	fx.delayed.each(func(j *job) {
@@ -358,6 +365,7 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 				if !answer.at.IsZero() {
 					j.delay = answer.at.Sub(now)
 				}
+				e.obligations.Add(1) // for the announcement
 				fx.delayed.add(j)
 			}
 			return nil, answer.at
@@ -371,6 +379,7 @@ func (e *engine) start(j *job, now time.Time, fx *effects) {
 	e.gate.take(now, j.cost)
 	if e.credits != nil {
 		j.left = e.credits.left(now)
+		e.obligations.Add(1) // for the announcement of what it spent
 	}
 	j.state, j.since = jobRunning, now
 	e.running.add(j)
