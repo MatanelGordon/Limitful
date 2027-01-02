@@ -21,9 +21,7 @@ func connect() *goredis.Client {
 	})
 }
 
-// Every process that runs this shares one limit of two payments. Pass the
-// scope to a controller with [limitful.WithSynchronization]; here it is asked
-// directly.
+// Every process that runs this shares one limit of eight payments at once.
 func ExampleRedisSynchronization() {
 	client := connect()
 	defer func() {
@@ -31,7 +29,8 @@ func ExampleRedisSynchronization() {
 			fmt.Println(err)
 		}
 	}()
-	healthcheck, err := lfredis.NewRedisHealthcheck(client, "checkout", lfredis.WithBackendTimeout(5*time.Second))
+
+	healthcheck, err := lfredis.NewRedisHealthcheck(client, "checkout")
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -43,20 +42,22 @@ func ExampleRedisSynchronization() {
 		return
 	}
 	defer provider.Close()
-
-	payments := provider.Scope("payments")
-	for _, id := range []string{"a", "b", "c"} {
-		decision, err := payments.Claim(context.Background(), limitful.SynchronizationClaim{ID: id, Limit: 2, Cost: 1})
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-		fmt.Println(id, decision.Granted != nil)
+	payments, err := limitful.NewRateController(8, limitful.WithMaxQueued(100),
+		limitful.WithSynchronization(provider.Scope("payments")))
+	if err != nil {
+		fmt.Println(err)
+		return
 	}
-	// Output:
-	// a true
-	// b true
-	// c false
+	defer payments.Close(limitful.Drain)
+
+	err = payments.Do(context.Background(), func(context.Context) error {
+		fmt.Println("paid")
+		return nil
+	})
+	if err != nil {
+		fmt.Println(err)
+	}
+	// Output: paid
 }
 
 // A loose synchronizer asks Redis nothing for a single job. It can share the
@@ -68,7 +69,8 @@ func ExampleLooseRedisSynchronization() {
 			fmt.Println(err)
 		}
 	}()
-	healthcheck, err := lfredis.NewRedisHealthcheck(client, "analytics", lfredis.WithBackendTimeout(5*time.Second))
+
+	healthcheck, err := lfredis.NewRedisHealthcheck(client, "analytics")
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -80,14 +82,19 @@ func ExampleLooseRedisSynchronization() {
 		return
 	}
 	defer provider.Close()
-
-	decision, err := provider.Scope("events").Claim(context.Background(), limitful.SynchronizationClaim{
-		ID: "a", Limit: 100, Per: time.Minute, Strategy: limitful.SlidingWindow(), Cost: 1,
-	})
+	events, err := limitful.NewRateController(200, limitful.WithSynchronization(provider.Scope("events")))
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	fmt.Println(decision.Granted != nil, "of", provider.Snapshot().LiveInstances, "instance")
-	// Output: true of 1 instance
+	defer events.Close(limitful.Drain)
+
+	err = events.Do(context.Background(), func(context.Context) error {
+		fmt.Println("sent")
+		return nil
+	})
+	if err != nil {
+		fmt.Println(err)
+	}
+	// Output: sent
 }

@@ -13,17 +13,23 @@ type EventKind int
 // sets besides Kind, OccurredAt and ControllerID.
 const (
 	// ItemComplete reports one job's terminal outcome, including a job that
-	// never ran: JobID, TaskName, Group, Duration, Stage and Err.
+	// never ran: JobID, TaskName, Group, Duration, Stage and Err. Duration is
+	// how long the job ran or, if it never started, how long it last waited.
 	ItemComplete EventKind = iota + 1
-	// Failed reports an error that no caller receives: Err, and JobID, BatchID
-	// or WorkerID where one applies.
+	// Failed reports an error that no caller receives: Err, and Reason when no
+	// job, batch or worker failed but, for example, the sampler. JobID, TaskName,
+	// Group, BatchID, WorkerID, Size, Stage and Duration are set where they
+	// apply.
 	Failed
 	// CallCoalesced reports a call that joined another call's job: JobID is the
 	// shared job. It can arrive after that job's ItemComplete.
 	CallCoalesced
-	// CreditsSpent reports credits taken by a start: JobID, Size and Current.
+	// CreditsSpent reports credits taken by a start: JobID, TaskName, Group,
+	// Size and Current. It can arrive after that job's ItemComplete.
 	CreditsSpent
-	// EligibilityDelayed reports a job held back by the rate: JobID, Duration.
+	// EligibilityDelayed reports a job held back by the rate: JobID, TaskName,
+	// Group and Duration, which is zero only if the delay is unknown. It can
+	// arrive after that job's ItemComplete.
 	EligibilityDelayed
 	// QuotaAdjusted reports a change of the quota balance: Previous, Current.
 	QuotaAdjusted
@@ -41,11 +47,11 @@ const (
 	WorkerComplete
 	// WorkerIncrement reports an added worker: Current.
 	WorkerIncrement
-	// WorkerAmountChange reports a changed worker count: Previous, Current and
-	// Desired.
+	// WorkerAmountChange reports a changed worker count: Group, Previous,
+	// Current and Desired.
 	WorkerAmountChange
-	// Sample reports a completed worker sample: Size (queued jobs), Current and
-	// Desired.
+	// Sample reports a completed worker sample: Group, Size (queued jobs),
+	// Current and Desired.
 	Sample
 	// MaxBatch reports a batch closed at its bound: BatchID, Size and Weight.
 	MaxBatch
@@ -64,12 +70,12 @@ const (
 	CapacityRejected
 	// Refreshed reports one probe refresh: Duration and Err.
 	Refreshed
-	// Degraded reports a lost synchronization backend: Reason and Current (the
-	// local share).
+	// Degraded reports a lost synchronization backend: Current, the number that
+	// every limit is divided by from now on.
 	Degraded
 	// Reconciling reports that recovery from an outage began.
 	Reconciling
-	// Recovered reports that global coordination resumed: Current.
+	// Recovered reports that global coordination resumed: Current, as above.
 	Recovered
 )
 
@@ -110,26 +116,48 @@ func (k EventKind) String() string {
 }
 
 // Event is one raw observation. Its [EventKind] says which fields are set; the
-// others have their zero value.
+// others have their zero value. An event is a value: changing one affects no
+// other receiver. Only Err is shared, with the caller that gets the same error.
 type Event struct {
-	Kind         EventKind
-	OccurredAt   time.Time
+	// Kind says what happened.
+	Kind EventKind
+	// OccurredAt is the time of the event on the owner's [Clock].
+	OccurredAt time.Time
+	// ControllerID identifies the owner, such as "rate-1".
 	ControllerID string
-	Duration     time.Duration
-	Stage        Stage
-	Err          error
-	JobID        string
-	TaskName     string
-	Group        string
-	WorkerID     string
-	BatchID      string
-	Reason       string
-	Size         int
-	Attempts     int
-	Weight       int
-	Previous     int
-	Current      int
-	Desired      int
+	// Duration is how long the reported work, or the wait for it, took.
+	Duration time.Duration
+	// Stage is where a timeout or a cancellation happened, or empty. An
+	// accumulator's item whose batch never started always has one from before
+	// the start, whatever refused the batch.
+	Stage Stage
+	// Err is the failure or refusal, or nil for a success.
+	Err error
+	// JobID is the correlation ID from [JobOptions], or the generated one.
+	JobID string
+	// TaskName is the name given to [Named], or empty.
+	TaskName string
+	// Group is the name of the job's group, or empty without groups.
+	Group string
+	// WorkerID identifies one worker. It is never used again.
+	WorkerID string
+	// BatchID identifies one batch.
+	BatchID string
+	// Reason is a short, stable name for the cause, such as "sampler".
+	Reason string
+	// Size counts what the kind of event is about: credits, queued jobs or the
+	// items of a batch.
+	Size int
+	// Attempts is the number of attempts made, the first one included.
+	Attempts int
+	// Weight is the total weight of a batch.
+	Weight int
+	// Previous is the number before a change.
+	Previous int
+	// Current is the number now.
+	Current int
+	// Desired is the number that was asked for.
+	Desired int
 }
 
 // Subscription is one receiver's own stream of events. Call Stop when done.

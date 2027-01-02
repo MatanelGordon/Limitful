@@ -169,7 +169,7 @@ func (c *ThroughputController) AdjustQuota(delta int) error {
 	var fx effects
 	e := c.engine
 	e.Lock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	previous, current, err := c.credits.adjust(now, delta)
 	if err == nil {
 		e.pump(now, &fx)
@@ -206,7 +206,7 @@ func (c *ThroughputController) Snapshot() ThroughputSnapshot {
 	snapshot := ThroughputSnapshot{
 		QueueSnapshot:    c.engine.snapshot(),
 		CapacitySnapshot: capacity,
-		CreditsLeft:      c.credits.left(c.engine.config.clock.Now()),
+		CreditsLeft:      c.credits.left(c.engine.clock.Now()),
 	}
 	if quota := c.credits.quota; quota != nil {
 		snapshot.QuotaBalance = quota.stored // left has brought it up to date

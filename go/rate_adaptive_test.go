@@ -362,6 +362,32 @@ func TestRateCloseEndsAnOverclock(t *testing.T) {
 	})
 }
 
+// The end of the overclock is announced on the goroutine of Close. An observer
+// that leaves there through runtime.Goexit does not stop the shutdown.
+func TestRateCloseSurvivesAnObserverOfTheOverclock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRate(t, 4, limitful.WithAdaptive(limitful.DefaultOverclockPolicy(2)), limitful.WithObserver(func(e limitful.Event) {
+			if e.Kind == limitful.CapacityChanged && e.Reason == "shutdown" {
+				runtime.Goexit()
+			}
+		}))
+		stop := saturate(t, c, 8, takesTime)
+		passEvaluations(sustained + evaluation/2)
+		returned := false
+		go func() {
+			c.Close(limitful.Drain)
+			returned = true
+		}()
+		synctest.Wait()
+		stop()
+		<-c.Done()
+		synctest.Wait()
+		if returned {
+			t.Error("the observer did not leave on the goroutine of Close")
+		}
+	})
+}
+
 // AC-024, AC-025: after a shutdown no timer is left, neither that of an
 // overclock nor one from a submission or an evaluation that came too late.
 func TestRateAdaptationLeavesNoTimer(t *testing.T) {

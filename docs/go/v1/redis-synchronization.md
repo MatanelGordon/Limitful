@@ -34,10 +34,14 @@ server's own, so the clocks of your machines need not agree.
 | `RedisSynchronization` | One per start and one per release | The limit holds exactly across all processes while Redis is healthy |
 | `LooseRedisSynchronization` | Heartbeats only | Each process enforces the limit divided by the number of live processes. The sum can exceed the limit briefly when one joins or leaves |
 
+Pass a scope to a `RateController`. The other controllers refuse one at construction
+so far.
+
 **An outage never stops your jobs.** Each process then enforces its own part: the
 limit divided by the last known number of processes, rounded down but at least one.
 So with more processes than the limit, the sum exceeds it. The whole limit applies
-again only after every process had the time to record in Redis what it runs. The
+again only after every process had the time to record in Redis what it runs. Until
+then a start needs room in Redis as well as in the process's own part. The
 [neutral specification](../../subsystems/redis-synchronization.md) owns these rules.
 
 ## Recipes
@@ -104,8 +108,8 @@ func analytics(h *lfredis.RedisHealthcheck, serve func(limitful.Controller) erro
 		return err
 	}
 	defer p.Close()
-	c, err := limitful.NewThroughputController(20000, time.Minute, limitful.TokenBucket(2000),
-		limitful.WithMaxQueued(5000), limitful.WithSynchronization(p.Scope("analytics")))
+	c, err := limitful.NewRateController(200, limitful.WithMaxQueued(5000),
+		limitful.WithSynchronization(p.Scope("analytics")))
 	if err != nil {
 		return err
 	}
@@ -187,9 +191,11 @@ func logHealth(log *slog.Logger, p limitful.SynchronizationProvider) {
 
 ## Cancellation and deadlines
 
-Keep the client alive through final leave and claim cleanup. A timed-out
-claim may have committed. Reconcile the same identity after recovery; never
-retry it as a second charge. Caller cancellation follows [controller rules](controller.md).
+Close the controllers first, then the synchronizer, the healthcheck, and the client
+last. Closing the synchronizer gives back every claim; what Redis cannot be told
+lapses after `WithStaleAfter`. A claim whose answer got lost is not your concern: the
+synchronizer finds out, and its job runs under the local part meanwhile. Caller
+cancellation follows [controller rules](controller.md).
 
 ## Composition
 
@@ -197,8 +203,8 @@ Pass `p.Scope(name)` to the controller, not Redis commands to the job.
 Retry the idempotent user operation outside the gate. Share a healthcheck
 between accurate and loose providers, but don't mix their modes for one limit.
 
-For example, share an accurate throughput reservation across search replicas.
-The caller retains the provider through the final attempt.
+For example, share an accurate limit across search replicas. The caller retains
+the provider through the final attempt.
 
 ```go
 package examples
@@ -212,8 +218,8 @@ import (
 )
 
 func query(ctx context.Context, p *lfredis.RedisSynchronization, search func(context.Context) error) error {
-	c, err := limitful.NewThroughputController(60, time.Minute, limitful.SlidingWindow(),
-		limitful.WithMaxQueued(120), limitful.WithSynchronization(p.Scope("search")))
+	c, err := limitful.NewRateController(6, limitful.WithMaxQueued(120),
+		limitful.WithSynchronization(p.Scope("search")))
 	if err != nil {
 		return err
 	}

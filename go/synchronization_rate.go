@@ -12,8 +12,9 @@ const maxSpends = 4096
 
 // sharedRate meters the credits of one shared rate.
 //
-// One instance's part of a rate is enforced by charging Divisor credits for
-// each one. That divides limits and bursts alike without rounding a rate.
+// One instance's part of a rate is enforced by charging the claim's cost once
+// for every instance. That divides limits and bursts alike without rounding a
+// rate.
 type sharedRate struct {
 	limit    int
 	per      time.Duration
@@ -48,9 +49,6 @@ type rateSpend struct {
 	// replaced. Both are zero if the spend left it alone.
 	notBefore, before time.Time
 }
-
-// charge returns the credits a claim costs, weighted by its divisor.
-func (c SynchronizationClaim) charge() int { return c.Cost * max(1, c.Divisor) }
 
 func newSharedRate(rule SynchronizationClaim, now time.Time) *sharedRate {
 	return &sharedRate{

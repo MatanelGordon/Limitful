@@ -18,8 +18,8 @@ var (
 	// [JobOptions] Deadline.
 	ErrDeadlineUnreachable = errors.New("limitful: deadline unreachable")
 	// ErrTimedOut reports that one of the owner's own timers expired, or that
-	// the [JobOptions] Deadline of a job passed while it waited. The [Error]
-	// Stage says where.
+	// the [JobOptions] Deadline of a job passed while it waited, in the queue or
+	// outside it. The [Error] Stage says where.
 	ErrTimedOut = errors.New("limitful: timed out")
 	// ErrCancelled reports that the caller, or a shutdown, stopped the job. The
 	// cause is the caller's context error, or [ErrClosed] for a shutdown. Check
@@ -31,7 +31,9 @@ var (
 	// ErrInvalidJobOptions rejects a job whose [JobOptions] can never be met.
 	ErrInvalidJobOptions = errors.New("limitful: invalid job options")
 	// ErrContractViolation reports that a function supplied by the caller
-	// returned something its contract forbids.
+	// returned something its contract forbids, or that a key function, a retry
+	// option or the inputs of [Map] panicked. A job that panics is a
+	// [*TaskError] instead.
 	ErrContractViolation = errors.New("limitful: contract violation")
 	// ErrClosed rejects a job submitted after shutdown began. That rejection
 	// never matches [ErrCancelled]. An accepted job that the shutdown stopped,
@@ -136,7 +138,8 @@ func (e *TaskError) Unwrap() error { return e.Err }
 type PanicError struct {
 	// Value is the value passed to panic.
 	Value any
-	// Stack is the stack trace of the panicking goroutine.
+	// Stack is the stack trace of the panicking goroutine. Everyone who gets the
+	// error shares it, so do not change it.
 	Stack []byte
 }
 

@@ -25,10 +25,9 @@ func refusal(kind error, stage limitful.Stage) *limitful.Error {
 }
 
 func TestEveryOutcomeIsCounted(t *testing.T) {
-	// A nested controller's refusal is this job's own failure, not a refusal of
-	// this controller. An accumulator reports a batch that its controller refused
-	// in the same way, so the duration may be time in the queue.
-	nested := refusal(limitful.ErrQueueFull, "")
+	// What a function returns is its job's own failure, also the refusal of
+	// another controller that it used.
+	nested := &limitful.TaskError{Err: refusal(limitful.ErrQueueFull, "")}
 	for name, tt := range map[string]struct {
 		err    error
 		metric string
@@ -37,10 +36,10 @@ func TestEveryOutcomeIsCounted(t *testing.T) {
 	}{
 		"success":             {nil, "finished", "outcome=succeeded", true},
 		"failure":             {&limitful.TaskError{Err: errDisk}, "finished", "outcome=failed", true},
-		"nested refusal":      {&limitful.TaskError{Err: nested}, "finished", "outcome=failed", false},
+		"nested refusal":      {nested, "finished", "outcome=failed", true},
 		"panic":               {&limitful.TaskError{Err: &limitful.PanicError{Value: 1}}, "finished", "outcome=panicked", true},
 		"nested cancellation": {&limitful.TaskError{Err: refusal(limitful.ErrCancelled, limitful.Executing)}, "finished", "outcome=failed", true},
-		"nested wait":         {&limitful.TaskError{Err: refusal(limitful.ErrTimedOut, limitful.QueueWait)}, "finished", "outcome=failed", false},
+		"nested wait":         {&limitful.TaskError{Err: refusal(limitful.ErrTimedOut, limitful.QueueWait)}, "finished", "outcome=failed", true},
 		"foreign error":       {errDisk, "finished", "outcome=failed", false},
 		"contract violation":  {refusal(limitful.ErrContractViolation, ""), "finished", "outcome=failed", false},
 		"no category":         {&limitful.Error{}, "finished", "outcome=failed", false},
@@ -122,6 +121,24 @@ func TestManyTaskNames(t *testing.T) {
 	for series, n := range got {
 		if n != 2 {
 			t.Errorf("%s: %d", series, n)
+		}
+	}
+}
+
+// An accumulator's item fails with the refusal of its batch as if the batch had
+// run. Only the stage of the event says that it never started.
+func TestBatchThatNeverStartedHasNoRunningTime(t *testing.T) {
+	for _, stage := range []limitful.Stage{limitful.PreAdmission, limitful.QueueWait, limitful.Queued} {
+		sdk := newTelemetry(t)
+		sdk.observer("batches").Observe(limitful.Event{
+			Kind: limitful.ItemComplete, Duration: time.Second, Stage: stage,
+			Err: &limitful.TaskError{Err: refusal(limitful.ErrQueueFull, "")},
+		})
+		if got := sdk.counts("limitful.jobs.finished"); !maps.Equal(got, map[string]int{"component=batches,outcome=failed": 1}) {
+			t.Errorf("%s: got %v", stage, got)
+		}
+		if got := sdk.seconds("limitful.job"); len(got) != 0 {
+			t.Errorf("%s: running time %v", stage, got)
 		}
 	}
 }

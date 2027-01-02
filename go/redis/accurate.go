@@ -106,12 +106,7 @@ func (p *RedisSynchronization) Subscribe(buffer int) *limitful.Subscription {
 // the client stay open.
 func (p *RedisSynchronization) Close() {
 	p.shutdown(
-		func() {
-			p.healthcheck.leave(p)
-			for _, b := range p.budgets() {
-				b.watchers.signal()
-			}
-		},
+		func() { p.healthcheck.leave(p) },
 		func() {
 			p.backend.wait() // a late claim must not follow its own removal
 			for _, b := range p.budgets() {
@@ -122,6 +117,9 @@ func (p *RedisSynchronization) Close() {
 			}
 			p.backend.wait()
 			p.local.Close()
+			for _, b := range p.budgets() {
+				b.watchers.signal()
+			}
 			p.events.Close()
 		},
 	)

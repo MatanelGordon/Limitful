@@ -178,8 +178,13 @@ func TestDoChangesNoOutcome(t *testing.T) {
 
 func TestNilController(t *testing.T) {
 	sdk := newTelemetry(t)
-	if err := sdk.observer("checkout").Do(t.Context(), nil, nothing); !errors.Is(err, limitful.ErrInvalidConfig) {
-		t.Errorf("got %v", err)
+	o := sdk.observer("checkout")
+	for name, c := range map[string]limitful.Controller{
+		"nil": nil, "nil pointer": (*limitful.RateController)(nil), "nil function": controllerFunc(nil),
+	} {
+		if err := o.Do(t.Context(), c, nothing); !errors.Is(err, limitful.ErrInvalidConfig) {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 	if n := len(sdk.spans.Started()); n != 0 {
 		t.Errorf("%d spans", n)

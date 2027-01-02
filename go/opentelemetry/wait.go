@@ -2,6 +2,7 @@ package opentelemetry
 
 import (
 	"context"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -21,8 +22,13 @@ import (
 //
 // The result is that of c.Do, unchanged. A nil c is an [*limitful.Error] of
 // category [limitful.ErrInvalidConfig].
+//
+// When Do returns an error, fn may still be running. So read a variable that fn
+// writes only when the error is nil. If you need a value, [limitful.Call] brings
+// it out safely. To keep the span, give Call a [limitful.Controller] of your own
+// whose Do calls this method.
 func (o *Observer) Do(ctx context.Context, c limitful.Controller, fn func(context.Context) error) error {
-	if c == nil {
+	if isNil(c) {
 		return invalid("controller: must not be nil")
 	}
 	if ctx == nil || fn == nil || o.closed.Load() {
@@ -35,7 +41,7 @@ func (o *Observer) Do(ctx context.Context, c limitful.Controller, fn func(contex
 		w.start()
 		return fn(work)
 	})
-	r = classify(err)
+	r = classify(err, "") // an error of fn means that fn ran
 	return err
 }
 
@@ -76,4 +82,16 @@ func (w *wait) leave(r result) {
 		w.span.SetStatus(codes.Error, r.outcome)
 	}
 	w.span.End()
+}
+
+// isNil reports whether c is nil or an interface holding a nil value.
+func isNil(c limitful.Controller) bool {
+	if c == nil {
+		return true
+	}
+	switch v := reflect.ValueOf(c); v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
 }

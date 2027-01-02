@@ -20,7 +20,8 @@ local ttl = whole(math.ceil(lease / 1000))
 
 -- One configuration is in force. A newer epoch replaces it at once. Any other
 -- one waits until no live instance has used it for the length of a lease, and
--- until then only makes its own claims stricter.
+-- until then only makes its own claims stricter. An older epoch also waits
+-- until the group holds no slot.
 local stored = redis.call('HMGET', CONFIG, 'epoch', 'limit', 'ceiling')
 local current = { tonumber(stored[2]), tonumber(stored[3]) }
 local in_force = tonumber(stored[1])
@@ -39,6 +40,10 @@ else
       limits[index] = math.min(limits[index], current[index])
     end
   end
+end
+if epoch < (in_force or epoch) then
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', whole(now))
+  if redis.call('ZCARD', KEYS[2]) > 0 then redis.call('PEXPIRE', CONFIG, ttl) end
 end
 if operation == 'touch' then
   return 1

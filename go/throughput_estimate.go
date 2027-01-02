@@ -47,7 +47,7 @@ func (c *ThroughputController) forecast(job JobOptions, atOnce bool) (time.Time,
 	e := c.engine
 	e.Lock()
 	defer e.Unlock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	if e.closing || e.queue.len >= e.config.maxQueued ||
 		atOnce && !job.Deadline.IsZero() && now.After(job.Deadline) {
 		return time.Time{}, false

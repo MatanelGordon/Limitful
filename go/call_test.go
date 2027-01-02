@@ -66,8 +66,8 @@ func TestCallIgnoresAnAbandonedValue(t *testing.T) {
 	}
 }
 
-// JO-005, JO-029: a queued duplicate is refused and never shares the first
-// result. Its key is computed once, at submission.
+// JO-029: a queued duplicate is refused and never shares the first result. Its
+// key is computed once, at submission.
 // JO-030: the key comes from the key function, not from the job's ID.
 // Only queued jobs count, and a caller outside a full queue counts as queued.
 func TestDeduplicationRejectsQueuedDuplicates(t *testing.T) {
@@ -122,7 +122,7 @@ func TestDeduplicationRejectsQueuedDuplicates(t *testing.T) {
 	})
 }
 
-// JO-005: a key is free again as soon as its job starts or leaves the queue.
+// JO-029: a key is free again as soon as its job starts or leaves the queue.
 func TestDeduplicationKeyIsReleased(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newRate(t, 1)

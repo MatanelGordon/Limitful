@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -477,6 +478,7 @@ func TestThroughputAnnouncesCreditsAndDelays(t *testing.T) {
 		}
 		wantNil(t, <-a)
 		wantNil(t, <-b)
+		synctest.Wait() // credits may be announced after the outcome
 
 		spent := events.of(limitful.CreditsSpent)
 		if len(spent) != 2 || spent[0].JobID != "a" || spent[0].Size != 3 || spent[0].Current != 2 ||
@@ -496,6 +498,51 @@ func TestThroughputAnnouncesCreditsAndDelays(t *testing.T) {
 			t.Error("the stream is open after the shutdown")
 		}
 	})
+}
+
+// OB-001: Close waits until the credits of every start and every delay are
+// announced, so that no subscription misses one and no observer is called later.
+func TestThroughputCloseWaitsForItsAnnouncements(t *testing.T) {
+	for _, slow := range []struct {
+		kind limitful.EventKind
+		job  string // the event about it takes long
+	}{{limitful.CreditsSpent, "c"}, {limitful.EligibilityDelayed, "c"}} {
+		bubble(slow.kind.String(), t, func(t *testing.T) {
+			release := make(chan struct{})
+			var closed atomic.Bool
+			c := newThroughput(t, 2, time.Second, limitful.FixedWindow(), limitful.WithObserver(func(e limitful.Event) {
+				if e.Kind == slow.kind && e.JobID == slow.job {
+					<-release
+				}
+				if closed.Load() {
+					t.Errorf("%v of %s was announced after Close", e.Kind, e.JobID)
+				}
+			}))
+			stream := c.Subscribe(64)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				submitWith(t.Context(), c, limitful.JobOptions{ID: id}, nothing)
+				synctest.Wait()
+			}
+			returned := closingAny(c, limitful.Drain)
+			time.Sleep(time.Minute) // c and d have started together and ended
+			synctest.Wait()
+			if isClosed(returned) {
+				closed.Store(true)
+				t.Error("Close returned while the observer was still inside an event")
+			}
+			close(release)
+			<-returned
+			closed.Store(true)
+			synctest.Wait()
+			got := map[limitful.EventKind]int{}
+			for e := range stream.Events {
+				got[e.Kind]++
+			}
+			if got[limitful.CreditsSpent] != 4 || got[limitful.EligibilityDelayed] != 1 {
+				t.Errorf("the subscription got %v", got)
+			}
+		})
+	}
 }
 
 // JO-029: every wrapper option works with a throughput controller.
