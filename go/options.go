@@ -55,6 +55,7 @@ func WithGracefulShutdownPeriod(d time.Duration) ShutdownOption {
 }
 
 // WithClock replaces the system clock for reading time and scheduling wake-ups.
+// [NewProbe] refuses it beside [WithScheduler]: give it to [NewProbeFactory].
 func WithClock(clock Clock) TimedOption {
 	return option{"WithClock", notNil(clock), func(c *config) { c.clock = clock }}
 }
@@ -269,7 +270,7 @@ func WithRandom(random func() float64) RetryPolicyOption {
 }
 
 // WithFreshFor sets how long a reading counts as fresh. The default is
-// slightly longer than the refresh interval.
+// three times the refresh interval.
 func WithFreshFor(d time.Duration) ProbeOption {
 	return option{"WithFreshFor", positiveDuration(d), func(c *config) { c.freshFor = d }}
 }
@@ -291,7 +292,8 @@ func WithScheduler(scheduler ProbeScheduler) ProbeOption {
 }
 
 // WithMaxConcurrentRefreshes bounds the refreshes running at once across a
-// factory's probes. Without it every due probe refreshes immediately.
+// factory's probes. Without it every due probe refreshes immediately. A read
+// that ignores its context keeps its place after its timeout, until it returns.
 func WithMaxConcurrentRefreshes(n int) ProbeFactoryOption {
 	return option{"WithMaxConcurrentRefreshes", positive(n), func(c *config) { c.maxRefreshes = n }}
 }
