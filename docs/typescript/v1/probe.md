@@ -59,6 +59,9 @@ React, you can therefore pass them on:
 `update({ every })` changes the interval while the probe runs. `freshFor` and
 `timeout` follow if you left them to their defaults.
 
+Every read runs in the [async context](./controller.md#request-context) in which the
+probe was created, not in that of the request that asked for the value first.
+
 ## Retries and timeouts
 
 A refresh makes up to **three attempts**, **100 ms** apart, as

@@ -19,6 +19,7 @@ import {
   settledResult,
   succeed,
 } from "../../result.js";
+import { HomeContext } from "../call-context.js";
 import { Effects } from "../effects.js";
 import { EventHub } from "../event-hub.js";
 import { createIdSource } from "../identity.js";
@@ -61,6 +62,8 @@ const EMPTY = Object.freeze({ type: "empty" as const });
 export class ProbeCore implements Member {
   readonly #config: ProbeConfig;
   readonly #starter: Starter;
+  /** Reads belong to the probe. Whoever asks first does not lend them their context. */
+  readonly #home = new HomeContext();
   readonly #schedule: ProbeSchedule;
   readonly #events: EventHub<AnyEvent>;
   readonly #effects = new Effects();
@@ -382,9 +385,16 @@ export class ProbeCore implements Member {
           });
     this.#lastAttemptAt = clock.now();
     this.#reading = true;
-    const reading = this.#starter.start(NO_INPUT, {
-      id: round.id,
-      signal: abort.signal,
+    const reading = new Promise<AttemptResult>((resolve) => {
+      const call = { id: round.id, signal: abort.signal };
+      this.#home.run(() =>
+        resolve(
+          // Another probe's read may have closed this one in the meantime.
+          signal.aborted
+            ? fail(cancelled(round.id, "executing"))
+            : this.#starter.start(NO_INPUT, call),
+        ),
+      );
     });
     void reading.then(() => {
       signal.removeEventListener("abort", stop);

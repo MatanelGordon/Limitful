@@ -10,6 +10,7 @@ import type {
 } from "../controller.js";
 import { libraryError, type TaskFailed } from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
+import { CallContext } from "./call-context.js";
 import {
   invalidCallOptions,
   isSignal,
@@ -65,6 +66,7 @@ type Call = Readonly<{
   input: object;
   id: string;
   options: CallOptions;
+  context: CallContext;
   settle: Settle;
   route?: Route | Refusal | undefined;
   onLeftQueue?: () => void;
@@ -143,6 +145,7 @@ function control<
       lane,
       name,
       run: (context: TaskContext) => task(input as Readonly<Input>, context),
+      enter: call.context.enter,
       interpret,
     };
     const settle: Settle = (outcome) => {
@@ -204,12 +207,15 @@ function control<
   ): LimitfulPromise<Value, Failure> => {
     const { promise, settle } = pending<Value, Failure>();
     const call = readCallOptions(callOptions);
+    const context = new CallContext();
     submit({
       input,
       id: jobIdOf(call, host.createJobId),
       options: call,
+      context,
       settle,
     });
+    context.leave();
     return promise;
   };
 
@@ -222,6 +228,7 @@ function control<
       input,
       id: ids[index] as string,
       route: undefined as Route | Refusal | undefined,
+      context: new CallContext(),
       ...pending<Value, Failure>(),
     }));
     if (!host.accepting()) {
@@ -249,6 +256,7 @@ function control<
       // Each item reports an unusable signal itself.
       isSignal(shared.signal) ? shared.signal : undefined,
     );
+    for (const { context } of entries) context.leave();
     return entries.map((entry) => entry.promise);
   };
 

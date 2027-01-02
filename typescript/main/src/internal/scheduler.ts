@@ -530,7 +530,7 @@ export class Scheduler {
     } else if (this.#options.announces === "credits") {
       this.#emitJob(job, () => ({ type: "credits-spent", cost: job.cost }));
     }
-    this.#effects.push(() => this.#invoke(job));
+    this.#effects.push(() => job.request.enter(() => this.#invoke(job)));
     job.request.onStart?.();
   }
 

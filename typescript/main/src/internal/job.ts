@@ -33,6 +33,8 @@ export type JobRequest = Readonly<{
   /** Rejects this job while another queued job has the same key. */
   key?: Readonly<{ unique: string; display: string }> | undefined;
   run: (context: TaskContext) => Awaitable<unknown>;
+  /** Runs the start of the task in the async context of its caller, now or in a microtask. */
+  enter: (start: () => void) => void;
   /** Turns the fulfilled value of `run` into an outcome. */
   interpret: (value: unknown) => JobOutcome;
   onStart?: (() => void) | undefined;
