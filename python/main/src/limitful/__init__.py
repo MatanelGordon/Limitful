@@ -19,6 +19,7 @@ from ._adaptive import (
     SetCapacity,
     adaptive_policy,
 )
+from ._dynamic import DynamicGroupController
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -97,7 +98,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import GroupedSnapshot, RateControllerSnapshot
+from ._snapshots import DynamicSnapshot, GroupedSnapshot, RateControllerSnapshot
 from ._synchronization import (
     Capability,
     ClaimDecision,
@@ -146,6 +147,8 @@ __all__ = [
     "DefaultOverclockPolicy",
     "DeferredRetryQueue",
     "DeniedClaim",
+    "DynamicGroupController",
+    "DynamicSnapshot",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",

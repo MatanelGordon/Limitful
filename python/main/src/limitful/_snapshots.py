@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ._events import ResourceState
+from ._groups import DynamicSnapshot as _GroupCounts
 from ._synchronization import ScopeStatus
 
 
@@ -56,3 +57,13 @@ class GroupedSnapshot:
     groups: Mapping[str, RateControllerSnapshot]
     in_flight: int
     global_concurrency: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicSnapshot(_GroupCounts):
+    """A `DynamicGroupController` at one moment.
+
+    `totals` counts the jobs of every group there has been, evicted ones included.
+    """
+
+    totals: JobTotals
