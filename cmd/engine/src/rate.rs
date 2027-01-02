@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use serde::Deserialize;
 
+use crate::clock::MAX_TIME_MS;
 use crate::error::{EngineError, EngineResult};
 
 /// `count` starts per `per_ms` milliseconds.
@@ -25,12 +26,29 @@ impl RateSpec {
         if self.count == 0 {
             return Err(EngineError::new("rate.count must be at least 1"));
         }
-        if !(self.per_ms.is_finite() && self.per_ms > 0.0) {
+        self.check_window()
+    }
+
+    fn check_window(&self) -> EngineResult<()> {
+        if !(self.per_ms.is_finite() && self.per_ms > 0.0 && self.per_ms <= MAX_TIME_MS) {
             return Err(EngineError::new(
-                "rate.per_ms must be a positive number of milliseconds",
+                "rate.per_ms must be a positive number of milliseconds (at most 9e15)",
             ));
         }
         Ok(())
+    }
+
+    /// The same limit clamped to `1..=max.count`, like every other live limit:
+    /// a count of zero becomes one instead of being rejected.
+    ///
+    /// # Errors
+    /// When the window is not a positive number of milliseconds.
+    pub fn clamped_to(&self, max: &RateSpec) -> EngineResult<RateSpec> {
+        self.check_window()?;
+        Ok(RateSpec {
+            count: self.count.clamp(1, max.count.max(1)),
+            per_ms: self.per_ms,
+        })
     }
 
     fn limit(&self) -> usize {

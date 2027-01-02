@@ -156,6 +156,15 @@ function index(value: number, what: string): number {
   return value;
 }
 
+/** A seed must be a safe non-negative integer: anything else would lose digits in JSON. */
+function checkSeed(seed: number | undefined): void {
+  if (seed !== undefined && !(Number.isSafeInteger(seed) && seed >= 0)) {
+    throw new EngineError(
+      `seed must be a non-negative safe integer (0 to ${String(Number.MAX_SAFE_INTEGER)}), got ${String(seed)}`,
+    );
+  }
+}
+
 function isErrorReply(value: unknown): value is { kind: 'error'; message: string } {
   return (
     typeof value === 'object' &&
@@ -284,6 +293,7 @@ export class Scheduler implements Disposable {
 
 /** Creates a scheduler (loads the wasm engine on first use). Throws `EngineError` on a bad config. */
 export async function createScheduler(config: SchedulerConfig): Promise<Scheduler> {
+  checkSeed(config.seed);
   const engine = await loadEngine();
   return guard(() => new Scheduler(new engine.WasmScheduler(JSON.stringify(config))));
 }
@@ -352,6 +362,16 @@ export class Accumulator implements Disposable {
 
 /** Creates an accumulator (loads the wasm engine on first use). Throws `EngineError` on a bad config. */
 export async function createAccumulator(config: AccumulatorConfig): Promise<Accumulator> {
+  checkSeed(config.seed);
+  // `window_ms` is required: JSON.stringify would silently drop an undefined one,
+  // which must not quietly turn the quiet window off. `null` is the explicit "off".
+  const windowMs: unknown = config.window_ms;
+  if (windowMs !== null && typeof windowMs !== 'number') {
+    throw new EngineError(
+      'window_ms is required: a number of milliseconds, or null to turn the quiet window off',
+    );
+  }
+  const payload = { ...config, window_ms: windowMs };
   const engine = await loadEngine();
-  return guard(() => new Accumulator(new engine.WasmAccumulator(JSON.stringify(config))));
+  return guard(() => new Accumulator(new engine.WasmAccumulator(JSON.stringify(payload))));
 }

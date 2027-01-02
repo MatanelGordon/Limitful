@@ -419,11 +419,18 @@ fn cancel_during_backoff_discards_the_retry() {
 #[test]
 fn config_errors_are_actionable() {
     let err = |json: &str| AccumulatorConfig::from_json(json).unwrap_err().to_string();
-    assert!(err(r#"{"max": 0}"#).contains("max must be at least 1"));
+    assert!(err(r#"{"window_ms": null, "max": 0}"#).contains("max must be at least 1"));
     assert!(err(r#"{"max": 1, "window_ms": -5}"#).contains("window_ms"));
-    assert!(err(r#"{"max": 1, "windw_ms": 5}"#).contains("windw_ms"));
-    assert!(err(r#"{"max": 1, "retry_policy": {"attempts": 0}}"#).contains("attempts"));
-    assert!(err("{}").contains("max"));
+    assert!(err(r#"{"max": 1, "window_ms": null, "windw_ms": 5}"#).contains("windw_ms"));
+    assert!(
+        err(r#"{"max": 1, "window_ms": null, "retry_policy": {"attempts": 0}}"#)
+            .contains("attempts")
+    );
+    assert!(
+        err("{}").contains("window_ms"),
+        "a missing window_ms is not silently off"
+    );
+    assert!(err(r#"{"window_ms": null}"#).contains("max"));
 }
 
 #[test]
@@ -480,4 +487,16 @@ fn the_same_events_and_seed_give_the_same_actions() {
         format!("{log:?}")
     };
     assert_eq!(run(), run());
+}
+
+#[test]
+fn a_retry_after_that_would_overflow_is_rejected_and_changes_nothing() {
+    let mut a = build(r#"{"window_ms": 10, "max": 5, "permits": true}"#);
+    a.add(0.0, "a").unwrap();
+    a.tick(10.0).unwrap();
+    assert!(a.permit_denied(0.0, 0, 1e308).is_err());
+    assert!(a.permit_denied(0.0, 0, f64::INFINITY).is_err());
+    assert!(a.add(1e300, "b").is_err());
+    let out = a.permit_denied(20.0, 0, 5.0).unwrap();
+    assert_eq!(wait(&out), Some(25.0));
 }

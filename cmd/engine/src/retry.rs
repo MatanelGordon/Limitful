@@ -2,13 +2,10 @@
 
 use serde::Deserialize;
 
+use crate::clock::MAX_TIME_MS;
 use crate::error::{EngineError, EngineResult};
 use crate::outcome::Outcome;
 use crate::rng::Rng;
-
-/// Largest delay the engine will ever schedule (about 285 years). It only
-/// guards against floating-point overflow from absurd exponents.
-const MAX_DELAY_MS: f64 = 9.0e15;
 
 /// Largest exponent used for `2^n` so the power stays finite.
 const MAX_EXPONENT: u32 = 1000;
@@ -72,9 +69,9 @@ impl RetryPolicy {
             ("max_delay_ms", self.max_delay_ms),
         ] {
             if let Some(v) = value {
-                if !(v.is_finite() && v >= 0.0) {
+                if !(v.is_finite() && (0.0..=MAX_TIME_MS).contains(&v)) {
                     return Err(EngineError::new(format!(
-                        "{label}: {name} must be a non-negative number of milliseconds"
+                        "{label}: {name} must be between 0 and 9e15 milliseconds"
                     )));
                 }
             }
@@ -107,13 +104,13 @@ impl RetryPolicy {
     pub fn delay_for(&self, retry_number: u32, rng: &mut Rng) -> f64 {
         let base = self.delay_ms.unwrap_or(0.0);
         match self.backoff {
-            Backoff::Fixed => base,
+            Backoff::Fixed => base.min(MAX_TIME_MS),
             Backoff::Exponential => {
                 let exponent = retry_number.saturating_sub(1).min(MAX_EXPONENT);
                 let grown = base * 2f64.powi(i32::try_from(exponent).unwrap_or(0));
                 let jittered = grown + rng.next_f64() * 0.25 * grown;
                 let capped = self.max_delay_ms.map_or(jittered, |max| jittered.min(max));
-                capped.min(MAX_DELAY_MS)
+                capped.min(MAX_TIME_MS)
             }
         }
     }

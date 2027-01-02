@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::action::Action;
+use crate::clock::{check_delay, check_now};
 use crate::config::{Limits, SchedulerConfig};
 use crate::error::{EngineError, EngineResult};
 use crate::outcome::{JobResult, Outcome};
@@ -129,7 +130,9 @@ pub struct Scheduler {
     jobs: BTreeMap<u32, Job>,
     /// Index 0 holds jobs without a group; group `g` is index `g + 1`.
     queues: Vec<BTreeSet<(u64, u32)>>,
-    waiting: BTreeSet<(u64, u32)>,
+    /// `(due time, failure sequence, job)`: same-instant wakeups keep failure order.
+    waiting: BTreeSet<(u64, u64, u32)>,
+    next_failure: u64,
     running: usize,
     group_running: Vec<usize>,
     next_seq: u64,
@@ -171,6 +174,7 @@ impl Scheduler {
             rng: Rng::new(config.seed),
             jobs: BTreeMap::new(),
             waiting: BTreeSet::new(),
+            next_failure: 0,
             running: 0,
             next_seq: 0,
             clock: f64::NEG_INFINITY,
@@ -315,11 +319,7 @@ impl Scheduler {
         retry_after_ms: f64,
     ) -> EngineResult<Vec<Action>> {
         self.advance(now)?;
-        if !(retry_after_ms.is_finite() && retry_after_ms >= 0.0) {
-            return Err(EngineError::new(
-                "retry_after_ms must be a non-negative number of milliseconds",
-            ));
-        }
+        let retry_after_ms = check_delay(retry_after_ms, "retry_after_ms")?;
         self.awaiting_permit(job)?;
         self.release_slot(job);
         if let Some(rate) = self.rate.as_mut() {
@@ -363,13 +363,7 @@ impl Scheduler {
             }
         }
         let rate = match (&limits.rate, self.max_rate) {
-            (Some(spec), Some(max)) => {
-                spec.validate()?;
-                Some(RateSpec {
-                    count: spec.count.min(max.count),
-                    per_ms: spec.per_ms,
-                })
-            }
+            (Some(spec), Some(max)) => Some(spec.clamped_to(&max)?),
             (Some(_), None) => {
                 return Err(EngineError::new(
                     "set_limits gave a rate but no rate was configured",
@@ -444,12 +438,11 @@ impl Scheduler {
     }
 
     fn advance(&mut self, now: f64) -> EngineResult<()> {
-        if !now.is_finite() {
-            return Err(EngineError::new(
-                "now must be a finite number of milliseconds",
-            ));
-        }
+        let now = check_now(now)?;
         self.clock = self.clock.max(now);
+        // Retries that became due while the host was busy re-enter the queue
+        // before anything this event enqueues (first come, first served).
+        self.wake_due();
         Ok(())
     }
 
@@ -521,7 +514,9 @@ impl Scheduler {
             entry.phase = Phase::Waiting;
         }
         if delay_ms > 0.0 {
-            self.waiting.insert((time_key(wake_at), job));
+            let failure = self.next_failure;
+            self.next_failure += 1;
+            self.waiting.insert((time_key(wake_at), failure, job));
         } else {
             self.enqueue(job);
         }
@@ -558,8 +553,11 @@ impl Scheduler {
         for queue in &mut self.queues {
             queue.clear();
         }
-        let waiting: Vec<(u64, u32)> = std::mem::take(&mut self.waiting).into_iter().collect();
-        for (_, job) in queued.into_iter().chain(waiting) {
+        let waiting: Vec<u32> = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .map(|(_, _, job)| job)
+            .collect();
+        for job in queued.into_iter().map(|(_, job)| job).chain(waiting) {
             self.finish(job, JobResult::NotStarted, None, out);
         }
     }
@@ -573,11 +571,11 @@ impl Scheduler {
     }
 
     fn wake_due(&mut self) {
-        while let Some(&(key, job)) = self.waiting.first() {
+        while let Some(&(key, failure, job)) = self.waiting.first() {
             if self.jobs.get(&job).is_some_and(|j| j.wake_at > self.clock) {
                 break;
             }
-            self.waiting.remove(&(key, job));
+            self.waiting.remove(&(key, failure, job));
             self.enqueue(job);
         }
     }
@@ -654,7 +652,7 @@ impl Scheduler {
         let retry_wake = self
             .waiting
             .first()
-            .and_then(|&(_, job)| self.jobs.get(&job))
+            .and_then(|&(_, _, job)| self.jobs.get(&job))
             .map(|j| j.wake_at);
         let has_queued = self.queues.iter().any(|q| !q.is_empty());
         let permit_wake =
@@ -663,6 +661,7 @@ impl Scheduler {
         let earliest = [retry_wake, permit_wake, rate_wait]
             .into_iter()
             .flatten()
+            .filter(|t| t.is_finite())
             .reduce(f64::min);
         if let Some(at_ms) = earliest {
             out.push(Action::WaitUntil { at_ms });

@@ -416,3 +416,74 @@ fn stats_track_every_state() {
     s.job_finished(2.0, 2, EXIT0).unwrap();
     assert_eq!(s.stats().done, 1);
 }
+
+// ------------------------------------------------------- review follow-ups
+
+#[test]
+fn a_rate_count_of_zero_is_clamped_to_one_like_the_other_limits() {
+    let mut s = build(r#"{"concurrency": 5, "rate": {"count": 4, "per_ms": 1000}}"#);
+    s.set_limits(0.0, &limits(r#"{"rate": {"count": 0, "per_ms": 1000}}"#))
+        .expect("a zero count is clamped, not rejected");
+    assert_eq!(starts(&s.submit(0.0, 1, -1, -1).unwrap()), vec![1]);
+    let out = s.submit(0.0, 2, -1, -1).unwrap();
+    assert!(starts(&out).is_empty(), "one start per window");
+    assert_eq!(wait(&out), Some(1000.0));
+    // Above the configured count is clamped down to it.
+    let mut s = build(r#"{"concurrency": 9, "rate": {"count": 2, "per_ms": 1000}}"#);
+    s.set_limits(0.0, &limits(r#"{"rate": {"count": 50, "per_ms": 1000}}"#))
+        .unwrap();
+    let started: usize = (0..4)
+        .map(|job| starts(&s.submit(0.0, job, -1, -1).unwrap()).len())
+        .sum();
+    assert_eq!(started, 2);
+}
+
+#[test]
+fn a_failed_set_limits_applies_nothing() {
+    let groups = r#"{"concurrency": 3, "groups": [{"name": "a", "concurrency": 3}],
+        "rate": {"count": 9, "per_ms": 1000}}"#;
+    for bad in [
+        r#"{"concurrency": 1, "rate": {"count": 1, "per_ms": 0}}"#,
+        r#"{"concurrency": 1, "groups": [1, 1]}"#,
+        r#"{"concurrency": 1, "rate": {"count": 1, "per_ms": -5}}"#,
+    ] {
+        let mut s = build(groups);
+        assert!(s.set_limits(0.0, &limits(bad)).is_err(), "{bad}");
+        let started: usize = (0..3)
+            .map(|job| starts(&s.submit(0.0, job, 0, -1).unwrap()).len())
+            .sum();
+        assert_eq!(
+            started, 3,
+            "the rejected {bad} must not lower the concurrency"
+        );
+    }
+}
+
+#[test]
+fn a_non_finite_or_absurd_clock_or_delay_is_an_error_not_a_null_timer() {
+    let mut s = build(PERMITS);
+    s.submit(0.0, 1, -1, -1).unwrap();
+    for bad in [f64::MAX, f64::INFINITY, 1e300] {
+        assert!(
+            s.permit_denied(0.0, 1, bad).is_err(),
+            "retry_after_ms {bad}"
+        );
+    }
+    assert!(s.submit(f64::MAX, 2, -1, -1).is_err());
+    assert!(s.tick(1e300).is_err());
+    assert!(s.tick(-1e300).is_err());
+    // The job is still awaiting its permit: the rejected calls changed nothing.
+    assert_eq!(starts(&s.permit_granted(1.0, 1).unwrap()), vec![1]);
+}
+
+#[test]
+fn a_huge_but_allowed_retry_after_serialises_a_real_timer() {
+    let mut s = build(PERMITS);
+    s.submit(0.0, 1, -1, -1).unwrap();
+    s.submit(0.0, 2, -1, -1).unwrap();
+    let out = s.permit_denied(9.0e15, 1, 9.0e15).unwrap();
+    let at = wait(&out).expect("a timer is armed");
+    assert!(at.is_finite() && at > 0.0);
+    assert!(serde_json::to_string(&out).unwrap().contains("at_ms"));
+    assert!(!serde_json::to_string(&out).unwrap().contains("null"));
+}

@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 
 use crate::action::BatchAction;
+use crate::clock::{check_delay, check_now};
 use crate::config::AccumulatorConfig;
 use crate::error::{EngineError, EngineResult};
 use crate::outcome::{JobResult, Outcome};
@@ -233,11 +234,7 @@ impl Accumulator {
         retry_after_ms: f64,
     ) -> EngineResult<Vec<BatchAction>> {
         self.advance(now)?;
-        if !(retry_after_ms.is_finite() && retry_after_ms >= 0.0) {
-            return Err(EngineError::new(
-                "retry_after_ms must be a non-negative number of milliseconds",
-            ));
-        }
+        let retry_after_ms = check_delay(retry_after_ms, "retry_after_ms")?;
         let until = self.clock + retry_after_ms;
         let current = self.awaiting_permit(batch)?;
         current.attempt = current.attempt.saturating_sub(1);
@@ -268,11 +265,7 @@ impl Accumulator {
     }
 
     fn advance(&mut self, now: f64) -> EngineResult<()> {
-        if !now.is_finite() {
-            return Err(EngineError::new(
-                "now must be a finite number of milliseconds",
-            ));
-        }
+        let now = check_now(now)?;
         self.clock = self.clock.max(now);
         Ok(())
     }
@@ -394,7 +387,7 @@ impl Accumulator {
             None if self.pending.is_empty() || self.intake == Intake::Cancelled => None,
             None => self.window_ms.map(|w| self.last_input + w),
         };
-        if let Some(at_ms) = wake.filter(|&t| t > self.clock) {
+        if let Some(at_ms) = wake.filter(|&t| t.is_finite() && t > self.clock) {
             out.push(BatchAction::WaitUntil { at_ms });
         }
     }

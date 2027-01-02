@@ -44,14 +44,28 @@ export interface EngineModule {
   WasmAccumulator: new (configJson: string) => WasmAccumulatorHandle;
 }
 
-let loading: Promise<EngineModule> | undefined;
+/**
+ * Wraps a loader so concurrent callers share one load, and a failed load is
+ * forgotten: the next call tries again instead of replaying the rejection.
+ */
+export function createEngineLoader(load: () => Promise<EngineModule>): () => Promise<EngineModule> {
+  let loading: Promise<EngineModule> | undefined;
+  return () => {
+    if (loading) return loading;
+    const attempt = (async () => load())();
+    loading = attempt;
+    attempt.catch(() => {
+      if (loading === attempt) loading = undefined;
+    });
+    return attempt;
+  };
+}
+
+async function loadFromDisk(): Promise<EngineModule> {
+  const glue = (await import(glueUrl.href)) as EngineModule;
+  glue.initSync({ module: readFileSync(wasmUrl) });
+  return glue;
+}
 
 /** Loads and initialises the WebAssembly engine once per process. */
-export function loadEngine(): Promise<EngineModule> {
-  loading ??= (async () => {
-    const glue = (await import(glueUrl.href)) as EngineModule;
-    glue.initSync({ module: readFileSync(wasmUrl) });
-    return glue;
-  })();
-  return loading;
-}
+export const loadEngine = createEngineLoader(loadFromDisk);

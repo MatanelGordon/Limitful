@@ -147,3 +147,35 @@ fn the_accumulator_surface_round_trips() {
     assert_eq!(parse_json(&a.permit_denied(1.0, 0, 1.0))["kind"], "error");
     assert_eq!(parse_json(&a.batch_finished(1.0, 0, "{}"))["kind"], "error");
 }
+
+#[test]
+fn an_overflowing_clock_or_retry_after_is_an_error_object_and_no_timer_is_null() {
+    let mut s = scheduler(&json!({"concurrency": 1, "permits": true}));
+    s.submit(0.0, 1, -1, -1);
+    for reply in [
+        s.permit_denied(0.0, 1, 1e308),
+        s.permit_denied(1e308, 1, 1e308),
+        s.tick(1.7e308),
+        s.submit(f64::MAX, 2, -1, -1),
+    ] {
+        assert_eq!(parse_json(&reply)["kind"], "error", "{reply}");
+    }
+    let ok = s.permit_denied(0.0, 1, 5.0);
+    assert!(!ok.contains("null"), "{ok}");
+    let mut a = WasmAccumulator::new(r#"{"window_ms": 10, "max": 5, "permits": true}"#)
+        .unwrap_or_else(|_| unreachable!("valid config"));
+    a.add(0.0, "x");
+    a.tick(10.0);
+    assert_eq!(parse_json(&a.permit_denied(0.0, 0, 1e308))["kind"], "error");
+    assert_eq!(parse_json(&a.add(1e308, "y"))["kind"], "error");
+}
+
+#[test]
+fn an_accumulator_config_must_say_what_the_window_is() {
+    assert!(
+        build_accumulator(r#"{"max": 5}"#).is_err(),
+        "missing window_ms"
+    );
+    assert!(build_accumulator(r#"{"max": 5, "window_ms": null}"#).is_ok());
+    assert!(build_accumulator(r#"{"max": 5, "window_ms": 1e300}"#).is_err());
+}

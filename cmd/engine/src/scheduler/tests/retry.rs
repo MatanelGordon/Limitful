@@ -261,3 +261,35 @@ fn backoff_default_is_fixed() {
     let policy: RetryPolicy = serde_json::from_str(r#"{"attempts": 2}"#).unwrap();
     assert_eq!(policy.backoff, Backoff::Fixed);
 }
+
+// ------------------------------------------------------- review follow-ups
+
+#[test]
+fn a_retry_that_became_due_is_queued_before_input_that_arrives_on_a_late_tick() {
+    // A fails at 10 (due at 110), B runs, C is submitted at 200 with no tick between.
+    let mut s =
+        build(r#"{"concurrency": 1, "retry_policies": [{"attempts": 2, "delay_ms": 100}]}"#);
+    s.submit(0.0, 1, -1, 0).unwrap(); // A
+    s.submit(1.0, 2, -1, -1).unwrap(); // B waits
+    let out = s.job_finished(10.0, 1, EXIT1).unwrap();
+    assert_eq!(starts(&out), vec![2]); // B runs, A waits until 110
+    s.submit(200.0, 3, -1, -1).unwrap(); // C, no tick at 110
+    let out = s.job_finished(210.0, 2, EXIT0).unwrap();
+    assert_eq!(starts(&out), vec![1], "A was due first, so A goes before C");
+    let out = s.job_finished(211.0, 1, EXIT0).unwrap();
+    assert_eq!(starts(&out), vec![3]);
+}
+
+#[test]
+fn retries_due_at_the_same_instant_re_enter_in_failure_order_not_id_order() {
+    let mut s = build(
+        r#"{"concurrency": 2, "retry_policies": [
+            {"attempts": 2, "delay_ms": 200}, {"attempts": 2, "delay_ms": 100}]}"#,
+    );
+    s.submit(0.0, 5, -1, 0).unwrap();
+    s.submit(0.0, 2, -1, 1).unwrap();
+    s.job_finished(0.0, 5, EXIT1).unwrap(); // fails first, due at 200
+    s.job_finished(100.0, 2, EXIT1).unwrap(); // fails second, also due at 200
+    let out = s.tick(200.0).unwrap();
+    assert_eq!(starts(&out), vec![5, 2], "job 5 failed first");
+}

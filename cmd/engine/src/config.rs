@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::clock::MAX_TIME_MS;
+
 use crate::error::{EngineError, EngineResult};
 use crate::rate::RateSpec;
 use crate::retry::RetryPolicy;
@@ -85,7 +87,8 @@ impl SchedulerConfig {
 #[serde(deny_unknown_fields)]
 pub struct AccumulatorConfig {
     /// Quiet time after the last input before a batch runs; `null` = off.
-    #[serde(default)]
+    /// The key is required so that leaving it out cannot silently turn it off.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub window_ms: Option<f64>,
     /// Run as soon as this many distinct items are waiting.
     pub max: u32,
@@ -121,9 +124,9 @@ impl AccumulatorConfig {
             return Err(EngineError::new("max must be at least 1"));
         }
         if let Some(window) = self.window_ms {
-            if !(window.is_finite() && window >= 0.0) {
+            if !(window.is_finite() && (0.0..=MAX_TIME_MS).contains(&window)) {
                 return Err(EngineError::new(
-                    "window_ms must be a non-negative number of milliseconds, or null for off",
+                    "window_ms must be between 0 and 9e15 milliseconds, or null for off",
                 ));
             }
         }

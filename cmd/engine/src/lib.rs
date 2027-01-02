@@ -7,6 +7,7 @@
 
 pub mod accumulator;
 pub mod action;
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod outcome;
