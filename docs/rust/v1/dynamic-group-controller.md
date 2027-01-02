@@ -173,6 +173,11 @@ an opaque account id first, and limit on that id.
   application drops every handle before the last job is done. A panic in a
   group's clock during `close` reaches the caller after every other group has
   been told; call `close` again for the one that was left out.
+- When groups compete for `global_concurrency`, the next start goes to the group
+  whose oldest waiting job was submitted first. `priority` orders the jobs within
+  a group only: an urgent job takes its group's turn, it does not move the group
+  ahead of others
+  ([D-186](../../decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention)).
 - Without `global_concurrency`, 5,000 tenants × 8 slots is 40,000 possible
   in-flight jobs, and a throughput child has no concurrency bound at all. The
   snapshot reports this exposure honestly.

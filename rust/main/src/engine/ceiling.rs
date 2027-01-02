@@ -9,8 +9,9 @@ use super::Engine;
 
 /// Slots that every group of a dynamic controller draws from.
 ///
-/// When slots are short, the engine whose next job was submitted first gets the
-/// next one. Locks are taken in the order engine, then ceiling.
+/// When slots are short, the engine whose oldest waiting job was submitted first
+/// gets the next one: that number is its turn. Locks are taken in the order
+/// engine, then ceiling.
 pub(crate) struct Ceiling {
     limit: usize,
     state: Mutex<State>,
@@ -18,7 +19,8 @@ pub(crate) struct Ceiling {
 
 struct State {
     used: usize,
-    /// Engines waiting for a slot, by the submission number of their next job.
+    /// Engines waiting for a slot, by their turn: the submission number of the
+    /// oldest job that waits there.
     waiting: BTreeMap<u64, Weak<Engine>>,
     /// One thread is passing free slots on. Whoever else is asked to leaves it
     /// to that thread, which looks again before it stops.

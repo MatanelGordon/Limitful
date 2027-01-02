@@ -141,8 +141,9 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     /// Bounds the jobs in flight across all groups together. Not set by
     /// default, and then the groups' own limits add up.
     ///
-    /// When groups compete for it, the job that was submitted first starts
-    /// next, whichever group it belongs to.
+    /// When groups compete for it, the next start goes to the group whose
+    /// oldest waiting job was submitted first. Which job of that group starts
+    /// is the group's own order, so `priority` counts within a group only.
     pub fn global_concurrency(mut self, global_concurrency: usize) -> Self {
         self.global_concurrency = Some(global_concurrency);
         self
