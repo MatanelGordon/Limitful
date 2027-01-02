@@ -405,6 +405,14 @@ impl PricingApi {
 - Results arrive in completion order. `buffered(n)` keeps input order at the
   cost of head-of-line waiting; carrying the input (`(sku, result)`) is usually
   enough.
+- The stream polls its futures only while you poll the stream. Limitful counts
+  a start when it grants it, and the work of `run` begins at the next poll. So
+  if the consumer is busy between items, jobs that a `ThroughputController`
+  granted one by one begin together when the stream is polled again, and the
+  downstream service sees a burst. A `RateController` is not affected: its
+  slots stay held. When a limit on starts per period must hold at the moment
+  the work begins, map to `controller.spawn(work(x))` instead of `run`, or
+  drive the stream from a task of its own and send the results over a channel.
 - `collect()` waits for every item before the loop starts, so nothing is in
   flight by then. If you consume the stream as it goes instead
   (`while let Some((sku, result)) = results.next().await`), returning early

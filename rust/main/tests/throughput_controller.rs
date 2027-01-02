@@ -217,32 +217,44 @@ async fn priority_does_not_bypass_the_limit() {
     assert_eq!(order.all(), [(5, SECOND), (0, SECOND * 2)]);
 }
 
-// TC-019: many queued jobs share one timer, and one event announces the wait
+/// A clock that records every wake-up asked of it.
+#[derive(Clone)]
+struct Counting(ManualClock, Log<Instant>);
+
+impl limitful::Clock for Counting {
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> limitful::BoxFuture<'static, ()> {
+        self.1.push(until);
+        self.0.sleep_until(until)
+    }
+}
+
+// TC-019: many queued jobs share one timer at a time, set for the earliest
+// eligibility, and one event announces each wait
 #[tokio::test]
 async fn one_timer_serves_the_whole_queue() {
-    #[derive(Clone)]
-    struct Counting(ManualClock, Log<Instant>);
-    impl limitful::Clock for Counting {
-        fn now(&self) -> Instant {
-            self.0.now()
-        }
-        fn sleep_until(&self, until: Instant) -> limitful::BoxFuture<'static, ()> {
-            self.1.push(until);
-            self.0.sleep_until(until)
-        }
-    }
     let clock = Counting(ManualClock::new(), Log::default());
+    let zero = limitful::Clock::now(&clock);
     let pace = per_second(1, FIXED).clock(clock.clone()).build().unwrap();
     let events = record(&pace);
     let jobs: Vec<_> = (0..50).map(|_| pace.spawn(ok())).collect();
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(clock.1.all().len(), 1);
     let delayed =
         |event: &ControllerEvent| matches!(event, ControllerEvent::EligibilityDelayed { .. });
-    assert_eq!(events.all().iter().filter(|each| delayed(each)).count(), 1);
-    clock.0.advance(SECOND * 60).await;
+    for windows in 1..=5 {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // One wake-up for each window so far, at the moment the next one begins.
+        let boundaries: Vec<_> = (1..=windows).map(|n| zero + SECOND * n).collect();
+        assert_eq!(clock.1.all(), boundaries);
+        let announced = events.all().iter().filter(|each| delayed(each)).count();
+        assert_eq!(announced, boundaries.len());
+        clock.0.advance(SECOND).await;
+    }
+    assert_eq!(pace.snapshot().queued, 44, "one start per window");
     drop(jobs);
 }
 
@@ -305,11 +317,26 @@ async fn slow_jobs_accumulate() {
     drop(jobs);
 }
 
-// TC-024
+// TC-024: once shutdown has begun, a submission fails at once and sets no timer
 #[tokio::test]
-async fn a_closed_controller_refuses_work() {
-    let pace = per_second(1, FIXED).build().unwrap();
+async fn a_closing_controller_refuses_work() {
+    let clock = Counting(ManualClock::new(), Log::default());
+    let pace = per_second(1, FIXED).clock(clock.clone()).build().unwrap();
+    pace.run(ok()).await.unwrap();
+    let queued = pace.spawn(ok());
     pace.close(Shutdown::Drain);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(clock.1.all().len(), 1, "the queued job has its timer");
+    assert_eq!(pace.run(ok()).await, Err(Error::Closed));
+    assert_eq!(pace.spawn(ok()).await, Err(Error::Closed));
+    assert_eq!(clock.1.all().len(), 1, "a refused job asks for none");
+    assert_eq!(pace.snapshot().state, ControllerState::Draining);
+    clock.0.advance(SECOND).await;
+    queued.await.unwrap();
+    pace.closed().await;
+    assert_eq!(clock.1.all().len(), 1, "and a closed controller keeps none");
     assert_eq!(pace.run(ok()).await, Err(Error::Closed));
     let update = ThroughputUpdate::new(1, SECOND, FIXED);
     assert_eq!(pace.update(update).await, Err(UpdateError::Closed));
@@ -461,6 +488,7 @@ async fn updates_are_atomic_and_versioned() {
         .await;
     assert_eq!(accepted, Ok(2));
     assert_eq!(pace.run(ok()).await, Err(Error::QueueFull));
+    assert_eq!(pace.snapshot().queued, 1, "a smaller queue evicts nobody");
     assert!(events.all().iter().any(|event| matches!(
         event,
         ControllerEvent::ConfigurationUpdated {

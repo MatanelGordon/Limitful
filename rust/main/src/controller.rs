@@ -100,6 +100,13 @@ macro_rules! admission_methods {
         /// operation inside it, because a function called to make the future runs
         /// before admission.
         ///
+        /// The controller counts the start when it grants it, and `work` begins
+        /// when this future is next polled. A caller that does not poll for a
+        /// while (a `buffer_unordered` stream whose consumer is busy between
+        /// items) lets jobs that were granted one by one begin together. When
+        /// a limit on starts per period must hold at the moment the work
+        /// begins, use [`spawn`](Self::spawn), or poll from a task of its own.
+        ///
         /// Dropping the returned future cancels the job.
         pub fn run<F, T, E>(&self, work: F) -> $crate::Run<F>
         where

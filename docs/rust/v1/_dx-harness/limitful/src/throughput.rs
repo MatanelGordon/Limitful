@@ -66,6 +66,9 @@ impl ThroughputUpdate {
     pub fn without_quota(self) -> Self {
         todo!()
     }
+    pub fn without_minimum_start_spacing(self) -> Self {
+        todo!()
+    }
 }
 #[derive(Debug)]
 #[non_exhaustive]
