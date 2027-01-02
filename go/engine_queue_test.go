@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -296,9 +297,12 @@ func TestCallerLeavesRunningWork(t *testing.T) {
 func TestNewcomerDoesNotOvertakeABlockedJob(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newThroughput(t, 5, time.Second, limitful.FixedWindow())
+		var mu sync.Mutex // large and small start at the same instant
 		var order []string
 		spend := func(name string, cost int) <-chan error {
 			done := submitWith(t.Context(), c, limitful.JobOptions{Cost: &cost}, func(context.Context) error {
+				mu.Lock()
+				defer mu.Unlock()
 				order = append(order, name)
 				return nil
 			})
