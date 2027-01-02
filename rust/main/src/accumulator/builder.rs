@@ -211,7 +211,9 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     }
 
     /// How long a batch may wait for more items, counted from the moment its
-    /// first item was queued. Nothing counts down while the queue is empty.
+    /// first item was handed over. Nothing counts down while the queue is
+    /// empty. An item that had to wait for queue room has been counting since
+    /// then: after a whole window it goes with the next free slot.
     pub fn accumulation_interval(self, value: Duration) -> AccumulatorBuilder<I, T, E, Bound, Set> {
         self.with(|config| config.interval = value)
     }
