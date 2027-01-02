@@ -22,8 +22,8 @@ export type GroupOptions = Readonly<{
   clock: Clock;
   events: EventHub<DynamicGroupEvent>;
   globalLimit: GlobalLimit | undefined;
-  /** Shared by all groups, because their claims have the same `controllerId`. */
-  nextReservation: () => number;
+  /** Unlike `controllerId`, no two groups have the same one, also not for one key. */
+  claimantId: string;
 }>;
 
 /** One live key: a scheduler of its own, and since when it has had nothing to do. */
@@ -59,7 +59,7 @@ export class Group {
       events: new GroupEvents(options.events, key),
       gracefulShutdownPeriod:
         policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
-      nextReservation: options.nextReservation,
+      claimantId: options.claimantId,
       behind: (gate) => (this.#member = globalLimit?.join(gate)) ?? gate,
       onIdle: () => this.touch(),
     });

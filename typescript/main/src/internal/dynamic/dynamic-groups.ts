@@ -67,7 +67,7 @@ export class DynamicGroups {
   readonly #backgroundTimers: TimeQueue;
   /** Keys whose group is being configured and built right now. */
   readonly #resolving = new Set<string>();
-  readonly #nextReservation = createCounter();
+  readonly #nextGroupNumber = createCounter();
   readonly #announcedWarnings = new Set<string>();
   readonly #closingListeners = new Set<() => void>();
   readonly #closed = deferResult<void, never>();
@@ -300,7 +300,7 @@ export class DynamicGroups {
         clock: shareClock(owner.clock, this.#timers, this.#backgroundTimers),
         events: this.events,
         globalLimit: this.#globalLimit,
-        nextReservation: this.#nextReservation,
+        claimantId: `${this.id}/${this.#nextGroupNumber()}`,
       });
     } finally {
       this.#resolving.delete(key);

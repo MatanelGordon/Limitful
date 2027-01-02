@@ -4,29 +4,13 @@ import {
   createProbeScheduler,
   milliseconds,
   type ProbeOptions,
-  type ProbeSchedulerOptions,
   seconds,
 } from "../src/index.js";
-import { ManualRead } from "./support/reads.js";
+import { ManualRead, setupScheduler as setup } from "./support/reads.js";
 import { recordEvents } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
 
 const SECOND = 1_000;
-
-function setup(options: ProbeSchedulerOptions = {}) {
-  const clock = new VirtualClock(0);
-  const scheduler = createProbeScheduler({ clock, ...options });
-  const add = (probeOptions: Partial<ProbeOptions> = {}) => {
-    const read = new ManualRead();
-    const probe = createProbe(read.run, {
-      every: seconds(1),
-      scheduler,
-      ...probeOptions,
-    });
-    return { probe, read };
-  };
-  return { add, clock, scheduler };
-}
 
 // PB-015
 it("shares one timer between probes that stay independent", async () => {
@@ -367,5 +351,14 @@ it("refuses a configuration that cannot work", () => {
   const { add } = setup();
   expect(() => add({ clock: new VirtualClock() })).toThrow(
     /clock belongs to the scheduler/,
+  );
+  for (const options of [null, 8, []]) {
+    expect(() => createProbeScheduler(options as never)).toThrow(
+      /probe scheduler options must be an object/,
+    );
+  }
+  const { scheduler } = setup();
+  expect(() => scheduler.close(null as never)).toThrow(
+    /close options must be an object/,
   );
 });

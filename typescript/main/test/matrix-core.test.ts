@@ -538,8 +538,8 @@ describe("events", () => {
     ]) {
       expect(fields).not.toContain(field);
     }
-    // @ts-expect-error Vite replaces this call by the files it finds.
-    const sources: Record<string, string> = import.meta.glob("../src/**/*.ts", {
+    // Vite replaces this call by the files it finds.
+    const sources = import.meta.glob("../src/**/*.ts", {
       eager: true,
       import: "default",
       query: "?raw",

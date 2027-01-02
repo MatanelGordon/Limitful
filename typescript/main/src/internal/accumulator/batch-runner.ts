@@ -2,6 +2,7 @@ import type {
   AccumulatorError,
   BatchError,
   BatchFunction,
+  BatchStoppedError,
   CompensationContext,
 } from "../../async-accumulator.js";
 import type { Duration } from "../../duration.js";
@@ -15,7 +16,6 @@ import type { AccumulatorSettings } from "./options.js";
 import type { AccumulatorReporter } from "./reporter.js";
 
 type Compensation = CompensationContext<object, unknown, object>;
-type Interruption = NonNullable<Compensation["interruptedBy"]>;
 type ControlledRun = (
   input: Readonly<{ batch: Batch }>,
   options: Readonly<{ id: string; signal: AbortSignal }>,
@@ -95,34 +95,33 @@ export class BatchRunner {
     this.heldItems--;
     this.heldWeight -= weight;
     if (batch.pending === 0) {
-      this.stop(batch, batch.interruptedBy ?? "abandoned");
+      this.#abort(batch, { type: "batch-abandoned", batchId: batch.id });
     }
   }
 
   /** Releases every caller that still waits. The slot stays taken until the function ends. */
   interrupt(
     batch: Batch,
-    by: Interruption,
+    by: BatchStoppedError["by"],
     errorOf: (item: Item) => AccumulatorError,
   ): void {
     batch.interruptedBy ??= by;
     for (const item of batch.items) {
       if (!item.settled) this.#host.settle(item, fail(errorOf(item)));
     }
-    this.stop(batch, by);
+    this.#abort(batch, { type: "batch-stopped", batchId: batch.id, by });
   }
 
   /** Asks the function to stop, or takes the batch back from the controller. */
-  stop(batch: Batch, by: Interruption | "abandoned"): void {
-    this.#host.effects.push(() => {
-      batch.abort.abort(
-        new LimitfulException({
-          type: "batch-stopped",
-          stage: by,
-          batchId: batch.id,
-        }),
-      );
-    });
+  #abort(
+    batch: Batch,
+    error:
+      | BatchStoppedError
+      | Readonly<{ type: "batch-abandoned"; batchId: string }>,
+  ): void {
+    this.#host.effects.push(() =>
+      batch.abort.abort(new LimitfulException(libraryError(error))),
+    );
   }
 
   async #submit(controlled: ControlledRun, batch: Batch): Promise<void> {

@@ -36,6 +36,9 @@ const closedError: SynchronizationError = Object.freeze({
  *
  * It needs no backend and knows nothing of other processes. Omit
  * `synchronization` instead if only one controller uses the limit.
+ *
+ * Close it after its controllers. Once it is closed, each controller that is
+ * still open enforces the whole limit on its own.
  */
 export function createInMemorySynchronization(
   options: InMemorySynchronizationOptions = {},
@@ -97,6 +100,7 @@ export function createInMemorySynchronization(
       adopt: (claim) => {
         if (!isClosed) limitOf(name).adopt(claim, clock.now());
       },
+      forgetRule: (controllerId) => limits.get(name)?.forgetRule(controllerId),
       snapshot,
       onChange: (listener) => limitOf(name).onChange(listener),
     });
@@ -110,6 +114,9 @@ export function createInMemorySynchronization(
       const { health, instances, mode } = snapshot();
       const state = isClosed ? "closed" : "open";
       return Object.freeze({ state, mode, health, instances });
+    },
+    shareChanged: () => {
+      for (const limit of Array.from(limits.values())) limit.signal();
     },
     subscribe: (listener) => {
       requireFunction("listener", listener);

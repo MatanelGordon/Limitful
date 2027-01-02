@@ -631,7 +631,7 @@ describe("configuration", () => {
   });
 
   it("says so when the options are missing", async () => {
-    for (const options of [undefined, null, 5]) {
+    for (const options of [undefined, null, 5, []]) {
       expect(() => createProbe(() => 1, options as never)).toThrow(
         /options must be an object with at least `every`/,
       );
@@ -640,5 +640,16 @@ describe("configuration", () => {
     expect(await probe.update(undefined as never)).toMatchObject({
       error: { type: "invalid-update" },
     });
+  });
+
+  it("refuses a listener and close options that cannot work", () => {
+    const { probe } = setup();
+    expect(() => probe.subscribe(undefined as never)).toThrow(
+      /listener must be a function/,
+    );
+    expect(() => probe.close(null as never)).toThrow(
+      /close options must be an object/,
+    );
+    expect(probe.snapshot().state).toBe("running");
   });
 });

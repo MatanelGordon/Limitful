@@ -45,7 +45,7 @@ on grouped controllers.
 | `call-coalesced` | `callId` | A call joined the job `jobId` through `shareJobBy` |
 | `controller-state-changed` | `from`, `to` | Closing begins or ends |
 | `synchronization-degraded`, `synchronization-recovered` | `instances` | A shared limit became a [local share](./synchronization-provider.md#when-the-backend-is-lost), or is shared again |
-| `synchronization-failed` | `operation`, `error` | A synchronization scope broke its contract |
+| `synchronization-failed` | `operation`, `error` | A synchronization scope broke its contract. `operation` is `claim`, `release`, `forget-rule` or `disconnect` |
 
 `job-finished` is about the **caller**. A task that timed out or was cancelled may
 still run. `durationMs` is 0 if the task never started.

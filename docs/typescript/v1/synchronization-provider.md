@@ -52,8 +52,8 @@ function createPaymentControllers(provider: SynchronizationProvider) {
 
 - Scopes with different names share nothing. Equal names share one limit.
 - Give all controllers of one scope the same kind of limit and the same numbers. If
-  the numbers differ, the stricter rule applies. Raising a limit takes effect once
-  every live controller of the scope has it.
+  the numbers of time limits differ, the strictest rule applies to all. Raising a
+  limit takes effect once every open controller of the scope has it.
 - Do not put secrets in a scope name.
 
 You can use a scope with a rate, a throughput and a grouped controller. In a
@@ -72,8 +72,11 @@ in the process that received the call. There is no common order between processe
   back to the queue, which can then hold more than `maxQueued`, by at most the limit.
 - A call with a lower priority may start first if both wait for an answer at the same
   time.
-- `close()` also waits until everything is given back to the scope. It does not
-  close the provider.
+- `close()` also waits until everything is given back to the scope. If the scope does
+  not answer, it waits at most two seconds after the last task. It does not close the
+  provider.
+- `startWithin(milliseconds(0))` allows one question to the scope: the call starts if
+  the answer is yes, and times out if it is no.
 - `adaptive` is refused, because every process would move the limit on its own.
 - On a throughput controller, a `manual` quota is refused. `adjustQuota()` fails
   with `quota-is-shared`.
@@ -85,7 +88,12 @@ divided by the last known number of processes. The share is rounded down, but it
 at least one task. With more processes than `limit`, the total can therefore be
 higher than the limit.
 
-Until the backend is back, the limit is not exact. You can see that:
+If the scope does not take a slot back, the controller repeats that until it does, and
+once more when it closes. Until then it counts as degraded, because other processes
+miss that slot.
+
+Until the backend is back, the limit is not exact. When `health` is `healthy` again,
+work that started without the backend may still run. You can see the state:
 
 ```ts
 const synchronization = createInMemorySynchronization();
@@ -148,13 +156,15 @@ local share of its own. Together they can then exceed the limit.
 
 `share` is for provider authors. `(limit) => limit / instances` gives a process its
 part of a limit. Its scopes also have `adopt(claim)`. It counts a claim that
-another scope granted, so that running work still counts when a backend is lost.
+another scope granted, so that running work still counts when a backend is lost. Call
+`shareChanged()` on the provider when `share` may return more than before, so that
+waiting calls ask again.
 
 ## Write a provider
 
 A provider is an object with this shape. There is no base class.
 
-<!-- dx: later -->
+<!-- dx: reference -->
 ```ts
 export interface SynchronizationProvider {
   readonly mode: SynchronizationMode;
@@ -177,6 +187,7 @@ export interface SynchronizationScope {
     claim: GrantedClaim,
     options: Readonly<{ signal: AbortSignal }>,
   ): PromiseLike<Result<void, SynchronizationError>>;
+  forgetRule(controllerId: string): void;
   snapshot(): CoordinatedSnapshot;
   onChange(listener: () => void): () => void;
 }
@@ -245,14 +256,25 @@ The rules for a scope:
 - **A denial is not an error either.** With `after`, the controller asks again after
   `delay`. With `when-signalled`, it waits until you call the `onChange` listeners.
   Use that only if you will call them.
-- **Repeating is harmless.** `controllerId` and `reservation` identify a claim. The
-  same claim again gets the first answer and takes nothing more. Releasing twice,
-  or releasing what is not held, changes nothing.
+- **Repeating is harmless.** `controllerId` and `reservation` identify a claim.
+  `jobId` is only for logs, because two jobs may have the same one. The same claim
+  again gets the first answer and takes nothing more. Releasing twice, or releasing
+  what is not held, changes nothing.
+- **Releases are repeated.** If `release` fails, the same claim comes again. A release
+  may also come before the answer to its claim, and after the controller has closed.
 - **Concurrency claims are released when the task ends.** Throughput claims are
-  released only if the job never started. Return their credits then.
+  released only if the job never started. Return their credits then, but not those
+  that have come back with time already.
 - **An old rule never raises the limit.** `epoch` rises with every `update()` of a
-  controller and orders the rules of that controller only. Between controllers, the
-  stricter rule applies. A controller that closed or is gone no longer counts.
+  controller and orders the rules of that controller only. A changed rule never makes
+  credits available at once.
+- **Between controllers, the strictest rule decides every claim.** That is the rule
+  that lets the fewest jobs of cost 1 start over time, and among equal ones the fewest
+  at once. Each group of a dynamic group controller counts as a controller and has a
+  `controllerId` of its own.
+- **`forgetRule` ends the part of a controller.** It is called when the controller
+  closes and before an updated rule is used. A controller whose process is gone must
+  not count either. Without throughput claims, the method can be empty.
 - **Call `onChange` listeners** when a denied claim may succeed now, and when the
   health changes.
 

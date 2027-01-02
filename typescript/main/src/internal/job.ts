@@ -68,6 +68,8 @@ export class Job {
   turn: Readonly<{ inLane: number; inAll: number }> = { inLane: 0, inAll: 0 };
   startedAt: number | undefined;
   timer: TimeEntry | undefined;
+  /** Its time to start was over when it was queued, so its first claim decides. */
+  isLastChance = false;
   reservedAt = 0;
   /** What a synchronization scope granted, until it is given back. */
   grant: Grant | undefined;

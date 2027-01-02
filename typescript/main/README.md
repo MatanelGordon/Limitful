@@ -313,6 +313,7 @@ Node.js 20 or later, and browsers that support ES2022. ESM only, with types
 included and no runtime dependencies.
 
 - [`@limitful/redis`][redis] shares limits between processes through Redis.
+- [`@limitful/node`][node] closes controllers on SIGTERM and Ctrl+C.
 - [`@limitful/neverthrow`][neverthrow] converts to and from neverthrow results.
 
 [Full guide][guide] · [Changelog][changelog] · [Issues][issues]
@@ -332,6 +333,7 @@ included and no runtime dependencies.
 [g-clock]: https://github.com/MatanelGordon/Limitful/blob/master/docs/typescript/v1/controller.md#test-with-your-own-clock
 [g-events]: https://github.com/MatanelGordon/Limitful/blob/master/docs/typescript/v1/observability.md
 [redis]: https://github.com/MatanelGordon/Limitful/tree/master/typescript/redis
+[node]: https://github.com/MatanelGordon/Limitful/tree/master/typescript/node
 [neverthrow]: https://github.com/MatanelGordon/Limitful/tree/master/typescript/neverthrow
 [changelog]: https://github.com/MatanelGordon/Limitful/blob/master/typescript/main/CHANGELOG.md
 [issues]: https://github.com/MatanelGordon/Limitful/issues

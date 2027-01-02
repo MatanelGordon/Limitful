@@ -5,7 +5,7 @@ import type {
 } from "../../synchronization/types.js";
 
 /** The shortest wait between two claims, so that an eager scope cannot cause a busy loop. */
-const SHORTEST_DELAY = 1;
+export const SHORTEST_DELAY = 1;
 
 type Fields = Readonly<Record<string, unknown>>;
 

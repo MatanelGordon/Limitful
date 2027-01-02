@@ -10,10 +10,12 @@ import {
   requireFunction,
   requireInteger,
   requireMethod,
+  requireObject,
 } from "../validate.js";
 
 /** Everything that depends on the interval, which can change later. */
 export type Timing = Readonly<{
+  every: Duration;
   freshFor: Duration;
   timeout: Duration;
   /** The wait after a refresh, without jitter. */
@@ -34,13 +36,12 @@ export type ProbeConfig = Readonly<{
   onListenerError: ((error: unknown) => void) | undefined;
 }>;
 
-export function requireProbeOptions(options: unknown): void {
-  if (typeof options !== "object" || options === null) {
-    throw new TypeError(
-      `The probe options must be an object with at least \`every\`, such as { every: seconds(5) }. Received ${String(options)}.`,
-    );
-  }
-}
+export const requireProbeOptions = (options: unknown): void =>
+  requireObject(
+    "The probe options",
+    options,
+    " with at least `every`, such as { every: seconds(5) }",
+  );
 
 /** The most reads at the same time. Infinity means no limit. */
 export const readMaxReads = (max: number | undefined): number =>
@@ -120,6 +121,7 @@ function readTiming(
     );
   }
   return {
+    every,
     freshFor:
       optionalDuration("freshFor", options.freshFor) ?? milliseconds(3 * every),
     timeout,
