@@ -23,6 +23,19 @@ type gate interface {
 	release(now time.Time, cost int)
 }
 
+// creditGate is a gate whose capacity comes back with time. Its engine also
+// announces what each start spent and which jobs the rate holds back. Both
+// methods are called under the engine's lock.
+type creditGate interface {
+	gate
+	// earliest returns a time before which no job of this cost can start,
+	// whatever becomes of the other jobs and the owner's settings, or zero if
+	// there is none.
+	earliest(now time.Time, cost int) time.Time
+	// left returns the credits that can be spent at now.
+	left(now time.Time) int
+}
+
 // eligibility is a gate's answer about one job.
 type eligibility struct {
 	// ready means the job may start now.
@@ -79,10 +92,11 @@ func newDomain(c *config) *domain {
 // place in the queue and can still be withdrawn.
 type engine struct {
 	*domain
-	gate   gate
-	hub    *eventHub
-	group  string
-	config *config
+	gate    gate
+	credits creditGate // the gate again if it is one, or nil
+	hub     *eventHub
+	group   string
+	config  *config
 
 	queue   jobQueue
 	waiting jobList // callers outside a full queue
@@ -103,7 +117,8 @@ type engine struct {
 // newEngine adds an engine to d, whose lock is held unless nobody else has it
 // yet.
 func newEngine(d *domain, g gate, c *config, hub *eventHub, group string) *engine {
-	e := &engine{domain: d, gate: g, config: c, hub: hub, group: group}
+	credits, _ := g.(creditGate)
+	e := &engine{domain: d, gate: g, credits: credits, config: c, hub: hub, group: group}
 	if c.sample != nil {
 		if s, ok := g.(*slots); ok {
 			e.sampler = newSampler(e, s)
@@ -127,6 +142,7 @@ func (e *engine) retire() {
 // effects is what a state change leaves to be done without the lock.
 type effects struct {
 	started jobBatch // functions to run
+	delayed jobBatch // queued jobs that the rate holds back
 	stopped jobBatch // work contexts to end
 	settled jobBatch // outcomes to deliver
 }
@@ -136,6 +152,11 @@ type effects struct {
 func (fx *effects) apply() {
 	fx.started.each(func(j *job) { go j.engine.run(j) })
 	fx.stopped.each((*job).stop)
+	fx.delayed.each(func(j *job) {
+		j.engine.hub.emit(Event{
+			Kind: EligibilityDelayed, JobID: j.id(), TaskName: j.task, Group: j.engine.group, Duration: j.delay,
+		})
+	})
 	fx.settled.each(func(j *job) {
 		j.deliver()
 		j.engine.obligations.Done()
@@ -256,6 +277,9 @@ func (e *engine) refuse(j *job, now time.Time) *Error {
 	if !j.deadline.IsZero() && now.After(j.deadline) {
 		return &Error{Kind: ErrDeadlineUnreachable}
 	}
+	if !j.deadline.IsZero() && e.credits != nil && e.credits.earliest(now, j.cost).After(j.deadline) {
+		return &Error{Kind: ErrDeadlineUnreachable}
+	}
 	if e.queue.len < e.config.maxQueued || e.config.overflow == UnboundedWait {
 		return nil
 	}
@@ -308,6 +332,13 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 		}
 		answer := e.gate.check(now, j.cost)
 		if !answer.ready {
+			if e.credits != nil && !j.delayed {
+				j.delayed = true
+				if !answer.at.IsZero() {
+					j.delay = answer.at.Sub(now)
+				}
+				fx.delayed.add(j)
+			}
 			return nil, answer.at
 		}
 		return j, time.Time{}
@@ -317,6 +348,9 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 // start commits j, which is in no list, to running.
 func (e *engine) start(j *job, now time.Time, fx *effects) {
 	e.gate.take(now, j.cost)
+	if e.credits != nil {
+		j.left = e.credits.left(now)
+	}
 	j.state, j.since = jobRunning, now
 	e.running.add(j)
 	e.load.InFlight++

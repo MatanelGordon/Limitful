@@ -18,7 +18,7 @@ type sampler struct {
 
 	// Guarded by the engine's lock.
 	maximum  int
-	desired  int // what the last valid sample asked for
+	desired  int // what the last valid sample asked for, from one to maximum
 	adjusted bool
 	stopped  bool
 	stopTick func() bool
@@ -88,10 +88,11 @@ func (s *sampler) sample(ctx context.Context, now WorkerSnapshot) {
 }
 
 // apply moves the limit toward desired by at most one scaling step. Anything
-// but a valid sample that came in time keeps the limit.
+// but a valid sample that came in time keeps the limit. A sample outside the
+// bounds asks for the nearest one, and only a negative number is invalid.
 func (s *sampler) apply(ctx context.Context, desired int, err error) {
-	if err == nil && desired <= 0 {
-		err = &Error{Kind: ErrContractViolation, Cause: fmt.Errorf("WithSample: must return a positive number, got %d", desired)}
+	if err == nil && desired < 0 {
+		err = &Error{Kind: ErrContractViolation, Cause: fmt.Errorf("WithSample: must not return a negative number, got %d", desired)}
 	}
 	var fx effects
 	e := s.engine
@@ -106,9 +107,9 @@ func (s *sampler) apply(ctx context.Context, desired int, err error) {
 		}
 		return
 	}
+	desired = min(max(desired, 1), s.maximum)
 	previous, delta := s.slots.limit, e.config.maxScalingDelta
-	step := min(desired, s.maximum) - previous
-	current := previous + min(max(step, -delta), delta)
+	current := previous + min(max(desired-previous, -delta), delta)
 	s.desired, s.slots.limit = desired, current
 	s.adjusted = s.adjusted || current != previous
 	queued := e.queue.len
