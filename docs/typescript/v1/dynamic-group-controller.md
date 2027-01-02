@@ -194,7 +194,6 @@ const controller = createDynamicGroupController({
 });
 ```
 
-<!-- dx: later -->
 ```ts
 const controller = createDynamicGroupController({
   groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
