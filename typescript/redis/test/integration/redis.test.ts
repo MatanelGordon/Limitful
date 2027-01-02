@@ -273,6 +273,26 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     expect(a.events.map(({ type }) => type)).toEqual(["degraded", "recovered"]);
   });
 
+  // LC-007, RDS-015
+  it("counts the starts of an outage when it closes before recovering", async () => {
+    const prefix = redis.prefix();
+    const proxy = await startProxy(url);
+    cleanups.push(proxy.close);
+    const a = start(await nodeRedis(proxy.url), prefix, {
+      backendTimeout: ms(3_000),
+    });
+    const rule = slidingRule(1, 600_000);
+    await take(a.scope, concurrency(1));
+
+    proxy.cut();
+    await take(a.scope, throughput(rule));
+    proxy.restore();
+    (await a.synchronization.close()).orThrow();
+
+    const b = start(await nodeRedis(), prefix);
+    expect((await ask(b.scope, throughput(rule))).type).toBe("denied");
+  });
+
   // RDS-014, SP-034
   it("leaves no claim behind when a stalled server catches up", async () => {
     const prefix = redis.prefix();

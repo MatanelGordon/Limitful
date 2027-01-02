@@ -144,10 +144,29 @@ export class AccurateScope {
     return this.#track(this.#reconcile());
   }
 
-  /** Gives back every claim. Rejects if Redis could not be told. */
-  async close(): Promise<void> {
+  /** True if this process has starts that Redis does not know of. */
+  get hasUncounted(): boolean {
+    return this.#uncounted.size > 0;
+  }
+
+  /** Grants nothing from now on. What Redis has to hear waits for `close`. */
+  shut(): void {
     this.#isClosed = true;
     this.#listeners.signal();
+  }
+
+  /**
+   * Counts the starts that Redis does not know of, even if no recovery has run,
+   * or only half of one. Rejects if Redis could not be told. Call `shut` first,
+   * and `close` afterwards.
+   */
+  async countAtClose(): Promise<void> {
+    await Promise.allSettled(Array.from(this.#working));
+    await this.#countStarts();
+  }
+
+  /** Gives back every claim. Rejects if Redis could not be told. */
+  async close(): Promise<void> {
     await Promise.allSettled(Array.from(this.#working));
     this.#stopLocal();
     for (const [id, { request }] of this.#held) {
