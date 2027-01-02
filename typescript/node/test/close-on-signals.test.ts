@@ -68,6 +68,13 @@ const install = (
     ...options,
   });
 
+/** A Ctrl+C that is late enough to be another press. */
+const pressAgain = async () => {
+  await clock.advance(500);
+  host.send("SIGINT");
+  await settle();
+};
+
 describe("SIGTERM", () => {
   // LC-012: SIGTERM drains, and the process then ends
   it("drains and ends the process with the status of the signal", async () => {
@@ -120,12 +127,35 @@ describe("SIGINT", () => {
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
   });
 
-  it("cancels at once when both presses come together", async () => {
+  // LC-012: npm sends its child the SIGINT that the terminal has sent it already
+  it("takes signals within 500 ms for one press", async () => {
     install([fakeResource("controller", log, ["cancel-pending"])]);
+    host.send("SIGINT");
+    host.send("SIGINT");
+    await clock.advance(499);
+    host.send("SIGINT");
+    await settle();
+    expect(log).toEqual(["controller: drain"]);
+    await clock.advance(1);
     host.send("SIGINT");
     host.send("SIGINT");
     await settle();
     expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
+  });
+
+  it("does not skip cleanup when the press that began the end comes twice", async () => {
+    let finishCleanup!: () => void;
+    install([fakeResource("controller", log, ["drain"])], {
+      cleanup: () => new Promise<void>((resolve) => (finishCleanup = resolve)),
+    });
+    host.send("SIGINT");
+    await settle();
+    host.send("SIGINT");
+    await settle();
+    expect(host.exit).not.toHaveBeenCalled();
+    finishCleanup();
+    await settle();
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
   });
 
@@ -145,7 +175,7 @@ describe("SIGINT", () => {
     install([fakeResource("controller", log, ["cancel-pending"])]);
     host.send("SIGTERM");
     host.send("SIGINT");
-    await settle();
+    await clock.advance(500);
     expect(log).toEqual(["controller: drain"]);
     host.send("SIGINT");
     await settle();
@@ -153,20 +183,35 @@ describe("SIGINT", () => {
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
   });
 
-  it("changes nothing after the work was cancelled", async () => {
-    const controller = fakeResource("controller", log);
-    install([controller]);
+  it("ends at once on the third press", async () => {
+    install([fakeResource("controller", log)], {
+      cleanup: () => log.push("cleanup"),
+    });
     host.send("SIGINT");
-    host.send("SIGINT");
-    await settle();
-    host.send("SIGINT");
+    await pressAgain();
     host.send("SIGTERM");
     await settle();
     expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
-    controller.succeed();
-    await settle();
+    expect(host.exit).not.toHaveBeenCalled();
+    await pressAgain();
+    expect(log).toHaveLength(2);
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
-    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("ends at once when cleanup has begun, and keeps the first status", async () => {
+    install([fakeResource("controller", log, ["drain"])], {
+      cleanup: () => new Promise(() => {}),
+      forceExitAfter: seconds(300),
+    });
+    host.send("SIGTERM");
+    await settle();
+    host.send("SIGTERM");
+    await settle();
+    expect(host.exit).not.toHaveBeenCalled();
+    host.send("SIGINT");
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+    await clock.advance(300_000);
+    expect(host.exit).toHaveBeenCalledOnce();
   });
 
   it("cancels a drain that nothing could finish any more", async () => {
@@ -205,8 +250,7 @@ describe("the order of closing", () => {
     const provider = fakeProvider("provider", log, ["cancel-pending"]);
     install([first, second, provider]);
     host.send("SIGINT");
-    host.send("SIGINT");
-    await settle();
+    await pressAgain();
     expect(log).toEqual([
       "accumulator: drain",
       "accumulator: cancel-pending",
@@ -306,7 +350,7 @@ describe("ending in any case", () => {
       forceExitAfter: seconds(4),
     });
     host.send("SIGINT");
-    host.send("SIGINT");
+    await pressAgain();
     await clock.advance(3_999);
     expect(host.exit).not.toHaveBeenCalled();
     await clock.advance(1);
@@ -332,9 +376,7 @@ describe("ending in any case", () => {
     const stuck = fakeResource("stuck", log, ["cancel-pending"]);
     install([failing, throwing, stuck]);
     host.send("SIGINT");
-    await settle();
-    host.send("SIGINT");
-    await settle();
+    await pressAgain();
     expect(errors).toEqual([
       { type: "close-failed", resource: failing, cause: error },
       { type: "close-failed", resource: throwing, cause },
@@ -421,8 +463,7 @@ describe("installing", () => {
     const undo = install([controller]);
     host.send("SIGINT");
     undo();
-    host.send("SIGINT");
-    await settle();
+    await pressAgain();
     expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
   });

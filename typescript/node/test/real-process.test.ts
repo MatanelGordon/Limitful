@@ -79,11 +79,54 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       setTimeout(() => {
         console.log(controller.snapshot().state);
         raise("SIGINT");
-      }, 50);
+      }, 600);
     `);
     expect(await ended()).toEqual({
       ...endedBy("SIGINT"),
       lines: ["draining", "aborted"],
+      stderr: "",
+    });
+  });
+
+  // npm passes on the SIGINT that the terminal has sent to the process as well
+  it("drains when one press arrives twice", async () => {
+    const { ended } = runChild(`
+      const work = controller.wrap(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        console.log("done");
+      });
+      let signals = 0;
+      process.on("SIGINT", () => console.log("signal", ++signals));
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+      void work({});
+      raise("SIGINT");
+      setTimeout(() => raise("SIGINT"), 1);
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGINT"),
+      lines: ["signal 1", "signal 2", "done"],
+      stderr: "",
+    });
+  });
+
+  it("ends at once on a SIGINT while cleanup hangs", async () => {
+    const { ended } = runChild(`
+      closeOnSignals([controller], {
+        gracePeriod: seconds(20),
+        forceExitAfter: seconds(300),
+        onError,
+        cleanup: () => {
+          console.log("cleanup");
+          setTimeout(() => raise("SIGINT"), 10);
+          return new Promise(() => {});
+        },
+      });
+      raise("SIGTERM");
+      setInterval(() => {}, 1000);
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGTERM"),
+      lines: ["cleanup"],
       stderr: "",
     });
   });

@@ -21,19 +21,36 @@ type Settings = Required<{
   Readonly<{ work: readonly Closable[]; providers: readonly Closable[] }>;
 
 /**
+ * One Ctrl+C can arrive twice: the terminal sends SIGINT to npm and to the
+ * process, and npm then passes its own on.
+ */
+const SAME_PRESS = 500;
+
+/**
  * Drains, cancels what is left, closes the providers, cleans up and ends the
- * process. Signals can only make it go on to cancelling sooner.
+ * process. Signals can only make it go on to the next of these sooner.
  */
 export function createShutdown(settings: Settings): Shutdown {
   const { cleanup, clock, forceExitAfter, gracePeriod, providers, work } =
     settings;
   const report = createReporter(settings.onError);
   let state: "idle" | "draining" | "ending" = "idle";
-  let interrupts = 0;
+  let firstSignal: Signal | undefined;
+  let hasEnded = false;
+  let presses = 0;
+  let pressedAt = -Infinity;
   let graceTimer: ClockTimer | undefined;
   let isCancelled = false;
   let stopDraining!: () => void;
   const drainStopped = new Promise<void>((resolve) => (stopDraining = resolve));
+
+  /** False for a SIGINT that belongs to the press before it. */
+  const isPress = (): boolean => {
+    if (clock.now() - pressedAt < SAME_PRESS) return false;
+    pressedAt = clock.now();
+    presses++;
+    return true;
+  };
 
   const cancel = (): void => {
     if (state !== "draining") return;
@@ -93,6 +110,12 @@ export function createShutdown(settings: Settings): Shutdown {
     }
   };
 
+  const end = (signal: Signal): void => {
+    if (hasEnded) return;
+    hasEnded = true;
+    endProcess(signal, (cause) => report({ type: "cleanup-failed", cause }));
+  };
+
   const run = async (signal: Signal): Promise<void> => {
     for (const resource of work) {
       if (isCancelled) break;
@@ -109,25 +132,29 @@ export function createShutdown(settings: Settings): Shutdown {
     if (!(await isDoneWithin(endBy - clock.now(), clean()))) {
       report({ type: "cleanup-timed-out" });
     }
-    endProcess(signal, (cause) => report({ type: "cleanup-failed", cause }));
+    end(signal);
   };
 
   return {
-    hasBegun: () => state !== "idle",
+    hasBegun: () => firstSignal !== undefined,
     receive: (signal) => {
-      const isFirst = state === "idle";
-      if (isFirst) state = "draining";
+      if (signal === "SIGINT" && !isPress()) return;
+      if (firstSignal === undefined) {
+        firstSignal = signal;
+        state = "draining";
+        // Node would end with status 0 when no timer, socket or file is left that
+        // could still finish the drain.
+        process.once("beforeExit", cancel);
+        void run(signal);
+      } else if (signal === "SIGINT" && (isCancelled || state === "ending")) {
+        end(firstSignal);
+      }
       if (state !== "draining") return;
       if (signal === "SIGTERM") {
         graceTimer ??= clock.setTimer(cancel, gracePeriod);
-      } else if (++interrupts === 2) {
+      } else if (presses === 2) {
         cancel();
       }
-      if (!isFirst) return;
-      // Node would end with status 0 when no timer, socket or file is left that
-      // could still finish the drain.
-      process.once("beforeExit", cancel);
-      void run(signal);
     },
   };
 }

@@ -54,7 +54,9 @@ const MARK = Symbol.for("@limitful/node");
  * Closes the resources on SIGTERM or SIGINT, and then ends the process.
  *
  * - SIGTERM drains. Work that is left after `gracePeriod` is cancelled.
- * - SIGINT (Ctrl+C) drains for as long as it takes. A second one cancels.
+ * - SIGINT (Ctrl+C) drains for as long as it takes. A second press cancels, and
+ *   a third one ends the process at once, without `cleanup`. So does a press
+ *   after the drain. Signals within half a second count as one press.
  *
  * The resources close one after the other, so list first what uses the others:
  * an accumulator, then its controller, then its synchronization provider.
