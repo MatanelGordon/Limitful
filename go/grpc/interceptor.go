@@ -28,8 +28,10 @@ func UnaryServerInterceptor(c limitful.Controller) grpc.UnaryServerInterceptor {
 
 // StreamServerInterceptor runs every stream handler as a job of c, so that a
 // stream holds its slot until its handler returns. That includes streams meant
-// to stay open, such as the Watch method of the health service. Register it
-// with [grpc.StreamInterceptor] or [grpc.ChainStreamInterceptor].
+// to stay open, such as the Watch method of the health service, and a handler
+// blocked in Recv, which neither the execution timeout nor Close can end. The
+// example shows a handler without that problem. Register the interceptor with
+// [grpc.StreamInterceptor] or [grpc.ChainStreamInterceptor].
 //
 // It returns the handler's own error unchanged, or a status error as listed in
 // the package documentation.

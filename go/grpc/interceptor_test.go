@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
 	"testing/synctest"
 
@@ -136,6 +137,9 @@ func TestABodyInsideNestedGatesIsAwaitedToo(t *testing.T) {
 // A cancelled job may be reported before its function is called. By then the
 // stream or the reply belongs to gRPC again.
 func TestABodyNeverStartsAfterTheCallHasReturned(t *testing.T) {
+	gone := errors.New("the caller left")
+	ended, end := context.WithCancelCause(t.Context())
+	end(gone)
 	for kind, run := range intercepted {
 		t.Run(kind, func(t *testing.T) {
 			var launch func(context.Context) error
@@ -147,10 +151,58 @@ func TestABodyNeverStartsAfterTheCallHasReturned(t *testing.T) {
 			if status.Code(err) != codes.Canceled {
 				t.Errorf("got %v, want Canceled", err)
 			}
-			if err := launch(t.Context()); !errors.Is(err, context.Canceled) {
-				t.Errorf("the late function returned %v", err)
+			if err := launch(ended); !errors.Is(err, gone) {
+				t.Errorf("the late function returned %v, want the cause", err)
+			}
+			if err := launch(t.Context()); err == nil {
+				t.Error("the late function reported success")
 			}
 		})
+	}
+}
+
+func TestABodyThatLeavesThroughGoexitIsAnInternalError(t *testing.T) {
+	for kind, run := range intercepted {
+		t.Run(kind, func(t *testing.T) {
+			c := oneSlot(t)
+			err := run(t.Context(), c, func(context.Context) error { runtime.Goexit(); return nil })
+			if s := status.Convert(err); s.Code() != codes.Internal || s.Message() != "internal error" {
+				t.Errorf("got %v, want Internal with the fixed text", err)
+			}
+			c.Close(limitful.Drain)
+		})
+	}
+}
+
+func TestWithoutAControllerEveryCallFails(t *testing.T) {
+	var none *limitful.RateController
+	for name, c := range map[string]limitful.Controller{"nil interface": nil, "nil pointer": none} {
+		for kind, run := range intercepted {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				err := run(t.Context(), c, func(context.Context) error { t.Error("the body ran"); return nil })
+				if status.Code(err) != codes.Internal || !errors.Is(err, limitful.ErrInvalidConfig) {
+					t.Errorf("got %v, want Internal caused by ErrInvalidConfig", err)
+				}
+			})
+		}
+	}
+}
+
+// Without this check a client would hand out an empty reply as a success.
+func TestAControllerCannotReportSuccessForTheBody(t *testing.T) {
+	controllers := map[string]gate{
+		"never ran":     refuse(nil),
+		"failure eaten": func(ctx context.Context, fn func(context.Context) error) error { _ = fn(ctx); return nil },
+	}
+	for name, c := range controllers {
+		for kind, run := range intercepted {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				err := run(t.Context(), c, func(context.Context) error { return errors.New("failed") })
+				if status.Code(err) != codes.Internal || !errors.Is(err, limitful.ErrContractViolation) {
+					t.Errorf("got %v, want Internal caused by ErrContractViolation", err)
+				}
+			})
+		}
 	}
 }
 
