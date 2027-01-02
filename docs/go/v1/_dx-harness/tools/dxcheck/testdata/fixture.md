@@ -92,6 +92,16 @@ func TestNeverRuns(t *testing.T) {
 }
 ```
 
+## Pending
+
+```go
+package examples
+
+import "testing"
+
+func TestNotBuiltYet(t *testing.T) { t.Error("not built yet") }
+```
+
 ## Not Go
 
 ```sh

@@ -39,18 +39,25 @@ Informational (not counted): every passing block is vetted again with the
 library supports. Only blocks that need 1.27 are listed. Today that is the
 rejected GO-009 option C (generic method).
 
-The script also gofmt-checks and vets the redis stub, the extractor and
-`newcomer/`, and runs a self-test (`tools/dxcheck/testdata/fixture.md`) that
-proves the pipeline rejects a gofmt failure, a type error, a wrong example
-output and a failing test, and skips a marked fragment.
+The script also gofmt-checks and vets the extractor and `newcomer/`, and runs
+a self-test (`tools/dxcheck/testdata/fixture.md`) that proves the pipeline
+rejects a gofmt failure, a type error, a wrong example output and a failing
+test, and skips a marked fragment.
+
+## Pending tests
+
+`pending.txt` names the tests on the pages whose behavior `go/` does not have
+yet. They are type-checked and run like the others, but their failure only
+prints a `PENDING` line. When one passes, the line says so: delete its name.
+A name that no block declares is an error.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `check.sh` | Entry point (forces `GOTOOLCHAIN=go1.27.5`, `GOWORK=off`, `-mod=readonly`) |
-| `go.mod`, `go.sum` | Harness module (`go 1.27.0`). Real third-party modules: go-redis v9, grpc, conc, x/sync, client_golang, otel |
-| `stub/redis` | Hand-written signatures of the Redis module, until `go/redis` exists. Every other Limitful module comes from `go/` through a `replace` |
+| `go.mod`, `go.sum` | Harness module (`go 1.27.0`). Real third-party modules: go-redis v9, grpc, conc, x/sync, client_golang, otel. Every Limitful module comes from `go/` through a `replace` |
+| `pending.txt` | Tests that may still fail |
 | `testdata/` | The tests that blocks name |
 | `tools/dxcheck` | Extractor and checker, with its self-test |
 | `tools/deps` | Blank imports that pin the real third-party modules in `go.mod` |
@@ -61,8 +68,7 @@ output and a failing test, and skips a marked fragment.
 
 A block that is not run is only type-checked: a constructor in it may still
 return an error, and a sentence next to it may still be wrong. The behavior
-itself is tested in `go/`. Blocks that use `limitful/redis` are checked against
-the stub, so they prove nothing about the real module.
+itself is tested in `go/`.
 
 ## Maintenance
 

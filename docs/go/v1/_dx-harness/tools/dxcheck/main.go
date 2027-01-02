@@ -52,6 +52,7 @@ type block struct {
 	Shared   string // the source of that helper
 	File     string
 	Runnable bool
+	Pending  string // the test that may still fail, from the -pending file
 	Problems []string
 }
 
@@ -61,6 +62,7 @@ func main() {
 	tests := flag.String("tests", "testdata", "directory of the tests that blocks name")
 	gofmt := flag.String("gofmt", "gofmt", "gofmt binary from the checking toolchain")
 	newcomer := flag.String("newcomer", "", "optional newcomer program tree to vet and gofmt")
+	pending := flag.String("pending", "", "optional file with the tests that may still fail")
 	lang126 := flag.Bool("lang126", true, "informational re-check with the API floor toolchain")
 	floor := flag.String("floor", "go1.26.12", "toolchain for the informational floor pass (language and std API)")
 	flag.Parse()
@@ -70,6 +72,9 @@ func main() {
 	}
 	blocks, err := extract(*docs)
 	if err != nil {
+		fatal(err)
+	}
+	if err := markPending(*pending, blocks); err != nil {
 		fatal(err)
 	}
 	if err := write(*gen, *tests, blocks); err != nil {
@@ -264,6 +269,48 @@ func link(blocks []*block) error {
 	return nil
 }
 
+// markPending marks the blocks that hold a test named in file. Every name must
+// exist, so the file cannot outlive the tests it lists.
+func markPending(file string, blocks []*block) error {
+	if file == "" {
+		return nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	for line := range strings.Lines(string(data)) {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.HasPrefix(name, "#") {
+			continue
+		}
+		i := slices.IndexFunc(blocks, func(b *block) bool {
+			return !b.Fragment && strings.Contains(b.Source, "\nfunc "+name+"(")
+		})
+		if i < 0 {
+			return fmt.Errorf("%s: no block declares %s", file, name)
+		}
+		blocks[i].Pending = name
+	}
+	return nil
+}
+
+// reportPending lists the pending blocks whose tests ran, and takes their
+// failures out of the result.
+func reportPending(blocks []*block, failed map[string]string) {
+	for _, b := range blocks {
+		if b.Pending == "" || !b.Runnable || len(b.Problems) > 0 {
+			continue
+		}
+		if _, fails := failed[b.ID]; fails {
+			fmt.Printf("PENDING %s:%d %s still fails\n", b.Page, b.Line, b.Pending)
+			delete(failed, b.ID)
+			continue
+		}
+		fmt.Printf("PENDING %s:%d %s passes now: remove it from the pending file\n", b.Page, b.Line, b.Pending)
+	}
+}
+
 // writeSource writes the block to dir, with its helper and its test beside it.
 func (b *block) writeSource(tests, dir, file string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -379,7 +426,8 @@ func vet(gen string, env []string, flags ...string) map[string]string {
 		if m := packageRE.FindStringSubmatch(line); m != nil {
 			id = m[1]
 		}
-		if !strings.HasPrefix(line, "#") {
+		// go reports the modules and toolchains it downloads on the same stream.
+		if !strings.HasPrefix(line, "#") && !strings.HasPrefix(line, "go: downloading ") {
 			found[id] += line
 		}
 	}
@@ -423,6 +471,7 @@ func runTests(gen string, blocks []*block) (ran int, err error) {
 	}
 	out, err := goCmd(harnessRoot(gen), nil, args...)
 	if err == nil {
+		reportPending(blocks, nil)
 		return len(byID), nil
 	}
 	found, output := map[string]string{}, map[string]string{}
@@ -441,6 +490,7 @@ func runTests(gen string, blocks []*block) (ran int, err error) {
 			found[id] = output[id]
 		}
 	}
+	reportPending(blocks, found)
 	for id, b := range byID {
 		if problem, failed := found[id]; failed {
 			b.Problems = append(b.Problems, "go test:\n"+problem)

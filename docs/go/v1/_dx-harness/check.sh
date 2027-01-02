@@ -15,13 +15,13 @@ cd "$here"
 gofmt_bin="$(go env GOROOT)/bin/gofmt"
 
 # Sanity: the harness itself must build and be gofmt-clean.
-unformatted="$("$gofmt_bin" -l stub tools testdata)"
+unformatted="$("$gofmt_bin" -l tools testdata)"
 if [[ -n "$unformatted" ]]; then
 	echo "FAIL harness sources need gofmt:"
 	echo "$unformatted"
 	exit 1
 fi
-go vet github.com/MatanelGordon/Limitful/go/redis ./tools/...
+go vet ./tools/...
 
 # Self-test: the pipeline must reject a known-bad fixture (tools/dxcheck/testdata).
 DXCHECK_GOFMT="$gofmt_bin" go test -count=1 ./tools/dxcheck
@@ -29,6 +29,7 @@ DXCHECK_GOFMT="$gofmt_bin" go test -count=1 ./tools/dxcheck
 exec go run ./tools/dxcheck \
 	-docs "$docs" \
 	-tests testdata \
+	-pending pending.txt \
 	-gen "$here/gen" \
 	-gofmt "$gofmt_bin" \
 	-newcomer newcomer

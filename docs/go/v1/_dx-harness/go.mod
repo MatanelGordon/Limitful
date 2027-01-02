@@ -36,7 +36,7 @@ require (
 
 replace github.com/MatanelGordon/Limitful/go => ../../../../go
 
-replace github.com/MatanelGordon/Limitful/go/redis => ./stub/redis
+replace github.com/MatanelGordon/Limitful/go/redis => ../../../../go/redis
 
 replace github.com/MatanelGordon/Limitful/go/opentelemetry => ../../../../go/opentelemetry
 
