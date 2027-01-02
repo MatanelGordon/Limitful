@@ -2,6 +2,13 @@
 
 from importlib import metadata as _metadata
 
+from ._accumulator import (
+    AccumulatorSnapshot,
+    AffectedItem,
+    AsyncAccumulator,
+    Compensation,
+    WeightedAsyncAccumulator,
+)
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -77,13 +84,17 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AccumulatorSnapshot",
     "AdaptivePolicyFailed",
+    "AffectedItem",
     "AlreadyQueuedError",
+    "AsyncAccumulator",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
     "Clock",
+    "Compensation",
     "CompensationFailed",
     "ContractViolationError",
     "Controller",
@@ -139,6 +150,7 @@ __all__ = [
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "WeightedAsyncAccumulator",
     "capture",
     "current_job",
 ]
