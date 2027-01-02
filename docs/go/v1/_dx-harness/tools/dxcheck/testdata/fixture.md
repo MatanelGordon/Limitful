@@ -50,6 +50,58 @@ func Example_x() {
 }
 ```
 
+## Helper
+
+<!-- dx: helper double -->
+```go
+package examples
+
+func double(n int) int { return 2 * n }
+```
+
+## Uses the helper
+
+<!-- dx: uses double, test double -->
+```go
+package examples
+
+func four() int { return double(2) }
+```
+
+## Wrong behavior
+
+```go
+package examples
+
+import (
+	"context"
+	"testing"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+func TestNeverRuns(t *testing.T) {
+	c, err := limitful.NewRateController(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close(limitful.Drain)
+	if err := c.Do(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Error(err)
+	}
+}
+```
+
+## Pending
+
+```go
+package examples
+
+import "testing"
+
+func TestNotBuiltYet(t *testing.T) { t.Error("not built yet") }
+```
+
 ## Not Go
 
 ```sh

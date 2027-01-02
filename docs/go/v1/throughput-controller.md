@@ -29,12 +29,30 @@ sliding windows count the trailing period; a token bucket stores replenished
 credits up to its capacity. None limits outstanding callbacks. Smoothing,
 minimum spacing and optional quota are **additional** gates, not strategies.
 
+With [`WithSynchronization`](synchronization-provider.md#how-it-behaves), all
+instances on the same scope share the rate, and every start waits for the
+scope's answer. `EstimatedStartAt` then reports nothing. A cheaper job behind
+the front one may then start first, and the queue
+[can hold more than its bound](synchronization-provider.md#how-it-behaves).
+
+A sliding window is exact for 1024 distinct start times per period. A busier one
+may delay a job by up to 1/1024 of the period, and never starts one early.
+`ThroughputStrategy` has `Kind()`, which returns `FixedWindowKind`,
+`SlidingWindowKind` or `TokenBucketKind`, and `Capacity()`, for a
+[synchronization provider](synchronization-provider.md) that must apply it.
+
+A call counts from the moment the controller starts it, just before your function
+runs, not when it reaches the dependency. A busy machine or a slow network can
+delay one call more than the next, so calls may arrive closer together than they
+started. Leave some room below a partner's strict limit.
+
 ## Recipes
 
 ### Charge by export size
 
 Reserve five credits for an expensive report. A cheaper queued item cannot
-skip the head merely because it fits.
+skip the head merely because it fits, except with
+[`WithSynchronization`](synchronization-provider.md#how-it-behaves).
 
 ```go
 package examples
@@ -52,8 +70,9 @@ func exportLedger(ctx context.Context, c *limitful.ThroughputController, send fu
 
 ### Smooth a rolling limit
 
-Avoid a burst when a backlog forms. Missing a scheduled start never creates
-a debt of starts to repay on the next tick.
+Avoid a burst when a backlog forms. After a start that costs `cost` credits the
+next one waits `cost` × `per` / `limit`, counted from when the job really
+started, so lost time is never caught up.
 
 ```go
 package examples
@@ -74,8 +93,8 @@ func messages() (*limitful.ThroughputController, error) {
 ### Bound bursts and total spend
 
 Use a token bucket with capacity ten, then cap spending independently with
-a manual allowance. A depleted manual quota needs an external adjustment;
-don't claim to know when it will arrive.
+a manual allowance. A depleted manual quota needs `AdjustQuota`, also during a
+drain: `Close(Drain)` waits for it when queued jobs lack credits.
 
 ```go
 package examples
@@ -99,23 +118,34 @@ func translations() (*limitful.ThroughputController, error) {
 | --- | --- | --- | --- |
 | `limit`, `per` | `int`, `time.Duration` | required | Positive nominal credits and period |
 | `strategy` | `ThroughputStrategy` | required | `FixedWindow()`, `SlidingWindow()` or `TokenBucket(capacity int)` |
-| `WithSmooth` | `bool` | false | Pace rather than catch up |
+| `WithSmooth` | `bool` | false | Pace rather than catch up. Like the next two options, refused together with [`WithSynchronization`](synchronization-provider.md#options-and-defaults) |
 | `WithMinimumStartSpacing` | `time.Duration` | absent | Additional launch separation |
 | `WithQuota` | `Quota` | absent | `ManualQuota(initial)`, `RefillQuota(capacity, amount, every)` or `ResetQuota(capacity, every)`; counts are int, intervals durations |
 | `JobOptions.Cost` | `*int` | nil means 1 | Spent, not held |
 | `WithClock`, `WithSynchronization`, `WithObserver` | [shared types](controller.md#common-options-and-defaults) | system, none, none | Time source, coordination, raw events |
 | `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
 | `WithOverflow`, stage options | [shared types](controller.md#common-options-and-defaults) | `Reject`, no waiting timers, no execution timeout | Same queue rules |
-| `WithAdaptive`, `WithOverclock` | `AdaptiveCapacityPolicy`, `int` | off | Explicit absolute maximum needed above nominal |
+| `WithAdaptive` | `AdaptiveCapacityPolicy` | off | Moves the rate below `limit`, which stays [the ceiling](adaptive-capacity-policy.md). See [what a moved limit means for a rate](adaptive-capacity-policy.md#what-a-moved-limit-means-for-a-rate) |
 
-Owner calls `AdjustQuota(delta int) error` for manual changes. Reject an
-invalid adjustment without partial updates. Portable token bucket details and
-live-update arbitration remain [Undecided](../../utilities/throughput-controller.md#unresolved-design-questions).
+A token bucket and every quota start full. `AdjustQuota(delta int) error` adds
+credits, or takes them away, and starts the queued jobs that this allows:
+
+- A manual quota has no upper bound: the balance may exceed the initial number,
+  and a job that costs more than the balance queues until you add credits. A
+  refilling or resetting quota stops at its capacity, and what does not fit is
+  lost without an error. The `Previous` and `Current` of `QuotaAdjusted` tell
+  how much was added.
+- Taking away more than the balance changes nothing and returns
+  `ErrInvalidConfig`. So does a controller without a quota.
+- It works during a drain, and returns `ErrClosed` after the shutdown.
 
 ## Errors and outcomes
 
-Impossible costs are invalid. Distinguish a provably missed deadline from a
-job that entered a queue and then timed out.
+A cost that could never be available at once returns `ErrInvalidJobOptions`.
+Distinguish a provably missed deadline from a job that entered a queue and then
+timed out. At submission `ErrDeadlineUnreachable` counts the strategy, smoothing
+and spacing, but not queued jobs, which may be cancelled, or the quota, which you
+may raise.
 
 ```go
 package examples
@@ -145,12 +175,14 @@ func explainExport(err error) error {
 ## Cancellation and deadlines
 
 Queued cancellation spends nothing. After launch, caller cancellation
-discards the eventual result without refund. Use [computed estimates](controller.md#admission-without-reservation)
+cancels the work's context and refunds nothing. Use [computed estimates](controller.md#admission-without-reservation)
 only as advice. A quota with unknown refill may yield no estimate.
 
 ## Composition
 
-Retry outside both gates. `Retry → throughput → rate → HTTP` doesn't hold
+Retry outside both gates; inside one, later attempts are
+[starts this limit does not see](retry-decorator.md#both-orders).
+`Retry → throughput → rate → HTTP` doesn't hold
 a slot waiting for credits, but spends a credit even if rate admission then
 fails. Reversing them can tie up slots waiting for credits. Neither nesting
 promises atomic admission or exact wire timing.
@@ -158,9 +190,9 @@ promises atomic admission or exact wire timing.
 Here the outer budget counts attempts at admission to the connection pool.
 An inner refusal is the outer callback's error, so it returns from the outer
 `Do` as `*TaskError{Err: *limitful.Error}`: classify nested results with
-`errors.Is`, never a type switch, and give the retry an explicit predicate
-so an inner `ErrQueueFull` is retried only if you mean it
-([nested gates](controller.md#recognize-the-source-before-the-cause)).
+`errors.Is`, never a type switch
+([nested gates](controller.md#recognize-the-source-before-the-cause)). Retry
+does not repeat an inner `ErrQueueFull` by default; this predicate opts in.
 
 ```go
 package examples
@@ -178,22 +210,26 @@ func read(ctx context.Context, pace *limitful.ThroughputController, pool *limitf
 		return pace.Do(a, func(work context.Context) error {
 			return pool.Do(work, get)
 		})
-	}, 2, limitful.FixedBackoff(time.Second),
+	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second),
 		limitful.WithShouldRetry(func(err error) bool {
 			return errors.Is(err, limitful.ErrQueueFull) || errors.Is(err, unavailable)
 		}))
 }
 ```
 
-The outer callback is already running during inner admission. Under D-182
-its caller's cancellation will not remove the inner job; the outer execution
-signal still can. Use separate execution limits on both gates.
+The outer function is already running during inner admission. Its context
+reaches the inner gate, so the caller's cancellation or the outer execution
+timeout also removes a job queued there.
 
 ## Observability
 
 `Snapshot().QueuedCost` distinguishes a large export from a small one.
+`.CreditsLeft` is the highest cost that the strategy and the quota cover now,
+and `.QuotaBalance` is the balance of the quota, or zero without one.
+
 Watch `CreditsSpent`, `EligibilityDelayed` and `QuotaAdjusted` via
-[events](observability.md).
+[events](observability.md). The events of jobs that start at once may arrive
+in any order, so feed a gauge from the snapshot, not from the last event.
 
 ## Testing
 

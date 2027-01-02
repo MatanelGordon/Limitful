@@ -159,9 +159,9 @@ func ingest(accepted context.Context, a *limitful.AsyncAccumulator[string, int],
 
 Use unique keys when a directory returns users out of order. `Outcome[O]`
 has `Value O`, `Err error` and `Key string` for keyed correlation. Set
-`Key` on failed rows too. Each submitted email must be unique within the
-batch; use positional correlation for repeated lookups, since duplicate
-keys are Undecided. Iterate over requested addresses, not just found users.
+`Key` on failed rows too. Items of one batch with the same key share the one
+outcome that has it, or get one each, in order, if there are as many outcomes as
+items. Iterate over requested addresses, not just found users.
 
 ```go
 package examples
@@ -207,23 +207,30 @@ func directory(fetch func(context.Context, []string) (map[string]int, error)) (*
 | `NewAsyncAccumulatorWith` second argument | `BatchOptions[I,O]` | omitted on simple constructor | Typed hooks before reusable settings |
 | `maxBatchSize` | `int` | required, positional | Finite items per batch. [How to size it](controller.md#sizing-the-bounds) |
 | `interval` | `time.Duration` | required, positional | Partial flush after the first item of an idle window |
-| `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
-| `WithMaxConcurrentBatches` | `int` | [Undecided](../../utilities/async-accumulator.md#defaults); unset uses the spec's candidate, 1 | Parallel batch invocations |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)). A full queue starts a partial batch, so no batch exceeds this bound: raise it for larger ones |
+| `WithMaxConcurrentBatches` | `int` | 1 | Parallel batch invocations |
 | `WithOverflow`, `WithMaxWaiting` | `Overflow`, `int` | `Reject`, absent | Same [bounded waiting](controller.md#common-options-and-defaults) |
 | `WithPreAdmissionTimeout`, `WithQueueWaitTimeout`, `WithItemExecutionTimeout`, `WithBatchExecutionTimeout` | `time.Duration` | absent | Independent stage signals |
+| `WithGracefulShutdownPeriod` | `time.Duration` | none | Time a running batch gets to finish after the first `Close` |
 | `BatchOptions.InputKey`, `WithLenient` | `func(I) string`, `bool` | positional, false | Reorder keyed results or tolerate a short positional prefix, never both |
 | `WithController` | `Controller` | none | Borrowed batch gate |
 | `BatchOptions.Compensate` | `func(context.Context, Compensation[I,O]) error` | none | Once per affected batch |
-| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Window time and optional batch ownership |
+| `WithClock` | `Clock` | system | Window time |
+| `WithSynchronization` | | | Does not compile, because items cannot move between instances. To share a limit on batches, pass a synchronized controller to `WithController` |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
 
 ## Errors and outcomes
 
-An unexpected length or missing key fails the **whole** batch by default.
-Lenient positional mode delivers a short prefix and fails the rest. Duplicate
-and unknown keys remain [Undecided](../../utilities/async-accumulator.md#open-items).
-Handle row failures separately from a malformed reply and queue pressure.
+An unexpected length, or a missing, unknown or surplus key, fails the **whole**
+batch by default. Lenient positional mode delivers a short prefix and fails the
+rest. Handle row failures separately from a malformed reply and queue pressure.
 
+When the controller from `WithController` refuses a batch or times it out, each
+item gets that `*Error` inside a `*TaskError`. So
+`errors.Is(err, limitful.ErrQueueFull)` matches a full gate as well as a full
+accumulator; the outer type tells which.
+
+<!-- dx: test batch_receipt -->
 ```go
 package examples
 
@@ -237,6 +244,9 @@ import (
 func receipt(err error) error {
 	switch e := err.(type) {
 	case *limitful.TaskError:
+		if refusal, ok := e.Err.(*limitful.Error); ok {
+			return fmt.Errorf("stopped by the batch's controller: %w", refusal)
+		}
 		return fmt.Errorf("row or statement failed: %w", e)
 	case *limitful.Error:
 		if errors.Is(e, limitful.ErrContractViolation) {
@@ -254,14 +264,19 @@ func receipt(err error) error {
 
 Before start, remove the item. After start, caller cancellation or its item
 timer settles **that caller immediately**, never the shared function. A batch
-timeout settles all pending callers, but holds capacity until physical return.
-`Close(Drain)` flushes partial work. Unlike ordinary controllers,
-`Close(CancelPending)` also signals running batches and cancels their callers.
-Both wait for compensation (D-187/188).
+timeout settles all pending callers, but the function keeps its batch slot until it
+returns, and its context stays alive. So bound the call itself, with
+`context.WithTimeout` inside the function: one that hangs stops all later batches.
+A batch never inherits one caller's context, because it works for all of them.
+Never call `Flush` or `Close` from the batch function: each waits for that batch.
+`Close(Drain)` flushes partial work; `Close(CancelPending)` also cancels running
+batches' contexts and tells their callers. Both follow the
+[shutdown table](controller.md#shutdown) and wait for compensation (D-187/188).
 
 Compensate by durable application identity only if a write actually occurred.
 `Compensation` supplies affected `Items []I`, available `Results []Outcome[O]`,
-`Err error` and `TimedOut bool`. Reconcile after physical completion even
+`Err error`, and `TimedOut` or `Cancelled` (bool) for a batch that its timeout
+or a shutdown of the accumulator stopped. Reconcile after physical completion even
 if the operation produced no result.
 
 ```go
@@ -289,7 +304,9 @@ func reservations(save func(context.Context, []string) ([]limitful.Outcome[int],
 `WithMaxConcurrentBatches` bounds this accumulator's own batching workers.
 Use `WithController` for a shared database budget **without retry**. For
 retrying idempotent writes, omit `WithController` entirely: put the gate
-inside [Retry](retry-decorator.md) so no slot is held during backoff.
+inside [Retry](retry-decorator.md) so no slot is held during backoff. A
+cancelled `c.Do` can return before its insert does, so if you also compensate,
+[wait for the insert](controller.md#wait-for-the-function-when-it-uses-something-you-must-give-back).
 
 ```go
 package examples
@@ -305,7 +322,7 @@ func upserts(c limitful.Controller, insert func(context.Context, []string) error
 	batch := func(ctx context.Context, rows []string) ([]limitful.Outcome[struct{}], error) {
 		err := limitful.RetryDo(ctx, func(a context.Context) error {
 			return c.Do(a, func(work context.Context) error { return insert(work, rows) })
-		}, 3, limitful.FixedBackoff(time.Second))
+		}, limitful.WithDelay(time.Second))
 		if err != nil {
 			return nil, err
 		}

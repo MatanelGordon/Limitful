@@ -99,12 +99,12 @@ overflow, adaptive policy, synchronization and observer settings.
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `int` | required | Positive hard ceiling |
-| `WithMaxQueued` | `int` | 1024 | Finite backlog; zero or negative fails `New` with `ErrInvalidConfig`. [How to size it](controller.md#sizing-the-bounds) |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog; zero or negative fails `New` with `ErrInvalidConfig`. [How to size it](controller.md#sizing-the-bounds). With `WithSynchronization` the queue [can hold more](synchronization-provider.md#how-it-behaves), up to `concurrency` |
 | `WithOverflow`, `WithMaxWaiting` | `Overflow`, `int` | `Reject`, absent | Optional bounded `Wait` |
 | `WithPreAdmissionTimeout`, `WithQueueWaitTimeout` | `time.Duration` | absent | Separate waits |
-| `WithExecutionTimeout` | `time.Duration` | none | Signals work |
+| `WithExecutionTimeout` | `time.Duration` | none | Cancels the work's context |
 | `WithSample` | `func(context.Context, WorkerSnapshot) (int, error)` | fixed allocation from N | Divide, never raise N |
-| `WithSampleInterval`, `WithMaxScalingDelta` | `time.Duration`, `int` | [Undecided](../../utilities/rate-controller.md#defaults), 1 | Sample cadence and change bound |
+| `WithSampleInterval`, `WithMaxScalingDelta` | `time.Duration`, `int` | 1 second, 1 | Sample cadence and change bound |
 | `JobOptions.Cost` | `*int` | nil | Explicit cost is unsupported, even one |
 
 ## Errors and outcomes
@@ -139,7 +139,9 @@ func classifyWrite(err error) error {
 
 [Stage rules](controller.md#recognize-the-source-before-the-cause) apply.
 Cancelling queued work frees space permanently. Cancelling running work
-discards the result, not the physical write. Do not resubmit blindly.
+cancels its context and returns to the caller at once, while the write may
+still happen. Do not resubmit blindly. The [shutdown table](controller.md#shutdown)
+says what `Close` does to each job.
 
 ## Composition
 
@@ -163,7 +165,7 @@ import (
 func refresh(ctx context.Context, c *limitful.RateController, load func(context.Context) error) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.Do(a, load)
-	}, 2, limitful.FixedBackoff(time.Second))
+	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
 }
 ```
 
@@ -215,4 +217,4 @@ func TestQueryLimit(t *testing.T) {
 | TypeScript | C# | Go |
 | --- | --- | --- |
 | Wrap first | Controller or limiter | [One gate, direct or wrapped](decisions.md#go-002-who-owns-the-budget) |
-| AbortSignal | Separate tokens | [Detached work context](decisions.md#go-007-whose-context-runs-the-work) |
+| AbortSignal | Separate tokens | [Work context derived from the caller's](decisions.md#go-007-whose-context-runs-the-work) |

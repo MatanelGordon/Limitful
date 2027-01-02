@@ -1,0 +1,4 @@
+# Ready cases of docs/testing.md that the Go binding does not test, one per
+# line: the ID, a space, and the reason. case-ids.sh reads this file.
+JO-037 A call that shares a job cannot carry job options in Go: WithShareJobBy is an option of Wrap and WrapDo, whose functions take only a context and the input, so there is nothing to reject (D-244, D-252). The context each caller may pass is tested under JO-034.
+ER-002 There is nothing to opt in to: a call returns its error, and no function of the package panics on a failed outcome or unwraps one (D-185). The program decides what to do with the error.

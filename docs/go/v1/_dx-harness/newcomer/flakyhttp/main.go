@@ -36,10 +36,9 @@ type quoteAPI struct {
 }
 
 func newQuoteAPI(base string) (*quoteAPI, error) {
-	// FRICTION: README says "Eight is the maximum number of simultaneous
-	// writes", good. But the default queue size is "Undecided", so I set one
-	// to be sure the backlog is bounded. Execution timeout is also
-	// "Undecided": I set it because the work context drops my deadline.
+	// The queue holds 1024 jobs by default; 256 fits this client. My deadline
+	// reaches the HTTP call through the work context, and the execution
+	// timeout also covers a caller that has none.
 	gate, err := limitful.NewRateController(8,
 		limitful.WithMaxQueued(256),
 		limitful.WithQueueWaitTimeout(2*time.Second),
@@ -53,9 +52,9 @@ func newQuoteAPI(base string) (*quoteAPI, error) {
 // Close follows README "Lifetime": the creator closes.
 func (a *quoteAPI) Close() { a.gate.Close(limitful.Drain) }
 
-// transient decides what Retry may repeat. FRICTION: the docs never say
-// whether ErrQueueFull or an execution ErrTimedOut count as "ordinary
-// failures" that the default predicate retries, so I wrote it out.
+// transient decides what Retry may repeat. The default would repeat every
+// status error and no timeout (retry-decorator.md § What is retried). A quote
+// is a read, so this one skips the 4xx replies and repeats an execution timeout.
 func transient(err error) bool {
 	if e, ok := errors.AsType[*statusError](err); ok {
 		return e.Code == http.StatusTooManyRequests || e.Code >= 500
@@ -67,8 +66,8 @@ func transient(err error) bool {
 	return false
 }
 
-// backoff is hand-written: the docs offer FixedBackoff and
-// ExponentialBackoff but no jitter helper, and this one honors Retry-After.
+// backoff is hand-written: the docs offer WithDelay and ExponentialBackoff
+// but no jitter helper, and this one honors Retry-After.
 func backoff(a limitful.Attempt) time.Duration {
 	if e, ok := errors.AsType[*statusError](a.Err); ok && e.RetryAfter > 0 {
 		return e.RetryAfter
@@ -104,7 +103,7 @@ func (a *quoteAPI) Quote(ctx context.Context, symbol string) ([]byte, error) {
 			}
 			return body, nil
 		})
-	}, 4, backoff, limitful.WithShouldRetry(transient))
+	}, limitful.WithAttempts(4), limitful.WithBackoff(backoff), limitful.WithShouldRetry(transient))
 }
 
 func describe(err error) string {

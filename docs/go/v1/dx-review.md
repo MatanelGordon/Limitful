@@ -8,6 +8,11 @@ Author's note: the tester's suggestions below are alternatives, not the
 final contract. Their code has been placed in standalone compilation units
 so that the same checks apply to this review. See the response for dispositions.
 
+> **The API has changed since these rounds.** They are kept as written. Later
+> owner decisions made work run on its own goroutine, gave retry its defaults
+> and replaced `Group` literals, bare group bounds and `WithOverclock`; see
+> [later owner decisions](decisions.md#later-owner-decisions).
+
 ## Round 1 — 2026-12-19, tester model Claude (Anthropic; exact model ID not exposed)
 
 Harness: `docs/go/v1/_dx-harness/check.sh` -> checked=143 passed=143 failed=0 skipped=0

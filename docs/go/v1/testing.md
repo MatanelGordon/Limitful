@@ -1,8 +1,8 @@
 # Test a gate without sleeping
 
 Run application code against the public interface. The examples here are
-behavioral tests for the proposed implementation; the [DX harness](_dx-harness/README.md)
-only compiles examples against signatures. It cannot establish scheduling behavior.
+tests that you can copy: the [documentation harness](_dx-harness/README.md) runs them
+against the library.
 
 ## Cancel the middle job and prove the space is reusable
 
@@ -77,9 +77,10 @@ func TestRemoveMiddle(t *testing.T) {
 
 ## Cancel after launch
 
-The caller loses its result, but the task sees a live execution context.
-Cancel from inside the callback to eliminate uncertainty about who won the
-launch race. A zero returned value on failure must not leak the task's result.
+The caller hears `ErrCancelled` at once, the work's context is cancelled, and
+the slot stays taken until the function returns. Hold the function on a channel
+to see all three. Cancelling from inside the function removes any doubt about
+who won the launch race.
 
 ```go
 package examples
@@ -93,7 +94,7 @@ import (
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-func TestRunningPayment(t *testing.T) {
+func TestCallerLeavesRunningReport(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := limitful.NewRateController(1, limitful.WithMaxQueued(1))
 		if err != nil {
@@ -102,20 +103,33 @@ func TestRunningPayment(t *testing.T) {
 		defer c.Close(limitful.Drain)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		id, err := limitful.Call(ctx, c, func(work context.Context) (int, error) {
+		release := make(chan struct{})
+		pages, err := limitful.Call(ctx, c, func(work context.Context) (int, error) {
 			cancel()
-			if work.Err() != nil {
-				t.Error("caller stopped payment")
+			if work.Err() == nil {
+				t.Error("the work's context is still alive")
 			}
+			<-release // a function that ignores its context
 			return 42, nil
 		})
 		e, ok := errors.AsType[*limitful.Error](err)
-		if id != 0 || !ok || e.Stage != limitful.Executing || !errors.Is(err, limitful.ErrCancelled) {
-			t.Fatalf("id=%d err=%v", id, err)
+		if pages != 0 || !ok || e.Stage != limitful.Executing || !errors.Is(err, context.Canceled) {
+			t.Errorf("pages=%d err=%v", pages, err)
+		}
+		if n := c.Snapshot().InFlight; n != 1 {
+			t.Errorf("slot released while the function runs: %d in flight", n)
+		}
+		close(release)
+		synctest.Wait()
+		if n := c.Snapshot().InFlight; n != 0 {
+			t.Errorf("slot not released: %d in flight", n)
 		}
 	})
 }
 ```
+
+Test your own function for the same thing: after an error, assert on the
+returned error, not on variables the function writes.
 
 ## Choose a time source
 
@@ -184,13 +198,13 @@ func TestQueueWaitExpires(t *testing.T) {
 		clock.Advance(time.Second - time.Nanosecond)
 		synctest.Wait()
 		if len(queued) != 0 {
-			t.Fatal("expired early")
+			t.Error("expired early")
 		}
 		clock.Advance(time.Nanosecond)
 		err = <-queued
 		e, ok := errors.AsType[*limitful.Error](err)
 		if !ok || !errors.Is(err, limitful.ErrTimedOut) || e.Stage != limitful.QueueWait {
-			t.Fatalf("expected queue-wait timeout, got %v", err)
+			t.Errorf("expected queue-wait timeout, got %v", err)
 		}
 		close(release)
 		if err := <-running; err != nil {
@@ -199,6 +213,10 @@ func TestQueueWaitExpires(t *testing.T) {
 	})
 }
 ```
+
+While a job is held, report with `t.Error`, not `t.Fatal`: leaving the test
+there runs the deferred `Close`, which waits for that job, and `synctest`
+reports a deadlock instead of your message.
 
 The controller reads time and schedules wake-ups only through the clock you
 pass, so your own `time.Sleep` calls do not move a `ManualClock`. Pass the
@@ -246,7 +264,9 @@ its own driver goroutine, or use a `synctest` bubble.
 
 `WithClock` accepts any `Clock` with `Now() time.Time` and
 `AfterFunc(time.Duration, func()) func() bool`. Return a stop function that
-reports whether it prevented the callback. Use a single monotonic timeline
+reports whether it prevented the callback. Limitful may call all of these while
+it holds a lock that the callback needs, so none of them may run the callback or
+wait for a running one. Use a single monotonic timeline
 for reads and wake-ups. The adapter below moves the epoch while preserving
 timer durations; wrap a simulation scheduler the same way.
 

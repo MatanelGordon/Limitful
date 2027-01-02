@@ -2,10 +2,10 @@
 
 ## Quick start
 
-Configure a fixed set of billing lanes once. Each `Group[I]` has a name,
-a positive concurrency, a queue bound and a pure predicate over the routing
-input. A zero `MaxQueued` means the default bound of 1024
-([GO-004](decisions.md#go-004-how-are-settings-validated)).
+Configure a fixed set of billing lanes once. `NewGroup` takes a name, a
+positive concurrency and a pure predicate over the routing input, so leaving
+one out does not compile ([D-255](../../decisions.md#d-255-go-static-groups-are-built-with-newgroup)).
+`MaxQueued(n)` bounds the lane's queue; without it the bound is 1024.
 
 ```go
 package examples
@@ -16,19 +16,28 @@ import (
 
 func lanes() (*limitful.GroupedRateController[string], error) {
 	return limitful.NewGroupedRateController([]limitful.Group[string]{
-		{Name: "card", Concurrency: 6, MaxQueued: 200, Match: func(s string) bool { return s == "card" }},
-		{Name: "bank", Concurrency: 2, MaxQueued: 50, Match: func(s string) bool { return s == "bank" }},
+		limitful.NewGroup("card", 6, func(s string) bool { return s == "card" }, limitful.MaxQueued(200)),
+		limitful.NewGroup("bank", 2, func(s string) bool { return s == "bank" }, limitful.MaxQueued(50)),
 	})
 }
 ```
 
 ## How it behaves
 
-`For(input)` returns a borrowed `*GroupGate` with `Do` and `DoWith`. Routing
-is evaluated at submission. Use disjoint predicates: overlap precedence is
-[Undecided](../../utilities/grouped-rate-controller.md#open-items). With a
-global ceiling the longest-waiting **eligible** job wins; a full group
-doesn't block an eligible sibling. Acquire group and global slots together.
+`For(input)` returns a borrowed `*GroupGate` with `Do` and `DoWith`. It routes
+every job anew, at submission: the first group in your order whose predicate
+accepts the input takes it. The shared design still leaves that order
+[open](../../utilities/grouped-rate-controller.md#open-items), so prefer
+disjoint predicates.
+
+Every group has a queue of its own. Under a global ceiling, free room goes to the
+job that was queued first among those whose group has a free slot, so a full
+group doesn't block its siblings. A job takes its group slot and its global slot
+together.
+
+With [`WithAdaptive`](adaptive-capacity-policy.md#groups) on a group, its own
+concurrency is the ceiling and its policy chooses the limit below it. Each
+group adapts to the outcomes of its own jobs; the global ceiling does not move.
 
 ## Recipes
 
@@ -73,8 +82,8 @@ import (
 
 func shipping() (*limitful.GroupedRateController[string], error) {
 	groups := []limitful.Group[string]{
-		{Name: "express", Concurrency: 6, MaxQueued: 60, Match: func(s string) bool { return s == "express" }},
-		{Name: "standard", Concurrency: 4, MaxQueued: 400, Match: func(s string) bool { return s == "standard" }},
+		limitful.NewGroup("express", 6, func(s string) bool { return s == "express" }, limitful.MaxQueued(60)),
+		limitful.NewGroup("standard", 4, func(s string) bool { return s == "standard" }, limitful.MaxQueued(400)),
 	}
 	return limitful.NewGroupedRateController(groups,
 		limitful.WithGlobalConcurrency(8), limitful.WithDefaultGroup("standard"))
@@ -84,7 +93,7 @@ func shipping() (*limitful.GroupedRateController[string], error) {
 ### Give one tier a smaller backlog
 
 Set the bound on the group, not on a second controller that could consume
-the same connections independently. Per-group timers go in `Options`.
+the same connections independently. Per-group timers are options too.
 
 ```go
 package examples
@@ -97,9 +106,9 @@ import (
 
 func previews() (*limitful.GroupedRateController[bool], error) {
 	return limitful.NewGroupedRateController([]limitful.Group[bool]{
-		{Name: "preview", Concurrency: 1, MaxQueued: 4, Match: func(test bool) bool { return test },
-			Options: []limitful.GroupOption{limitful.WithQueueWaitTimeout(time.Second)}},
-		{Name: "live", Concurrency: 8, MaxQueued: 500, Match: func(test bool) bool { return !test }},
+		limitful.NewGroup("preview", 1, func(test bool) bool { return test },
+			limitful.MaxQueued(4), limitful.WithQueueWaitTimeout(time.Second)),
+		limitful.NewGroup("live", 8, func(test bool) bool { return !test }, limitful.MaxQueued(500)),
 	})
 }
 ```
@@ -108,15 +117,15 @@ func previews() (*limitful.GroupedRateController[bool], error) {
 
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `groups` | `[]Group[I]` | required | Static, distinct `Name string`, `Concurrency int`, `Match func(I) bool` |
-| `Group.MaxQueued` | `int` | 1024 when zero | Finite backlog for that group; negative fails `New` with `ErrInvalidConfig` |
-| `Options` | `[]GroupOption` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers and sampling; clock, observation and coordination belong to owner |
+| `groups` | `[]Group[I]` | required | From `NewGroup(name string, concurrency int, match func(I) bool, ...GroupOption)`. An empty or duplicate name, a non-positive concurrency, a nil predicate or a zero `Group[I]{}` fails `New` with `ErrInvalidConfig` |
+| `MaxQueued(n)` on `NewGroup` | `QueueBound` | 1024 | Finite backlog for that group |
+| Other `GroupOption`s | on `NewGroup` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers, sampling and [adaptation](adaptive-capacity-policy.md#groups) (`WithAdaptive`, `WithClassify`, `WithSafety`); clock, observation, coordination and shutdown belong to the owner |
 | Constructor options | `...GroupedOption` | none | Owner settings below |
-| `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares |
+| `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares. A group limit above it can never be used in full: `New` accepts that, and `Warnings() []ConfigWarning` names the group |
 | `WithDefaultGroup` | `string` | absent | Name of an existing fallback group |
-| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Shared time and joint claims |
+| `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every group, counted from the first [`Close`](controller.md#shutdown) |
+| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Time source; [limits shared by all instances](synchronization-provider.md#how-it-behaves) |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
-| Queue scope | implementation | [Undecided](../../utilities/grouped-rate-controller.md#defaults) | One finite queue per group, rejection by default |
 
 ## Errors and outcomes
 
@@ -148,13 +157,14 @@ func routingError(err error) error {
 
 ## Cancellation and deadlines
 
-Remove an expired waiter from arbitration. Once started, neither caller
-cancellation nor `Close(CancelPending)` releases either slot early. The owner
-closes all lanes; `For` is not another lifetime.
+An expired waiter leaves the arbitration. Once started, a job keeps its group
+slot and its global slot until its function returns, whoever
+[cancelled it](controller.md#who-stops-what). The owner closes all lanes;
+`For` is not another lifetime.
 
 ## Composition
 
-Put [Retry](retry-decorator.md) around `c.For(method).Do` on each attempt.
+Put [Retry](retry-decorator.md) around `c.For(method).Do`.
 For batched payments, group before batching if a batch must never mix lanes.
 Use [dynamic grouping](dynamic-group-controller.md) for unknown keys instead.
 
@@ -173,14 +183,16 @@ import (
 func reconcile(ctx context.Context, c *limitful.GroupedRateController[string], read func(context.Context) error) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.For("bank").Do(a, read)
-	}, 2, limitful.FixedBackoff(time.Second))
+	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
 }
 ```
 
 ## Observability
 
-`Snapshot().InFlight` is global; `Snapshot().Groups[name].InFlight` and
-`.Allocation` are detached group counters. `ItemComplete` includes `Group`.
+`Snapshot().InFlight` and `.Queued` count all groups together.
+`Snapshot().Groups[name]` has the same counters for one group, and its
+`Allocation`: the jobs it may run at once now. `ItemComplete`, and the capacity
+events of an adaptive group, include `Group`.
 
 ## Testing
 
@@ -201,7 +213,7 @@ import (
 func TestCancelledLane(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := limitful.NewGroupedRateController([]limitful.Group[string]{
-			{Name: "bank", Concurrency: 1, MaxQueued: 1, Match: func(s string) bool { return s == "bank" }},
+			limitful.NewGroup("bank", 1, func(s string) bool { return s == "bank" }, limitful.MaxQueued(1)),
 		})
 		if err != nil {
 			t.Fatal(err)
