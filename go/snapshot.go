@@ -36,3 +36,11 @@ type WorkerSnapshot struct {
 	// DesiredWorkers is the number the last valid sample asked for.
 	DesiredWorkers int
 }
+
+// RateSnapshot is the state of a [RateController] at one instant.
+type RateSnapshot struct {
+	QueueSnapshot
+	// WorkerSnapshot describes the concurrency in force. A rate controller has
+	// one worker for each job it may run at once.
+	WorkerSnapshot
+}
