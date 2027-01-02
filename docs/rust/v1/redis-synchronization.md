@@ -12,8 +12,8 @@ crate borrows a connection through a small adapter. Semantics:
 
 ```toml
 [dependencies]
-limitful = "1"
-limitful-redis = "1"   # redis-rs adapter by default; features = ["fred"] for fred
+limitful = "0.1"
+limitful-redis = "0.1"   # redis-rs adapter by default; features = ["fred"] for fred
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 ```
 

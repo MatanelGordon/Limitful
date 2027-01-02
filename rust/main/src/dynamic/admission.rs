@@ -3,9 +3,12 @@
 
 use std::{sync::Arc, time::Duration};
 
+use tokio_util::sync::CancellationToken;
+
 use super::registry::{Owner, Peek};
 use crate::{
-    Clock, ControllerEvent, DynamicKey, JobId, JobOptions, RejectReason,
+    CancelCause, CancelStage, Clock, ControllerEvent, DynamicKey, Error, JobId, JobOptions,
+    JobOutcome, RejectReason,
     engine::{Admission, Admitted, Entry, Readiness, Request},
     error::Refusal,
 };
@@ -20,6 +23,12 @@ pub(super) struct Seat<K> {
 impl<K: DynamicKey> Owner<K> {
     /// Submits a job to the child of `key`.
     fn admit(&self, key: &K, mut request: Request) -> Result<Admitted, Refusal> {
+        // A job whose token has already fired will never run. It must not
+        // create a group, or cost an idle group its place.
+        let token = request.options.cancellation.as_ref();
+        if token.is_some_and(CancellationToken::is_cancelled) && self.find(key).is_none() {
+            return Err(self.cancelled_before(key, request));
+        }
         loop {
             let engine = match self.resolve(key) {
                 Ok(engine) => engine,
@@ -34,6 +43,28 @@ impl<K: DynamicKey> Owner<K> {
                 Entry::Retired(untouched) => request = *untouched,
             }
         }
+    }
+
+    /// Ends a job that was cancelled before it was submitted, for a key that has
+    /// no child. It is announced as a child announces it.
+    fn cancelled_before(&self, key: &K, request: Request) -> Refusal {
+        let stage = CancelStage::PreAdmission;
+        let config = &self.config;
+        let job_id = request.options.id.unwrap_or_else(JobId::generate);
+        config.hub.push(|| ControllerEvent::JobFinished {
+            controller_id: Arc::clone(&config.name),
+            occurred_at: config.clock.now(),
+            task_name: request.task_name,
+            group: Some(key.to_string().into()),
+            job_id,
+            outcome: JobOutcome::Cancelled {
+                stage,
+                cause: CancelCause::Caller,
+            },
+            duration: Duration::ZERO,
+        });
+        config.hub.deliver();
+        Error::Cancelled { stage }
     }
 
     /// Announces a refusal that no child can announce, and returns it.
@@ -72,7 +103,7 @@ impl<K: DynamicKey> Seat<K> {
             Peek::NoRoom => return None,
             Peek::Room => {}
         }
-        let blueprint = (config.configure)(&self.key).blueprint().ok()??;
+        let blueprint = self.owner.ask(&self.key).blueprint().ok()??;
         let ceiling = config.ceiling.as_ref();
         if ceiling.is_some_and(|ceiling| !ceiling.has_room(u64::MAX)) {
             return None;
@@ -93,22 +124,29 @@ impl<K: DynamicKey> Admission for Seat<K> {
         self.owner.admit(&self.key, request)
     }
 
+    /// The clock of the key's child. For a key that has none yet, it is the
+    /// clock the key's policy names, which means asking `configure_group`: a
+    /// deadline must be read on the time line of the child that will take the
+    /// job, and that child exists only after the submission.
     fn clock(&self) -> Arc<dyn Clock> {
-        match self.owner.live(&self.key) {
-            Some(engine) => Arc::clone(engine.clock()),
-            None => Arc::clone(&self.owner.config.clock),
+        if let Some(engine) = self.owner.live_child(&self.key) {
+            return Arc::clone(engine.clock());
         }
+        let policy = self.owner.ask(&self.key);
+        let named = policy.blueprint().ok().flatten();
+        let named = named.and_then(|blueprint| blueprint.clock);
+        named.unwrap_or_else(|| Arc::clone(&self.owner.config.clock))
     }
 
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal {
-        match self.owner.live(&self.key) {
+        match self.owner.live_child(&self.key) {
             Some(engine) => Admission::refuse(&*engine, job_id, task_name, refusal),
             None => self.owner.refuse(&self.key, job_id, task_name, refusal),
         }
     }
 
     fn announce_coalesced(&self, task_name: Option<Arc<str>>, job_id: JobId, caller_id: JobId) {
-        if let Some(engine) = self.owner.live(&self.key) {
+        if let Some(engine) = self.owner.live_child(&self.key) {
             return engine.announce_coalesced(task_name, job_id, caller_id);
         }
         let config = &self.owner.config;

@@ -20,8 +20,8 @@ use crate::{
 ///
 /// [`idle_time_to_live`](Self::idle_time_to_live) and
 /// [`max_active_groups`](Self::max_active_groups) are required, in any order:
-/// `build` exists only once both are set. Without them the number of groups
-/// would have no bound.
+/// `build` compiles only once both are set, and the error names the one that
+/// is missing. Without them the number of groups would have no bound.
 ///
 /// ```
 /// use limitful::{DynamicGroupController, GroupPolicy};
@@ -34,9 +34,9 @@ use crate::{
 /// assert!(tenants.is_ok());
 /// ```
 ///
-/// Without a time to live there is no `build`:
+/// Without a time to live `build` does not compile:
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use limitful::{DynamicGroupController, GroupPolicy};
 ///
 /// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
@@ -46,7 +46,7 @@ use crate::{
 ///
 /// Nor without a bound on the groups:
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use limitful::{DynamicGroupController, GroupPolicy};
 /// use std::time::Duration;
 ///
@@ -64,9 +64,40 @@ pub struct DynamicBuilder<K, Ttl = Unset, Max = Unset> {
     global_concurrency: Option<usize>,
     clock: Arc<dyn Clock>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<ControllerEvent>>,
+    listeners: Vec<Listener<ControllerEvent>>,
     required: PhantomData<fn() -> (Ttl, Max)>,
 }
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::Set {}
+}
+
+/// Says that a [`DynamicBuilder`] has its `idle_time_to_live`.
+///
+/// Only [`Set`] implements it. It exists so that a `build()` without the
+/// option is a compile error that names the option.
+#[diagnostic::on_unimplemented(
+    message = "`idle_time_to_live` is required, and this builder has none yet",
+    label = "call `.idle_time_to_live(..)` before `.build()`",
+    note = "without a time to live, groups that nobody uses would keep their place for ever"
+)]
+pub trait IdleTimeToLiveIsSet: sealed::Sealed {}
+
+impl IdleTimeToLiveIsSet for Set {}
+
+/// Says that a [`DynamicBuilder`] has its `max_active_groups`.
+///
+/// Only [`Set`] implements it. It exists so that a `build()` without the
+/// option is a compile error that names the option.
+#[diagnostic::on_unimplemented(
+    message = "`max_active_groups` is required, and this builder has none yet",
+    label = "call `.max_active_groups(..)` before `.build()`",
+    note = "without a bound, every new key would add a group"
+)]
+pub trait MaxActiveGroupsIsSet: sealed::Sealed {}
+
+impl MaxActiveGroupsIsSet for Set {}
 
 impl<K: DynamicKey> DynamicBuilder<K> {
     pub(super) fn new(configure: Box<dyn Fn(&K) -> GroupPolicy + Send + Sync>) -> Self {
@@ -77,7 +108,7 @@ impl<K: DynamicKey> DynamicBuilder<K> {
             global_concurrency: None,
             clock: Arc::new(TokioClock),
             name: None,
-            listener: None,
+            listeners: Vec::new(),
             required: PhantomData,
         }
     }
@@ -131,8 +162,11 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     }
 
     /// Attaches a listener that sees every event from the first one.
+    ///
+    /// Call it once per listener: each call adds one, and they are called in
+    /// the order they were added.
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
-        self.listener = Some(Arc::new(listener));
+        self.listeners.push(Arc::new(listener));
         self
     }
 
@@ -144,16 +178,19 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
             global_concurrency: self.global_concurrency,
             clock: self.clock,
             name: self.name,
-            listener: self.listener,
+            listeners: self.listeners,
             required: PhantomData,
         }
     }
 }
 
-impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
+impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     /// Checks the options and creates the controller. Nothing runs yet, and
     /// `configure_group` is not called: each key's policy is checked when its
     /// group is created.
+    ///
+    /// It compiles only once `idle_time_to_live` and `max_active_groups` are
+    /// set, which is what its two bounds say.
     ///
     /// # Errors
     ///
@@ -176,7 +213,11 @@ impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
     /// let option = "idle_time_to_live";
     /// assert!(matches!(never_expires, Err(ConfigError::Invalid { option: o, .. }) if o == option));
     /// ```
-    pub fn build(self) -> Result<DynamicGroupController<K>, ConfigError> {
+    pub fn build(self) -> Result<DynamicGroupController<K>, ConfigError>
+    where
+        Ttl: IdleTimeToLiveIsSet,
+        Max: MaxActiveGroupsIsSet,
+    {
         let unbounded = |option, lowest: &str| {
             let reason = format!("must be {lowest}, and no value removes the bound");
             Err(ConfigError::invalid(option, reason))
@@ -195,6 +236,10 @@ impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
                 "must be at least 1",
             ));
         }
+        let hub = Hub::new(None);
+        for listener in self.listeners {
+            hub.subscribe(move |event| listener(event)).detach();
+        }
         let owner = Owner::new(Config {
             name: name_or_generated(self.name, "dynamic"),
             configure: self.configure,
@@ -204,7 +249,7 @@ impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
                 .global_concurrency
                 .map(|limit| Arc::new(Ceiling::new(limit))),
             clock: self.clock,
-            hub: Hub::new(self.listener),
+            hub,
         });
         Ok(DynamicGroupController { owner })
     }
