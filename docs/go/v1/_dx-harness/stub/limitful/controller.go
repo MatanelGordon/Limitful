@@ -176,7 +176,7 @@ type RetrySnapshot struct {
 type ProviderSnapshot struct {
 	LiveInstances int
 	Degraded      bool
-	LocalShare    int
+	LimitDivisor  int
 	Reconciling   bool
 }
 

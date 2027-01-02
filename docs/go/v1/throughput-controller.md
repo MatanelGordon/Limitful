@@ -29,6 +29,11 @@ sliding windows count the trailing period; a token bucket stores replenished
 credits up to its capacity. None limits outstanding callbacks. Smoothing,
 minimum spacing and optional quota are **additional** gates, not strategies.
 
+A sliding window is exact for 4096 distinct start times per period. A busier one
+may delay a job by up to 1/4096 of the period, and never starts one early.
+`ThroughputStrategy` has `Kind()` and `Capacity()`, for a
+[synchronization provider](synchronization-provider.md) that must apply it.
+
 ## Recipes
 
 ### Charge by export size
@@ -52,8 +57,9 @@ func exportLedger(ctx context.Context, c *limitful.ThroughputController, send fu
 
 ### Smooth a rolling limit
 
-Avoid a burst when a backlog forms. Missing a scheduled start never creates
-a debt of starts to repay on the next tick.
+Avoid a burst when a backlog forms. After a start that costs `cost` credits the
+next one waits `cost` × `per` / `limit`, counted from when the job really
+started, so lost time is never caught up.
 
 ```go
 package examples
@@ -74,8 +80,8 @@ func messages() (*limitful.ThroughputController, error) {
 ### Bound bursts and total spend
 
 Use a token bucket with capacity ten, then cap spending independently with
-a manual allowance. A depleted manual quota needs an external adjustment;
-don't claim to know when it will arrive.
+a manual allowance. A depleted manual quota needs `AdjustQuota`, also during a
+drain: `Close(Drain)` waits for it when queued jobs lack credits.
 
 ```go
 package examples
@@ -99,7 +105,7 @@ func translations() (*limitful.ThroughputController, error) {
 | --- | --- | --- | --- |
 | `limit`, `per` | `int`, `time.Duration` | required | Positive nominal credits and period |
 | `strategy` | `ThroughputStrategy` | required | `FixedWindow()`, `SlidingWindow()` or `TokenBucket(capacity int)` |
-| `WithSmooth` | `bool` | false | Pace rather than catch up |
+| `WithSmooth` | `bool` | false | Pace rather than catch up. Like the next two options, refused together with [`WithSynchronization`](synchronization-provider.md#options-and-defaults) |
 | `WithMinimumStartSpacing` | `time.Duration` | absent | Additional launch separation |
 | `WithQuota` | `Quota` | absent | `ManualQuota(initial)`, `RefillQuota(capacity, amount, every)` or `ResetQuota(capacity, every)`; counts are int, intervals durations |
 | `JobOptions.Cost` | `*int` | nil means 1 | Spent, not held |
@@ -108,14 +114,23 @@ func translations() (*limitful.ThroughputController, error) {
 | `WithOverflow`, stage options | [shared types](controller.md#common-options-and-defaults) | `Reject`, no waiting timers, no execution timeout | Same queue rules |
 | `WithAdaptive` | `AdaptiveCapacityPolicy` | off | Moves the rate below `limit`, which stays [the ceiling](adaptive-capacity-policy.md) |
 
-Owner calls `AdjustQuota(delta int) error` for manual changes. Reject an
-invalid adjustment without partial updates. A token bucket and a refilling or
-resetting quota start full. Live-update arbitration remains [Undecided](../../utilities/throughput-controller.md#unresolved-design-questions).
+A token bucket and every quota start full. `AdjustQuota(delta int) error` adds
+credits, or takes them away, and starts the queued jobs that this allows:
+
+- A manual quota has no upper bound: the balance may exceed the initial number,
+  and a job that costs more than the balance queues until you add credits. A
+  refilling or resetting quota stops at its capacity.
+- Taking away more than the balance changes nothing and returns
+  `ErrInvalidConfig`. So does a controller without a quota.
+- It works during a drain, and returns `ErrClosed` after the shutdown.
 
 ## Errors and outcomes
 
-Impossible costs are invalid. Distinguish a provably missed deadline from a
-job that entered a queue and then timed out.
+A cost that could never be available at once returns `ErrInvalidJobOptions`.
+Distinguish a provably missed deadline from a job that entered a queue and then
+timed out. At submission `ErrDeadlineUnreachable` counts the strategy, smoothing
+and spacing, but not queued jobs, which may be cancelled, or the quota, which you
+may raise.
 
 ```go
 package examples

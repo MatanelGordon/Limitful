@@ -34,10 +34,11 @@ func (r *Receipt[O]) Result() (O, error)    { panic("unimplemented") }
 
 // Compensation describes an affected batch.
 type Compensation[I, O any] struct {
-	Items    []I
-	Results  []Outcome[O]
-	Err      error
-	TimedOut bool
+	Items     []I
+	Results   []Outcome[O]
+	Err       error
+	TimedOut  bool
+	Cancelled bool
 }
 
 // AsyncAccumulator batches concurrent Submit calls (async-accumulator.md).

@@ -46,7 +46,7 @@ example output, and skips a marked fragment.
 | --- | --- |
 | `check.sh` | Entry point (forces `GOTOOLCHAIN=go1.27.5`, `GOWORK=off`, `-mod=readonly`) |
 | `go.mod`, `go.sum` | Harness module (`go 1.27.0`). Real third-party modules: go-redis v9, grpc, conc, x/sync, client_golang, otel |
-| `stub/limitful` | Module `github.com/MatanelGordon/Limitful/go` (`go 1.26.0`): every documented type, function, option, error and event; bodies `panic("unimplemented")`. Includes the `limitfultest` package (`ManualClock`) |
+| `stub/limitful` | Module `github.com/MatanelGordon/Limitful/go` (`go 1.26.0`): every documented type, function, option, error and event; bodies `panic("unimplemented")`. Includes the packages `limitfultest` (`ManualClock`) and `limitfultest/providertest` |
 | `stub/redis`, `stub/opentelemetry`, `stub/grpc`, `stub/prometheus` | The separate adapter modules from GO-016 |
 | `tools/dxcheck` | Extractor and checker, with its self-test |
 | `tools/deps` | Blank imports that pin the real third-party modules in `go.mod` |

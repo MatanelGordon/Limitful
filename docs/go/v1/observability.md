@@ -16,7 +16,7 @@ returned, including those whose [caller has already left](controller.md#who-stop
 | `GroupedSnapshot`, `DynamicSnapshot` | Embedded `QueueSnapshot` plus `Groups map[string]GroupSnapshot` (InFlight, Allocation) or `ActiveGroups`, respectively |
 | `BatchSnapshot`, `WeightedSnapshot` | Queue fields, `BatchSize`, `InFlightBatches`; weighted embeds `BatchSnapshot` and adds `QueuedWeight` |
 | `RetrySnapshot` | Deferred queue `Attempts`, `Delayed` |
-| `ProviderSnapshot` | Provider or healthcheck `LiveInstances`, `LocalShare`, `Degraded bool`, `Reconciling bool` |
+| `ProviderSnapshot` | Provider or healthcheck `LiveInstances`, `LimitDivisor`, `Degraded bool`, `Reconciling bool` |
 | `ProbeSnapshot[T]` | [Reading and freshness](probe.md#observability) |
 
 ## Channel or callback?

@@ -29,7 +29,21 @@ func (c *RateController) Warnings() []ConfigWarning          { panic("unimplemen
 func (c *RateController) Subscribe(buffer int) *Subscription { panic("unimplemented") }
 
 // ThroughputStrategy is a positional constructor argument.
-type ThroughputStrategy struct{ _ [0]func() }
+type ThroughputStrategy struct{ kind StrategyKind }
+
+func (s ThroughputStrategy) Kind() StrategyKind { panic("unimplemented") }
+func (s ThroughputStrategy) Capacity() int      { panic("unimplemented") }
+
+// StrategyKind tells the strategies apart.
+type StrategyKind int
+
+const (
+	FixedWindowKind StrategyKind = iota + 1
+	SlidingWindowKind
+	TokenBucketKind
+)
+
+func (k StrategyKind) String() string { panic("unimplemented") }
 
 func FixedWindow() ThroughputStrategy             { panic("unimplemented") }
 func SlidingWindow() ThroughputStrategy           { panic("unimplemented") }
