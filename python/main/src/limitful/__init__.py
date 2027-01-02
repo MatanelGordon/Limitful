@@ -68,6 +68,7 @@ from ._events import (
     SynchronizationDegraded,
     SynchronizationRecovered,
 )
+from ._groups import Group, GroupConfig
 from ._options import (
     FixedWindow,
     JobInfo,
@@ -126,8 +127,10 @@ __all__ = [
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
+    "Group",
     "GroupCapacityReached",
     "GroupCapacityReachedError",
+    "GroupConfig",
     "GroupCreated",
     "GroupEvicted",
     "GroupResolutionError",

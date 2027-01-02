@@ -390,6 +390,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+Group names are often credentials, such as API keys. The name is in
+`error.group` and never in the library's message, but your own exception,
+chained as `__cause__`, may still show it.
+
 ## Cancellation and deadlines
 
 Cancellation, timeouts, and deadlines belong to the child and behave exactly as

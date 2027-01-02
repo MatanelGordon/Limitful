@@ -21,7 +21,7 @@ import asyncio
 import inspect
 import sys
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Self
@@ -332,10 +332,16 @@ class EventHub:
 
     def emit(self, event: LimitfulEvent) -> None:
         """Deliver `event` to every listener, after any event already being delivered."""
+        self.emit_all((event,))
+
+    def emit_all(self, events: Sequence[LimitfulEvent]) -> None:
+        """Deliver `events` in order: what a listener emits meanwhile comes after the last one."""
         if not self._listeners:
             return
         # Captured now, so a listener added later never sees an earlier event.
-        self._pending.append((event, tuple(self._listeners.items())))
+        subscribed = tuple(self._listeners.items())
+        # All queued before any is delivered, so a re-entrant emit cannot get in between.
+        self._pending.extend((event, subscribed) for event in events)
         if self._delivering:
             return
         self._delivering = True
