@@ -18,8 +18,8 @@ from ._values import ProbeSnapshot, ProbeValue
 
 T = TypeVar("T")
 
-# The neutral contract asks for "slightly longer than every" and names no number.
-_FRESH_FACTOR = 1.5
+# In intervals: one slow or failed read must not make a healthy value stale (D-264).
+_FRESH_FACTOR = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +145,7 @@ class Probe(Resource, Generic[T]):
         age = max(0.0, self._clock.now() - sample.sampled_at)
         return ProbeValue(
             value=sample.value,
-            is_fresh=age <= self._fresh_for,
+            is_fresh=age < self._fresh_for,
             sampled_at=sample.sampled_at,
             age=age,
             generation=sample.generation,
