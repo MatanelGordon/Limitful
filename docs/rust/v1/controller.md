@@ -485,8 +485,9 @@ Timeouts are per stage and configured on the controller, never as one bare
 
 A `deadline` is checked twice: at submission, where a controller rejects only
 when it can **prove** the start is too late (`DeadlineUnreachable`), and again
-just before launch, where an expired deadline is a `QueueWait` timeout. A
-`RateController` never rejects on a guess.
+just before launch, where an expired deadline is a `QueueWait` timeout, also
+for a caller that is still waiting for queue room. A `RateController` never
+rejects on a guess.
 
 ## Errors and outcomes
 
@@ -536,7 +537,7 @@ impl Crm {
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
-| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): every attempt failed | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
+| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, or a failure that `Retry` declined to repeat followed earlier failures | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
 | `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
 
 `is_rejection()` is `true` exactly for the variants the controller refused at
@@ -618,6 +619,11 @@ pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Opt
 `estimated_start_at` returns `None` when no honest estimate exists — always
 the case for a `RateController` without history — and never a made-up number
 ([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
+
+`can_start_now` is `false` for options that submission would refuse: a
+`deadline` that has passed, or a token that has fired. `estimated_start_at`
+does not look at the deadline, so it still reports a start that lies after it;
+that is what lets you tell a client how long to wait.
 
 ## Snapshots and events
 
@@ -736,6 +742,74 @@ pub async fn on_sigterm_with_deadline(limit: RateController) {
     }
 }
 ```
+
+### Process signals
+
+Limitful never listens for process signals: the application decides what each
+one means and calls `close` itself. A sound default:
+
+| Signal | Meaning | Do |
+| --- | --- | --- |
+| `SIGTERM` | A deploy or a stop | `close(Shutdown::Drain)`, with a `graceful_shutdown_period` on the builder so that the drain ends before the platform kills the process |
+| `SIGINT` (Ctrl+C) | A person wants out | `close(Shutdown::Drain)`; on a second press, `close(Shutdown::CancelPending)` |
+| `SIGABRT` | The process is aborting | Nothing: it cannot be relied on to run your code |
+
+```rust
+use limitful::{RateController, Shutdown};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let limit = RateController::builder(16)
+        .graceful_shutdown_period(Duration::from_secs(20))
+        .build()?;
+    // .. start serving through `limit` ..
+    stop_on_signal(&limit).await?;
+    limit.closed().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn stop_on_signal(limit: &RateController) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        // A deploy or a stop: queued and running jobs complete, within the grace period.
+        _ = terminate.recv() => limit.close(Shutdown::Drain),
+        _ = interrupt.recv() => {
+            limit.close(Shutdown::Drain);
+            tokio::select! {
+                () = limit.closed() => {}
+                // A second Ctrl+C: give up on the queue.
+                _ = interrupt.recv() => limit.close(Shutdown::CancelPending),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn stop_on_signal(limit: &RateController) -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await?;
+    limit.close(Shutdown::Drain);
+    tokio::select! {
+        () = limit.closed() => {}
+        // A second Ctrl+C: give up on the queue.
+        pressed = tokio::signal::ctrl_c() => {
+            pressed?;
+            limit.close(Shutdown::CancelPending);
+        }
+    }
+    Ok(())
+}
+```
+
+The grace period belongs to the controller, not to a signal, so it bounds
+every shutdown. After the second Ctrl+C the queue is cancelled at once, and
+running work still gets what is left of the period; build the controller
+without a period if the second press should stop running work at once.
 
 Shutdown belongs to the whole controller. A group handle
 (`tenants.group(key)`) has no `close`: whether one group

@@ -1,15 +1,15 @@
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RetryPriority {
-    Full,
-    None,
-    Probabilistic(f64),
-}
 pub struct RetryContext<'a, E> {
     pub attempt: u32,
     pub error: &'a Error<E>,
     pub elapsed: Duration,
+}
+impl<E> RetryContext<'_, E> {
+    /// From `0.0` up to, not including, `1.0`; from `Retry::random` when that is set.
+    pub fn random(&self) -> f64 {
+        todo!()
+    }
 }
 pub struct Attempt {
     pub attempt: u32,
@@ -84,7 +84,7 @@ impl<E> Retry<E> {
         todo!()
     }
     options!(classify: impl Fn(&Error<E>) -> OutcomeClass + Send + Sync + 'static,
-        retry_priority: RetryPriority, random: impl Fn() -> f64 + Send + Sync + 'static,
+        random: impl Fn() -> f64 + Send + Sync + 'static,
         clock: impl Clock, on_event: impl Fn(&RetryEvent<'_,E>) + Send + Sync + 'static);
     pub async fn run<T, Fut>(&self, work: impl FnMut() -> Fut) -> Result<T, Error<E>>
     where

@@ -53,7 +53,7 @@ pub use options::{
     EstimateBasis, JobId, JobOptions, Overflow, Shutdown, StartDeadline, StartEstimate,
 };
 pub use rate::{RateBuilder, RateController, RateSnapshot, Totals};
-pub use retry::{Attempt, OutcomeClass, Retry, RetryContext, RetryEvent, RetryPriority};
+pub use retry::{Attempt, OutcomeClass, Retry, RetryContext, RetryEvent};
 pub use run::Run;
 pub use shared::{Coalesced, CoalescedCall};
 pub use spawn::JobHandle;

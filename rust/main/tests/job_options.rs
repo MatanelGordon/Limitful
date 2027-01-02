@@ -8,7 +8,7 @@ use std::{error::Error as _, pin::pin, time::Duration};
 use common::{Log, MS, hold, must_not_run, ok, record};
 use futures::{future::join_all, poll};
 use limitful::{
-    CancelStage, CancellationToken, ControllerEvent, Error, JobOptions, ManualClock,
+    CancelStage, CancellationToken, ControllerEvent, Error, JobOptions, ManualClock, Overflow,
     RateController, StartDeadline, TimeoutStage,
 };
 
@@ -132,6 +132,51 @@ async fn an_expired_deadline_never_starts() {
     );
 }
 
+// JO-020 outside the queue: the caller's deadline is a queue-wait limit wherever
+// the job waits (D-115), and the controller's own limit keeps its stage
+#[tokio::test]
+async fn a_deadline_outside_the_queue_is_a_queue_wait_timeout() {
+    let clock = ManualClock::new();
+    let limit = RateController::builder(1)
+        .max_queued(0)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND * 5)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let deadline = JobOptions::new().deadline(StartDeadline::within(SECOND));
+    let late = limit.spawn_with(deadline, must_not_run());
+    let patient = limit.spawn(must_not_run());
+    assert_eq!(limit.snapshot().waiting_for_queue, 2);
+    clock.advance(SECOND).await;
+    let timed_out = |stage| Err(Error::TimedOut { stage });
+    assert_eq!(late.await, timed_out(TimeoutStage::QueueWait));
+    clock.advance(SECOND * 4).await;
+    assert_eq!(patient.await, timed_out(TimeoutStage::PreAdmission));
+    held.finish(()).await;
+}
+
+// JO-013: a job whose deadline has passed or whose token has fired would be
+// refused, so it cannot start now; the estimate is about the controller alone
+#[tokio::test]
+async fn a_job_that_would_be_refused_cannot_start_now() {
+    let limit = one_slot();
+    let now = tokio::time::Instant::now();
+    let at = |instant| JobOptions::new().deadline(StartDeadline::at(instant));
+    assert!(!limit.can_start_now(&at(now - SECOND)));
+    assert!(limit.can_start_now(&at(now + SECOND * 3600)));
+    let at_once = JobOptions::new().deadline(StartDeadline::within(Duration::ZERO));
+    assert!(limit.can_start_now(&at_once));
+    let token = CancellationToken::new();
+    let cancellable = JobOptions::new().cancellation(token.clone());
+    assert!(limit.can_start_now(&cancellable));
+    token.cancel();
+    assert!(!limit.can_start_now(&cancellable));
+    let estimate = limit.estimated_start_at(&at(now - SECOND)).unwrap();
+    assert_eq!(estimate.starts_in(), Duration::ZERO);
+}
+
 // JO-021: a token that fired before submission is an announced cancellation
 #[tokio::test]
 async fn an_already_cancelled_job_never_enters() {
@@ -191,6 +236,27 @@ async fn queued_duplicates_are_refused() {
         Ok(7),
         "the key is free once the job starts"
     );
+}
+
+// JO-029 with D-037: a cancelled twin will never run, so it does not block its
+// key, even if its own task has not noticed the cancellation yet
+#[tokio::test]
+async fn a_cancelled_twin_does_not_block_its_key() {
+    let limit = one_slot();
+    let charge = limit
+        .wrap(|n: u32| async move { Ok::<_, ()>(n) })
+        .deduplicate_by(u32::to_string);
+    let held = hold(&limit).await;
+    let ahead = limit.spawn(ok()); // keeps the twin from the head of the queue
+    let first = charge.spawn(7);
+    first.cancel();
+    let second = charge.spawn(7);
+    assert_eq!(limit.snapshot().queued, 2);
+    held.finish(()).await;
+    let stage = CancelStage::Queued;
+    assert_eq!(first.await, Err(Error::Cancelled { stage }));
+    assert_eq!(second.await, Ok(7));
+    ahead.await.unwrap();
 }
 
 // ER-001, ER-004, ER-005: a task failure is a value that keeps its cause

@@ -15,7 +15,7 @@ mod timer;
 mod window;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -26,7 +26,7 @@ use std::{
 };
 
 use asyncband::completion::{Completer, Completion};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{runtime::Handle, sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use ceiling::Ceiling;
@@ -118,8 +118,9 @@ struct State {
     in_flight: usize,
     /// When each job's current stage times out.
     expiries: BTreeSet<(Instant, u64)>,
-    /// Names and keys of jobs that have not started, for deduplication.
-    keys: HashSet<DedupeKey>,
+    /// Names and keys of jobs that have not started, for deduplication, and
+    /// which job holds each.
+    keys: HashMap<DedupeKey, u64>,
     /// When time alone lets the queue's head start.
     eligible_at: Option<Instant>,
     /// The `eligible_at` that listeners know about.
@@ -143,6 +144,8 @@ type DedupeKey = (Option<Arc<str>>, String);
 #[derive(Default)]
 struct Sampling {
     started: bool,
+    /// The first sample is being taken: nothing starts until it is known.
+    pending: bool,
     next: Option<Instant>,
     completed: u64,
     panics: u64,
@@ -160,6 +163,8 @@ struct Job {
     expiry: Option<Instant>,
     cancellation: Option<CancellationToken>,
     dedupe: Option<DedupeKey>,
+    /// The runtime the job was submitted from, which can take the timer task.
+    runtime: Option<Handle>,
 }
 
 enum Place {
@@ -239,7 +244,7 @@ impl Engine {
                 waiting: VecDeque::new(),
                 in_flight: 0,
                 expiries: BTreeSet::new(),
-                keys: HashSet::new(),
+                keys: HashMap::new(),
                 eligible_at: None,
                 announced: None,
                 registered: None,
@@ -335,8 +340,14 @@ impl Engine {
         })
     }
 
-    fn timer_ended(&self, generation: u64) {
-        self.lock().timer.ended(generation);
+    /// The timer task of this generation is gone. With `restart`, another one
+    /// starts for whatever is still due.
+    fn timer_ended(&self, generation: u64, restart: bool) {
+        if restart {
+            self.commit(|_, state, _| state.timer.ended(generation));
+        } else {
+            self.lock().timer.ended(generation);
+        }
     }
 
     /// When a job with these options would start, if time alone decides it.
@@ -355,8 +366,7 @@ impl Engine {
             return None;
         }
         if state.queue.is_empty() && state.waiting.is_empty() {
-            let in_flight = state.in_flight;
-            return match state.gate.readiness(cost, in_flight, now) {
+            return match state.readiness(cost, now) {
                 Readiness::Ready => Some(Duration::ZERO),
                 Readiness::At(at) if state.max_queued > 0 => Some(at - now),
                 Readiness::At(_) | Readiness::Blocked => None,
@@ -403,22 +413,29 @@ impl Engine {
 
     /// Runs the sampler once before the first job, so its value applies from the
     /// start. This is not a change, so no event announces it.
+    ///
+    /// The sampler runs without the lock, so other jobs may be submitted
+    /// meanwhile: they wait in the queue until the value is known.
     fn first_sample(&self) {
         let Some(sampler) = &self.sampler else { return };
         let context = {
             let mut state = self.lock();
-            if std::mem::replace(&mut state.sampling.started, true) {
+            if state.sampling.started || state.phase == ControllerState::Closed {
                 return;
             }
+            state.sampling.started = true;
+            state.sampling.pending = true;
             state.sample_context()
         };
         let sampled = self.call_sampler(sampler, context);
-        let now = self.clock.now();
-        let mut state = self.lock();
-        state.sampling.next = now.checked_add(sampler.every);
-        if let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) {
-            *effective = sampled.clamp(1, *limit);
-        }
+        self.commit(|engine, state, effects| {
+            state.sampling.pending = false;
+            state.sampling.next = state.now.checked_add(sampler.every);
+            if let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) {
+                *effective = sampled.clamp(1, *limit);
+            }
+            engine.pump(state, effects);
+        });
     }
 
     fn sample_if_due(&self) {
@@ -426,7 +443,9 @@ impl Engine {
         let now = self.clock.now();
         let context = {
             let mut state = self.lock();
-            if state.sampling.next.is_none_or(|next| next > now) {
+            // A closed controller is over: its sampler is not called again.
+            let closed = state.phase == ControllerState::Closed;
+            if closed || state.sampling.next.is_none_or(|next| next > now) {
                 return;
             }
             state.sampling.next = now.checked_add(sampler.every);
@@ -448,6 +467,7 @@ impl Engine {
     }
 
     /// Changes the state under the lock, then runs the effects without it.
+    /// The timer task is started or moved as the change requires.
     fn commit<R>(&self, change: impl FnOnce(&Self, &mut State, &mut Effects) -> R) -> R {
         let now = self.clock.now();
         let parent_now = self.parent_now();
@@ -459,8 +479,7 @@ impl Engine {
             self.close_if_done(&mut state, &mut effects);
             let idle_from = parent_now.unwrap_or(state.now);
             state.track_idleness(idle_from);
-            let due = state.next_due();
-            state.timer.arm(due, &self.me, &self.wake);
+            state.arm_timer(&self.me, &self.wake);
             result
         };
         for waker in effects.wakers {
@@ -510,6 +529,29 @@ impl State {
         }
     }
 
+    /// Whether a job of this cost could start now.
+    fn readiness(&mut self, cost: u32, now: Instant) -> Readiness {
+        if self.sampling.pending {
+            return Readiness::Blocked;
+        }
+        self.gate.readiness(cost, self.in_flight, now)
+    }
+
+    /// Makes sure the timer task wakes by the next due moment. When the runtime
+    /// seen last has shut down, the runtime of a job that is left takes the task.
+    fn arm_timer(&mut self, engine: &Weak<Engine>, wake: &Arc<Notify>) {
+        let due = self.next_due();
+        if !self.timer.arm(due, engine, wake) {
+            return;
+        }
+        for runtime in self.jobs.values().filter_map(|job| job.runtime.as_ref()) {
+            self.timer.offer(runtime.clone());
+            if !self.timer.arm(due, engine, wake) {
+                return;
+            }
+        }
+    }
+
     /// The next moment at which time alone changes something.
     fn next_due(&self) -> Option<Instant> {
         if self.phase == ControllerState::Closed {
@@ -534,7 +576,8 @@ impl State {
 pub(crate) struct Admitted {
     engine: Arc<Engine>,
     ticket: Option<Arc<Ticket>>,
-    /// Set while the work is being polled, so that an unwinding drop is a panic.
+    /// Set while the work is polled, and while it is dropped after it finished, so
+    /// that an unwinding drop is a panic.
     pub(crate) polling: bool,
 }
 

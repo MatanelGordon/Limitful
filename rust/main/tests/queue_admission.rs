@@ -5,7 +5,9 @@ mod common;
 
 use std::{pin::pin, time::Duration};
 
-use common::{Held, Log, MS, hold, must_not_run, ok, record};
+use common::{
+    Held, LateClock, Log, MS, forever, hold, must_not_run, ok, record, runtime, settle, was_queued,
+};
 use futures::{future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, Error, JobOptions, ManualClock, Overflow, RateBuilder,
@@ -122,6 +124,55 @@ async fn cancelling_outside_the_queue_is_final() {
     assert_eq!(limit.snapshot().waiting_for_queue, 0);
     held.finish(()).await;
     assert_eq!(ran.all().len(), 0);
+}
+
+// QA-007: a caller cancelled outside the queue does not enter it when room
+// appears, even if its own task has not noticed the cancellation yet
+#[tokio::test]
+async fn a_cancelled_waiter_never_enters_the_queue() {
+    let limit = one_slot()
+        .max_queued(2)
+        .overflow(Overflow::Wait { max_waiting: 1 })
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let held = hold(&limit).await;
+    let queued = [limit.spawn(ok()), limit.spawn(ok())];
+    let token = CancellationToken::new();
+    let options = JobOptions::new().id("waiter").cancellation(token.clone());
+    let mut waiter = pin!(limit.run_with(options, must_not_run()));
+    assert!(poll!(waiter.as_mut()).is_pending());
+    assert_eq!(limit.snapshot().waiting_for_queue, 1);
+    token.cancel();
+    held.finish(()).await; // one queued job starts, which makes room
+    assert_eq!(waiter.await, cancelled(CancelStage::PreAdmission));
+    assert!(!was_queued(&events, "waiter"));
+    assert!(join_all(queued).await.iter().all(Result::is_ok));
+}
+
+// QA-013: a caller whose pre-admission timeout has passed does not enter the
+// queue when room appears, even if the timer is late
+#[tokio::test]
+async fn an_expired_waiter_never_enters_the_queue() {
+    let clock = LateClock::new();
+    let limit = one_slot()
+        .max_queued(2)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let held = hold(&limit).await;
+    let queued = [limit.spawn(ok()), limit.spawn(ok())];
+    let mut waiter = pin!(limit.run_with(JobOptions::new().id("waiter"), must_not_run()));
+    assert!(poll!(waiter.as_mut()).is_pending());
+    settle().await; // the timer has looked, and sleeps
+    clock.jump(SECOND * 10); // and nothing wakes it
+    held.finish(()).await; // one queued job starts, which makes room
+    assert_eq!(waiter.await, timed_out(TimeoutStage::PreAdmission));
+    assert!(!was_queued(&events, "waiter"));
+    assert!(join_all(queued).await.iter().all(Result::is_ok));
 }
 
 // QA-008, QA-012, QA-015: a queue wait expires exactly on time, and the job never runs
@@ -288,6 +339,82 @@ async fn work_is_not_timed_out_by_default() {
         ok().await
     });
     assert_eq!(slept.await, Ok(()));
+}
+
+// QA-014 across runtimes: the timer is a task of one runtime, and a timeout
+// still fires once that runtime is gone
+#[test]
+fn a_timeout_fires_after_the_timers_runtime_is_dropped() {
+    let limit = RateController::builder(64)
+        .execution_timeout(SECOND)
+        .build()
+        .unwrap();
+    let first = runtime(false);
+    first.block_on(async {
+        for _ in 0..16 {
+            limit.spawn(forever()).detach();
+        }
+        tokio::task::yield_now().await;
+    });
+    drop(first);
+    assert_eq!(limit.snapshot().in_flight, 0);
+    let second = runtime(true);
+    let outcome =
+        second.block_on(async { tokio::time::timeout(SECOND * 3600, limit.run(forever())).await });
+    assert_eq!(outcome, Ok(timed_out(TimeoutStage::Execution)));
+}
+
+// QA-014 across runtimes: a job running on another runtime gets a timer there
+// when the runtime that had the timer goes away, whichever kind that was
+#[test]
+fn a_timeout_moves_to_a_runtime_that_is_alive() {
+    for multi_thread in [false, true] {
+        let limit = RateController::builder(64)
+            .execution_timeout(SECOND)
+            .build()
+            .unwrap();
+        let first = if multi_thread {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(2).enable_all().build().unwrap()
+        } else {
+            runtime(false)
+        };
+        first.block_on(async {
+            let mut job = pin!(limit.run(forever()));
+            // The timer now belongs to `first`, which may never poll it.
+            assert!(poll!(job.as_mut()).is_pending());
+        });
+        let second = runtime(true);
+        let mut job = Box::pin(limit.run(forever()));
+        second.block_on(async { assert!(poll!(job.as_mut()).is_pending()) });
+        drop(first);
+        assert_eq!(limit.snapshot().in_flight, 1);
+        let outcome = second.block_on(async { tokio::time::timeout(SECOND * 3600, job).await });
+        assert_eq!(outcome, Ok(timed_out(TimeoutStage::Execution)));
+    }
+}
+
+// QA-014 across runtimes: the runtime seen last may be the one that goes away;
+// the timer then moves to the runtime of a job that is left
+#[test]
+fn a_timeout_moves_to_the_runtime_of_a_job_that_is_left() {
+    let limit = RateController::builder(64)
+        .execution_timeout(SECOND)
+        .build()
+        .unwrap();
+    let (first, second) = (runtime(false), runtime(true));
+    let submit_and_leave = || async {
+        let mut job = pin!(limit.run(forever()));
+        assert!(poll!(job.as_mut()).is_pending());
+    };
+    first.block_on(submit_and_leave()); // the timer belongs to `first`
+    let mut job = Box::pin(limit.run(forever()));
+    second.block_on(async { assert!(poll!(job.as_mut()).is_pending()) });
+    first.block_on(submit_and_leave()); // and `first` is the runtime seen last
+    drop(first);
+    assert_eq!(limit.snapshot().in_flight, 1);
+    let outcome = second.block_on(async { tokio::time::timeout(SECOND * 3600, job).await });
+    assert_eq!(outcome, Ok(timed_out(TimeoutStage::Execution)));
 }
 
 #[test]

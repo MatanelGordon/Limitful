@@ -75,21 +75,36 @@ idempotency key and decide which failures may repeat
   ends before the attempts do ends retrying, with `RetryExhausted`.
 - **By default only your own failure is retried**: `Error::Task`
   ([D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)).
-  Everything else is returned as it is. `classify` replaces that rule, and may
-  opt in `QueueFull`, `WaitingRoomFull`, `GroupCapacityReached`, `TimedOut`
-  (any stage), `BatchFailed`, and a nested `RetryExhausted`. A full queue means
-  overload, and retrying adds to it; an execution timeout may follow an effect.
+  `classify` replaces that rule, and may opt in the refusals and timeouts of a
+  controller: `QueueFull`, `WaitingRoomFull`, `AlreadyQueued`, `UnmatchedGroup`,
+  `GroupCapacityReached`, `TimedOut` (any stage), `BatchFailed`, and a nested
+  `RetryExhausted`. A full queue means overload, and retrying adds to it; an
+  execution timeout may follow an effect.
 - **Some failures are always terminal** and `classify` never sees them:
-  `Cancelled`, `Closed`, `DeadlineUnreachable`, `InvalidJobOptions`,
-  `InvalidGroupConfiguration`, `UnmatchedGroup`, `AlreadyQueued`,
-  `ContractViolation` (INV-5).
-- **The caller's deadline ends retrying.** `Retry` sees only the deadline in the
-  `JobOptions` given to its own `run_with`. `StartDeadline::at(instant)` is one
-  budget: once it has passed, no further attempt starts, and a backoff that
-  would end after it is not waited for. The result is then `RetryExhausted`
-  with the errors gathered so far. `StartDeadline::within(d)` restarts for each
-  attempt, so it never ends retrying; an attempt that misses it fails with
-  `TimedOut { stage: QueueWait }`, which `classify` may opt in.
+  `Cancelled` from any source, `Closed`, `DeadlineUnreachable`,
+  `InvalidJobOptions`, `InvalidGroupConfiguration`, `ContractViolation`
+  (INV-5), and the end of the caller's deadline, which the next point
+  describes. A terminal failure ends the operation as itself: it is returned
+  plain, also when earlier attempts failed.
+- **The caller's deadline is terminal.** `Retry` sees only the deadline in the
+  `JobOptions` given to its own `run_with`, and reads it on its own `clock`.
+  - `StartDeadline::at(instant)` is one budget. If it has passed before the
+    first attempt, nothing runs and the result is `DeadlineUnreachable`. A
+    backoff that would end after it is not waited for, and the result is
+    `DeadlineUnreachable` as well. An attempt that fails after it ends the
+    operation with its own failure, whatever that is. If a backoff's timer
+    fires late, after the deadline, no attempt starts and the result is
+    `TimedOut { stage: PreAdmission }`.
+  - `StartDeadline::within(d)` restarts for each attempt, so it never ends
+    retrying by itself.
+  - A controller reports a missed deadline as `TimedOut { stage: QueueWait }`
+    (`PreAdmission` in a waiting room), like its own `queue_wait_timeout`. When
+    that error arrives and the attempt's deadline has passed (the `at` instant,
+    or the attempt's start plus `within`), the caller's deadline was missed:
+    the operation ends with that error and `classify` is not asked. Before the
+    deadline it is the controller's own timeout, which `classify` may opt in.
+  - The errors of earlier attempts are not in these results. `on_event` sees
+    every one of them (`AttemptFailed`).
 - The closure creates a fresh future per attempt, so each attempt is a new
   `run`: it re-enters admission and the backoff holds no slot (INV-6,
   [D-015](../../decisions.md#d-015-awaited-retries-re-enter-normal-admission)).
@@ -109,7 +124,9 @@ idempotency key and decide which failures may repeat
   (the result is `Error::Cancelled { stage: PreAdmission }`), is checked before
   every re-entry, and travels into each attempt through
   `attempt.job_options()`: a queued attempt is withdrawn, and a running attempt
-  is dropped and reported as `Cancelled { stage: Executing }` at once
+  is dropped and reported as `Cancelled { stage: Executing }` at once. The
+  result is that plain `Cancelled`, also when earlier attempts failed, and
+  whoever cancelled: a `Cancelled` from a controller's shutdown is as terminal
   ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
   [D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry)).
 - **Dropping** the retry future instead (`select!`, `tokio::time::timeout`,
@@ -118,7 +135,19 @@ idempotency key and decide which failures may repeat
   may still complete on the server: for a write, the outcome is unknown.
 - When attempts run out, the result is `Error::RetryExhausted { errors }` with
   **every** attempt's error in order ([D-017](../../decisions.md#d-017-exhausted-retries-surface-an-aggregated-error)).
-  A failure that is not retried is returned as it is.
+- **A declined failure** (by `classify`, or by the default when there is no
+  classifier, as for `QueueFull`) ends the operation at once. If it is the only
+  failure it is returned as it is. If earlier attempts failed, the result is
+  `RetryExhausted` as well, with every error in order and the declined one last
+  (RD-009). So a failure you match on after a retry can be the error itself or
+  the last of `errors`. Terminal failures are never wrapped.
+- **Spawning.** The future of `run` and `run_with` is `Send` when the closure,
+  its futures and `T` are `Send` and `E` is `Send + Sync`. `Sync` is needed
+  because the errors kept between attempts can share a batch's error
+  (`BatchFailed` holds an `Arc<E>`).
+- **Waiting needs a timer.** The default clock waits on tokio's timer, so a
+  backoff outside a tokio runtime with time enabled panics. A `Clock` given to
+  `.clock(..)` is used instead, and a policy that never waits needs neither.
 - The classifier speaks the shared `OutcomeClass` vocabulary: `Throttled`,
   `Overloaded`, and `TransientFailure` retry; `CallerError` and `Ignore` stop
   ([D-141](../../decisions.md#d-141-one-outcome-classification-vocabulary-is-shared-with-the-retry-predicate)).
@@ -282,10 +311,56 @@ pub fn crm_retry(settings: &Settings) -> Result<Retry<CrmError>, ConfigError> {
 pub struct CrmError;
 ```
 
-### Let retries jump the queue — sometimes
+### Jitter without a dependency, exact in tests
 
 ```rust
-use limitful::{Error, JobOptions, RateController, Retry, RetryPriority};
+use limitful::{Error, RateController, Retry};
+use std::time::Duration;
+
+pub async fn lookup(
+    limit: &RateController,
+    dns: &Resolver,
+    host: &str,
+) -> Result<Vec<String>, Error<DnsError>> {
+    // 100, 200, 400 ms, each shortened by up to half, so callers that failed together spread out.
+    Retry::with_backoff(|ctx| {
+        let full = Duration::from_millis(100) * 2u32.pow(ctx.attempt - 1);
+        full.mul_f64(1.0 - ctx.random() / 2.0)
+    })
+    .attempts(4)
+    .run(|| limit.run(dns.resolve(host)))
+    .await
+}
+
+// --- application types assumed by this example ---
+pub struct Resolver;
+#[derive(Debug, thiserror::Error)]
+#[error("dns error")]
+pub struct DnsError;
+impl Resolver {
+    async fn resolve(&self, host: &str) -> Result<Vec<String>, DnsError> {
+        todo!()
+    }
+}
+```
+
+`ctx.random()` returns a number from `0.0` up to, but not including, `1.0`.
+Give the policy `.random(|| 0.5)` in a test and every wait is exact
+([testing.md](./testing.md#make-randomness-and-coordination-deterministic)).
+A schedule draws its own numbers: `.random(..)` does not reach backon's
+`with_jitter()`.
+
+### Not in Rust v1: retry priority modes
+
+The three modes of [D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable)
+(full, none and probabilistic) are not in Rust v1: there is no `retry_priority`
+option. Their rows in the shared matrix, RD-017 to RD-020, are still blocked:
+how a retry is placed against queued work, and what keeps that work from
+starving, is not decided. Until it is, give a repeat attempt a priority
+yourself from `attempt.attempt`:
+
+```rust
+use limitful::{Error, JobOptions, RateController, Retry};
 use std::time::Duration;
 
 pub async fn sync_account(
@@ -295,10 +370,13 @@ pub async fn sync_account(
 ) -> Result<(), Error<CrmError>> {
     Retry::with_delay(Duration::from_millis(250))
         .attempts(4)
-        .retry_priority(RetryPriority::Probabilistic(0.25)) // a quarter of repeat attempts go ahead of new work
         .run_with(
             JobOptions::new().id(format!("crm-sync-{account}")),
-            |attempt| limit.run_with(attempt.job_options(), crm.sync(account)),
+            |attempt| {
+                // Repeat attempts go ahead of new work, which has priority 0.
+                let priority = if attempt.attempt > 1 { 1 } else { 0 };
+                limit.run_with(attempt.job_options().priority(priority), crm.sync(account))
+            },
         )
         .await
 }
@@ -315,9 +393,10 @@ impl Crm {
 }
 ```
 
-`attempt.job_options()` is the caller's options plus the priority the mode
-chose for that attempt ([D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable)).
-Whether these modes later collapse into `JobOptions::priority` is an open item.
+This is the queue's ordinary `JobOptions::priority`, so its rule against
+starvation applies: a queued job that was overtaken eight times in a row starts
+next. A shared call (`share_job_by`) refuses a priority
+([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
 
 ### Fire-and-forget webhooks: spawn the retry
 
@@ -426,12 +505,11 @@ Deliveries live in memory and do not survive a restart
 | --- | --- | --- | --- | --- |
 | Constructor | `new()`, `with_delay(Duration)`, `with_backoff(Fn(&RetryContext<E>) -> Duration)`, `with_backoff_schedule(Fn() -> impl Iterator<Item = Duration>)` | `new()` and `Default`: a fixed 100 ms, no jitter | — | Wait before each retry |
 | `attempts` | `u32` (`.attempts(n)` / `.try_attempts(n)`) | 3 ([D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay)) | 3. `attempts(0)` panics; `try_attempts(0)` returns `ConfigError::Invalid` | Total executions including the first |
-| `classify` | `Fn(&Error<E>) -> OutcomeClass` | retry `Error::Task` only | Admission failures, timeouts and batch failures are returned at once | Which failures retry; [terminal ones](#how-it-behaves) are never asked about |
-| `retry_priority` | `RetryPriority` (`Debug + Clone + Copy + PartialEq`) | `Undecided` | No retry boost: each attempt uses exactly the options your closure passes | `Full`, `None`, `Probabilistic(p)` |
-| `random` | `Fn() -> f64` | thread-local RNG | Thread-local RNG | Jitter and probabilistic priority; inject for tests |
-| `clock` | `impl Clock` | `TokioClock` | Paused tokio time controls backoff | Backoff timer |
+| `classify` | `Fn(&Error<E>) -> OutcomeClass` | retry `Error::Task` only | Admission failures, timeouts and batch failures end the operation at once | Which failures retry; [terminal ones](#how-it-behaves) are never asked about |
+| `random` | `Fn() -> f64`, from `0.0` up to, not including, `1.0` | The standard library's randomly seeded hasher; not for secrets | `ctx.random()` draws from that default | What `ctx.random()` returns inside a `with_backoff` function; give fixed numbers in tests. It does not reach a schedule, which draws its own |
+| `clock` | `impl Clock` | `TokioClock` | Paused tokio time controls backoff; a backoff outside a tokio runtime panics | Backoff timer, and the time a deadline is read on |
 | `on_event` | `Fn(&RetryEvent<'_, E>)` | none | No hook runs | Per-attempt hook: attempt, error, class, elapsed, next delay. Runs synchronously inside the retry loop, before the next attempt: keep it cheap and hand slow work to a channel |
-| Per-call options | `JobOptions` (`run_with` argument) | `JobOptions::new()` (`run`) | No cancellation; attempts carry no id or deadline | Token interrupts backoff; copied into every `attempt.job_options()` |
+| Per-call options | `JobOptions` (`run_with` argument) | `JobOptions::new()` (`run`) | No cancellation; attempts carry no id or deadline | Token interrupts backoff; the deadline ends retrying; all of it is copied into every `attempt.job_options()` |
 | Slot during backoff | — | released, not configurable | — | INV-6 |
 
 A `Retry<E>` is immutable once built; `clone()` it to share it, and build a
@@ -460,7 +538,7 @@ pub async fn refresh_token(limit: &RateController, idp: &Idp) -> anyhow::Result<
         }
         Err(Error::Cancelled { stage }) => anyhow::bail!("cancelled during {stage:?}; not retried"),
         Err(Error::Closed) => anyhow::bail!("shutting down; not retried"),
-        Err(other) => Err(other.into()), // a failure retry does not repeat, such as QueueFull
+        Err(other) => Err(other.into()), // a first failure that is declined, such as QueueFull
     }
 }
 
@@ -479,6 +557,8 @@ impl Idp {
 
 `RetryExhausted` does not prove anything ran: with a `classify` that retries
 `QueueFull`, every attempt can be one. Inspect `errors` to see what each attempt actually got.
+It does not prove that the attempts ran out either: a declined failure that
+follows earlier failures is the last of `errors`.
 
 ## Cancellation and deadlines
 
@@ -511,13 +591,12 @@ pub async fn store_invoice_pdf(
     let policy = Retry::with_delay(Duration::from_secs(1))
         .attempts(5)
         .classify(|error| match error {
-            // Safe to repeat because the object key never changes between attempts.
-            Error::Task(StoreError::Unavailable)
-            | Error::QueueFull
-            | Error::TimedOut {
-                stage: TimeoutStage::Execution,
-            } => OutcomeClass::TransientFailure,
-            _ => OutcomeClass::CallerError, // anything else: stop and report it
+            // Repeated: after these failures nothing was written.
+            Error::Task(StoreError::Unavailable) | Error::QueueFull => {
+                OutcomeClass::TransientFailure
+            }
+            // Anything else ends the operation, an attempt whose reply was lost included.
+            _ => OutcomeClass::CallerError,
         });
     let options = JobOptions::new()
         .id(format!("invoice-pdf-{}", pdf.number))
@@ -541,6 +620,7 @@ pub async fn store_invoice_pdf(
 }
 
 /// True when some attempt started and its result never reached us.
+/// Several failed attempts arrive together in `RetryExhausted`.
 fn write_may_have_happened(error: &Error<StoreError>) -> bool {
     match error {
         Error::Cancelled {
@@ -581,12 +661,24 @@ impl Store {
   one (`Cancelled { stage: Executing }`). The PUT may or may not have landed,
   hence `Unknown`. To let a write finish when its caller leaves, run the whole
   retry in a task of its own, without the caller's token.
+- **An unknown outcome always reaches you.** This classifier repeats only
+  failures after which nothing was written, so an attempt whose reply was lost
+  ends the operation. A dropped attempt arrives as a plain
+  `Cancelled { stage: Executing }`. An execution timeout is declined here, so
+  it arrives alone or last in `RetryExhausted` behind the earlier failures.
+  `write_may_have_happened` finds it in each place.
+- If you also repeat such failures (safe for this PUT, which overwrites), a
+  later cancellation or the end of the deadline reports only itself, plain,
+  and not the attempt before it. Record that attempt from `on_event`
+  (`AttemptFailed` carries its error) and answer `Unknown` when it was seen.
 - `StartDeadline::at(instant)` is one absolute budget: copied into every
   attempt, it stops any attempt from *starting* after it.
   `StartDeadline::within(d)` is resolved when each attempt is submitted, so it
   bounds each attempt's queue wait separately and restarts per attempt.
-  Limitful does not shorten a backoff to meet a deadline: a backoff that would
-  end after `at` is not waited for.
+  Limitful does not shorten a backoff to meet a deadline. A backoff that would
+  end after `at` is not waited for, and the result is `DeadlineUnreachable`. An
+  attempt that misses either deadline ends the operation, whatever `classify`
+  says.
 - A hard bound on the whole operation, running attempts included, is
   `tokio::time::timeout(d, policy.run(..))`. It drops the operation, so for
   this PUT the outcome is then unknown.
@@ -914,8 +1006,8 @@ struct Flaky;
 
 The first test proves INV-6 by observation: with one slot, a competing job
 runs to completion while the retry waits, which is impossible if the backoff
-held the slot. `unwrap()` on a test-local mutex is deliberate. Retry priority
-is tested the same way, against an ordinary queued job
+held the slot. `unwrap()` on a test-local mutex is deliberate. Jitter is tested
+with an injected `random`
 ([testing.md](./testing.md#make-randomness-and-coordination-deterministic)).
 
 ## Differences from TypeScript and C#
@@ -925,7 +1017,8 @@ is tested the same way, against an ordinary queued job
 | Shape | `withRetry(fn, options)` returns a function | RetryDecorator wrapper | `Retry` policy value: `policy.run(\|\| ..)`, `policy.run_with(options, \|attempt\| ..)` | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Attempts | `attempts: number` | `Attempts` | `.attempts(n)` (panics on 0) or `.try_attempts(n)?`; default 3 | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Delay | `delay?` optional | — | Chosen by constructor: `new()` (100 ms), `with_delay`, `with_backoff`, `with_backoff_schedule` | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
-| Backoff context | `RetryContext` | — | `RetryContext<'_, E>` | — |
+| Backoff context | `RetryContext` | — | `RetryContext<'_, E>`: attempt, error, elapsed and `random()`. No item (the closure owns its input) and no metrics | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
+| Retry priority | `retryPriority` | — | `retry_priority` is not in Rust v1 (RD-017 to RD-020 are blocked): set `priority` from `attempt.attempt` | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Backoff interop | Function | Delegate | Also any `Iterator<Item = Duration>` (backon) | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller) |
 | Aggregate | `RetryExhaustedError { errors }` | aggregate exception | `Error::RetryExhausted { errors }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Cancellation | Signal | Token | Token in `run_with`'s `JobOptions`, or drop the future: both end a backoff and drop a running attempt | [RS-007](./decisions.md#rs-007-how-does-rust-cancellation-map-onto-d-182) |

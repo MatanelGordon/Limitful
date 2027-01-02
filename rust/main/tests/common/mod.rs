@@ -10,17 +10,19 @@
 use std::{
     convert::Infallible,
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
 };
 
 use limitful::{
-    Controller, ControllerEvent, DynamicGroupController, DynamicKey, JobHandle, JobOutcome,
+    Clock, Controller, ControllerEvent, DynamicGroupController, DynamicKey, JobHandle, JobOutcome,
     RateController, Subscription, ThroughputController,
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
 pub const MS: std::time::Duration = std::time::Duration::from_millis(1);
 
@@ -171,6 +173,91 @@ impl Log<ControllerEvent> {
 
 pub async fn ok() -> Result<(), Infallible> {
     Ok(())
+}
+
+/// Work that never ends by itself.
+pub async fn forever() -> Result<(), Infallible> {
+    std::future::pending().await
+}
+
+/// A runtime of its own, for tests about what happens when one goes away.
+pub fn runtime(paused: bool) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(paused)
+        .build()
+        .expect("a runtime")
+}
+
+/// A clock that a test moves without waking anybody, so that the engine's timer
+/// is late and only the time of the next submission or completion counts.
+#[derive(Clone)]
+pub struct LateClock(Arc<Mutex<Instant>>);
+
+impl LateClock {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub fn jump(&self, by: std::time::Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+impl Clock for LateClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep_until(&self, _: Instant) -> limitful::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Lets every task that is ready run, the engine's timer among them.
+pub async fn settle() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Whether the job with this id was ever put in the queue.
+pub fn was_queued(events: &Log<ControllerEvent>, id: &str) -> bool {
+    events.all().iter().any(|event| {
+        matches!(event, ControllerEvent::JobQueued { job_id, .. } if job_id.to_string() == id)
+    })
+}
+
+/// Panics when it is dropped, unless its thread is unwinding already.
+pub struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking(), "a destructor panics");
+    }
+}
+
+/// Work that succeeds at once, and panics when it is dropped afterwards.
+pub struct ExplodesWhenDropped(pub Bomb);
+
+impl Future for ExplodesWhenDropped {
+    type Output = Result<(), Infallible>;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Attaches a listener that detaches itself at its first event. The hub then
+/// holds the last reference to it, and dropping it panics.
+pub fn listen_once_then_explode(limit: &impl Observed) {
+    let slot: Arc<Mutex<Option<Subscription>>> = Arc::default();
+    let (mine, bomb) = (Arc::clone(&slot), Bomb);
+    let subscription = limit.listen(move |_| {
+        let _bomb = &bomb;
+        drop(mine.lock().unwrap().take());
+    });
+    *slot.lock().unwrap() = Some(subscription);
 }
 
 /// Work that fails the test if it is ever polled.
