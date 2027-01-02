@@ -1,6 +1,8 @@
 package redis_test
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -81,5 +83,31 @@ func TestConformance(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// SP-017: neither the synchronizers, their scopes nor the healthcheck hand out
+// the client they were given, or offer a command of their own.
+func TestNothingGivesBackTheClient(t *testing.T) {
+	for _, of := range []reflect.Type{
+		reflect.TypeFor[*lfredis.RedisHealthcheck](),
+		reflect.TypeFor[*lfredis.RedisSynchronization](),
+		reflect.TypeFor[*lfredis.LooseRedisSynchronization](),
+	} {
+		for method := range of.Methods() {
+			for out := range method.Type.Outs() {
+				if out.Kind() == reflect.Pointer {
+					out = out.Elem()
+				}
+				if strings.Contains(out.PkgPath(), "go-redis") {
+					t.Errorf("%v.%s returns %v", of, method.Name, out)
+				}
+			}
+		}
+		for _, field := range reflect.VisibleFields(of.Elem()) {
+			if field.IsExported() && strings.Contains(field.Type.String(), "redis.") {
+				t.Errorf("%v exports %s %v", of, field.Name, field.Type)
+			}
+		}
 	}
 }

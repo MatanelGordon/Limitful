@@ -544,3 +544,41 @@ func TestOldCeilingOutlivesAConfigurationWithoutOne(t *testing.T) {
 	mustClaim(t, scope, older())
 	mustDeny(t, scope, older())
 }
+
+// SP-009: scopes of one provider have claims, limits and configuration epochs
+// of their own.
+func TestScopesShareNothing(t *testing.T) {
+	p, _ := newSync(t)
+	orders, refunds := p.Scope("orders"), p.Scope("refunds")
+	grant := func(scope limitful.SynchronizationScope, claim limitful.SynchronizationClaim) bool {
+		t.Helper()
+		decision, err := scope.Claim(t.Context(), claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decision.Granted != nil
+	}
+
+	first := slotClaim(1)
+	first.Epoch = 2
+	if !grant(orders, first) {
+		t.Fatal("denied on a fresh scope")
+	}
+	// A newer configuration of "orders" allows one job. Were the limit or the
+	// epoch shared, this older configuration of "refunds" would get no more.
+	for job := range 2 {
+		claim := slotClaim(2)
+		claim.Epoch = 1
+		if !grant(refunds, claim) {
+			t.Errorf("job %d of 2 denied on the other scope", job+1)
+		}
+	}
+	// The same claim on the other scope is not the claim held on the first, so
+	// releasing it there frees nothing here.
+	if err := refunds.Release(t.Context(), limitful.GrantedClaim{Claim: first}); err != nil {
+		t.Fatal(err)
+	}
+	if grant(orders, slotClaim(1)) {
+		t.Error("releasing on one scope freed a slot of the other")
+	}
+}

@@ -318,3 +318,30 @@ func TestHealthcheckRefusesInvalidSettings(t *testing.T) {
 	_, err = lfredis.NewRedisSynchronization(h, nil)
 	wantInvalid(t, "nil accurate option", err, "option 1")
 }
+
+// SP-009: membership is per domain, so instances of another domain do not
+// divide this one's limits.
+func TestDomainsShareNoMembership(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		var loose []*lfredis.LooseRedisSynchronization
+		for _, domain := range []string{"orders", "orders", "billing"} {
+			h, err := lfredis.NewRedisHealthcheck(r.client().Client, domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(h.Close)
+			p, err := lfredis.NewLooseRedisSynchronization(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			loose = append(loose, p)
+		}
+		pass(time.Minute)
+		for i, want := range []int{2, 2, 1} {
+			if got := loose[i].Snapshot().LiveInstances; got != want {
+				t.Errorf("instance %d counts %d live instances, want %d", i, got, want)
+			}
+		}
+	})
+}

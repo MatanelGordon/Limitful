@@ -11,6 +11,7 @@ import (
 	"time"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
+	lfredis "github.com/MatanelGordon/Limitful/go/redis"
 )
 
 // gauge counts the jobs that run now, at most so far, and in all.
@@ -185,6 +186,108 @@ func TestControllersDivideTheLimit(t *testing.T) {
 		r.comeBack()
 		check("after the recovery")
 	})
+}
+
+// SP-026: a grouped controller on a loose synchronizer sends Redis nothing for
+// a job, and each instance enforces its part of every group limit and of the
+// ceiling across groups.
+func TestGroupedControllersDivideEveryLimit(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		first, second := r.loose(), r.loose()
+		pass(time.Minute)
+		var replicas []*groupedReplica
+		for _, provider := range []*lfredis.LooseRedisSynchronization{first, second} {
+			replicas = append(replicas, startGrouped(t, provider))
+		}
+		r.heard()
+
+		// No time passes from here on, so no heartbeat is sent either. Each
+		// replica fills one group first, which stops at half of its limit of 4,
+		// and then the other, which stops where half of the ceiling of 6 is.
+		for i, order := range [][2]string{{"card", "bank"}, {"bank", "card"}} {
+			one := replicas[i]
+			one.submit(order[0], 10)
+			one.want(t, i, order[0]+" alone", map[string]int{order[0]: 2, order[1]: 0})
+			one.submit(order[1], 10)
+			one.want(t, i, "both groups", map[string]int{order[0]: 2, order[1]: 1})
+		}
+		for _, one := range replicas {
+			one.finish()
+		}
+		if n := countEvals(r.heard()); n != 0 {
+			t.Errorf("%d calls to Redis", n)
+		}
+	})
+}
+
+// groupedReplica is a controller with the groups "card" and "bank", whose jobs
+// run until finish.
+type groupedReplica struct {
+	controller *limitful.GroupedRateController[string]
+	gauges     map[string]*gauge
+	release    chan struct{}
+	callers    sync.WaitGroup
+	t          *testing.T
+}
+
+// startGrouped returns a replica with 4 slots in each group and 6 in all.
+func startGrouped(t *testing.T, provider limitful.SynchronizationProvider) *groupedReplica {
+	t.Helper()
+	var groups []limitful.Group[string]
+	for _, name := range []string{"card", "bank"} {
+		groups = append(groups, limitful.NewGroup(name, 4, func(input string) bool { return input == name }))
+	}
+	controller, err := limitful.NewGroupedRateController(groups, limitful.WithGlobalConcurrency(6),
+		limitful.WithSynchronization(provider.Scope("payments")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &groupedReplica{
+		controller: controller, gauges: map[string]*gauge{"card": {}, "bank": {}},
+		release: make(chan struct{}), t: t,
+	}
+}
+
+func (g *groupedReplica) submit(group string, jobs int) {
+	running := g.gauges[group]
+	for range jobs {
+		g.callers.Go(func() {
+			if err := g.controller.For(group).Do(g.t.Context(), func(context.Context) error {
+				running.enter()
+				defer running.leave()
+				<-g.release
+				return nil
+			}); err != nil {
+				g.t.Errorf("Do: %v", err)
+			}
+		})
+	}
+	synctest.Wait()
+}
+
+func (g *groupedReplica) want(t *testing.T, replica int, when string, jobs map[string]int) {
+	t.Helper()
+	for group, want := range jobs {
+		running := g.gauges[group]
+		running.mu.Lock()
+		got := running.running
+		running.mu.Unlock()
+		if got != want {
+			t.Errorf("replica %d, %s: %d jobs of %q run, want %d", replica, when, got, group, want)
+		}
+	}
+}
+
+// finish lets every job run to its end. No group ever ran more than its part.
+func (g *groupedReplica) finish() {
+	close(g.release)
+	g.callers.Wait()
+	g.controller.Close(limitful.Drain)
+	for group, running := range g.gauges {
+		if peak, _ := running.restart(); peak > 2 {
+			g.t.Errorf("%d jobs of %q ran together, want at most 2", peak, group)
+		}
+	}
 }
 
 // LC-007: a shutdown that cuts jobs short gives their claims back, also if the
