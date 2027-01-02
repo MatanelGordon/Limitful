@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use metrics::Unit;
 use metrics_util::{
     MetricKind,
-    debugging::{DebugValue, DebuggingRecorder},
+    debugging::{DebugValue, DebuggingRecorder, Snapshotter},
 };
 
 /// One series: its name and its labels, sorted.
@@ -21,8 +21,12 @@ pub struct Recorded {
 
 /// Everything the recorder holds, by series. Reading drains it.
 pub fn read(recorder: &DebuggingRecorder) -> BTreeMap<Series, Recorded> {
-    recorder
-        .snapshotter()
+    read_from(&recorder.snapshotter())
+}
+
+/// The same, for a recorder that was installed and is no longer at hand.
+pub fn read_from(snapshotter: &Snapshotter) -> BTreeMap<Series, Recorded> {
+    snapshotter
         .snapshot()
         .into_vec()
         .into_iter()

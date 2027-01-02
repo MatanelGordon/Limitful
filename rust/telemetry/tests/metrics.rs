@@ -9,8 +9,8 @@ use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration}
 use common::recorder::{Recorded, Series, counter, gauge, read, seconds, series};
 
 use limitful::{
-    CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, JobId, JobOutcome,
-    RateController, RejectReason, TimeoutStage,
+    CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, GroupPolicy, JobId,
+    JobOutcome, RateController, RejectReason, TimeoutStage,
 };
 use limitful_telemetry::metrics::{controller_listener, record_rate_snapshot};
 use metrics_util::debugging::DebuggingRecorder;
@@ -176,8 +176,9 @@ fn a_rejection_is_counted_by_reason() {
     assert_eq!(recorded("payments", &events), expected);
 }
 
-// Cardinality: job ids, task names and group keys never become labels, and the
-// other events record nothing
+// Cardinality, review R09b-10: job ids, task names and group keys never become
+// labels, and the other events record nothing, the group events of a
+// `DynamicGroupController` among them
 #[test]
 fn other_events_record_nothing() {
     let now = Instant::now();
@@ -241,6 +242,24 @@ fn other_events_record_nothing() {
             occurred_at: now,
             queued: 1,
             in_flight: 1,
+        },
+        ControllerEvent::GroupCreated {
+            controller_id: id(),
+            occurred_at: now,
+            group: "tenant-a".to_owned(),
+            policy: GroupPolicy::rate(8).max_queued(100).into(),
+        },
+        ControllerEvent::GroupEvicted {
+            controller_id: id(),
+            occurred_at: now,
+            group: "tenant-a".to_owned(),
+            idle_for: Duration::from_secs(90),
+        },
+        ControllerEvent::GroupCapacityReached {
+            controller_id: id(),
+            occurred_at: now,
+            group: "tenant-z".to_owned(),
+            active_groups: 5_000,
         },
     ];
     assert_eq!(recorded("payments", &events), BTreeMap::new());
@@ -375,4 +394,44 @@ fn the_listener_is_send_sync_and_static() {
     let listener = controller_listener(&component);
     drop(component);
     assert_listener(listener);
+}
+
+// Review R09b-6. The limit that the docs of `record_rate_snapshot` state: a
+// gauge holds one value for each `component`, so of two controllers that share
+// one the last recorded wins, while their counters add up
+#[tokio::test]
+async fn two_controllers_of_one_component_overwrite_each_other_s_gauges() {
+    let recorder = DebuggingRecorder::new();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let controller = |concurrency| {
+        RateController::builder(concurrency)
+            .on_event(controller_listener("payments"))
+            .build()
+            .unwrap()
+    };
+    let (cards, transfers) = (controller(8), controller(4));
+    let _busy = cards.spawn(std::future::pending::<Result<(), Infallible>>());
+    transfers
+        .run(async { Ok::<_, Infallible>(()) })
+        .await
+        .unwrap();
+
+    record_rate_snapshot("payments", &cards.snapshot());
+    record_rate_snapshot("payments", &transfers.snapshot());
+
+    let recorded = read(&recorder);
+    let component = [("component", "payments")];
+    assert_eq!(cards.snapshot().in_flight, 1);
+    assert_eq!(
+        (
+            &recorded[&series("limitful_in_flight", component)],
+            &recorded[&series("limitful_effective_concurrency", component)],
+        ),
+        (&gauge(0.0), &gauge(4.0)),
+        "the values of `transfers`, recorded last"
+    );
+    assert_eq!(
+        recorded[&series("limitful_jobs_started_total", component)],
+        counter(2)
+    );
 }
