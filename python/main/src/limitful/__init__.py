@@ -2,6 +2,16 @@
 
 from importlib import metadata as _metadata
 
+from ._adaptive import (
+    AdaptiveCapacityPolicy,
+    AdaptiveSample,
+    CapacityProposal,
+    DefaultOverclockPolicy,
+    Keep,
+    Nominal,
+    SetCapacity,
+    adaptive_policy,
+)
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -84,12 +94,15 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
+    "AdaptiveSample",
     "AlreadyQueuedError",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
+    "CapacityProposal",
     "Clock",
     "CompensationFailed",
     "ContractViolationError",
@@ -97,6 +110,7 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
+    "DefaultOverclockPolicy",
     "DeferredRetryQueue",
     "EffectiveLimitChanged",
     "Err",
@@ -115,10 +129,12 @@ __all__ = [
     "JobQueued",
     "JobRejected",
     "JobStarted",
+    "Keep",
     "LimitfulError",
     "LimitfulEvent",
     "LimitfulWarning",
     "ManualQuota",
+    "Nominal",
     "Ok",
     "OutcomeClass",
     "OverweightItemError",
@@ -136,6 +152,7 @@ __all__ = [
     "RetryExhaustedError",
     "RetryFinished",
     "RetryPolicy",
+    "SetCapacity",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
@@ -149,6 +166,7 @@ __all__ = [
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "adaptive_policy",
     "capture",
     "current_job",
     "exponential_backoff",
