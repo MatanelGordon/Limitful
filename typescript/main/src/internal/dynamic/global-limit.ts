@@ -1,5 +1,6 @@
 import type { Gate } from "../gate.js";
 import { Heap, type HeapEntry } from "../heap.js";
+import { nextSequence } from "../job.js";
 import type { Lane } from "../lane.js";
 import type { Scheduler } from "../scheduler.js";
 import type { GateTrial } from "../start-order.js";
@@ -74,6 +75,13 @@ export class GlobalLimit {
     this.#turnsSinceFair = (this.#turnsSinceFair + 1) % FAIR_TURN_INTERVAL;
   }
 
+  /** A start that did not happen, because a synchronization scope took its time and said no. */
+  undo(member: Member): void {
+    // A slow scope held a slot for nothing, so everyone who waits by now goes first.
+    member.notBefore = nextSequence();
+    this.giveBack(member);
+  }
+
   giveBack(member: Member): void {
     this.#running--;
     // Its own queue may want the slot, and must not lose it to a newer call.
@@ -90,8 +98,8 @@ export class GlobalLimit {
       this.leave(member);
       return false;
     }
-    place(this.#byPriority, member.highest, highest);
-    place(this.#byAge, member.oldest, oldest);
+    place(this.#byPriority, member.highest, highest, member.notBefore);
+    place(this.#byAge, member.oldest, oldest, member.notBefore);
     return true;
   }
 
@@ -153,6 +161,8 @@ export class Member implements Gate {
   readonly #limit: GlobalLimit;
   readonly #policy: Gate;
   #scheduler: Scheduler | undefined;
+  /** The place in line after a denial, which even older jobs of this group do not get ahead of. */
+  notBefore = 0;
 
   constructor(limit: GlobalLimit, policy: Gate) {
     this.#limit = limit;
@@ -212,11 +222,12 @@ export class Member implements Gate {
 
   confirm(lane: number, cost: number, reservedAt: number): void {
     this.#policy.confirm(lane, cost, reservedAt);
+    this.notBefore = 0;
   }
 
   rollback(lane: number, cost: number, reservedAt: number): void {
     this.#policy.rollback(lane, cost, reservedAt);
-    this.#limit.giveBack(this);
+    this.#limit.undo(this);
   }
 
   release(lane: number, cost: number): void {
@@ -230,12 +241,15 @@ function place(
   heap: Heap<Candidate>,
   candidate: Candidate,
   job: Readonly<{ band: number; sequence: number }>,
+  notBefore: number,
 ): void {
+  const { band } = job;
+  const sequence = Math.max(job.sequence, notBefore);
   if (candidate.index >= 0) {
-    if (candidate.sequence === job.sequence) return;
+    if (candidate.band === band && candidate.sequence === sequence) return;
     heap.remove(candidate);
   }
-  candidate.band = job.band;
-  candidate.sequence = job.sequence;
+  candidate.band = band;
+  candidate.sequence = sequence;
   heap.add(candidate);
 }

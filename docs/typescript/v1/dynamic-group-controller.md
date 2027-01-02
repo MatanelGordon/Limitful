@@ -129,7 +129,9 @@ goes to the call that has waited longest, so no group starves. A full group does
 not hold up the others.
 
 It counts the tasks of this process, also if groups share their limits with other
-processes.
+processes. A call also holds a slot while its synchronization scope decides, so a slow
+scope can hold up other groups. After a denial, calls that already wait in other groups
+go first, unless their priority is lower.
 
 When a slot will be free is not known. A call that its own group cannot start before
 its `startDeadline` still fails at once with `deadline-unreachable`.

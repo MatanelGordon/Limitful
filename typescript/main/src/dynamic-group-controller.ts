@@ -46,7 +46,8 @@ export type DynamicGroupQueueOptions = Omit<QueueOptions, "maxQueued"> &
     /**
      * Shares the limit of this group with other processes. Use a scope of its
      * own for each group, or their limits are one. `globalConcurrency` is never
-     * shared: it counts the tasks of this controller.
+     * shared: it counts the tasks of this controller, and a call takes one of
+     * its slots while the scope decides. A slow scope can hold up other groups.
      */
     synchronization?: SynchronizationScope | undefined;
     /**
@@ -116,7 +117,11 @@ export type DynamicGroupControllerOptions<
      * group in use is removed. Idle groups that `idleTimeToLive` keeps count too.
      */
     maxActiveGroups: number;
-    /** The most tasks that may run at the same time across all groups. Recommended: group limits add up. */
+    /**
+     * The most tasks that may run at the same time across all groups.
+     * Recommended: group limits add up. With `synchronization`, a call that waits
+     * for the answer of its scope counts too.
+     */
     globalConcurrency?: number | undefined;
   }>;
 

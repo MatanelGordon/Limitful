@@ -24,6 +24,7 @@ import {
   Job,
   type JobOutcome,
   type JobRequest,
+  nextSequence,
 } from "./job.js";
 import { identityOf, JobRunner } from "./job-runner.js";
 import { Lane, type LaneOptions } from "./lane.js";
@@ -42,9 +43,6 @@ import {
   type Permission,
 } from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
-
-// Shared by all schedulers, so that age can be compared between them.
-let lastSequence = 0;
 
 export type SchedulerOptions = Readonly<{
   controllerId: string;
@@ -230,7 +228,7 @@ export class Scheduler {
 
   /** Gives a call its place in line. It is not known to the queue until `submit`. */
   createJob(request: JobRequest): Job {
-    return new Job(request, ++lastSequence, this.now);
+    return new Job(request, nextSequence(), this.now);
   }
 
   submit(job: Job): void {
