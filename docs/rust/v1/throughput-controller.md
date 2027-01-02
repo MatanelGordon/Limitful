@@ -136,7 +136,9 @@ impl Llm {
             .and_then(|total| u32::try_from(total).ok())
             .filter(|&total| total > 0)
             .ok_or(CompletionError::PromptTooLarge)?;
-        // A cost above 90,000 can never start: run_with rejects it with InvalidJobOptions.
+        // A cost above what the strategy can hold never starts: 90,000 for the window, `burst`
+        // for the bucket. run_with rejects it with InvalidJobOptions, so size `burst` for the
+        // largest single request.
         let completion = self
             .tokens
             .run_with(

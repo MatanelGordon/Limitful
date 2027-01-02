@@ -115,7 +115,7 @@ submission — it is never silently ignored. `cost` is the sharpest case
 | not set | Spends 1 credit | Accepted |
 | `.cost(1)` | Spends 1 credit | `InvalidJobOptions`: any explicit cost is refused until weighted concurrency is decided, as in TypeScript |
 | `.cost(0)` | `InvalidJobOptions` | `InvalidJobOptions` |
-| `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds `limit` or the quota's capacity, because it could never start | `InvalidJobOptions` |
+| `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds the most the strategy can hold (`limit`, or a token bucket's `capacity`) or the quota's capacity, because it could never start | `InvalidJobOptions` |
 
 `StartDeadline::at` takes a `tokio::time::Instant`, the clock every Limitful
 timer reads ([RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested)).
