@@ -97,6 +97,12 @@ miss that slot.
 A group of a dynamic group controller that is idle is removed all the same, and its
 open slots are still given back. So an outage does not use up `maxActiveGroups`.
 
+So that memory stays bounded, a scope with 1024 open slots is not asked for a new start
+until some of them are given back. Each process then uses its share, and says that it is
+degraded. The other scopes of a dynamic group controller are still asked. Only when all
+its scopes together have 4096 open slots, it stops asking every scope that has an open
+slot or has never answered.
+
 Until the backend is back, the limit is not exact. When `health` is `healthy` again,
 work that started without the backend may still run. You can see the state:
 

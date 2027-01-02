@@ -1,5 +1,8 @@
 import type { Clock, ClockTimer } from "../../clock.js";
-import type { GrantedClaim } from "../../synchronization/types.js";
+import type {
+  GrantedClaim,
+  SynchronizationScope,
+} from "../../synchronization/types.js";
 
 /** The pause before a failed release is repeated. It doubles with every failure. */
 const FIRST_PAUSE = 100;
@@ -7,18 +10,60 @@ const LONGEST_PAUSE = 10_000;
 /** So many releases are repeated at a time, so that a recovery does not flood the backend. */
 const REPEATED_AT_ONCE = 8;
 
+/**
+ * With this many failed releases, a scope is not asked any more, because every
+ * claim that fails may add another one.
+ */
+const MOST_OF_ONE_SCOPE = 1_024;
+/**
+ * The same for all scopes together. From here on, only a scope that has worked
+ * and has nothing open is asked, so that memory stays bounded with any number
+ * of scopes.
+ */
+const MOST_OF_ALL_SCOPES = 4_096;
+
+/** Releases that failed and have not been confirmed since. */
+type Tally = { count: number };
+
+type ScopeReturns = Tally & {
+  /** The scope has answered a claim before. */
+  hasAnswered: boolean;
+};
+
 /** What controllers that belong together know about the claims they still have to give back. */
-export type OpenReturns = {
-  /** Releases that failed and have not been confirmed since. */
-  count: number;
+export type OpenReturns = Tally & {
   /** Closing waits until every claim is given back, however long that takes. */
   isPatient: boolean;
+  readonly scopes: WeakMap<SynchronizationScope, ScopeReturns>;
 };
+
+export const createOpenReturns = (isPatient: boolean): OpenReturns => ({
+  count: 0,
+  isPatient,
+  scopes: new WeakMap(),
+});
+
+export function returnsOf(
+  all: OpenReturns,
+  scope: SynchronizationScope,
+): ScopeReturns {
+  let returns = all.scopes.get(scope);
+  if (returns === undefined) {
+    returns = { count: 0, hasAnswered: false };
+    all.scopes.set(scope, returns);
+  }
+  return returns;
+}
+
+/** Whether a claim may go to the scope, although its release may fail too. */
+export const mayAsk = (all: OpenReturns, scope: ScopeReturns): boolean =>
+  scope.count < MOST_OF_ONE_SCOPE &&
+  (all.count < MOST_OF_ALL_SCOPES || (scope.hasAnswered && scope.count === 0));
 
 type Options = Readonly<{
   clock: Clock;
-  /** Counts the failed releases of everyone who uses it. */
-  tally: OpenReturns;
+  /** Each counts the failed releases of everyone who uses it. */
+  tallies: readonly Tally[];
   /** Gives one claim back. Rejects if the scope did not confirm it. */
   release: (claim: GrantedClaim) => Promise<void>;
   onFailure: (error: unknown) => void;
@@ -69,7 +114,7 @@ export class ClaimReturns {
     this.#underWay--;
     if (!isConfirmed && !this.#isStopped) {
       this.#open.add(claim);
-      this.#options.tally.count++;
+      this.#count(1);
       if (this.#open.size === 1) this.#options.onHealth();
       this.#schedule();
     }
@@ -96,9 +141,13 @@ export class ClaimReturns {
 
   stop(): void {
     this.#isStopped = true;
-    this.#options.tally.count -= this.#open.size;
+    this.#count(-this.#open.size);
     this.#next?.timer.cancel();
     this.#next = undefined;
+  }
+
+  #count(change: number): void {
+    for (const tally of this.#options.tallies) tally.count += change;
   }
 
   #schedule(): void {
@@ -145,7 +194,7 @@ export class ClaimReturns {
     this.#open.delete(claim);
     // At the end, so that one claim cannot keep the others from being tried.
     if (!isConfirmed) this.#open.add(claim);
-    else if (!this.#isStopped) this.#options.tally.count--;
+    else if (!this.#isStopped) this.#count(-1);
     return isConfirmed;
   }
 
