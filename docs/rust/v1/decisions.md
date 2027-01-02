@@ -1156,13 +1156,21 @@ bound the operation as a whole. D-250 does not say which of the two a relative
 deadline means under retry. An error that said which limit expired would
 remove the need to tell the two timeouts apart by time.
 
-**What a stopped retry returns**
-([RD-009](../../testing.md#retrydecorator-rd)): when retrying ends on a failure
-that is not repeated, declined or terminal, a single failure is returned as it
-is. After earlier failures the result is `RetryExhausted { errors }` with every
-error, oldest first, and the one that ended the operation last. D-017 leaves
-this open; Rust follows the matrix row. The cancellation of the token given to
-`run_with` is the exception: it is always a plain `Cancelled`.
+**What a stopped retry returns**, as in the TypeScript binding:
+
+- A terminal failure ends the operation as itself. It is returned plain, also
+  after earlier failures, and a `Cancelled` is terminal whoever cancelled.
+- A declined failure, by the classifier or by the default rule, is returned as
+  it is when it is the only failure. After earlier failures the result is
+  `RetryExhausted { errors }` with every error, oldest first, and the declined
+  one last ([RD-009](../../testing.md#retrydecorator-rd); D-017 leaves this
+  open).
+- The end of an `at` deadline is terminal too, with the errors the TypeScript
+  binding returns when its deadline ends:
+  `DeadlineUnreachable` when it has passed before the first attempt or the
+  next backoff would end after it, `TimedOut { stage: PreAdmission }` when a
+  backoff's timer fired late, and the attempt's own failure when that arrives
+  after it. The errors of earlier attempts are then only in the events.
 
 **Not in Rust v1: `retry_priority`.** The three modes of
 [D-016](../../decisions.md#d-016-retry-scheduling-priority-is-configurable) are
@@ -1243,9 +1251,10 @@ across attempts; `StartDeadline::within` restarts at each submission.
 - Caller cancellation, the deadline and a priority for repeat attempts are
   reached through `run_with(options, |attempt| ...)`; plain `run(|| ...)` is
   `run_with(JobOptions::new(), |_| ...)`.
-- A caller that matches on one failure after a retry (`Err(Error::Task(..))`)
-  must also look at the last of `RetryExhausted { errors }`, because that is
-  where the failure sits when earlier attempts failed.
+- A caller that matches on a declined failure after a retry
+  (`Err(Error::Task(..))`) must also look at the last of
+  `RetryExhausted { errors }`, because that is where it sits when earlier
+  attempts failed. Terminal failures need no such look.
 - `RetryEvent<'_, E>` borrows the attempt's error; hooks that forward events
   copy them into owned values ([retry-decorator.md](./retry-decorator.md#observability)).
 

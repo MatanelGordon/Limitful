@@ -8,8 +8,6 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::Instant;
-
 use crate::{
     CancelStage, Clock, ConfigError, Error, JobOptions, StartDeadline, TimeoutStage, TokioClock,
 };
@@ -126,18 +124,19 @@ pub enum RetryEvent<'a, E> {
         /// Time since the first attempt began.
         elapsed: Duration,
     },
-    /// No attempt is left: the attempts, the schedule or the deadline ran out.
+    /// No attempt is left: the attempts or the schedule ran out.
     Exhausted {
         /// How many attempts were made.
         attempts: u32,
         /// Time since the first attempt began.
         elapsed: Duration,
     },
-    /// Retrying ended on a failure that is not repeated, on the caller's
-    /// cancellation, or on a deadline that had passed before the first attempt.
+    /// Retrying ended on a failure that is not repeated, on a cancellation, or on
+    /// the caller's deadline.
     Stopped {
-        /// What ended the operation. After earlier failures the caller receives it
-        /// last in [`Error::RetryExhausted`].
+        /// What ended the operation. The caller receives it as it is, except that a
+        /// declined failure after earlier ones is the last in
+        /// [`Error::RetryExhausted`].
         error: &'a Error<E>,
     },
 }
@@ -203,13 +202,13 @@ impl<E> Clone for Backoff<E> {
 /// [`Closed`](Error::Closed), [`DeadlineUnreachable`](Error::DeadlineUnreachable),
 /// [`InvalidJobOptions`](Error::InvalidJobOptions),
 /// [`InvalidGroupConfiguration`](Error::InvalidGroupConfiguration),
-/// [`ContractViolation`](Error::ContractViolation), and the
-/// [`TimedOut`](Error::TimedOut) of an attempt that missed the deadline given to
-/// [`run_with`](Self::run_with).
+/// [`ContractViolation`](Error::ContractViolation), and a failure that comes with
+/// the end of the deadline given to [`run_with`](Self::run_with). Such a terminal
+/// failure is returned as it is, also after earlier failures.
 ///
-/// A single failure that is not repeated is returned as it is. After earlier
-/// failures the result is [`Error::RetryExhausted`] with every error, and the one
-/// that ended the operation is last.
+/// A failure that is declined, by `classify` or by the default rule, is returned
+/// as it is when it is the only one. After earlier failures the result is
+/// [`Error::RetryExhausted`] with every error, the declined one last.
 ///
 /// Your `classify`, backoff and event functions run on the task that awaits the
 /// operation, and a panic in one of them unwinds into it.
@@ -339,9 +338,9 @@ impl<E> Retry<E> {
     /// # Errors
     ///
     /// [`Error::RetryExhausted`] holds the error of every attempt, oldest first,
-    /// once no attempt is left, and also when a failure that is not repeated
-    /// follows earlier ones. A single failure that is not repeated is returned as
-    /// it is.
+    /// once no attempt is left, and also when a declined failure follows earlier
+    /// ones. A single declined failure and every terminal failure are returned as
+    /// they are.
     ///
     /// # Panics
     ///
@@ -371,20 +370,23 @@ impl<E> Retry<E> {
     /// A [`StartDeadline::at`] is one budget: no attempt starts after it, and a
     /// wait that would end after it is not begun. A
     /// [`within`](StartDeadline::within) counts for each attempt by itself. Missing
-    /// either is never repeated: when an attempt times out before it started and
-    /// its deadline has passed by then, the operation ends. The deadline is read on
-    /// this policy's [`clock`](Self::clock).
+    /// either is terminal. The deadline is read on this policy's
+    /// [`clock`](Self::clock).
     ///
     /// # Errors
     ///
-    /// Like [`run`](Self::run), and:
+    /// Like [`run`](Self::run), and each of these as it is, also after earlier
+    /// failures:
     ///
-    /// - [`Error::Cancelled`] when the token fires. It is returned as it is, also
-    ///   after earlier failures.
+    /// - [`Error::Cancelled`] when the token fires.
     /// - [`Error::DeadlineUnreachable`] when an `at` deadline has passed before
-    ///   the first attempt. Nothing runs.
-    /// - [`Error::RetryExhausted`] with the errors so far when an `at` deadline
-    ///   ends retrying later.
+    ///   the first attempt, so that nothing runs, or when the next wait would end
+    ///   after it.
+    /// - [`Error::TimedOut`] of an attempt that timed out before it started, once
+    ///   its deadline has passed; and with
+    ///   [`PreAdmission`](TimeoutStage::PreAdmission) when a wait ended late,
+    ///   after the `at` deadline.
+    /// - The failure of an attempt that ends after the `at` deadline.
     ///
     /// # Panics
     ///
@@ -415,8 +417,12 @@ impl<E> Retry<E> {
             }
             let now = self.clock.now();
             if last_start.is_some_and(|last_start| now > last_start) {
-                let elapsed = now.saturating_duration_since(began);
-                return Err(self.out_of_time(errors, attempt - 1, elapsed));
+                // A later attempt gets here only when the timer of its wait was late.
+                let stage = TimeoutStage::PreAdmission;
+                return Err(self.stopped(match attempt {
+                    1 => Error::DeadlineUnreachable,
+                    _ => Error::TimedOut { stage },
+                }));
             }
             // This attempt's own deadline: the budget, or a new `within`.
             let deadline = options.deadline.and_then(|deadline| deadline.resolve(now));
@@ -434,8 +440,13 @@ impl<E> Retry<E> {
             };
             let now = self.clock.now();
             let elapsed = now.saturating_duration_since(began);
-            let missed_deadline = deadline.is_some_and(|deadline| now >= deadline);
-            let class = self.class_of(&error, missed_deadline);
+            let terminal = last_start.is_some_and(|last_start| now > last_start)
+                || is_terminal(&error, deadline.is_some_and(|deadline| now >= deadline));
+            let class = if terminal {
+                OutcomeClass::Ignore
+            } else {
+                self.class_of(&error)
+            };
             let wait = if class.repeats() && attempt < self.attempts {
                 let context = RetryContext {
                     attempt,
@@ -443,25 +454,31 @@ impl<E> Retry<E> {
                     elapsed,
                     random: self.random.as_deref(),
                 };
-                self.wait_after(&context, schedule.as_mut(), last_start)
+                self.wait_after(&context, schedule.as_mut())
             } else {
                 None
             };
+            let too_late = wait.is_some_and(|wait| {
+                let next = now.checked_add(wait);
+                last_start.is_some_and(|last_start| next.is_none_or(|next| next > last_start))
+            });
             self.emit(RetryEvent::AttemptFailed {
                 attempt,
                 class,
-                next_delay: wait,
+                next_delay: wait.filter(|_| !too_late),
                 error: &error,
                 elapsed,
             });
             if !class.repeats() {
                 self.emit(RetryEvent::Stopped { error: &error });
-                let by_caller = matches!(error, Error::Cancelled { .. }) && token.is_cancelled();
-                if errors.is_empty() || by_caller {
+                if terminal || errors.is_empty() {
                     return Err(error);
                 }
                 errors.push(error);
                 return Err(Error::RetryExhausted { errors });
+            }
+            if too_late {
+                return Err(self.stopped(Error::DeadlineUnreachable));
             }
             errors.push(error);
             let Some(wait) = wait else {
@@ -473,74 +490,35 @@ impl<E> Retry<E> {
             };
             token.run_until_cancelled(self.sleep(wait)).await;
         }
-        let error = Error::Cancelled {
-            stage: CancelStage::PreAdmission,
-        };
+        let stage = CancelStage::PreAdmission;
+        Err(self.stopped(Error::Cancelled { stage }))
+    }
+
+    /// Announces and returns what ended the operation without an attempt of its own.
+    fn stopped(&self, error: Error<E>) -> Error<E> {
         self.emit(RetryEvent::Stopped { error: &error });
-        Err(error)
+        error
     }
 
-    /// The result when the `at` deadline has passed before an attempt could start.
-    fn out_of_time(&self, errors: Vec<Error<E>>, attempts: u32, elapsed: Duration) -> Error<E> {
-        if errors.is_empty() {
-            let error = Error::DeadlineUnreachable;
-            self.emit(RetryEvent::Stopped { error: &error });
-            return error;
-        }
-        self.emit(RetryEvent::Exhausted { attempts, elapsed });
-        Error::RetryExhausted { errors }
-    }
-
-    /// `missed_deadline`: the attempt's own deadline had passed when it failed.
-    fn class_of(&self, error: &Error<E>, missed_deadline: bool) -> OutcomeClass {
-        let terminal = match error {
-            Error::Cancelled { .. }
-            | Error::Closed
-            | Error::DeadlineUnreachable
-            | Error::InvalidJobOptions { .. }
-            | Error::InvalidGroupConfiguration { .. }
-            | Error::ContractViolation { .. } => true,
-            // A controller reports a missed deadline like its own queue timeouts.
-            Error::TimedOut {
-                stage: TimeoutStage::PreAdmission | TimeoutStage::QueueWait,
-            } => missed_deadline,
-            Error::TimedOut {
-                stage: TimeoutStage::Execution,
-            }
-            | Error::QueueFull
-            | Error::WaitingRoomFull
-            | Error::AlreadyQueued { .. }
-            | Error::UnmatchedGroup { .. }
-            | Error::GroupCapacityReached { .. }
-            | Error::BatchFailed { .. }
-            | Error::RetryExhausted { .. }
-            | Error::Task(_) => false,
-        };
+    fn class_of(&self, error: &Error<E>) -> OutcomeClass {
         match (&self.classify, error) {
-            _ if terminal => OutcomeClass::Ignore,
             (Some(classify), error) => classify(error),
             (None, Error::Task(_)) => OutcomeClass::TransientFailure,
             (None, _) => OutcomeClass::Ignore,
         }
     }
 
-    /// The wait before the next attempt, or `None` if there is none to wait for.
+    /// The wait the policy asks for, or `None` when its schedule has ended.
     fn wait_after(
         &self,
         context: &RetryContext<'_, E>,
         schedule: Option<&mut Schedule>,
-        last_start: Option<Instant>,
     ) -> Option<Duration> {
-        let wait = match &self.backoff {
+        Some(match &self.backoff {
             Backoff::Fixed(delay) => *delay,
             Backoff::Computed(backoff) => backoff(context),
             Backoff::Scheduled(_) => schedule?.next()?,
-        };
-        let too_late = last_start.is_some_and(|last_start| {
-            let next = self.clock.now().checked_add(wait);
-            next.is_none_or(|next| next > last_start)
-        });
-        (!too_late).then_some(wait)
+        })
     }
 
     async fn sleep(&self, wait: Duration) {
@@ -557,6 +535,34 @@ impl<E> Retry<E> {
         if let Some(hook) = &self.hook {
             hook(&event);
         }
+    }
+}
+
+/// Whether a failure always ends the operation, unseen by `classify`.
+/// `missed_deadline`: the attempt's own deadline had passed when it failed.
+fn is_terminal<E>(error: &Error<E>, missed_deadline: bool) -> bool {
+    match error {
+        Error::Cancelled { .. }
+        | Error::Closed
+        | Error::DeadlineUnreachable
+        | Error::InvalidJobOptions { .. }
+        | Error::InvalidGroupConfiguration { .. }
+        | Error::ContractViolation { .. } => true,
+        // A controller reports a missed deadline like its own queue timeouts.
+        Error::TimedOut {
+            stage: TimeoutStage::PreAdmission | TimeoutStage::QueueWait,
+        } => missed_deadline,
+        Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        }
+        | Error::QueueFull
+        | Error::WaitingRoomFull
+        | Error::AlreadyQueued { .. }
+        | Error::UnmatchedGroup { .. }
+        | Error::GroupCapacityReached { .. }
+        | Error::BatchFailed { .. }
+        | Error::RetryExhausted { .. }
+        | Error::Task(_) => false,
     }
 }
 

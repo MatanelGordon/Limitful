@@ -81,24 +81,30 @@ idempotency key and decide which failures may repeat
   `RetryExhausted`. A full queue means overload, and retrying adds to it; an
   execution timeout may follow an effect.
 - **Some failures are always terminal** and `classify` never sees them:
-  `Cancelled`, `Closed`, `DeadlineUnreachable`, `InvalidJobOptions`,
-  `InvalidGroupConfiguration`, `ContractViolation` (INV-5), and a missed
-  deadline of the caller, which the next point describes.
-- **The caller's deadline is never repeated.** `Retry` sees only the deadline in
-  the `JobOptions` given to its own `run_with`, and reads it on its own `clock`.
+  `Cancelled` from any source, `Closed`, `DeadlineUnreachable`,
+  `InvalidJobOptions`, `InvalidGroupConfiguration`, `ContractViolation`
+  (INV-5), and the end of the caller's deadline, which the next point
+  describes. A terminal failure ends the operation as itself: it is returned
+  plain, also when earlier attempts failed.
+- **The caller's deadline is terminal.** `Retry` sees only the deadline in the
+  `JobOptions` given to its own `run_with`, and reads it on its own `clock`.
   - `StartDeadline::at(instant)` is one budget. If it has passed before the
-    first attempt, nothing runs and the result is `DeadlineUnreachable`. After
-    that, no further attempt starts once it has passed, and a backoff that
-    would end after it is not waited for: the result is `RetryExhausted` with
-    the errors gathered so far.
+    first attempt, nothing runs and the result is `DeadlineUnreachable`. A
+    backoff that would end after it is not waited for, and the result is
+    `DeadlineUnreachable` as well. An attempt that fails after it ends the
+    operation with its own failure, whatever that is. If a backoff's timer
+    fires late, after the deadline, no attempt starts and the result is
+    `TimedOut { stage: PreAdmission }`.
   - `StartDeadline::within(d)` restarts for each attempt, so it never ends
     retrying by itself.
   - A controller reports a missed deadline as `TimedOut { stage: QueueWait }`
     (`PreAdmission` in a waiting room), like its own `queue_wait_timeout`. When
     that error arrives and the attempt's deadline has passed (the `at` instant,
     or the attempt's start plus `within`), the caller's deadline was missed:
-    the operation ends and `classify` is not asked. Before the deadline it is
-    the controller's own timeout, which `classify` may opt in.
+    the operation ends with that error and `classify` is not asked. Before the
+    deadline it is the controller's own timeout, which `classify` may opt in.
+  - The errors of earlier attempts are not in these results. `on_event` sees
+    every one of them (`AttemptFailed`).
 - The closure creates a fresh future per attempt, so each attempt is a new
   `run`: it re-enters admission and the backoff holds no slot (INV-6,
   [D-015](../../decisions.md#d-015-awaited-retries-re-enter-normal-admission)).
@@ -119,7 +125,8 @@ idempotency key and decide which failures may repeat
   every re-entry, and travels into each attempt through
   `attempt.job_options()`: a queued attempt is withdrawn, and a running attempt
   is dropped and reported as `Cancelled { stage: Executing }` at once. The
-  result is that plain `Cancelled`, also when earlier attempts failed
+  result is that plain `Cancelled`, also when earlier attempts failed, and
+  whoever cancelled: a `Cancelled` from a controller's shutdown is as terminal
   ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
   [D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry)).
 - **Dropping** the retry future instead (`select!`, `tokio::time::timeout`,
@@ -128,12 +135,12 @@ idempotency key and decide which failures may repeat
   may still complete on the server: for a write, the outcome is unknown.
 - When attempts run out, the result is `Error::RetryExhausted { errors }` with
   **every** attempt's error in order ([D-017](../../decisions.md#d-017-exhausted-retries-surface-an-aggregated-error)).
-- **A failure that is not retried** (declined by `classify`, or terminal) ends
-  the operation at once. If it is the only failure it is returned as it is. If
-  earlier attempts failed, the result is `RetryExhausted` as well, with every
-  error in order and the one that ended the operation last (RD-009). To see
-  what ended a retried call, look at the error itself or at the last of
-  `errors`. Only the cancellation of `run_with`'s own token is always plain.
+- **A declined failure** (by `classify`, or by the default when there is no
+  classifier, as for `QueueFull`) ends the operation at once. If it is the only
+  failure it is returned as it is. If earlier attempts failed, the result is
+  `RetryExhausted` as well, with every error in order and the declined one last
+  (RD-009). So a failure you match on after a retry can be the error itself or
+  the last of `errors`. Terminal failures are never wrapped.
 - **Spawning.** The future of `run` and `run_with` is `Send` when the closure,
   its futures and `T` are `Send` and `E` is `Send + Sync`. `Sync` is needed
   because the errors kept between attempts can share a batch's error
@@ -531,7 +538,7 @@ pub async fn refresh_token(limit: &RateController, idp: &Idp) -> anyhow::Result<
         }
         Err(Error::Cancelled { stage }) => anyhow::bail!("cancelled during {stage:?}; not retried"),
         Err(Error::Closed) => anyhow::bail!("shutting down; not retried"),
-        Err(other) => Err(other.into()), // a first failure that is not repeated, such as QueueFull
+        Err(other) => Err(other.into()), // a first failure that is declined, such as QueueFull
     }
 }
 
@@ -550,8 +557,8 @@ impl Idp {
 
 `RetryExhausted` does not prove anything ran: with a `classify` that retries
 `QueueFull`, every attempt can be one. Inspect `errors` to see what each attempt actually got.
-It does not prove that the attempts ran out either: a failure that is not
-repeated, coming after earlier failures, is the last of `errors`.
+It does not prove that the attempts ran out either: a declined failure that
+follows earlier failures is the last of `errors`.
 
 ## Cancellation and deadlines
 
@@ -656,20 +663,22 @@ impl Store {
   retry in a task of its own, without the caller's token.
 - **An unknown outcome always reaches you.** This classifier repeats only
   failures after which nothing was written, so an attempt whose reply was lost
-  (an execution timeout, a dropped attempt) ends the operation. It arrives
-  alone, or last in `RetryExhausted` behind the earlier failures, and
-  `write_may_have_happened` finds it in both places.
+  ends the operation. A dropped attempt arrives as a plain
+  `Cancelled { stage: Executing }`. An execution timeout is declined here, so
+  it arrives alone or last in `RetryExhausted` behind the earlier failures.
+  `write_may_have_happened` finds it in each place.
 - If you also repeat such failures (safe for this PUT, which overwrites), a
-  later cancellation by your token reports only itself, a plain `Cancelled`,
+  later cancellation or the end of the deadline reports only itself, plain,
   and not the attempt before it. Record that attempt from `on_event`
   (`AttemptFailed` carries its error) and answer `Unknown` when it was seen.
 - `StartDeadline::at(instant)` is one absolute budget: copied into every
   attempt, it stops any attempt from *starting* after it.
   `StartDeadline::within(d)` is resolved when each attempt is submitted, so it
   bounds each attempt's queue wait separately and restarts per attempt.
-  Limitful does not shorten a backoff to meet a deadline: a backoff that would
-  end after `at` is not waited for. An attempt that misses either deadline
-  ends the operation, whatever `classify` says.
+  Limitful does not shorten a backoff to meet a deadline. A backoff that would
+  end after `at` is not waited for, and the result is `DeadlineUnreachable`. An
+  attempt that misses either deadline ends the operation, whatever `classify`
+  says.
 - A hard bound on the whole operation, running attempts included, is
   `tokio::time::timeout(d, policy.run(..))`. It drops the operation, so for
   this PUT the outcome is then unknown.

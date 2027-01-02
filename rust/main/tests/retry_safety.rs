@@ -68,32 +68,60 @@ impl Clock for Late {
     }
 }
 
-// D-250: an absolute deadline is one budget; a relative one restarts for every attempt
+// D-250: an absolute deadline is one budget, and running out of it is terminal: a wait that would
+// end after it is not begun. A relative deadline restarts for every attempt
 #[tokio::test(start_paused = true)]
 async fn an_absolute_deadline_ends_retrying() {
     let run = async |deadline| {
+        let events = Log::default();
         let mut attempts = 0;
         let options = JobOptions::new().deadline(deadline);
-        let policy = Retry::with_delay(SECOND).attempts(5);
+        let policy = Retry::with_delay(SECOND)
+            .attempts(5)
+            .on_event(noting(&events));
         let zero = Instant::now();
         let result = policy
             .run_with(options, |_| {
                 attempts += 1;
-                async { Err::<(), _>(Error::Task("down")) }
+                down()
             })
             .await;
-        assert!(
-            matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == attempts)
-        );
-        (attempts, zero.elapsed())
+        (result, attempts, zero.elapsed(), events.all().pop())
     };
-    // The third start would be exactly on time; the fourth would be late.
+    // The third start is exactly on time; a fourth would be late, so its wait is not begun.
     let at = StartDeadline::at(Instant::now() + SECOND * 2);
-    assert_eq!(run(at).await, (3, SECOND * 2));
+    let stopped = Some("Stopped { error: DeadlineUnreachable }".to_owned());
     assert_eq!(
-        run(StartDeadline::within(SECOND / 2)).await,
-        (5, SECOND * 4)
+        run(at).await,
+        (Err(Error::DeadlineUnreachable), 3, SECOND * 2, stopped)
     );
+    let each = StartDeadline::within(SECOND / 2);
+    let ran_out = Some("Exhausted { attempts: 5, elapsed: 4s }".to_owned());
+    assert_eq!(run(each).await, (exhausted(5), 5, SECOND * 4, ran_out));
+}
+
+// D-250: a failure that arrives after an absolute deadline ends the operation as itself
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_the_budget_is_terminal() {
+    let asked = Log::default();
+    let sink = asked.clone();
+    let policy = Retry::new().classify(move |_| {
+        sink.push(());
+        OutcomeClass::TransientFailure
+    });
+    let options = JobOptions::new().deadline(StartDeadline::at(Instant::now() + SECOND));
+    let mut attempts = 0;
+    let result = policy
+        .run_with(options, |_| {
+            attempts += 1;
+            async {
+                tokio::time::sleep(SECOND * 2).await;
+                down().await
+            }
+        })
+        .await;
+    assert_eq!((result, attempts), (Err(Error::Task("down")), 1));
+    assert!(asked.all().is_empty(), "`classify` is not asked about it");
 }
 
 // D-250: the caller's deadline is terminal, so nothing runs once it has passed
@@ -123,12 +151,13 @@ async fn no_attempt_starts_after_the_deadline() {
     assert_eq!(events, ["Stopped { error: DeadlineUnreachable }"]);
 }
 
-// D-250, D-017: a timer that fires late starts no attempt, and the errors so far are kept
+// D-250: a timer that fires late starts no attempt. The passed deadline ends the operation
 #[tokio::test]
-async fn a_late_timer_keeps_the_errors_and_starts_nothing() {
+async fn a_late_timer_starts_nothing() {
     let clock = Late::new();
     let options = || JobOptions::new().deadline(StartDeadline::at(clock.now() + SECOND));
-    let errors = vec![Error::Task("down")];
+    let stage = TimeoutStage::PreAdmission;
+    let too_late = Err(Error::TimedOut { stage });
 
     let events = Log::default();
     let mut attempts = 0;
@@ -140,28 +169,29 @@ async fn a_late_timer_keeps_the_errors_and_starts_nothing() {
             async { Err::<(), _>(Error::Task("down")) }
         })
         .await;
-    let exhausted = Err(Error::RetryExhausted { errors });
-    assert_eq!((&alone, attempts), (&exhausted, 1));
+    assert_eq!((&alone, attempts), (&too_late, 1));
     assert_eq!(
         events.all(),
         [
             "1 TransientFailure Some(1s)",
-            "Exhausted { attempts: 1, elapsed: 1.001s }",
+            "Stopped { error: TimedOut { stage: PreAdmission } }",
         ]
     );
 
-    // Behind a controller, the refusal of the late attempt would hide why the first one failed.
+    // Behind a controller the late attempt is not submitted either.
     let limit = RateController::builder(1)
         .clock(clock.clone())
         .build()
         .unwrap();
+    let mut submitted = 0;
     let controlled = Retry::with_delay(SECOND)
         .clock(clock.clone())
         .run_with(options(), |attempt| {
+            submitted += 1;
             limit.run_with(attempt.job_options(), async { Err::<(), _>("down") })
         })
         .await;
-    assert_eq!(controlled, exhausted);
+    assert_eq!((controlled, submitted), (too_late, 1));
 }
 
 // D-250: a deadline of the caller that an attempt missed is terminal, whatever `classify` says

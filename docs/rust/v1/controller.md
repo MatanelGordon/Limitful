@@ -536,7 +536,7 @@ impl Crm {
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
-| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): every attempt failed | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
+| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, or a failure that `Retry` declined to repeat followed earlier failures | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
 | `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
 
 `is_rejection()` is `true` exactly for the variants the controller refused at

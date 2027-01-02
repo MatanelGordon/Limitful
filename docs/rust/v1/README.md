@@ -254,7 +254,8 @@ pub async fn run_payments(
     Ok(())
 }
 
-/// The failure that ended a retried call. After earlier failures it is the last of `RetryExhausted`.
+/// The failure that ended a retried call. A declined one that follows earlier failures is the
+/// last of `RetryExhausted`; a terminal one, such as a cancellation, always arrives as itself.
 fn ended_by<E>(error: &Error<E>) -> &Error<E> {
     match error {
         Error::RetryExhausted { errors } => errors.last().unwrap_or(error),

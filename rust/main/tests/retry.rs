@@ -252,28 +252,48 @@ async fn a_declined_failure_keeps_the_errors_gathered_so_far() {
     );
 }
 
-// RD-009: the failure that stops retrying arrives alone, or last behind the earlier ones
+// RD-009: a declined failure arrives alone, or last behind the earlier ones
 #[tokio::test(start_paused = true)]
-async fn a_failure_that_stops_retrying_is_alone_or_last() {
+async fn a_declined_failure_is_alone_or_last() {
     let declined = Error::Task("bad request");
     let policy = Retry::new().classify(only_down);
     let alone = replay(&policy, vec![Err(declined.clone())]).await;
     assert_eq!(alone, (Err(declined), vec![0]));
 
-    // Not repeated by default; terminal; cancelled by someone else, as this policy has no token;
-    // and a timeout that is no deadline of the caller.
-    let stage = CancelStage::Queued;
-    for stopping in [
-        Error::QueueFull,
-        Error::Closed,
-        Error::Cancelled { stage },
-        Error::TimedOut { stage: QUEUE_WAIT },
-    ] {
-        let outcomes = vec![Err(Error::Task("down")), Err(stopping.clone())];
+    // With no classifier the default declines a refusal and a timeout of a controller.
+    for declined in [Error::QueueFull, Error::TimedOut { stage: QUEUE_WAIT }] {
+        let outcomes = vec![Err(Error::Task("down")), Err(declined.clone())];
         let (result, began) = replay(&Retry::new(), outcomes).await;
-        let errors = vec![Error::Task("down"), stopping];
+        let errors = vec![Error::Task("down"), declined];
         assert_eq!(result, Err(Error::RetryExhausted { errors }));
         assert_eq!(began, [0, 100]);
+    }
+}
+
+// RD-008, D-012: a terminal failure ends the operation as itself, also after earlier failures
+#[tokio::test(start_paused = true)]
+async fn a_terminal_failure_is_returned_as_itself() {
+    let stage = CancelStage::Queued;
+    let reason = String::new();
+    for terminal in [
+        Error::Cancelled { stage }, // from any source: this policy has no token
+        Error::Closed,
+        Error::DeadlineUnreachable,
+        Error::InvalidJobOptions { reason },
+    ] {
+        let events = Log::default();
+        let policy = Retry::new().on_event(noting(&events));
+        let outcomes = vec![Err(Error::Task("down")), Err(terminal.clone())];
+        let (result, began) = replay(&policy, outcomes).await;
+        assert_eq!((result, began), (Err(terminal.clone()), vec![0, 100]));
+        assert_eq!(
+            events.all(),
+            [
+                "1 TransientFailure Some(100ms)".to_owned(),
+                "2 Ignore None".to_owned(),
+                format!("Stopped {{ error: {terminal:?} }}"),
+            ]
+        );
     }
 }
 
