@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 
 from .._errors import InvalidJobOptionsError
 from .._events import CreditsSpent, EventHub
-from .._options import ParsedJobOptions
+from .._options import ParsedJobOptions, TokenBucket
 from .._scheduler import Dispatcher, Execution, Finished, Job, QueueSettings, Scheduler
 from ._meter import ThroughputGate
 
@@ -18,6 +18,23 @@ def require_possible(gate: ThroughputGate, cost: int, *, source: str) -> None:
     reason = gate.refusal(cost)
     if reason is not None:
         raise InvalidJobOptionsError(reason, source=source)
+
+
+def utilization(gate: ThroughputGate, *, head_cost: int | None, smooth: bool, now: float) -> float:
+    """The share of the enforced rate in use: 1.0 when only the rate holds the head."""
+    effective = gate.effective_limit
+    available = gate.available_credits(now)
+    bucket = gate.strategy if isinstance(gate.strategy, TokenBucket) else None
+    if head_cost is not None:
+        quota = gate.quota_snapshot(now)
+        if quota is None or quota.balance >= head_cost:
+            # A window starts a job above the effective rate only when it is empty.
+            needed = head_cost if bucket is not None else min(head_cost, effective)
+            if smooth or available < needed:
+                return 1.0
+    # A bucket stores up to its capacity whatever the rate is.
+    full = effective if bucket is None else bucket.capacity
+    return min(1.0, max(0.0, 1.0 - available / full))
 
 
 class _Spending:

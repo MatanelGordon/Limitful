@@ -15,12 +15,15 @@ def recovery_seconds(config: GroupConfig) -> float:
     The longest of what its limits take: a window its period, a token bucket the
     refill of its whole capacity, spacing its gap, a quota the refill of its
     capacity or one reset. A smooth gap is never longer than the pace's own time.
+    With `adaptive=`, a bucket is counted at the slowest rate it can adapt to, one
+    credit per period; a window is over after its period at any rate.
     """
     if config.per is None:
         return 0.0
     pace = duration_seconds(config.per, "per")
     if isinstance(config.strategy, TokenBucket):
-        pace = pace * config.strategy.capacity / config.limit
+        slowest = config.limit if config.adaptive is None else 1
+        pace = pace * config.strategy.capacity / slowest
     spacing = optional_seconds(config.minimum_start_spacing, "minimum_start_spacing")
     quota = config.quota
     stored = 0.0
