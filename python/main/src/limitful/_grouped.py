@@ -11,13 +11,13 @@ then one call hands the job to that scheduler.
 
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Hashable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
-from typing import Any, Never, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast, overload
+from typing import Any, Never, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast
 
-from ._errors import ControllerClosedError, RejectedError, UnmatchedGroupError
+from ._errors import ControllerClosedError, RejectedError, UnmatchedGroupError, describe
 from ._events import JobRejected, RejectionReason
 from ._groups import Group, require_group_by, route_static, static_groups
 from ._options import (
@@ -80,7 +80,6 @@ class GroupedRateController(ControllerResource):
         clock: Clock | None = None,
         name: str | None = None,
         graceful_shutdown_period: float | timedelta | None = None,
-        adaptive: None = None,
     ) -> None:
         declared = static_groups(groups, default_group=default_group)
         ceiling = (
@@ -88,9 +87,8 @@ class GroupedRateController(ControllerResource):
             if global_concurrency is None
             else ConcurrencyGate(require_int(global_concurrency, "global_concurrency", minimum=1))
         )
-        for option, value in (("adaptive", adaptive), ("synchronization", synchronization)):
-            if value is not None:
-                raise ValueError(f"{option}= is not supported for grouped controllers yet")
+        if synchronization is not None:
+            raise ValueError("synchronization= is not supported for grouped controllers yet")
         super().__init__(
             kind="grouped-rate-controller",
             name=name,
@@ -161,7 +159,6 @@ class GroupedRateController(ControllerResource):
         queue = self._route(group, parsed, label)
         return await self._submit(queue, functools.partial(fn, *args), parsed, label)
 
-    @overload
     def wrap(
         self,
         fn: Callable[P, Awaitable[T]],
@@ -169,32 +166,7 @@ class GroupedRateController(ControllerResource):
         *,
         group_by: Callable[P, str],
         name: str | None = None,
-        deduplicate_by: Callable[P, Hashable] | None = None,
-        share_job_by: None = None,
-    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
-
-    @overload
-    def wrap(
-        self,
-        fn: Callable[P, Awaitable[T]],
-        /,
-        *,
-        group_by: Callable[P, str],
-        name: str | None = None,
-        deduplicate_by: None = None,
-        share_job_by: Callable[P, Hashable],
-    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
-
-    def wrap(
-        self,
-        fn: Callable[..., Awaitable[object]],
-        /,
-        *,
-        group_by: Callable[..., str],
-        name: str | None = None,
-        deduplicate_by: Callable[..., Hashable] | None = None,
-        share_job_by: Callable[..., Hashable] | None = None,
-    ) -> Callable[..., Coroutine[Any, Any, object]]:
+    ) -> Callable[P, Coroutine[Any, Any, T]]:
         """An async function with `fn`'s signature that runs it in the group `group_by` names.
 
         `group_by` receives the call's own arguments.
@@ -202,16 +174,11 @@ class GroupedRateController(ControllerResource):
         require_function(fn, "wrap")
         require_group_by(group_by)
         if name is not None and not (isinstance(cast("object", name), str) and name):
-            raise ValueError(f"wrap() name must be a non-empty string, got {name!r}")
-        if deduplicate_by is not None and share_job_by is not None:
-            raise ValueError("deduplicate_by= and share_job_by= cannot be combined")
-        for option, value in (("deduplicate_by", deduplicate_by), ("share_job_by", share_job_by)):
-            if value is not None:
-                raise ValueError(f"{option}= is not supported for grouped controllers yet")
+            raise ValueError(f"wrap() name must be a non-empty string, got {describe(name)}")
         label = name or task_name_of(fn)
 
         @functools.wraps(fn)
-        async def wrapper(*args: object, **kwargs: object) -> object:
+        async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
             self._bind_loop()
             parsed = ParsedJobOptions()
             queue = self._route(group_by(*args, **kwargs), parsed, label)

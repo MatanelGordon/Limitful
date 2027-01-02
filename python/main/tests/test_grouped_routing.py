@@ -234,8 +234,8 @@ async def test_a_cost_is_refused_everywhere() -> None:
         assert limits.snapshot().groups["free"].totals.accepted == 0
 
 
-# The two other features are wired later; until then they must not be silently dropped.
-async def test_deduplication_and_coalescing_are_refused_by_name() -> None:
+# Features a later ticket wires are absent, not accepted and dropped.
+async def test_features_not_wired_yet_are_not_part_of_the_surface() -> None:
     def key(value: str, *, suffix: str = "") -> str:
         return value
 
@@ -243,12 +243,10 @@ async def test_deduplication_and_coalescing_are_refused_by_name() -> None:
         return "free"
 
     async with GroupedRateController(groups=GROUPS) as limits:
-        with pytest.raises(ValueError, match="deduplicate_by= is not supported"):
-            limits.wrap(_echo, group_by=plan, deduplicate_by=key)
-        with pytest.raises(ValueError, match="share_job_by= is not supported"):
-            limits.wrap(_echo, group_by=plan, share_job_by=key)
-        with pytest.raises(ValueError, match="cannot be combined"):
-            limits.wrap(_echo, group_by=plan, deduplicate_by=key, share_job_by=key)  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match="deduplicate_by"):
+            limits.wrap(_echo, group_by=plan, deduplicate_by=key)  # type: ignore[call-arg]
+        with pytest.raises(TypeError, match="share_job_by"):
+            limits.wrap(_echo, group_by=plan, share_job_by=key)  # type: ignore[call-arg]
         assert not hasattr(limits, "slot")
         assert not hasattr(limits, "map")
 
@@ -275,14 +273,14 @@ def test_the_configuration_is_validated_at_construction(
         GroupedRateController(**arguments)
 
 
-def test_coordination_and_adaptation_are_refused_until_they_are_wired() -> None:
+def test_coordination_is_refused_and_adaptation_absent_until_they_are_wired() -> None:
     scope = InMemorySynchronization().scope("s")
     with pytest.raises(
         ValueError, match="synchronization= is not supported for grouped controllers yet"
     ):
         GroupedRateController(groups=GROUPS, synchronization=scope)
-    with pytest.raises(ValueError, match="adaptive= is not supported for grouped controllers yet"):
-        GroupedRateController(groups=GROUPS, adaptive=object())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="adaptive"):
+        GroupedRateController(groups=GROUPS, adaptive=object())  # type: ignore[call-arg]
 
 
 # GRC-012: the groups are fixed at construction; nothing adds or changes one later.

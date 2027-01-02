@@ -133,6 +133,25 @@ async def test_a_drain_escalates_in_every_group_and_never_back(recorder: EventRe
     ]
 
 
+# The state change is announced before anything the shutdown does to a job of any group.
+@pytest.mark.parametrize("mode", ["drain", "cancel-pending"])
+async def test_the_state_change_precedes_what_the_shutdown_causes(mode: str) -> None:
+    bench = GroupBench()
+    limits = _grouped()
+    calls = submit(limits, bench, "a1", "b1", "a2", "b2")
+    await settle()
+    seen: list[LimitfulEvent] = []
+    limits.subscribe(seen.append)
+    closing = asyncio.create_task(limits.aclose(mode=mode))  # type: ignore[arg-type]
+    await settle()
+    bench.release_all()
+    await closing
+    await asyncio.gather(*calls, return_exceptions=True)
+    assert isinstance(seen[0], StateChanged)
+    assert seen[0].current == ("draining" if mode == "drain" else "cancelling")
+    assert isinstance(seen[-1], StateChanged) and seen[-1].current == "closed"
+
+
 # LC-004, QA-016: no group takes new work once shutdown has begun, in either mode.
 @pytest.mark.parametrize("mode", ["drain", "cancel-pending"])
 async def test_no_group_accepts_work_after_shutdown_begins(mode: str) -> None:

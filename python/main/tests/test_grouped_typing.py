@@ -88,11 +88,12 @@ async def _never_called(controller: GroupedRateController) -> None:
     await controller.run(_lookup, 1, group="free", cost=2)  # type: ignore[call-arg]  # no cost
     await controller.run(_lookup, 1, group="free", timeout=3)  # type: ignore[call-arg]  # unknown option
     await controller.wrap(_lookup, group_by=_plan)("one")  # type: ignore[arg-type]  # wrong argument type
-    controller.wrap(_lookup)  # type: ignore[call-overload]  # no group_by
+    controller.wrap(_lookup)  # type: ignore[call-arg]  # no group_by
     controller.can_start_now()  # type: ignore[call-arg]  # no group
     controller.estimated_start_at()  # type: ignore[call-arg]  # no group
     GroupedRateController(groups={"a": 1})  # type: ignore[dict-item]  # not a Group
-    GroupedRateController(groups={}, adaptive=1)  # type: ignore[arg-type]  # not supported yet
+    GroupedRateController(groups={}, adaptive=1)  # type: ignore[call-arg]  # not wired yet
+    controller.wrap(_lookup, group_by=_plan, deduplicate_by=_plan)  # type: ignore[call-arg]  # not wired yet
     _borrow(controller)  # type: ignore[arg-type]  # `run` needs a group, so not a Controller
 
 
