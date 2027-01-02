@@ -112,7 +112,8 @@ describe('exit codes', () => {
   });
 
   it('prints a message for a command that is not implemented yet, and exits 2', async () => {
-    for (const argv of [['each', '--', 'x'], ['batch'], ['retry', '--', 'x'], ['status']]) {
+    // `config` and `status` are implemented; the three commands that run things are not yet.
+    for (const argv of [['each', '--', 'x'], ['batch'], ['retry', '--', 'x']]) {
       const captured = captureIo();
       expect(await main(argv, captured.io)).toBe(2);
       expect(captured.stderr()).toContain(`limitful ${argv[0] ?? ''}: not implemented yet`);

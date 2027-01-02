@@ -707,6 +707,16 @@ unreachable. In `loose` mode there are no per-job claims, so it shows each live
 machine and its share (`limit ÷ machines`) instead of running counts. The
 `url` is never printed.
 
+Other lines it can print:
+
+| Line | Meaning |
+| --- | --- |
+| `held by: nobody` | A batch sync that no machine holds right now |
+| `limit: not recorded yet` | Nothing has started through this `key` yet, so no limit is known |
+| `(no heartbeat)` after a machine | It still holds claims but has stopped sending heartbeats; Redis releases them when it prunes it (a machine is dead after 20 s without its 5 s heartbeat) |
+| `unreachable: <reason>` | Redis could not be read for this sync. The other syncs are still shown, and the exit code is `1` |
+| `(url not set on this machine)` | The sync's `${...}` url or key is not set here. It is not contacted; if no sync could be read, the exit code is `2` |
+
 ## Environment injection
 
 Any **string value** in `limitful.toml` may reference environment variables. This
