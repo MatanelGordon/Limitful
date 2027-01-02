@@ -92,6 +92,12 @@ asyncio.run(main())
 - Controllers sharing a scope should give the same limit. Each claim is checked
   against its own, so with different limits the total can exceed the lower one,
   and that controller is denied until the total drops below its own.
+- A loose scope takes **one open `ThroughputController` per process**. Each would
+  hold the process's whole share, so a second one on the same scope object raises
+  `ValueError` at construction. Send all the work of that limit through one
+  controller. The scope is free again once the first has closed. A provider of
+  your own must return the same object each time for one name: two different
+  objects of one name, and two providers over one backend, are not recognised.
 - A scope does not queue its waiters: a release wakes all of them and the first
   to claim wins.
 

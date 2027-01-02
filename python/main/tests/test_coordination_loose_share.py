@@ -9,6 +9,7 @@ from _redis_helpers import Link, healthcheck
 from _throughput_controller_helpers import Starts
 
 from limitful import RateController, SlidingWindow, ThroughputController
+from limitful._resource import CloseMode
 from limitful.redis import LooseRedisSynchronization, Outage
 from limitful.testing import FakeRedisAdapter, ManualClock, settle
 
@@ -212,3 +213,37 @@ async def test_a_decode_error_from_claim_is_an_outage(clock: ManualClock, error:
     starts = Starts(clock)
     async with RateController(1, synchronization=scope, clock=clock) as controller:
         assert await controller.run(starts.job, "a") == "a"
+
+
+# SP-027: a second controller on one scope would take the whole share again.
+@pytest.mark.parametrize("mode", ["drain", "cancel-pending"])
+async def test_a_second_controller_on_one_scope_is_refused_until_the_first_has_closed(
+    clock: ManualClock, mode: CloseMode
+) -> None:
+    server = FakeRedisAdapter(clock=clock)
+    async with healthcheck(server, clock, instance_id="one") as health:
+        async with LooseRedisSynchronization(healthcheck=health, clock=clock) as sync:
+            first = _controller(sync.scope("api"), 10, 60.0, clock)
+            with pytest.raises(ValueError, match="already has an open ThroughputController"):
+                _controller(sync.scope("api"), 10, 60.0, clock)  # one name, one object
+            _controller(sync.scope("other"), 10, 60.0, clock)  # another limit
+            starts = Starts(clock)
+            tasks = [asyncio.create_task(first.run(starts.job, "x")) for _ in range(11)]
+            await settle()
+            closing = asyncio.create_task(first.aclose(mode=mode))
+            await settle()
+            if mode == "drain":  # still starting work at the full share
+                with pytest.raises(ValueError, match="already has an open"):
+                    _controller(sync.scope("api"), 10, 60.0, clock)
+                await clock.advance(60.0)
+            await closing
+            await asyncio.gather(*tasks, return_exceptions=True)
+            _controller(sync.scope("api"), 10, 60.0, clock)
+
+
+async def test_a_failed_construction_leaves_the_scope_free(clock: ManualClock) -> None:
+    scope = FakeScope(mode="loose")
+    with pytest.raises(ValueError, match="limit"):
+        _controller(scope, 0, 60.0, clock)
+    async with _controller(scope, 1, 60.0, clock):
+        pass
