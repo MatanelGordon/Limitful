@@ -197,6 +197,11 @@ lapses after `WithStaleAfter`. A claim whose answer got lost is not your concern
 synchronizer finds out, and its job runs under the local part meanwhile. Caller
 cancellation follows [controller rules](controller.md).
 
+After an outage the whole limit applies again about one heartbeat interval after
+Redis answers, once every process has had time to report what it runs. If Redis loses
+data and no process sees an outage, as after an eviction, a failover that drops writes
+or `FLUSHALL`, a limit can be exceeded until each process has sent its next heartbeat.
+
 ## Composition
 
 Pass `p.Scope(name)` to the controller, not Redis commands to the job.

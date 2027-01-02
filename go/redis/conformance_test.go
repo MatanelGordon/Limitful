@@ -34,7 +34,9 @@ func startInstance(t *testing.T, r *fakeRedis, loose bool) *instance {
 	t.Helper()
 	i := &instance{client: r.client()}
 	var err error
-	if i.healthcheck, err = lfredis.NewRedisHealthcheck(i.client.Client, "orders"); err != nil {
+	if i.healthcheck, err = lfredis.NewRedisHealthcheck(i.client.Client, "orders",
+		// A recovery takes a heartbeat interval: it has to fit into the suite's period.
+		lfredis.WithHeartbeatEvery(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if loose {

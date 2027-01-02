@@ -283,6 +283,9 @@ func (r *fakeRedis) loose(options ...lfredis.LooseOption) *lfredis.LooseRedisSyn
 	return p
 }
 
+// recovery is longer than a recovery takes with the default heartbeat.
+const recovery = 15 * time.Second
+
 // inBubble runs test with virtual time, a fake Redis, and a check that no
 // goroutine is left.
 func inBubble(t *testing.T, test func(t *testing.T, r *fakeRedis)) {

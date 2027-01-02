@@ -75,7 +75,7 @@ func TestOutageDuringAClaim(t *testing.T) {
 				}
 				r.resume()
 				r.comeBack()
-				pass(5 * time.Second)
+				pass(recovery)
 				if scope.Snapshot().Degraded {
 					t.Fatal("not recovered")
 				}
@@ -115,7 +115,7 @@ func TestOutageLeavesEachInstanceItsPart(t *testing.T) {
 			t.Errorf("parts of %d and %d, want 3 more and 4", len(inA), len(inB))
 		}
 		r.comeBack()
-		for range 40 { // the whole recovery, in small steps
+		for range 150 { // the whole recovery, in small steps
 			inA = append(inA, take(t, a, 99, slots(limit))...)
 			inB = append(inB, take(t, b, 99, slots(limit))...)
 			if total := len(before) + len(inA) + len(inB); total > limit {
@@ -152,7 +152,7 @@ func TestInstancesRecoverOneByOne(t *testing.T) {
 				running = append(running, take(t, b, 1, next)...)
 				r.comeBack()
 				apart := false
-				for range 500 {
+				for range 1500 {
 					pass(10 * time.Millisecond)
 					if first.Snapshot().Degraded && second.Snapshot().Degraded {
 						continue
@@ -225,7 +225,7 @@ func TestReleaseDuringAnOutageIsNotLost(t *testing.T) {
 			t.Error(err)
 		}
 		r.comeBack()
-		pass(5 * time.Second)
+		pass(recovery)
 		if got := r.members(r.key("}:claims:")); len(got) != 0 {
 			t.Errorf("members: %v", got)
 		}
@@ -244,7 +244,7 @@ func TestRestartedEmptyRedisLearnsWhatRuns(t *testing.T) {
 		pass(10 * time.Second)
 		r.FlushAll()
 		r.comeBack()
-		pass(5 * time.Second)
+		pass(recovery)
 		if got := take(t, b, 9, slots(3)); len(got) != 1 {
 			t.Errorf("%d granted, want 1", len(got))
 		}
@@ -290,7 +290,7 @@ func TestOutageDividesARate(t *testing.T) {
 			}
 		}
 		r.comeBack()
-		pass(5 * time.Second)
+		pass(recovery)
 		if got := len(take(t, a, 99, next)); got != 0 {
 			t.Errorf("%d starts after the recovery: those of the outage were forgotten", got)
 		}
@@ -383,7 +383,7 @@ func TestLongOutageForgetsOldStarts(t *testing.T) {
 				}
 				r.comeBack()
 				r.heard()
-				pass(5 * time.Second)
+				pass(recovery)
 				if scope.Snapshot().Degraded {
 					t.Fatal("not recovered")
 				}
@@ -539,6 +539,36 @@ func TestNotificationsMayCallBack(t *testing.T) {
 			if calls != 1 {
 				t.Errorf("%s: %d calls, want 1", name, calls)
 			}
+		}
+	})
+}
+
+// RDS-014, SP-012: a Redis that restarts empty is filled again by every
+// instance before anybody gets the whole limit, also by one whose slots were all
+// busy and which therefore made no call while Redis was away.
+func TestUnnoticedInstanceReportsBeforeTheLimitReturns(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		const limit = 2
+		busy, other := r.accurate().Scope("payments"), r.accurate().Scope("payments")
+		synctest.Wait()
+		held := take(t, busy, limit, slots(limit))
+		pass(11 * time.Second) // just after a heartbeat
+		r.goDown()
+		release(t, other, take(t, other, 1, slots(limit))...) // only this one finds out
+		r.FlushAll()
+		pass(time.Second)
+		r.comeBack()
+		for range 300 {
+			pass(100 * time.Millisecond)
+			if !other.Snapshot().Degraded {
+				break
+			}
+		}
+		if other.Snapshot().Degraded {
+			t.Fatal("not recovered")
+		}
+		if got := take(t, other, 9, slots(limit)); len(got) != 0 {
+			t.Errorf("limit %d, healthy Redis: %d jobs run at once", limit, len(held)+len(got))
 		}
 	})
 }

@@ -119,7 +119,7 @@ func TestLooseKeepsItsPartDuringAnOutage(t *testing.T) {
 			t.Errorf("%d granted during the outage, want 2", got)
 		}
 		r.comeBack()
-		pass(5 * time.Second)
+		pass(recovery)
 		if got := scope.Snapshot(); got.Degraded {
 			t.Errorf("got %+v", got)
 		}
