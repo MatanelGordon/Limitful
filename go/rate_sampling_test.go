@@ -29,13 +29,14 @@ func ask(n int) func(context.Context) (int, error) {
 	return func(context.Context) (int, error) { return n, nil }
 }
 
-// RC-003: a sample above N is clamped to N.
+// RC-003: a sample above N is clamped to N, and zero to one. Events and
+// snapshots report the clamped number.
 // RC-004: a sample below N lowers the number of jobs at once, one per interval.
 // OB-007: each interval has its Sample event.
 func TestSamplingMovesBetweenOneAndN(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var events recorder
-		s := script{steps: []func(context.Context) (int, error){ask(3), ask(1), ask(1), ask(99)}}
+		s := script{steps: []func(context.Context) (int, error){ask(3), ask(0), ask(1), ask(99)}}
 		c := newRate(t, 4, limitful.WithSample(s.sample), limitful.WithSampleInterval(time.Minute),
 			limitful.WithObserver(events.observe))
 		defer c.Close(limitful.Drain)
@@ -48,7 +49,7 @@ func TestSamplingMovesBetweenOneAndN(t *testing.T) {
 
 		// D-170: the first sample is taken at first use.
 		want := []int{3, 2, 1, 2, 3, 4, 4}
-		desired := []int{3, 1, 1, 99, 99, 99, 99}
+		desired := []int{3, 1, 1, 4, 4, 4, 4}
 		for i := range want {
 			synctest.Wait()
 			got := c.Snapshot().WorkerSnapshot
@@ -78,6 +79,9 @@ func TestSamplingMovesBetweenOneAndN(t *testing.T) {
 			t.Fatalf("%d samples", len(samples))
 		}
 		for i, e := range samples {
+			if e.Desired != desired[min(i, len(desired)-1)] {
+				t.Errorf("sample %d announced %d", i+1, e.Desired)
+			}
 			if at := e.OccurredAt.Sub(start); at != time.Duration(i)*time.Minute {
 				t.Errorf("sample %d at %v", i+1, at)
 			}
@@ -116,7 +120,7 @@ func TestScalingDelta(t *testing.T) {
 	})
 }
 
-// D-183: a sample that fails, panics, exits or is not positive keeps the
+// D-183: a sample that fails, panics, exits or is negative keeps the
 // current number and is announced.
 func TestBadSampleHolds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -126,7 +130,6 @@ func TestBadSampleHolds(t *testing.T) {
 			ask(2),
 			func(context.Context) (int, error) { return 1, broken },
 			func(context.Context) (int, error) { panic("boom") },
-			ask(0),
 			ask(-3),
 			func(context.Context) (int, error) { runtime.Goexit(); return 1, nil },
 			ask(1),
@@ -134,7 +137,7 @@ func TestBadSampleHolds(t *testing.T) {
 		c := newRate(t, 3, limitful.WithSample(s.sample), limitful.WithObserver(events.observe))
 		defer c.Close(limitful.Drain)
 		wantNil(t, c.Do(t.Context(), nothing))
-		for range 6 {
+		for range 5 {
 			synctest.Wait()
 			if got := c.Snapshot(); got.Effective != 2 || got.DesiredWorkers != 2 {
 				t.Errorf("after sample %d: %+v", s.calls, got.WorkerSnapshot)
@@ -146,7 +149,7 @@ func TestBadSampleHolds(t *testing.T) {
 			t.Errorf("sampling stopped at %d", got)
 		}
 		failed := events.of(limitful.Failed)
-		if len(failed) != 5 || !errors.Is(failed[0].Err, broken) ||
+		if len(failed) != 4 || !errors.Is(failed[0].Err, broken) ||
 			!errors.Is(failed[2].Err, limitful.ErrContractViolation) {
 			t.Fatalf("announced %+v", failed)
 		}

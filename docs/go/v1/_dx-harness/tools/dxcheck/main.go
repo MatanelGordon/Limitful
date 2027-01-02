@@ -10,7 +10,10 @@
 // type check in step 2 is what enforces them.
 //
 // Blocks whose fence is directly preceded by "<!-- dx: fragment -->" are
-// skipped and counted separately. An informational pass re-type-checks every
+// skipped and counted separately. A block after "<!-- dx: helper NAME -->"
+// defines a helper; a block after "<!-- dx: uses NAME -->" is checked with a
+// copy of it in the same package, so a page can call a helper that another
+// page shows in full. An informational pass re-type-checks every
 // block with the go1.26 toolchain (the documented API floor, language and std
 // library) and lists the blocks that need go1.27. The last line is
 // "checked=<n> passed=<n> failed=<n> skipped=<n>".
@@ -39,6 +42,9 @@ type block struct {
 	Heading  string
 	Source   string
 	Fragment bool
+	Helper   string // the name this block defines for others
+	Uses     string // the helper this block calls
+	Shared   string // the source of that helper
 	File     string
 	Runnable bool
 	Problems []string
@@ -108,6 +114,7 @@ var (
 	headingRE = regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
 	testRE    = regexp.MustCompile(`(?m)^func (Test|Example|Benchmark|Fuzz)\w*\(`)
 	nonWord   = regexp.MustCompile(`[^a-z0-9]+`)
+	markerRE  = regexp.MustCompile(`^<!-- dx: (helper|uses) (\w+) -->$`)
 )
 
 func extract(docs string) ([]*block, error) {
@@ -177,6 +184,13 @@ func extract(docs string) ([]*block, error) {
 						Heading:  strings.Join(hs, " › "),
 						Fragment: strings.TrimSpace(prev) == "<!-- dx: fragment -->",
 					}
+					if m := markerRE.FindStringSubmatch(strings.TrimSpace(prev)); m != nil {
+						if m[1] == "helper" {
+							cur.Helper = m[2]
+						} else {
+							cur.Uses = m[2]
+						}
+					}
 				}
 			}
 			prev = line
@@ -188,7 +202,45 @@ func extract(docs string) ([]*block, error) {
 			return nil, fmt.Errorf("%s: unterminated code fence", name)
 		}
 	}
-	return out, nil
+	return out, link(out)
+}
+
+// link gives every block the source of the helper it uses.
+func link(blocks []*block) error {
+	helpers := map[string]string{}
+	for _, b := range blocks {
+		if b.Helper == "" {
+			continue
+		}
+		if _, twice := helpers[b.Helper]; twice {
+			return fmt.Errorf("%s:%d: helper %s is defined twice", b.Page, b.Line, b.Helper)
+		}
+		helpers[b.Helper] = b.Source
+	}
+	for _, b := range blocks {
+		if b.Uses == "" {
+			continue
+		}
+		source, ok := helpers[b.Uses]
+		if !ok {
+			return fmt.Errorf("%s:%d: unknown helper %s", b.Page, b.Line, b.Uses)
+		}
+		b.Shared = source
+	}
+	return nil
+}
+
+// writeSource writes the block, and its helper beside it, to dir.
+func (b *block) writeSource(dir, file string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if b.Shared != "" {
+		if err := os.WriteFile(filepath.Join(dir, "helper.go"), []byte(b.Shared), 0o644); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(dir, file), []byte(b.Source), 0o644)
 }
 
 func write(gen string, blocks []*block) error {
@@ -206,9 +258,6 @@ func write(gen string, blocks []*block) error {
 			continue
 		}
 		dir := filepath.Join(gen, b.ID)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
 		file := "block.go"
 		if testRE.MatchString(b.Source) {
 			file = "block_test.go"
@@ -216,7 +265,7 @@ func write(gen string, blocks []*block) error {
 		b.File = filepath.Join(dir, file)
 		b.Runnable = strings.Contains(b.Source, "// Output:") &&
 			!strings.Contains(b.Source, `"github.com/MatanelGordon/Limitful/go`)
-		if err := os.WriteFile(b.File, []byte(b.Source), 0o644); err != nil {
+		if err := b.writeSource(dir, file); err != nil {
 			return err
 		}
 	}
@@ -347,10 +396,7 @@ func langPass(gen, floor string, blocks []*block) {
 			return
 		}
 		dir := filepath.Join(tmp, "gen", b.ID)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return
-		}
-		if err := os.WriteFile(filepath.Join(dir, filepath.Base(b.File)), []byte(b.Source), 0o644); err != nil {
+		if err := b.writeSource(dir, filepath.Base(b.File)); err != nil {
 			return
 		}
 		if out, err := goCmdEnv(tmp, []string{"GOTOOLCHAIN=" + floor}, "vet", "./gen/"+b.ID); err != nil {

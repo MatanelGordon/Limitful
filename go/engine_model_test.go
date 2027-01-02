@@ -148,7 +148,7 @@ func play(t *testing.T, script []byte) {
 			options = append(options, limitful.WithSampleInterval(3*time.Millisecond), limitful.WithMaxScalingDelta(2),
 				limitful.WithSample(func(context.Context, limitful.WorkerSnapshot) (int, error) {
 					wish += 7
-					return wish % 6, nil // zero is refused, more than N is clamped
+					return wish%7 - 1, nil // from invalid to more than N
 				}))
 		}
 		m := newModel(t, 1+next()%4, 1+next()%5, options...)

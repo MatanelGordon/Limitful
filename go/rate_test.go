@@ -140,7 +140,7 @@ func TestFailureIsAnnounced(t *testing.T) {
 	}
 }
 
-// RC-011: a snapshot agrees with what is running, queued and waiting.
+// RC-011, OB-004: a snapshot agrees with what is running, queued and waiting.
 func TestSnapshotCountsEveryStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newRate(t, 2, limitful.WithMaxQueued(3),
@@ -260,14 +260,7 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 		limitful.WithPreAdmissionTimeout(time.Second)).Close(limitful.Drain)
 }
 
-type unusedScope struct{}
-
-func (unusedScope) Name() string                        { return "unused" }
-func (unusedScope) Capabilities() limitful.Capabilities { return limitful.Capabilities{} }
-func (unusedScope) Claim(context.Context, limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
-	return limitful.ClaimDecision{}, nil
-}
-func (unusedScope) Release(context.Context, limitful.GrantedClaim) error { return nil }
+type unusedScope struct{ limitful.SynchronizationScope }
 
 // A missing function or context is an error, not a panic.
 func TestMissingArgumentsAreRefused(t *testing.T) {
