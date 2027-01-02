@@ -81,7 +81,7 @@ func (i *instance) Claim(ctx context.Context, claim limitful.SynchronizationClai
 	if i.outage.isDown() {
 		decision, err := i.part.ClaimPart(ctx, claim, n)
 		if decision.Granted != nil {
-			err = i.InMemoryScope.Adopt(claim, 1) // at the latest when the backend is back
+			err = i.Adopt(claim, 1) // at the latest when the backend is back
 		}
 		return decision, err
 	}
@@ -278,7 +278,7 @@ func TestThroughputWaitsAsLongAsTheScopeSays(t *testing.T) {
 		if n := scope.open(); n != 0 {
 			t.Errorf("%d claims before the time", n)
 		}
-		time.Sleep(1)
+		time.Sleep(time.Nanosecond)
 		for _, done := range []<-chan error{first, second} {
 			(<-scope.questions).grant()
 			wantNil(t, settled(t, done))
