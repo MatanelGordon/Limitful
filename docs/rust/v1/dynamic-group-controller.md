@@ -620,13 +620,15 @@ impl std::fmt::Display for TenantId {
 
 `tenants.snapshot()` is a `DynamicSnapshot`: `state`, `active_groups`,
 `rate_groups`, `throughput_groups`, `high_water_mark`, `evictions`, `refusals`
-(jobs refused because every group was in use) and `exposure`. It holds counts,
-never keys.
+(jobs refused because every group was in use), `exposure` and
+`listener_panics`. It holds counts, never keys.
 
 `tenants.group(key).snapshot()` is a `GroupSnapshot`: `concurrency`,
-`in_flight`, `queued`, `waiting_for_queue`. `concurrency` is `Some(n)` for a
-group limited by concurrency, and `None` for a throughput group and for a key
-that has no group now; the counts are then zero. Reading it creates nothing.
+`in_flight`, `queued`, `waiting_for_queue`, `listener_panics`. `concurrency`
+is `Some(n)` for a group limited by concurrency, and `None` for a throughput
+group and for a key that has no group now; the counts are then zero.
+`listener_panics` counts the whole controller, not the group. Reading it
+creates nothing.
 
 `can_start_now` and `estimated_start_at` on a group handle answer for the
 key's child. For a key with no group they answer what a new group would: they

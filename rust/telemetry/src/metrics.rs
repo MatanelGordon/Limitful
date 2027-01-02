@@ -133,10 +133,13 @@ pub fn controller_listener(
 /// Sets the gauges `limitful_in_flight`, `limitful_queued` and
 /// `limitful_effective_concurrency` for `component` from one snapshot.
 ///
-/// Call it whenever you want fresh values: a gauge keeps what it was last set to.
+/// Call it whenever you want fresh values: a gauge keeps what it was last set
+/// to. So a loop that stops with the controller records once more after it, or
+/// the gauges would go on showing the jobs that the last tick saw:
 ///
 /// ```
 /// use limitful::RateController;
+/// use limitful_telemetry::metrics::record_rate_snapshot;
 /// use std::time::Duration;
 ///
 /// // Refreshes the gauges every ten seconds until the controller closes.
@@ -148,15 +151,19 @@ pub fn controller_listener(
 ///         loop {
 ///             tokio::select! {
 ///                 () = &mut closed => break,
-///                 _ = every.tick() => {
-///                     limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot());
-///                 }
+///                 _ = every.tick() => record_rate_snapshot("payments", &limit.snapshot()),
 ///             }
 ///         }
+///         // The last values: nothing is in flight or queued any more.
+///         record_rate_snapshot("payments", &limit.snapshot());
 ///     })
 /// }
 /// # let _ = export;
 /// ```
+///
+/// The snapshot is recorded as it is. For a closed controller that is no job in
+/// flight and none queued, while `limitful_effective_concurrency` keeps the
+/// capacity the controller had.
 pub fn record_rate_snapshot(component: &str, snapshot: &RateSnapshot) {
     describe_gauge!(IN_FLIGHT, Unit::Count, "Jobs running now");
     describe_gauge!(QUEUED, Unit::Count, "Jobs waiting in the queue now");

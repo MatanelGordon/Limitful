@@ -41,11 +41,27 @@ jobs:
           done
       - name: Core has no telemetry or framework dependency, and limitful-telemetry none without a feature
         run: |
-          if cargo tree -p limitful -e normal,build --prefix none --locked | grep -E '^(tower|tracing|metrics|opentelemetry)'; then
-            echo "::error::limitful must not depend on tower, tracing, metrics or opentelemetry"
+          # Each tree is read into a variable before it is searched. A `cargo tree` that fails then
+          # fails the step; piped straight into `grep` it would give nothing to find, and pass.
+          set -euo pipefail
+          allowed="asyncband pin-project-lite tokio tokio-util"
+          direct=$(cargo tree -p limitful -e normal,build --depth 1 --prefix none --locked)
+          direct=$(printf '%s\n' "$direct" | sed 1d | cut -d' ' -f1 | LC_ALL=C sort -u | xargs)
+          if [ "$direct" != "$allowed" ]; then
+            echo "::error::limitful depends directly on [$direct]; only [$allowed] are allowed. Change this list only when core is meant to gain or lose a dependency."
             exit 1
           fi
-          if cargo tree -p limitful-telemetry -e normal,build --no-default-features --prefix none --locked | grep -v '^limitful-telemetry '; then
+          tree=$(cargo tree -p limitful -e normal,build --prefix none --locked)
+          if printf '%s\n' "$tree" | grep -E '^(tower|tracing|metrics|opentelemetry|prometheus|redis|log|slog)([-_ ]|$)'; then
+            echo "::error::limitful must not pull in tower, a telemetry or logging library, or a Redis client, even through another crate"
+            exit 1
+          fi
+          telemetry=$(cargo tree -p limitful-telemetry -e normal,build --no-default-features --prefix none --locked)
+          case "$telemetry" in
+            "limitful-telemetry "*) ;;
+            *) echo "::error::cargo tree did not describe limitful-telemetry"; exit 1 ;;
+          esac
+          if printf '%s\n' "$telemetry" | grep -v '^limitful-telemetry '; then
             echo "::error::limitful-telemetry must pull in no dependency unless a feature is on"
             exit 1
           fi
@@ -79,5 +95,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
-      # Every Rust example on the v1 pages is compiled against the crates in rust/ and checked with rustfmt.
+      # The harness's own tests: what it extracts, and that a bad example or a failing page test fails it.
+      - run: python3 -m unittest -v test_check
+        working-directory: docs/rust/v1/_dx-harness
+      # Every Rust example on the v1 pages is compiled against the crates in rust/ and checked with rustfmt,
+      # and the tests on those pages are run.
       - run: ../docs/rust/v1/_dx-harness/check.sh --real

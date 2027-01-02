@@ -2,145 +2,22 @@
 #![cfg(feature = "tracing")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use std::{
-    collections::BTreeMap,
     convert::Infallible,
-    fmt,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use common::capture::{Capture, Value, fields, shown, text, traced};
 use limitful::{
     CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, JobId, JobOutcome,
     RateController, RejectReason, Shutdown,
 };
 use limitful_telemetry::tracing::controller_listener;
 use tokio::time::Instant;
-use tracing::{
-    Event, Level, Metadata, Subscriber,
-    field::{Field, Visit},
-    span,
-};
-
-/// One field of a captured event, with the type it was recorded as.
-#[derive(Debug, Clone, PartialEq)]
-enum Value {
-    Str(String),
-    U64(u64),
-    /// Recorded through `Debug` or `Display`.
-    Shown(String),
-    Other(String),
-}
-
-fn text(value: &str) -> Value {
-    Value::Str(value.to_owned())
-}
-
-fn shown(value: &str) -> Value {
-    Value::Shown(value.to_owned())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Captured {
-    target: String,
-    level: Level,
-    message: String,
-    fields: BTreeMap<&'static str, Value>,
-}
-
-#[derive(Default)]
-struct Reader {
-    message: String,
-    fields: BTreeMap<&'static str, Value>,
-}
-
-impl Visit for Reader {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}");
-        } else {
-            self.fields
-                .insert(field.name(), Value::Shown(format!("{value:?}")));
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields.insert(field.name(), text(value));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields.insert(field.name(), Value::U64(value));
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name(), Value::Other(value.to_string()));
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name(), Value::Other(value.to_string()));
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        self.fields
-            .insert(field.name(), Value::Other(value.to_string()));
-    }
-}
-
-/// A subscriber that keeps every event it is given.
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<Captured>>>);
-
-impl Capture {
-    fn all(&self) -> Vec<Captured> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl Subscriber for Capture {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-        span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let mut reader = Reader::default();
-        event.record(&mut reader);
-        self.0.lock().unwrap().push(Captured {
-            target: event.metadata().target().to_owned(),
-            level: *event.metadata().level(),
-            message: reader.message,
-            fields: reader.fields,
-        });
-    }
-
-    fn enter(&self, _: &span::Id) {}
-
-    fn exit(&self, _: &span::Id) {}
-}
-
-/// The one `tracing` event that `event` becomes.
-fn traced(event: &ControllerEvent) -> Captured {
-    let capture = Capture::default();
-    tracing::subscriber::with_default(capture.clone(), || controller_listener()(event));
-    let mut all = capture.all();
-    assert_eq!(all.len(), 1, "one tracing event per controller event");
-    let only = all.remove(0);
-    assert_eq!(only.target, "limitful");
-    only
-}
-
-fn fields<const N: usize>(fields: [(&'static str, Value); N]) -> BTreeMap<&'static str, Value> {
-    BTreeMap::from(fields)
-}
+use tracing::Level;
 
 fn id() -> Arc<str> {
     Arc::from("payments")
@@ -174,9 +51,10 @@ fn job_queued_is_a_debug_event() {
     );
 }
 
-// OB-001: an absent task name or group is an absent field, not an empty one
+// OB-001, review R09-12: the wait is a number of seconds, which a log backend can
+// compare. An absent task name or group is an absent field, not an empty one
 #[test]
-fn job_started_carries_queued_for() {
+fn job_started_carries_queued_for_in_seconds() {
     let event = ControllerEvent::JobStarted {
         controller_id: id(),
         occurred_at: Instant::now(),
@@ -195,12 +73,13 @@ fn job_started_carries_queued_for() {
         fields([
             ("controller_id", text("payments")),
             ("job_id", shown("job-7")),
-            ("queued_for", shown("1.5s")),
+            ("queued_for_seconds", Value::F64(1.5)),
         ])
     );
 }
 
-// OB-001, OB-008: every outcome is reported with its stage and cause
+// OB-001, OB-008: every outcome is reported with its stage and cause, and the
+// running time as a number of seconds
 #[test]
 fn job_finished_carries_outcome_and_duration() {
     let finished = |outcome| ControllerEvent::JobFinished {
@@ -224,7 +103,7 @@ fn job_finished_carries_outcome_and_duration() {
             ("job_id", shown("job-7")),
             ("task_name", text("charge")),
             ("outcome", shown("Succeeded")),
-            ("duration", shown("250ms")),
+            ("duration_seconds", Value::F64(0.25)),
         ])
     );
 
@@ -340,7 +219,7 @@ fn throughput_events_carry_their_numbers() {
         (delayed.level, delayed.message.as_str()),
         (Level::DEBUG, "eligibility delayed")
     );
-    assert_eq!(delayed.fields["eligible_in"], shown("400ms"));
+    assert_eq!(delayed.fields["eligible_in_seconds"], Value::F64(0.4));
 
     let adjusted = traced(&ControllerEvent::QuotaAdjusted {
         controller_id: id(),
@@ -480,15 +359,36 @@ async fn a_controller_s_events_are_traced_in_order() {
     assert_eq!(messages, ["job started", "job rejected", "job finished"]);
 }
 
-// OB-002: with no subscriber installed the listener does nothing
-#[test]
-fn without_a_subscriber_nothing_happens() {
-    controller_listener()(&ControllerEvent::Sample {
-        controller_id: id(),
-        occurred_at: Instant::now(),
-        queued: 0,
-        in_flight: 0,
-    });
+// OB-002, review R09-13: with no subscriber installed, a controller with the
+// listener attached behaves as one without it
+#[tokio::test]
+async fn without_a_subscriber_the_controller_works_as_without_the_adapter() {
+    let outcomes = |limit: RateController| async move {
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let busy = limit.spawn(async move {
+            held.await.ok();
+            Ok::<_, Infallible>(1)
+        });
+        let refused = limit.run(async { Ok::<_, Infallible>(2) }).await;
+        release.send(()).unwrap();
+        let ran = busy.await;
+        let after = limit.run(async { Ok::<_, Infallible>(3) }).await;
+        let snapshot = limit.snapshot();
+        (
+            (refused, ran, after),
+            (snapshot.in_flight, snapshot.queued, snapshot.totals),
+            // Core catches a listener's panic and counts it here.
+            snapshot.listener_panics,
+        )
+    };
+    let builder = || RateController::builder(1).max_queued(0);
+    let plain = builder().build().unwrap();
+    let observed = builder().on_event(controller_listener()).build().unwrap();
+
+    let with_adapter = outcomes(observed).await;
+    assert_eq!(with_adapter, outcomes(plain).await);
+    assert_eq!(with_adapter.0.0, Err(limitful::Error::QueueFull));
+    assert_eq!(with_adapter.2, 0);
 }
 
 // The listener fits `on_event` and `subscribe`, and can be sent to another thread
