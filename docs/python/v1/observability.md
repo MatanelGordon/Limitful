@@ -6,8 +6,8 @@ Limitful exposes raw data and never interprets it for you
 - **Events**: `subscribe(listener)` calls your function with a frozen dataclass
   for every state change ([PY-016](./decisions.md#py-016-how-are-events-delivered)).
 - **Snapshots**: `snapshot()` returns a frozen point-in-time value.
-- **Spans and metrics**: the optional `limitful[otel]` extra, and a
-  `limitful[prometheus]` collector.
+- **Metrics**: a `limitful[prometheus]` collector. An OpenTelemetry extra is
+  decided and not built.
 
 The core has no observability dependency and **never logs**. Logging,
 structlog, OpenTelemetry, and Prometheus are listeners or snapshot readers you
@@ -61,20 +61,25 @@ is `GroupResolutionError` (your `configure_group` raised).
 | `JobStarted` | controllers | `job_id`, `task_name`, `group`, `queued_for` |
 | `JobFinished` | controllers, accumulators | `job_id`, `task_name`, `group`, `outcome` (`succeeded`, `failed`, `cancelled`, `timed-out`), `duration`, `error` |
 | `JobRejected` | controllers, accumulators | `job_id`, `task_name`, `group`, `reason` (`queue-full`, `waiting-room-full`, `deadline-unreachable`, `already-queued`, `controller-closed`, `unmatched-group`, `group-capacity-reached`, `group-resolution-failed`, `overweight`) |
+| `CallCoalesced` | controllers, for a wrapper with `share_job_by` | `job_id` (the shared job), `task_name`, `group` |
 | `StateChanged` | every resource | `previous`, `current` (`running`, `draining`, `cancelling`, `closed`) |
 | `EffectiveLimitChanged` | adaptive controllers | `nominal`, `previous`, `current`, `reason` |
 | `AdaptivePolicyFailed` | adaptive controllers | `error` (your policy raised), `effective` (the limit kept) |
 | `CreditsSpent` | throughput | `job_id`, `cost`, `remaining` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | dynamic groups | `group`, `active_groups`; `idle_for` on eviction |
-| `BatchStarted`, `BatchFinished`, `ItemCarriedOver`, `CompensationFailed` | accumulators | `batch_id`, `size`, `weight`, `reason`, `outcome`, ... |
+| `BatchStarted`, `BatchFinished`, `ItemCarriedOver` | accumulators | `batch_id`, `size`, `weight`, `reason`, `outcome`, ...; `BatchFinished.error` (what the batch function raised, or its contract violation, else `None`) |
+| `CompensationFailed` | accumulators | `batch_id`, `error`, `affected` (a tuple of the [affected items](./async-accumulator.md#compensate-a-batch-whose-callers-gave-up)) |
 | `AttemptFailed`, `RetryFinished` | retry | `attempt`, `error`, `classified_as`, `next_delay`; `outcome` |
 | `ProbeRefreshed`, `ProbeFailed` | probes | `generation`, `duration`; `error`, `consecutive_failures` |
 | `SynchronizationDegraded`, `SynchronizationRecovered`, `PeerEvicted` | providers | `scope`, `reason`, `live_instances`; `degraded_for`; `instance_id`, `live_instances` (each controller's local share is in its own snapshot) |
 
-A job that started and whose caller was then cancelled ends with
-`JobFinished(outcome="cancelled", error=<the discarded failure or None>)`, so its
-physical result is never silently lost
-([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+A job that started and whose caller was then cancelled has its task cancelled.
+When the task really ends it is reported as
+`JobFinished(outcome="cancelled", error=<a failure it raised instead, or None>)`,
+so it is never silently lost
+([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+[PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+A job that shutdown cancels is reported the same way.
 
 ### Delivery contract
 
@@ -219,6 +224,9 @@ asyncio.run(main())
 
 ## OpenTelemetry
 
+> **Not built in v1.** There is no `limitful.otel` module and no `limitful[otel]`
+> extra. This section is the decided surface; its example does not run.
+
 `limitful.otel.instrument(target, ...)` (install `limitful[otel]`, which
 depends on `opentelemetry-api` only) records metrics from events and snapshots
 and adds three targeted spans: admission wait, batch formation, and retry
@@ -269,13 +277,16 @@ asyncio.run(main())
 
 ## Prometheus
 
+Install `limitful[prometheus]` (prometheus_client 0.20 or newer).
 `prometheus_client` serves scrapes from its own thread, and Limitful objects are
 not thread-safe ([runtime model](./README.md#runtime-model)). So the collector
-never calls `snapshot()` from the scrape thread. `LimitfulCollector` is an async
-context manager that copies its targets' frozen snapshots **on the event loop**
-every `every` seconds and publishes them as one immutable tuple; a scrape only
-reads that reference. Register it after entering it, and on the way out stop
-the HTTP server and unregister the collector **before** its targets close.
+never calls `snapshot()` from the scrape thread. `LimitfulCollector(targets,
+*, every=5.0, clock=None)` is an async context manager that copies the numbers
+of its targets' snapshots **on the event loop**, once on entry and then every
+`every` seconds, and publishes them as one immutable tuple; a scrape only reads
+that reference. Register it after entering it, and on the way out stop the HTTP
+server and unregister the collector **before** its targets close.
+The `SIGTERM` handler below is the application's own ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ```python
 import asyncio
@@ -307,11 +318,48 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The collector exposes, per utility `name`: `limitful_in_flight`,
-`limitful_queued`, `limitful_waiting`, `limitful_effective_limit`, the
-`limitful_jobs_total{outcome=...}` counters from `totals`, and
-`limitful_snapshot_age_seconds` so a stale copy is visible. Dynamic group names
-are never labels. Values are at most `every` seconds old.
+### What is exposed
+
+Every sample has a `name` label, the utility's `name`. A target is anything with
+a `name` and a `snapshot()`.
+
+| Metric | Type | Snapshot field |
+| --- | --- | --- |
+| `limitful_in_flight` | gauge | `in_flight` |
+| `limitful_queued` | gauge | `queued` |
+| `limitful_waiting` | gauge | `waiting_for_queue` |
+| `limitful_effective_limit` | gauge | `effective_concurrency` (jobs at once), else `effective_limit` (jobs per period) |
+| `limitful_jobs_total{outcome=...}` | counter | `totals`: `succeeded`, `failed`, `rejected`, `cancelled`, `timed-out` |
+| `limitful_snapshot_age_seconds` | gauge | how long ago the values were copied |
+
+A metric is emitted only when the snapshot has its field; nothing is guessed. An
+accumulator has no `in_flight` (it counts batches, not jobs), a
+`DeferredRetryQueue` gives its totals, and a `Probe` and a synchronization
+provider give only the age. A dynamic group controller gives the age and
+`limitful_jobs_total`. A `GroupedRateController` gives `limitful_in_flight`,
+the age, and `limitful_queued`, `limitful_waiting` and `limitful_jobs_total`
+summed over its groups; it has no effective limit, and a call refused for a
+group name it does not know is in no group's totals, so it is not counted.
+`accepted` and `started` are not outcomes, so they are not in `jobs_total`.
+Group names are never labels, and no value of yours (a probed value, an error)
+is copied.
+
+### Behavior
+
+- Two targets with the same `name` are a `ValueError` at construction: their
+  samples could not be told apart. For the same reason one registry accepts only
+  one `LimitfulCollector`; give it all the targets.
+- Nothing is copied or started before `async with`.
+- Leaving the block (or `aclose()`) stops the refresh. A scrape after that still
+  returns the last copy, and its age keeps growing; unregister the collector to
+  stop exposing it.
+- A `snapshot()` that raises is reported to
+  `loop.call_exception_handler`. The other targets are still copied, and the
+  failing one keeps its last values with a growing age.
+- A closed target is still copied.
+- Values are at most `every` seconds old while the loop is responsive. A blocked
+  loop copies nothing, and the age shows it.
+- An injected `clock` has its `now()` called from the scrape thread.
 
 ## Differences from TypeScript and C#
 

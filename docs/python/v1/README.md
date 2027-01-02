@@ -10,24 +10,21 @@ and never drops queued work without telling you.
 ```text
 pip install limitful                  # core: asyncio, Python 3.11+, no dependencies
 pip install "limitful[redis]"         # RedisSynchronization over redis-py's asyncio client
-pip install "limitful[otel]"          # OpenTelemetry metrics and spans (opentelemetry-api only)
 pip install "limitful[prometheus]"    # a prometheus_client collector
 ```
 
-> **Status: proposal.** This is the proposed Python v1 surface; nothing is
-> implemented yet. Five questions need an owner decision before
-> implementation ([owner decisions needed](./decisions.md#owner-decisions-needed)):
-> [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)
-> (what caller cancellation stops),
-> [PY-007](./decisions.md#py-007-how-are-expected-outcomes-represented)
-> (raise by default),
-> [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) (whether to ship
-> `ParallelWorkers`),
-> [PY-027](./decisions.md#py-027-should-a-controller-refuse-a-retrying-function)
-> (whether to refuse retry inside a controller), and the portable retry-delay
-> default, which is why one of `delay=`/`backoff=` is required today. The
-> portable `max_queued` default is decided: 1024, and 32 for a dynamic group's
-> child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)).
+> **Status: v1 is built, with gaps** listed in the
+> [package README](../../../python/main/README.md): no OpenTelemetry extra among
+> them. The
+> questions these pages once left open are settled
+> ([owner decisions](./decisions.md#owner-decisions)): what cancellation and
+> shutdown do to running work ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)), raise by default
+> ([D-247](../../decisions.md#d-247-python-raises-by-default-and-offers-an-ok-or-err-form)), no `ParallelWorkers`
+> ([D-260](../../decisions.md#d-260-python-v1-does-not-ship-parallelworkers)), a retrying function is
+> accepted inside a controller ([D-261](../../decisions.md#d-261-a-controller-accepts-a-retrying-function-in-every-binding)), and the retry defaults
+> ([D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay), [D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)). Every
+> queue owner defaults `max_queued` to 1024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) except a
+> dynamic group's child, which states its own ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
 > Behavior is defined by the language-neutral [docs](../../README.md); these
 > pages define only the Python expression of it.
 
@@ -211,6 +208,7 @@ def build_controller(
         overflow=Wait(max_waiting=500),
         queue_wait_timeout=2.0,
         execution_timeout=15.0,
+        graceful_shutdown_period=20.0,
         name="payments",
         clock=clock,
         synchronization=synchronization,
@@ -226,13 +224,19 @@ async def checkout(
             await controller.run(send_receipt, http, charge.payment_id, priority=5, deadline=1.0)
         case Err(
             error=RejectedError()
-            | JobCancelledError()
+            | JobCancelledError(stage="pre-admission" | "queued")
             | TimedOutError(stage="pre-admission" | "queue-wait")
         ):
             print("never sent to the PSP; the client may retry with the same key")
-        case Err(error=TaskFailedError(cause=httpx.HTTPStatusError() as refused)):
+        case Err(error=TaskFailedError(cause=httpx.HTTPStatusError() as refused)) if (
+            refused.response.status_code < 500
+        ):
             print("the PSP declined the charge:", refused.response.status_code)
-        case Err(error=TimedOutError(stage="execution") | TaskFailedError()):
+        case Err(
+            error=TimedOutError(stage="execution")
+            | JobCancelledError(stage="executing")
+            | TaskFailedError()
+        ):
             # The request may have reached the PSP: the outcome is unknown, not failed.
             await reconcile(http, charge.idempotency_key)
         case Err(error=error):
@@ -249,7 +253,7 @@ async def main() -> None:
             finally:
                 # Inside the subscription, so the rejections that cancel-pending
                 # produces are reported; inside the client's lifetime, so running
-                # charges finish with a live client.
+                # charges get their 20 s with a live client.
                 await controller.aclose(mode="cancel-pending")
 
 
@@ -260,7 +264,11 @@ asyncio.run(main())
   closing produces events too (queued charges end as cancelled), and a
   listener removed before shutdown never sees them.
 - It also runs inside the client's `async with`, so charges that are still
-  running finish with an open HTTP client.
+  running get the `graceful_shutdown_period` with an open HTTP client. What is
+  still running after it is cancelled.
+- A cancelled charge, whether by shutdown or because your own task was
+  cancelled, may already have reached the PSP: reconcile it by its idempotency
+  key.
 
 Both users get the same scheduling behavior. Progressive disclosure comes from
 optional arguments, not from different classes.
@@ -271,6 +279,9 @@ optional arguments, not from different classes.
   "Eight in flight" means eight awaiting calls overlap. CPU-bound work blocks
   the loop even inside a controller; run it with
   `await controller.run(lambda: asyncio.to_thread(work, x))` or an executor.
+  A thread cannot be cancelled, so a job that must keep its slot until its
+  thread ends waits for it, as in the
+  [thread recipe](./rate-controller.md#keep-blocking-database-writes-off-the-event-loop-bounded).
 - **One loop per controller.** A controller binds to the event loop that first
   uses it and raises a clear `RuntimeError` from another loop. Create it inside
   `main()`, a FastAPI lifespan, or a test, not at import time.
@@ -279,16 +290,21 @@ optional arguments, not from different classes.
   ([sync.md](./sync.md)).
 - **What cancellation can do.** Cancelling the task that awaits `run` (directly,
   with `asyncio.timeout`, through a `TaskGroup`, or a server that cancels its
-  handler) removes a **queued** job for good. A client disconnect is not a
-  cancellation unless something turns it into one
-  ([integrations.md](./integrations.md#client-disconnects)). A job that has **started** keeps running in a task
-  the controller owns, holds its slot until it really ends, and its result is
-  discarded: you get `asyncio.CancelledError` at once
-  ([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop),
-  D-182). Only `execution_timeout` makes Limitful cancel running work, and that
-  cancellation is cooperative: it lands at the job's next `await`.
-- **`slot()` is the exception.** `async with controller.slot():` runs your block
-  in your own task, so your cancellation reaches it, as with `asyncio.Semaphore`.
+  handler) removes a **queued** job for good and cancels a **running** one. A
+  client disconnect is not a cancellation unless something turns it into one
+  ([integrations.md](./integrations.md#client-disconnects)). The controller
+  cancels the job's task at once, you get `asyncio.CancelledError` at once, and
+  the slot stays held until the task really ends
+  ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+  [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+  Shutdown cancels running work after the controller's
+  `graceful_shutdown_period`, and `execution_timeout` when it expires.
+  Cancellation is cooperative: it lands at the job's next `await`.
+- **`slot()` runs your block in your own task.** Your cancellation reaches it,
+  as with `asyncio.Semaphore`, and shutdown cannot cancel it: it waits.
+- **No signals, no hooks.** Limitful installs no signal handler and no
+  `atexit` hook, and starts nothing at import. Shutting down on a signal is the
+  application's choice ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ## Conventions
 
@@ -330,9 +346,11 @@ nothing
 ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
 New submissions fail at once with `ControllerClosedError`, the
 `controller-closed` category that INV-10 calls "fail with cancellation".
-What each mode does to *running* work differs by resource: controllers never
-cancel it, accumulators' `cancel-pending` cancels running batches (D-187), and
-closing a `Probe` cancels its in-flight read. The
+What each mode does to *running* work differs by resource: controllers cancel
+it after their `graceful_shutdown_period` (with none, `cancel-pending` cancels
+it at once and `drain` waits without limit; D-248), accumulators'
+`cancel-pending` cancels running batches (D-187), and closing a `Probe` cancels
+its in-flight read. The
 [shutdown matrix](./controller.md#shutdown-by-resource) lists every resource.
 See [PY-013](./decisions.md#py-013-how-are-lifecycle-and-shutdown-expressed).
 
@@ -389,10 +407,11 @@ links the decision that records why.
 | Limit a block | — | — | `async with controller.slot(**job_options):` (Python only) | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) |
 | Application input | One readonly object | One reference-type input | The function's own arguments | [PY-004](./decisions.md#py-004-how-do-application-arguments-reach-the-job) (deviation: no object-input rule) |
 | Per-call envelope | `CallOptions` second argument | `JobOptions` overload | `JobOptions` `TypedDict`, passed as keyword arguments (`RateJobOptions` has no `cost`) | [PY-005](./decisions.md#py-005-how-are-per-job-options-attached) |
-| Caller cancellation | `signal: AbortSignal` | `CancellationToken` | Cancel the awaiting task (no field) | [PY-012](./decisions.md#py-012-how-do-cancellation-and-deadlines-map-to-asyncio) (deviation: no token) |
+| Caller cancellation | `signal: AbortSignal` | `CancellationToken` | Cancel the awaiting task (no field); it reaches running work (D-248) | [PY-012](./decisions.md#py-012-how-do-cancellation-and-deadlines-map-to-asyncio) (deviation: no token) |
+| Graceful shutdown period | `gracefulShutdownPeriod` | `GracefulShutdownPeriod` | `graceful_shutdown_period=` on each controller; no default | [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped) |
 | Latest start (deadline) | `startDeadline` | `Deadline` | `deadline=` (seconds or `timedelta`) | Contract name |
 | Stage timeouts | `preAdmissionTimeout`, `queueWaitTimeout`, `executionTimeout` | same, PascalCase | `pre_admission_timeout=`, `queue_wait_timeout=`, `execution_timeout=` | Contract names |
-| Expected outcomes | `Outcome` `{ ok, value \| error }` | `Result<T, LimitfulError>` | Raise by default; `capture()` → `Ok \| Err` | [PY-007](./decisions.md#py-007-how-are-expected-outcomes-represented) (**needs owner decision**) |
+| Expected outcomes | `Outcome` `{ ok, value \| error }` | `Result<T, LimitfulError>` | Raise by default; `capture()` → `Ok \| Err` | [PY-007](./decisions.md#py-007-how-are-expected-outcomes-represented) (D-247) |
 | Queue full | `queue-full` | `QueueFullError` | `QueueFullError` (a `RejectedError`) | [PY-008](./decisions.md#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins) (`Error` suffix) |
 | Waiting room full | `waiting-room-full` | `WaitingRoomFullError` | `WaitingRoomFullError` (a `RejectedError`) | [PY-008](./decisions.md#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins) |
 | Deadline unreachable | `deadline-unreachable` | — | `DeadlineUnreachableError` (a `RejectedError`) | [PY-008](./decisions.md#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins) |
@@ -418,17 +437,18 @@ links the decision that records why.
 | Static group routing | `groupBy` on the controller | `Matches` predicates | `group_by=` on `wrap`, `group=` on `run` and `slot` | [PY-020](./decisions.md#py-020-how-do-grouped-controllers-route-work) (deviation: routing per wrapper) |
 | Unmatched static group | `unmatched: { type: "use-group" }` | default group | `default_group="..."` | [PY-020](./decisions.md#py-020-how-do-grouped-controllers-route-work) |
 | Global ceiling | `globalConcurrency` | `GlobalConcurrency` | `global_concurrency=` | Contract name |
-| Dynamic group policy | `configureGroup` → `{ limit, per }` | `ConfigureGroup` | `configure_group=` → `GroupConfig.rate(limit)` or `GroupConfig.throughput(limit, per, strategy=...)`, each with an optional `max_queued=` (default 32 per child, D-240); the value keeps D-230's `limit` and nullable `per` | [PY-021](./decisions.md#py-021-how-is-a-dynamic-groups-policy-configured) (deviation: the policy is named at the call site, as in Rust and Go) |
-| Awaited retry | `withRetry(fn, options)` | `RetryDecorator` | `limitful.retry(attempts=3, delay=0.2)` (or `backoff=`; one of the two is required) → `RetryPolicy`, used as `@retry(...)` above `wrap` | [PY-010](./decisions.md#py-010-what-is-the-retry-surface-and-how-does-it-compose) (deviation: decorator idiom; delay required while its default is `Undecided`) |
+| Dynamic group policy | `configureGroup` → `{ limit, per }` | `ConfigureGroup` | `configure_group=` → `GroupConfig.rate(limit)` or `GroupConfig.throughput(limit, per, strategy=...)`, each with a required `max_queued=` (D-246); the value keeps D-230's `limit` and nullable `per` | [PY-021](./decisions.md#py-021-how-is-a-dynamic-groups-policy-configured) (deviation: the policy is named at the call site, as in Rust and Go) |
+| Awaited retry | `withRetry(fn, options)` | `RetryDecorator` | `limitful.retry()` (3 attempts, fixed 0.1 s delay; `attempts=`, and `delay=` or `backoff=`) → `RetryPolicy`, used as `@retry(...)` above `wrap` | [PY-010](./decisions.md#py-010-what-is-the-retry-surface-and-how-does-it-compose) (deviation: decorator idiom), D-249, D-250 |
 | Deferred retry | `createDeferredRetryQueue` | stateful retry resource | `DeferredRetryQueue(fn, policy=...)`; `max_queued=` defaults to 1024 (D-240) | [PY-011](./decisions.md#py-011-how-is-the-deferred-retry-path-exposed) |
 | Accumulator submit | `createAsyncAccumulator(batch, ...)`, `submit(item)` | `AsyncAccumulator` | `AsyncAccumulator(batch, ...)`, `await acc.submit(item)` | [PY-018](./decisions.md#py-018-what-shape-do-the-accumulators-take) |
 | Keyed correlation | `correlation: { type: "keyed", ... }` | keyed mode | `key=` and a `Mapping` result | [PY-018](./decisions.md#py-018-what-shape-do-the-accumulators-take) |
 | Weighted over-max policy | `overMax: "reject" \| "run-alone"` | Strict, Flexible | `over_max="reject" \| "run-alone"` (required; a string literal, see Conventions) | Contract (TS) names |
 | Positional mismatch policy | `mismatch: "fail-batch" \| "fail-missing"` | — | `mismatch="fail-batch"` (default) or `"fail-missing"` | Contract (TS) names |
-| ParallelWorkers | omitted (D-216) | `ParallelWorkers` | omitted: `TaskGroup` workers and executors; a complete `ScaledWorkers` recipe (Rust and Go keep the utility) | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) (omission; **needs owner decision**) |
+| ParallelWorkers | omitted (D-216) | `ParallelWorkers` | omitted: `TaskGroup` workers and executors; a complete `ScaledWorkers` recipe (Go keeps the utility; Rust omits it, D-245) | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) (omission, D-260) |
 | Probe | `createProbe(read, { every, freshFor, timeout })` | `Probe`, `ProbeFactory` | `Probe(read, every=..., fresh_for=..., refresh_timeout=...)` | [PY-019](./decisions.md#py-019-what-shape-does-probe-take) (deviation: `timeout` → `refresh_timeout`) |
 | Shared probe scheduling | `ProbeScheduler` | `ProbeFactory` | `ProbeScheduler` | Contract name |
 | Adaptive capacity | reducer, `createDefaultOverclockPolicy` | delegate, preset | `AdaptiveCapacityPolicy` Protocol, `adaptive_policy(...)`, `DefaultOverclockPolicy(...)` | Contract names |
+| Call coalescing | `shareJobBy` | `ShareJobBy` | `controller.wrap(fn, share_job_by=key_fn)`; event `CallCoalesced`; exclusive with `deduplicate_by` | [D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls), [D-251](../../decisions.md#d-251-the-coalescing-key-option-is-named-sharejobby) |
 | Fan-out over many inputs | `controller.map` (proposed in review) | `SelectControlled` | `async with controller.map(fn, items, max_pending=...) as results:` | [PY-022](./decisions.md#py-022-is-there-a-fan-out-helper) |
 | SynchronizationProvider | `SynchronizationProvider`, `scope(name)` | `SynchronizationProvider` | `SynchronizationProvider` Protocol; `synchronization=provider.scope("name")` | Contract name |
 | Claims | `SynchronizationClaim`, `GrantedClaim`, `{ type: "denied" }` | — | `SynchronizationClaim`, `GrantedClaim`, `DeniedClaim` | [PY-025](./decisions.md#py-025-how-are-injection-points-and-values-typed) (a class per union case) |
@@ -450,7 +470,7 @@ copied from those proposals' own READMEs as of this revision.
 | Wrap a function | `fetch = c.wrap(fetch_user)` or `@c.wrap` | `limit.wrap(f).name("charge")`, then `.call(input)` | `limitful.Wrap(limitful.Named(c, "charge"), fn)` |
 | Job options | `await c.run(fn, x, priority=2, deadline=0.5)` | `limit.run_with(JobOptions::new().priority(2).deadline(StartDeadline::within(d)), fut)` | `limitful.JobOptions{Priority: 2, Deadline: t}` with `DoWith`, `CallWith` |
 | Match an error | `except QueueFullError:` or `match await capture(...)` | `Err(Error::QueueFull)`, `Err(Error::Task(e))` | `errors.Is(err, limitful.ErrQueueFull)`; `errors.AsType[*limitful.TaskError](err)` |
-| Retry | `@limitful.retry(attempts=3, delay=0.2)` stacked above `c.wrap(fn)` | `Retry::attempts(3).delay(d).run(\|\| limit.run(..))` | `limitful.Retry(ctx, fn, limitful.WithAttempts(3), limitful.WithDelay(d))` |
+| Retry | `@limitful.retry()` or `@limitful.retry(attempts=3, delay=0.2)`, stacked above `c.wrap(fn)` | `Retry::attempts(3).delay(d).run(\|\| limit.run(..))` | `limitful.Retry(ctx, fn, limitful.WithAttempts(3), limitful.WithDelay(d))` |
 | Close | `async with c:` or `await c.aclose(mode="cancel-pending")` | `limit.close(Shutdown::Drain)`, then `limit.closed().await` | `c.Close(limitful.Drain)` (blocks); `<-c.Done()` |
 | Subscribe | `with c.subscribe(listener):` | `limit.subscribe(\|event\| ..)` → `Subscription` | `sub := c.Subscribe(64)`; `defer sub.Stop()`, or `limitful.WithObserver(fn)` |
 | Snapshot | `c.snapshot()` | `limit.snapshot()` | `c.Snapshot()` |
@@ -462,12 +482,12 @@ Python and Go ship a library fan-out helper (`controller.map`, `limitful.Map`);
 Rust uses the standard `buffer_unordered(n)` combinator. All three cap
 outstanding submissions, whereas a plain `asyncio.gather` or `TaskGroup`
 would submit everything at once
-([PY-022](./decisions.md#py-022-is-there-a-fan-out-helper)). All three refuse
-to build a retry without a delay while the portable default is `Undecided`.
+([PY-022](./decisions.md#py-022-is-there-a-fan-out-helper)). D-249 gives every
+binding the same retry defaults: 3 attempts and a fixed 100 ms delay.
 
 ## More
 
-- [decisions.md](./decisions.md) — the 26 Python decision records (PY-001…PY-026),
-  starting with the [owner decisions needed](./decisions.md#owner-decisions-needed).
+- [decisions.md](./decisions.md) — the 27 Python decision records (PY-001…PY-027),
+  starting with the [owner decisions](./decisions.md#owner-decisions).
 - [research.md](./research.md) — verified research behind them.
 - [dx-review.md](./dx-review.md) — independent developer-experience review rounds.

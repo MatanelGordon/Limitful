@@ -58,12 +58,12 @@ class RedisSynchronization(Provider):
     def __init__(self, adapter: RedisAdapter, /, *, key_prefix: str, heartbeat_every: _Duration,
                  stale_after: _Duration, instance_id: str | None = None,
                  backend_timeout: _Duration = 0.5, outage: Outage | None = None,
-                 clock: Clock | None = None) -> None: ...
+                 max_concurrent_calls: int = 32, clock: Clock | None = None) -> None: ...
 
     @overload
     def __init__(self, adapter: RedisAdapter, /, *, healthcheck: RedisHealthcheck,
                  backend_timeout: _Duration = 0.5, outage: Outage | None = None,
-                 clock: Clock | None = None) -> None: ...
+                 max_concurrent_calls: int = 32, clock: Clock | None = None) -> None: ...
 
     def __init__(self, adapter: RedisAdapter, /, **kwargs: object) -> None:
         raise NotImplementedError

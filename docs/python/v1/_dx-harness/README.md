@@ -37,13 +37,18 @@ that the stub accepts what the docs show; `negative/controls.py` proves it
 rejects what the docs say cannot be written (an accumulator without
 `max_batch_size` or `accumulation_interval`, `cost` on a rate controller, a
 coroutine object or job kwargs passed to `run`, a public `GroupConfig(...)`
-instead of `GroupConfig.rate`/`.throughput`, a retry without exactly one of
-`delay`/`backoff`, misuse of `limitful.sync.LoopThread`, `map` on a throughput
-controller without `max_pending`, an unchecked `None` from
-`estimated_start_at()`, ...). Every line marked `# expect-error` must fail
-strict Pyright and no other line may. A few unmarked lines prove the opposite:
-since D-240, a controller, a static group or a `GroupConfig` without
-`max_queued` must be accepted. The file is type-checked on its own, outside the
+instead of `GroupConfig.rate`/`.throughput`, either of those without
+`max_queued`, a retry with both `delay` and `backoff`, a wrapper with both
+`deduplicate_by` and `share_job_by`, `graceful_shutdown_period` anywhere but a
+controller's constructor, a `maximum` on an adaptive policy or a policy without
+`nominal` or `check`, misuse of
+`limitful.sync.LoopThread`, `map` on a throughput controller without
+`max_pending`, an unchecked `None` from `estimated_start_at()`, ...). Every
+line marked `# expect-error` (56 today) must fail strict Pyright and no other
+line may.
+Unmarked lines prove the opposite: a controller or a static group without
+`max_queued` (D-240) and `limitful.retry()` with no arguments (D-249) must be
+accepted. The file is type-checked on its own, outside the
 main `include`, and the run prints
 `negative-controls=N rejected=R accepted=A stray=S`; `accepted` or
 `stray` above zero fails the command. Ruff is deliberately not run on it.
@@ -51,6 +56,10 @@ main `include`, and the run prints
 The ruff gate was proven in round 2 by appending a badly formatted block to a
 page: the run reported `not ruff-format clean` and `I001`, counted `failed=1`
 and exited 1; the page was then reverted byte-identical.
+
+`wrap` is modeled with one overload for `deduplicate_by` and one for
+`share_job_by`, so the type checker rejects both together. Passing both `delay`
+and `backoff` to `retry` is rejected the same way.
 
 This is a type model, **not** a scheduler. No example is executed. The newcomer
 programs exercise cancellable HTTP GETs, transactional SQLite batches and
@@ -67,8 +76,9 @@ whose worker threads share one limit through anyio's `BlockingPortal`
   only throughput and dynamic groups accept `cost`. Grouped calls require a
   group; `map` is limited to the two peers per PY-022.
 - An unset execution timeout is `None` in signatures, which means no execution
-  timeout (D-240). `max_queued` defaults to 1024, and to 32 in
-  `GroupConfig.rate` and `GroupConfig.throughput` (D-240). Since round 2 the
+  timeout (D-240). `max_queued` defaults to 1024 (D-240), except in
+  `GroupConfig.rate` and `GroupConfig.throughput`, which require it (D-246).
+  Since round 2 the
   pages publish the shapes the first stub had to infer: the provider contract
   (`ClaimIdentity`, `SynchronizationClaim`, `GrantedClaim`,
   `DeniedClaim(retry, retry_in)`, `wait_changed()`, `status()`) in

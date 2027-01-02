@@ -1,7 +1,9 @@
 # ParallelWorkers — not exposed in Python
 
 Python v1 does not ship `ParallelWorkers`
-([PY-017](./decisions.md#py-017-is-parallelworkers-exposed)). The utility models
+([D-260](../../decisions.md#d-260-python-v1-does-not-ship-parallelworkers),
+[PY-017](./decisions.md#py-017-is-parallelworkers-exposed)); this page is the
+recipes that take its place. The utility models
 a recurring function running across a sampled number of *parallel* workers. On
 one asyncio event loop, tasks overlap their waiting but never run Python code at
 the same time, so a class named "parallel workers" would promise something the
@@ -20,6 +22,8 @@ runtime does not give. Python already has precise tools for each real need.
 | More capacity across machines | Your platform's autoscaler, fed by Limitful's [metrics](./observability.md) |
 
 ### A fixed set of pollers
+
+The `SIGTERM` handler here is the application's own ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ```python
 import asyncio
@@ -216,6 +220,9 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+For the other signals, and Windows, see
+[Shutting down on a signal](./controller.md#shutting-down-on-a-signal).
+
 Why each line is there:
 
 - A retiring worker stays in `_workers` until its task has **actually exited**,
@@ -337,11 +344,12 @@ it, so a large input never builds an unbounded executor queue.
 - The utility's promise is genuinely parallel scheduled execution. asyncio
   tasks give concurrency, not parallelism; TypeScript omits it for the same
   reason ([D-216](../../decisions.md#d-216-typescript-does-not-expose-parallelworkers)).
-- Rust and Go keep `ParallelWorkers` because their runtimes really do run
-  workers in parallel: tokio's multi-threaded scheduler and Go's goroutines
-  spread work over OS threads. A Python `ParallelWorkers` on one event loop
-  would carry the same name and a weaker promise
-  ([PY-017](./decisions.md#py-017-is-parallelworkers-exposed)).
+- Go keeps `ParallelWorkers` because goroutines really do run in parallel over
+  OS threads. A Python `ParallelWorkers` on one event loop would carry the same
+  name and a weaker promise
+  ([PY-017](./decisions.md#py-017-is-parallelworkers-exposed)). Rust omits it as
+  well, for its own reasons
+  ([D-245](../../decisions.md#d-245-rust-v1-ships-a-smaller-set-of-utilities)).
 - Real parallelism in Python (processes, subinterpreters, free-threading)
   needs its own environment and transport design: pickling, process lifetimes,
   shared-nothing state. That is a separate future decision, not a renaming.
@@ -355,7 +363,7 @@ it, so a large input never builds an unbounded executor queue.
 
 | Topic | TypeScript | C# | Python | Decision |
 | --- | --- | --- | --- | --- |
-| `ParallelWorkers` | Omitted | Exposed: recurring function, sampled count | Omitted (Rust and Go keep it: their workers run in parallel) | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) |
+| `ParallelWorkers` | Omitted | Exposed: recurring function, sampled count | Omitted (Go keeps it: its workers run in parallel) | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed), D-260 |
 | CPU parallelism | Piscina worker pool | Threads | Process or interpreter pool executors | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) |
 | Recurring loops | Promises | `ParallelWorkers` | `TaskGroup` | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) |
 | Worker-count sampler on `RateController` | None | Yes | None | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) |

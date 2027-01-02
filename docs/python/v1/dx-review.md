@@ -1,5 +1,10 @@
 # DX review: Limitful Python v1
 
+> **A historical record.** These rounds were written before D-240 to D-266.
+> Where a finding or an answer differs from a page or a D-record (cancellation
+> and shutdown, retry defaults, a dynamic child's queue bound, adaptive
+> ceilings, the questions then open), the page and the D-record are right.
+
 Independent developer-experience reviews of the Python v1 docs. The reviewer
 (`limitful-dx-tester`) builds a type-check harness in
 [`_dx-harness/`](./_dx-harness/), compiles every example, writes newcomer
@@ -1015,7 +1020,7 @@ constructors; two retry-delay controls and four `LoopThread` controls added).
   start says why, PY-010 § Decision and § Consequences record it, the README
   utility map, naming table, and Siblings cells read
   `@limitful.retry(attempts=3, delay=0.2)`, and the retry-delay default is a
-  row in [Owner decisions needed](./decisions.md#owner-decisions-needed)
+  row in [Owner decisions needed](./decisions.md#owner-decisions)
   beside `max_queued`. The Go author should update the Go README's Python
   column, which still shows `@limitful.retry(attempts=3)`.
 

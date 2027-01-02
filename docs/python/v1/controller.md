@@ -12,7 +12,7 @@ submission names a group, and they have **no `map`**:
 | Peer controllers | `GroupedRateController` / `DynamicGroupController` |
 | --- | --- |
 | `await run(fn, *args, **options)` | `await run(fn, *args, group="pro", **options)` |
-| `wrap(fn, name=..., deduplicate_by=...)` | `wrap(fn, group_by=lambda *args: ..., name=..., deduplicate_by=...)` |
+| `wrap(fn, name=..., deduplicate_by=..., share_job_by=...)` | `wrap(fn, group_by=lambda *args: ..., name=..., deduplicate_by=..., share_job_by=...)` |
 | `async with slot(**options):` | `async with slot(group="pro", **options):` |
 | `can_start_now(**options)` | `can_start_now("pro", **options)` |
 | `estimated_start_at(**options)` | `estimated_start_at("pro", **options)` |
@@ -148,9 +148,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The decorator form takes `name=` only. `deduplicate_by` is typed from the
-function's own parameters, which a decorator factory has not seen yet, so to
-add deduplication call the method form, `controller.wrap(fn, deduplicate_by=...)`.
+The decorator form takes `name=` only. `deduplicate_by` and `share_job_by` are
+typed from the function's own parameters, which a decorator factory has not
+seen yet, so to add [deduplication](#deduplication) or
+[call coalescing](#call-coalescing) call the method form,
+`controller.wrap(fn, deduplicate_by=...)`.
 
 **Module-level controllers.** A controller binds to the event loop that first
 uses it. In a production server there is one loop per process, so a
@@ -196,11 +198,22 @@ asyncio.run(main())
 ```
 
 `slot()` applies the same admission (queue, overflow, `deadline`,
-`queue_wait_timeout`) and the same `execution_timeout` to the block. The block
-runs in **your** task, so cancelling your task interrupts it, as with
-`async with asyncio.Semaphore(...)`. Prefer `run` or `wrap` for work that must
-not be interrupted once started
-([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+`queue_wait_timeout`) to the block. The block runs in **your** task, so
+cancelling your task interrupts it, as with `async with asyncio.Semaphore(...)`.
+The controller never interrupts it, so `execution_timeout` cannot stop it: a
+block that outlasts it keeps its slot until it ends, is reported as
+`JobFinished(outcome="timed-out")`, and then raises
+`TimedOutError(stage="execution")` (an exception the block raised itself is kept
+instead). The block is the job: what it raises reaches you unchanged, and inside
+[`capture`](#values-on-request-capture) it is that job's failure,
+`Err(TaskFailedError(cause=...))`. To stop the block, put `async with asyncio.timeout(...)` inside it. A
+job submitted with `run` or `wrap` runs
+in a task the controller owns: cancelling you cancels it too, but you are
+released at once while it unwinds
+([cancellation](#cancellation-and-deadlines)). Shutdown differs as well: a
+controller can cancel a job it owns and cannot cancel your block, so it waits
+for the block ([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop),
+[D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
 
 ## Fan-out with `map`
 
@@ -229,7 +242,8 @@ async def main() -> None:
             response.raise_for_status()
             return path.name
 
-        async with uploads.map(upload, paths, max_pending=8) as names:  # stops at the first failure
+        # Stops at the first failure and cancels the uploads still running.
+        async with uploads.map(upload, paths, max_pending=8) as names:
             async for name in names:
                 print("uploaded", name)
 
@@ -288,11 +302,20 @@ What `map` does and does not promise:
   normal item outcome: without `capture`, its `QueueFullError` is raised from
   the iterator at that item's position; with `capture=True`, it is
   `Err(QueueFullError(...))` and `map` continues. `map` never retries it.
+- A closed controller ends the feed, also with `capture=True`: the first item
+  refused with `ControllerClosedError` is the last one pulled from `items`. You
+  get the outcomes of what was submitted before it, then one
+  `Err(ControllerClosedError(...))`, and the iteration stops. This holds for an
+  endless `items` too.
+- A `StopAsyncIteration` raised by the mapped function (without `capture`) or by
+  `items` is raised as a `RuntimeError` that chains it, so it cannot end your
+  `async for` early with items silently dropped.
 - With `overflow=Wait(...)`, a full queue makes `map` wait for room instead:
   admission backpressure, bounded by the waiting room and
   `pre_admission_timeout`.
 - Leaving the block early (a `break`, an exception, cancellation) stops feeding,
-  removes this call's queued submissions, and lets started uploads finish (D-182).
+  removes this call's queued submissions, and cancels its running ones (D-248).
+  It does not wait for them to unwind; each keeps its slot until its task ends.
 - The mapped function must not submit to the **same** controller (for example
   a function that retries with `controller.run` inside): that nests a job
   inside a job, and with every slot held by outer jobs the inner calls can
@@ -301,6 +324,8 @@ What `map` does and does not promise:
   item holds its slot through every backoff. To retry, map the plain function
   with `capture=True` and submit the failed items again in a second `map`
   after a delay.
+- `items` is a synchronous iterable, possibly endless; an async iterable is a
+  `TypeError`.
 - `map` takes a one-argument function; bind the rest with `functools.partial`.
   Use `asyncio.to_thread` for blocking file reads: cancelling it stops the
   *wait*, not a read already running in its thread.
@@ -402,7 +427,67 @@ asyncio.run(main())
 
 Keys are namespaced per wrapper, so two wrapped functions never collide.
 Deduplication is not idempotency: still send your idempotency key downstream.
-In-flight deduplication is not specified.
+In-flight deduplication is not specified; to attach to a running job instead,
+use call coalescing. A wrapper has at most one of the two.
+
+## Call coalescing
+
+A burst of identical reads (one tenant's settings, one product page, one token
+refresh) should cost one call. `wrap(fn, share_job_by=key_fn)` turns
+coalescing on for that wrapper
+([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls),
+[D-251](../../decisions.md#d-251-the-coalescing-key-option-is-named-sharejobby)).
+`share_job_by` receives the same arguments as the function and returns a
+hashable key. While a job with that key is **queued or running**, a new call
+with the key does not submit another job: it attaches to that one.
+
+| Rule | Behavior |
+| --- | --- |
+| Cost of a burst | One queue entry, one slot, one execution, one set of job events |
+| Announcement | Each attachment emits `CallCoalesced` once, with the shared job's `job_id` |
+| Outcome | Every attached caller gets the same one: the value, the job's exception, or the library outcome (a queue-wait timeout, a shutdown) |
+| Caching | None. Once the outcome is delivered, the next call with the key starts a new job |
+| One caller is cancelled | Only that caller leaves, with its own `asyncio.CancelledError`, at once |
+| Every caller is cancelled | The shared job is cancelled as any caller would cancel it (D-248): removed if queued, its task cancelled if running. The next call with the key starts a new job, even while the old one is still unwinding |
+| With `deduplicate_by` | `ValueError`: a wrapper has one duplicate policy |
+| Keys | Per wrapper, not per group: on a grouped controller, put the group in the key when results differ by group |
+| Job options | A wrapped call takes none, so the per-caller `deadline` and `id` of [D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation) have no spelling in Python v1 |
+
+Every attached caller receives the same object, not a copy: return an immutable
+value, or treat it as read-only. When every caller has left, the old job may
+still be unwinding while a new call with the key starts a new job, so two
+executions can briefly overlap.
+
+```python
+import asyncio
+
+from limitful import CallCoalesced, LimitfulEvent, RateController
+
+
+async def load_settings(tenant_id: str) -> dict[str, str]:
+    await asyncio.sleep(0)  # one read from the settings service
+    return {"tenant": tenant_id, "theme": "dark"}
+
+
+async def main() -> None:
+    attached = 0
+
+    def count(event: LimitfulEvent) -> None:
+        nonlocal attached
+        if isinstance(event, CallCoalesced):
+            attached += 1
+
+    async with RateController(4, max_queued=100) as api:
+        settings = api.wrap(load_settings, share_job_by=lambda tenant_id: tenant_id)
+        with api.subscribe(count):
+            results = await asyncio.gather(*(settings("acme") for _ in range(20)))
+        print(len(results), "callers;", attached, "attached to the first call's job")
+
+
+asyncio.run(main())
+```
+
+Coalescing suits idempotent reads. It is not a cache, and it never retries.
 
 ## Errors and outcomes
 
@@ -596,7 +681,7 @@ replace each other ([PY-012](./decisions.md#py-012-how-do-cancellation-and-deadl
 
 | Limit | Written as | Covers | When it fires |
 | --- | --- | --- | --- |
-| Your end-to-end budget | `async with asyncio.timeout(3):` | Waiting **and** running | You get `TimeoutError`; a queued job is removed; a started job keeps running (D-182) |
+| Your end-to-end budget | `async with asyncio.timeout(3):` | Waiting **and** running | You get `TimeoutError`; a queued job is removed; a running job is cancelled (D-248) |
 | Latest start | `run(..., deadline=0.5)` | Admission and queueing | Rejected at submission if provably late (`DeadlineUnreachableError`), else removed when it expires (`TimedOutError(stage="queue-wait")`) |
 | Stage timeouts | `pre_admission_timeout=`, `queue_wait_timeout=`, `execution_timeout=` | One stage each | `TimedOutError(stage=...)`; `execution` also cancels the running job |
 
@@ -636,13 +721,17 @@ What your cancellation does depends on where the job is:
 | --- | --- |
 | Waiting to enter a full queue (`Wait` overflow) | Removes it; it never enters (D-034) |
 | Queued | Removes it; it never runs (INV-7) |
-| Running (`run`, `wrap`, `map`) | You get `CancelledError` at once; the job finishes in a controller-owned task, keeps its slot, and its result is discarded and reported as `JobFinished(outcome="cancelled")` (D-182) |
+| Running (`run`, `wrap`, `map`) | The controller cancels the job's task at once, with no grace period. You get `CancelledError` at once, without waiting for the job to unwind. The slot stays held until the task really ends, and the job is reported as `JobFinished(outcome="cancelled")` (D-248) |
 | Running inside `slot()` | Interrupts your block, because it is your task |
+| Shared by [call coalescing](#call-coalescing) | Only you leave; the job is cancelled when its last caller has gone |
 
-`execution_timeout` cancels the job's task. Cancellation is cooperative: a job
-that suppresses `CancelledError` keeps its slot until it returns, so the
-in-flight count stays honest. Fire-and-forget is "create the task in your own
-`TaskGroup`"; it is the same scheduling path.
+`execution_timeout` cancels the job's task too. Cancellation is cooperative: a
+job that suppresses `CancelledError` keeps its slot until it returns, so the
+in-flight count stays honest. A cancelled job's outcome is unknown, not
+failed: a request may already have reached its server, so make writes
+idempotent and reconcile them. Fire-and-forget is "create the task in your own
+`TaskGroup`"; it is the same scheduling path, and cancelling that group
+cancels the jobs.
 
 ## Advisory queries
 
@@ -707,7 +796,7 @@ async def main() -> None:
 
     batch = RateController(4, max_queued=100)
     await batch.run(resize, "img-3")
-    await batch.aclose(mode="cancel-pending")  # queued jobs raise JobCancelledError
+    await batch.aclose(mode="cancel-pending")  # cancels queued and running jobs
     await batch.aclose()  # a drain after cancel-pending changes nothing (D-241)
 
 
@@ -715,12 +804,26 @@ asyncio.run(main())
 ```
 
 - `drain` (the default and `__aexit__`) refuses new work, runs everything queued,
-  and waits for running jobs.
-- `cancel-pending` refuses new work, fails queued jobs with
-  `JobCancelledError(stage="queued")`, and waits for running jobs. It never
-  cancels running work (D-070).
-- To bound the wait, wrap `aclose()` in `asyncio.timeout(...)`. That stops
-  waiting; the controller stays closed and running jobs are not cancelled
+  and waits for running jobs. With no `graceful_shutdown_period` there is no
+  limit.
+- `cancel-pending` refuses new work and fails queued jobs at once with
+  `JobCancelledError(stage="queued")`. Running jobs get the
+  `graceful_shutdown_period` and are then cancelled; with no period they are
+  cancelled at once ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+- `graceful_shutdown_period=` is a constructor option of `RateController`,
+  `ThroughputController`, `GroupedRateController`, and
+  `DynamicGroupController`: set per controller, never per call, in seconds or as
+  a `timedelta`. It has no default, and zero or a negative value is a
+  `ValueError`. It counts from the first `aclose` call. When it ends, jobs
+  still queued fail with `JobCancelledError(stage="queued")`, jobs still
+  running are cancelled, and their callers get
+  `JobCancelledError(stage="executing")` at once, while `aclose` keeps waiting
+  for the jobs to end.
+- `aclose` returns when every job has really ended. A job that suppresses
+  `CancelledError` keeps it waiting, and so does a `slot()` block, which runs in
+  your task and cannot be cancelled by the controller.
+- Cancelling the task that awaits `aclose()` stops that wait only: the
+  controller stays closed, and the shutdown and its period go on
   ([PY-013](./decisions.md#py-013-how-are-lifecycle-and-shutdown-expressed)).
 - Controllers start no background work before their first submission, so
   `async with` is recommended but not required.
@@ -728,8 +831,9 @@ asyncio.run(main())
   it completes. A drain may escalate, never relax:
   `aclose(mode="cancel-pending")` during a drain fails every job still queued with
   `JobCancelledError(stage="queued")`, exactly as if cancel-pending had been
-  chosen first, and running jobs finish. An `aclose()` after cancel-pending
-  changes nothing; cancelled jobs are never restored
+  chosen first: running jobs get what is left of the period, or are cancelled
+  at once when there is none. An `aclose()` after cancel-pending changes
+  nothing; cancelled jobs are never restored
   ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse),
   [PY-013](./decisions.md#py-013-how-are-lifecycle-and-shutdown-expressed)).
 - INV-10 says post-shutdown submissions "fail with cancellation". Every binding
@@ -738,8 +842,37 @@ asyncio.run(main())
   which would be indistinguishable from the caller's own cancellation
   ([PY-008](./decisions.md#py-008-how-are-exceptions-named-and-how-do-they-relate-to-builtins)).
 
-Drain first, then give up on the backlog when a deadline passes. Escalation is
-the same call with the other mode:
+With a period, shutdown is bounded without further code:
+
+```python
+import asyncio
+
+from limitful import JobCancelledError, RateController
+
+
+async def export(export_id: str, started: asyncio.Event) -> str:
+    started.set()
+    await asyncio.Event().wait()  # an export that would never finish
+    return export_id
+
+
+async def main() -> None:
+    started = asyncio.Event()
+    exports = RateController(1, max_queued=10, graceful_shutdown_period=0.1)
+    running = asyncio.create_task(exports.run(export, "exp-1", started))
+    await started.wait()
+    await exports.aclose()  # drains for 0.1 s, then cancels what is still running
+    try:
+        await running
+    except JobCancelledError as exc:
+        print("cancelled by shutdown while", exc.stage)  # executing
+
+
+asyncio.run(main())
+```
+
+When the moment to give up is decided at run time, drain first and escalate.
+Escalation is the same call with the other mode:
 
 ```python
 import asyncio
@@ -758,8 +891,8 @@ async def stop(images: RateController) -> None:
         async with asyncio.timeout(DRAIN_GRACE_SECONDS):
             await images.aclose()  # drain: queued jobs still run
     except TimeoutError:
-        # Escalate: jobs still queued raise JobCancelledError(stage="queued").
-        # Running jobs finish, and this call waits for them.
+        # Escalate: queued jobs fail, and with no graceful_shutdown_period the
+        # running ones are cancelled at once. This call waits for them to end.
         await images.aclose(mode="cancel-pending")
 
 
@@ -772,15 +905,94 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-On a controller, escalating changes only queued work. Whether shutdown may
-stop waiting for, or cancel, *running* work after a deadline is a separate
-question that is still open ([D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)).
+What shutdown does to *running* work, the question C#
+[D-227](../../decisions.md#d-227-c-shutdown-waits-for-running-work-only-up-to-a-timeout)
+raised, is answered for Python by D-248: it cancels after the period, and it
+still waits for the work to end.
+
+### Shutting down on a signal
+
+Limitful installs no signal handler and no `atexit` hook, and starts nothing at
+import. Shutting down on a signal is the application's choice, made per signal:
+
+| Signal | Usually means | What to do |
+| --- | --- | --- |
+| `SIGTERM` | A deploy or a stop | `drain`, with a grace period |
+| `SIGINT` | Ctrl+C | `drain`; on a second press, `cancel-pending` |
+| `SIGABRT` | `abort()` | Nothing: the process may die before any handler runs, so put no cleanup behind it |
+
+```python
+import asyncio
+import signal
+from typing import Literal
+
+from limitful import RateController
+
+
+async def export(export_id: str) -> str:
+    await asyncio.sleep(1)  # stands for a slow call
+    return export_id
+
+
+async def main() -> None:
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    exports = RateController(4, max_queued=100, graceful_shutdown_period=25.0)
+    closing: set[asyncio.Task[None]] = set()  # the loop holds tasks only weakly
+    interrupts = 0
+
+    def close(mode: Literal["drain", "cancel-pending"]) -> None:
+        closing.add(loop.create_task(exports.aclose(mode=mode)))
+        stop.set()
+
+    def interrupt() -> None:
+        nonlocal interrupts
+        interrupts += 1
+        close("drain" if interrupts == 1 else "cancel-pending")  # a drain may escalate
+
+    loop.add_signal_handler(signal.SIGTERM, close, "drain")
+    loop.add_signal_handler(signal.SIGINT, interrupt)
+    try:
+        async with exports:  # leaving waits for the shutdown to finish
+            jobs = [asyncio.create_task(exports.run(export, f"exp-{n}")) for n in range(20)]
+            await stop.wait()  # a service runs until it is told to stop
+        for result in await asyncio.gather(*jobs, return_exceptions=True):
+            print(result)  # an id, or the error that says why there is none
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        loop.remove_signal_handler(signal.SIGINT)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+- **The period is the controller's, not the signal's.** It is set at
+  construction and counts from the first `aclose`, whichever signal caused it.
+  After a second Ctrl+C, queued jobs fail at once, but running jobs still get
+  what is left of the period before they are cancelled; with no period they are
+  cancelled at once ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+- **To make the second Ctrl+C stop everything at once**, give the controller no
+  `graceful_shutdown_period` and time `SIGTERM` yourself: in its handler, after
+  `close("drain")`, call `loop.call_later(25.0, close, "cancel-pending")`.
+- With a handler installed for `SIGINT`, `asyncio.run` no longer turns Ctrl+C
+  into a cancellation of the main task, so a job that suppresses
+  `CancelledError` keeps the process alive until it is killed. Without a handler
+  that cancellation reaches your callers and so their running jobs, which is not
+  a drain.
+- `loop.add_signal_handler` exists only on Unix event loops and raises
+  `NotImplementedError` on Windows, where Ctrl+C arrives through `asyncio.run` as
+  task cancellation and `KeyboardInterrupt`; `signal.signal` with
+  `loop.call_soon_threadsafe` calling the same functions is the portable route.
+- With several controllers, close them in dependency order: first the one whose
+  jobs submit to another, then the one they submit to, or the draining jobs are
+  refused.
 
 ### Shutdown by resource
 
 Drain and cancel-pending mean the same thing for queued work everywhere. What
-happens to work that is already **running** is defined per utility by the
-neutral spec, and it differs. On every resource, `aclose(mode="cancel-pending")`
+happens to work that is already **running** differs by utility. On every
+resource, `aclose(mode="cancel-pending")`
 during a drain escalates it: from then on the cancel-pending column applies,
 exactly as if it had been chosen first. `aclose()` after cancel-pending changes
 nothing
@@ -788,7 +1000,7 @@ nothing
 
 | Resource | `drain` (`async with` exit, `aclose()`) | `aclose(mode="cancel-pending")` | Running work | Callers waiting to enter a full queue (`Wait`) | Submissions after close began |
 | --- | --- | --- | --- | --- | --- |
-| `RateController`, `ThroughputController`, `GroupedRateController`, `DynamicGroupController` | Runs everything queued, then waits for running jobs | Queued jobs raise `JobCancelledError(stage="queued")`; waits for running jobs | Never cancelled by closing (D-070); only `execution_timeout` stops it | `Undecided` ([open item](../../subsystems/queue-and-admission.md#open-items)) | `ControllerClosedError` |
+| `RateController`, `ThroughputController`, `GroupedRateController`, `DynamicGroupController` | Runs everything queued, then waits for running jobs; with a `graceful_shutdown_period`, what is left when it ends is cancelled | Queued jobs raise `JobCancelledError(stage="queued")`; running jobs get the period, then are cancelled; with none, at once | Cancelled by shutdown as the two columns say; its callers get `JobCancelledError(stage="executing")` at once, while `aclose` keeps waiting for the jobs to end (D-248). `slot()` blocks are only waited for | `Undecided` ([open item](../../subsystems/queue-and-admission.md#open-items)) | `ControllerClosedError` |
 | `AsyncAccumulator`, `WeightedAsyncAccumulator` | Flushes the partial batch, waits for running batches | Queued items raise `JobCancelledError(stage="queued")`; running batches are **cancelled** and their callers get `JobCancelledError(stage="executing")` (D-187); pending compensation is awaited | Cancelled by `cancel-pending` only | `Undecided` (same open item) | `ControllerClosedError` |
 | `DeferredRetryQueue` | Pending retries still run, with their backoff | Each pending job ends with `RetryFinished(outcome=Err(JobCancelledError(...)))` | An attempt already running finishes | Not applicable: `submit` rejects when full | `ControllerClosedError` |
 | `Probe`, `ProbeScheduler` | Cancels the in-flight read and stops scheduling (nothing is queued); a caller waiting in `refresh()` gets `JobCancelledError(stage="executing")` | Same as drain | The in-flight read is cancelled | Not applicable | `refresh()` raises `ControllerClosedError` |
@@ -799,8 +1011,9 @@ nothing
 
 Every controller has `snapshot()`, a frozen point-in-time value, and
 `subscribe(listener)`, which returns a `Subscription`. The common event classes
-are `JobQueued`, `JobStarted`, `JobFinished`, `JobRejected`, `StateChanged`,
-and `EffectiveLimitChanged`. See [observability.md](./observability.md).
+are `JobQueued`, `JobStarted`, `JobFinished`, `JobRejected`, `CallCoalesced`,
+`StateChanged`, and `EffectiveLimitChanged`. See
+[observability.md](./observability.md).
 
 ## Composition rules
 
@@ -809,7 +1022,7 @@ Decorators read outside-in: the top one runs first.
 | Order | Effect | Use |
 | --- | --- | --- |
 | `retry` above `wrap` | Each attempt is a new job: re-admitted, holds no slot during backoff (INV-6) | Almost always, for retried work |
-| `wrap` above `retry` | One job, one slot held across every attempt **and every backoff sleep**; the controller cannot see the attempts, so INV-6's no-slot-during-backoff guarantee does not cover them and the queue starves | **Usually wrong.** Use it only when one slot must stand for the whole logical operation ([retry-decorator.md](./retry-decorator.md#composition)). Accepted, as in every binding; refusing it is an open owner question ([PY-027](./decisions.md#py-027-should-a-controller-refuse-a-retrying-function)) |
+| `wrap` above `retry` | One job, one slot held across every attempt **and every backoff sleep**; the controller cannot see the attempts, so INV-6's no-slot-during-backoff guarantee does not cover them, a start-rate limit does not count the later attempts, and the queue starves | **Usually wrong.** Use it only when one slot must stand for the whole logical operation ([retry-decorator.md](./retry-decorator.md#composition)). Accepted in every binding, with no refusal, warning, or opt-in ([D-261](../../decisions.md#d-261-a-controller-accepts-a-retrying-function-in-every-binding)) |
 | `ThroughputController` above `RateController` | Waits for time permission before taking a concurrency slot | Vendor rate plus a connection cap |
 | A controller inside its own job | Deadlock risk: the inner call waits for the slot the outer holds | Never |
 | An accumulator's `controller=` around a retrying batch | The borrowed slot is held across backoff, and one start pays for several calls | Usually wrong: pass `policy(gate.wrap(batch))` as the batch instead ([async-accumulator.md](./async-accumulator.md#composition)) |
@@ -875,6 +1088,6 @@ asyncio.run(main())
 | Input | One object | One reference type | The function's own arguments | [PY-004](./decisions.md#py-004-how-do-application-arguments-reach-the-job) |
 | Per-call options | Second argument of the wrapper | Overload | Keywords on `run` and `slot` | [PY-005](./decisions.md#py-005-how-are-per-job-options-attached) |
 | Outcomes | `Outcome` values | `Result` values | Exceptions; `capture()` for values | [PY-007](./decisions.md#py-007-how-are-expected-outcomes-represented) |
-| Cancellation | `AbortSignal` passed to the task | Two tokens | Task cancellation; execution timeout cancels the job task | [PY-012](./decisions.md#py-012-how-do-cancellation-and-deadlines-map-to-asyncio) |
+| Cancellation | `AbortSignal` passed to the task | Two tokens | Task cancellation; it reaches the job's task (D-248), as does an execution timeout | [PY-012](./decisions.md#py-012-how-do-cancellation-and-deadlines-map-to-asyncio) |
 | Block-level limit | — | — | `slot()` | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) |
 | Close | `close({ mode })` | `StopAsync` | `aclose(mode=...)`, `async with` | [PY-013](./decisions.md#py-013-how-are-lifecycle-and-shutdown-expressed) |

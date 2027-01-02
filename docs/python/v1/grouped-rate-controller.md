@@ -50,6 +50,9 @@ asyncio.run(main())
 - When groups contend for the global ceiling, the **longest-waiting eligible**
   job goes next, regardless of group; a job whose own group is full is skipped
   until that group has room ([D-186](../../decisions.md#d-186-grouped-global-ceiling-is-optional-with-global-fcfs-contention)).
+- A job's `priority` orders it among the jobs of its own group. It does not move
+  the group ahead of or behind the others: groups take their turns by how long
+  their work has been queued.
 - Without `global_concurrency`, total concurrency can reach the sum of group
   limits.
 - A name that is not a group goes to `default_group`, or raises
@@ -250,14 +253,26 @@ asyncio.run(main())
 | `Group.execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
 | `default_group` | `str \| None` | `None`: unknown names raise `UnmatchedGroupError` | Fallback group |
 | `global_concurrency` | `int \| None` | `None` (off) | Shared ceiling across groups |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Needs an atomic grouped claim when accurate |
 | `clock` | `Clock \| None` | loop clock | Time source |
 | `name` | `str \| None` | generated | Labels events |
 | Queue scope (one queue per group or a partitioned shared queue) | — | `Undecided` ([open item](../../utilities/grouped-rate-controller.md#open-items)) | Internal |
 | Reserved shares | — | Deferred ([D-132](../../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)) | Not available |
 
-`wrap(fn, *, group_by, name=None, deduplicate_by=None)` and
+With `synchronization=`, every controller given the scope shares each group's
+limit and the global ceiling. A job waits in its group's queue until the scope
+grants its claim, and a group the scope refuses does not stall the others. An
+accurate scope must declare the atomic grouped claim, or construction raises
+`ValueError`. While the backend fails, this instance runs on its share of each
+group limit and of the ceiling, never below one per group (D-199).
+
+`wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
 `run(fn, *args, group, **job_options)`. `cost` is rejected as on `RateController`.
+`deduplicate_by` and `share_job_by` are exclusive
+([call coalescing](./controller.md#call-coalescing)). `share_job_by` keys are per wrapper, not per group. Put the group in the key
+(`lambda tenant, sku: (tenant, sku)`), or one tenant can receive another
+tenant's result.
 
 ## Errors and outcomes
 
@@ -305,8 +320,10 @@ propagates unchanged, before anything is queued.
 
 Identical to [RateController](./rate-controller.md#cancellation-and-deadlines),
 applied in the job's group: a cancelled queued job leaves its group's queue and
-never runs; a started job finishes in a controller-owned task. Shutdown applies
-to every group at once. Whether one group can be drained alone is an
+never runs; a cancelled caller's running job has its task cancelled and holds
+its slot until it ends ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
+Shutdown applies to every group at once, with one `graceful_shutdown_period`
+for the controller ([controller.md](./controller.md#lifecycle)). Whether one group can be drained alone is an
 [open item](../../utilities/grouped-rate-controller.md#open-items).
 
 ```python
@@ -324,6 +341,7 @@ async def main() -> None:
         groups={"batch": Group(concurrency=1, max_queued=10)}
     ) as limits:
         first = asyncio.create_task(limits.run(backfill, "2026-12-01", group="batch"))
+        await asyncio.sleep(0)  # a new task has not run yet: let it take the only slot
         try:
             # The only slot is busy for 0.5 s, so a 0.1 s latest start expires in the queue.
             await limits.run(backfill, "2026-12-02", group="batch", deadline=0.1)

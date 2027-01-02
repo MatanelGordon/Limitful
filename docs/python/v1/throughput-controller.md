@@ -41,8 +41,9 @@ there is no hidden default ([D-178](../../decisions.md#d-178-throughputcontrolle
 
 - `limit` credits are available per `per` seconds under the chosen strategy:
   `FixedWindow()`, `SlidingWindow()`, or `TokenBucket(capacity=...)`. The
-  portable algorithms behind each are defined by the
-  [ThroughputController spec](../../utilities/throughput-controller.md#throughput-strategies).
+  [ThroughputController spec](../../utilities/throughput-controller.md#throughput-strategies)
+  says what each must guarantee; [how each one counts](#how-each-strategy-counts)
+  is below.
 - Each start spends `cost` credits (default `1`) once, at launch, and they are
   never refunded, even if the job fails ([D-165](../../decisions.md#d-165-throughputcontroller-spends-time-credits-atomically-at-launch)).
 - Queue order is preserved: a costly job at the head waits for credits rather
@@ -51,6 +52,33 @@ there is no hidden default ([D-178](../../decisions.md#d-178-throughputcontrolle
   repaid as a burst.
 - One timer per controller, armed for the next known eligibility; no polling.
 - `estimated_start_at()` is computable here and returns `basis="computed"`.
+
+## How each strategy counts
+
+- **Fixed window.** Windows of `per` seconds follow one another from the moment
+  the controller is activated, not from the first start. Two bursts can meet at
+  a boundary: `limit` credits just before it and `limit` just after.
+- **Sliding window.** An exact log of the starts still inside the window, so no
+  stretch of `per` seconds holds more than `limit` credits. When `update`
+  changes `per`, a start already made never leaves the log earlier than it would
+  have, and new starts use the new period. A longer period cannot recall starts
+  that had already left the shorter one.
+- **Token bucket.** The bucket starts full, or with `initial_tokens`, and
+  refills steadily at `limit` per `per`. `capacity` is separate from `limit`, so
+  a full bucket can start `capacity + limit` credits in the first period.
+- **Boundaries.** A boundary at most 1 ns ahead counts as arrived.
+- **Quota subtraction.** Subtracting more than the balance clamps it at zero,
+  and the returned balance shows it.
+- **Reset quota.** A job whose `cost` is above `ResetQuota.credits` is refused
+  at submission, even if a manual addition would have made room for it, because
+  no reset brings that many.
+- **Changing strategy.** The new strategy starts charged with what was just
+  spent, so a switch is never a fresh allowance.
+- **Start estimates.** An estimate follows every limit at once and assumes that
+  nothing queued ahead is cancelled and that no limit changes. There is none
+  (`None`) when only your own change could let the job start: a `ManualQuota`
+  too low for it and the jobs ahead. A `deadline=` is then not refused at
+  submission; it expires in the queue.
 
 ## Recipes
 
@@ -220,12 +248,13 @@ asyncio.run(main())
 ```
 
 - `await adjust_quota(delta)` adds `delta` credits atomically (capped at
-  `capacity`), wakes the scheduler, and returns the new balance. Whether a
-  subtraction larger than the balance clamps at zero or fails is `Undecided`
-  ([open item 13](../../utilities/throughput-controller.md#quota-and-updates));
+  `capacity`), wakes the scheduler, and returns the new balance. A subtraction
+  larger than the balance clamps at zero (the portable spec leaves this to each
+  binding,
+  [open item 13](../../utilities/throughput-controller.md#quota-and-updates));
   a controller without `quota=` raises `ValueError`.
-- A job whose `cost` exceeds the quota's `capacity` can never start, so it
-  fails at submission with `InvalidJobOptionsError`.
+- A job whose `cost` exceeds the quota's `capacity` (for `ResetQuota`, its
+  `credits`) fails at submission with `InvalidJobOptionsError`.
 - `refill_at_vendor_midnight` sleeps on the event loop on purpose: the vendor's
   midnight is calendar time, which no `Clock` models. Test it with looptime
   (which fakes the loop's time) and a fixed `now=`, as in
@@ -319,10 +348,11 @@ start is never revoked. A stale `expected_generation` raises `ValueError`.
 | `overflow` | `Reject \| Wait \| UnboundedWait` | `Reject()` | Full-queue behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Stage timeouts |
 | `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `minimum_start_spacing` | `float \| timedelta \| None` | `None` | Minimum time between two starts |
 | `smooth` | `bool` | `False` | Spread starts evenly through the period |
 | `quota` | `ManualQuota(capacity, initial_credits)` \| `RefillQuota(capacity, initial_credits, credits, every)` \| `ResetQuota(capacity, credits, every)` \| `None` | `None` | Stored allowance independent of the pace. `every` is counted from the controller's activation on its `clock`; wall-clock alignment is `Undecided` |
-| `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | May move the effective rate within explicit bounds |
+| `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | Moves the effective rate; `limit` is then the hard ceiling (D-266) |
 | `classify` | `Callable[[Exception], OutcomeClass] \| None` | `None` | Feeds the adaptive policy |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Share the rate across processes |
 | `clock` | `Clock \| None` | loop clock | Time source |
@@ -334,7 +364,7 @@ Methods beyond the shared surface, both coroutines:
 | Method | Returns | Meaning |
 | --- | --- | --- |
 | `await update(*, limit=None, per=None, strategy=None, max_queued=None, expected_generation=None)` | `int`, the new generation | Validates, then swaps atomically; a stale `expected_generation` raises `ValueError` |
-| `await adjust_quota(delta: int)` | `int`, the new quota balance | Adds credits (capped at `capacity`); oversized subtraction is `Undecided`; `ValueError` without a quota |
+| `await adjust_quota(delta: int)` | `int`, the new quota balance | Adds credits (capped at `capacity`); oversized subtraction clamps at zero; `ValueError` without a quota |
 
 `snapshot().quota` is a `QuotaSnapshot(balance, capacity, next_boundary_in)` or
 `None`; it is a different balance from `available_credits`, the pace's credits
@@ -389,9 +419,12 @@ start is too late ([D-115](../../decisions.md#d-115-deadline-aware-admission-rej
 
 - Cancelling a caller whose job is queued removes it **before** any credit is
   spent; cancellation and launch race through one atomic transition.
-- Once launched, the credit is spent and the job runs to completion in a
-  controller-owned task even if the caller is cancelled
-  ([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+- Once launched, the credit is spent and never refunded. The job runs in a
+  controller-owned task; cancelling its caller cancels that task at once, and
+  the caller hears without waiting for it ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+  [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+- Shutdown treats running jobs as on every controller:
+  `graceful_shutdown_period=` ([controller.md](./controller.md#lifecycle)).
 - `deadline=` is checked at submission (sound rejection) and again at launch.
 
 ```python

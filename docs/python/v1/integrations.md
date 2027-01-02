@@ -13,7 +13,7 @@ everything else is a short, complete recipe you copy and own
 | Starlette (any ASGI app) | Pure ASGI load-shedding middleware | [Starlette and ASGI](#starlette-and-asgi) |
 | redis-py asyncio | `limitful[redis]` | [redis-py](#redis-py) |
 | logging, structlog | Event listeners | [observability.md](./observability.md#log-with-the-standard-library) |
-| OpenTelemetry | `limitful[otel]` | [observability.md](./observability.md#opentelemetry) |
+| OpenTelemetry (not built in v1) | `limitful[otel]` | [observability.md](./observability.md#opentelemetry) |
 | prometheus_client | `limitful[prometheus]` | [observability.md](./observability.md#prometheus) |
 | stamina, tenacity | Decorate a wrapped function | [stamina and tenacity](#stamina-and-tenacity) |
 | Flask, Django, Celery, scripts | `limitful.sync.LoopThread` | [sync.md](./sync.md) |
@@ -22,7 +22,7 @@ everything else is a short, complete recipe you copy and own
 > middleware) return as soon as **headers** arrive. If the slot were released
 > there, a streamed body would download outside the limit. The recipes below
 > read the body inside the job, so the slot covers the whole exchange and a
-> response discarded after a caller's cancellation holds no pooled connection.
+> response cut short or discarded by a cancellation holds no pooled connection.
 > For true streaming, use `async with controller.slot():` around
 > `client.stream(...)` instead.
 
@@ -83,12 +83,14 @@ Every request made by this client, from anywhere in your code, shares the
 limit. `QueueFullError` and the other Limitful errors propagate out of
 `http.get(...)` like any transport error.
 
-**Exit order matters.** A started request keeps running in a task the
-controller owns even after its caller is cancelled (D-182). Construct the
-controller before the client when the client needs it, but **enter** the client
-first and the controller second, so the controller's drain finishes before the
-client closes, on normal and exceptional exit alike. Every recipe on this page
-follows that order.
+**Exit order matters.** A request runs in a task the controller owns. Shutdown
+lets running requests finish, within the `graceful_shutdown_period` if you set
+one, and a cancelled request takes a moment to close after its caller has
+moved on ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)). Construct
+the controller before the client when the client needs it, but **enter** the
+client first and the controller second, so the controller's drain finishes
+before the client closes, on normal and exceptional exit alike. Every recipe
+on this page follows that order.
 
 For a large download, keep streaming and hold the slot yourself:
 
@@ -183,7 +185,7 @@ import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from limitful import RateController, RejectedError, TimedOutError
+from limitful import JobCancelledError, RateController, RejectedError, TimedOutError
 
 
 @asynccontextmanager
@@ -211,6 +213,11 @@ async def on_rejected(request: Request, exc: RejectedError) -> JSONResponse:
 async def on_timed_out(request: Request, exc: TimedOutError) -> JSONResponse:
     status = 503 if exc.stage != "execution" else 504
     return JSONResponse({"detail": f"timed out during {exc.stage}"}, status_code=status)
+
+
+@app.exception_handler(JobCancelledError)
+async def on_cancelled(request: Request, exc: JobCancelledError) -> JSONResponse:
+    return JSONResponse({"detail": "shutting down"}, status_code=503)
 
 
 def inventory_controller(request: Request) -> RateController:
@@ -249,8 +256,8 @@ A client disconnect is **not** a cancellation by itself. Starlette and FastAPI
 run an ordinary endpoint to completion even after the client has gone; nothing
 reads the `http.disconnect` message, and neither `run` nor `slot()` watches a
 socket. Limitful's guarantees about caller cancellation (a queued call is
-removed; a started call finishes in the controller, D-182) apply only once
-something actually cancels the awaiting task.
+removed; a started call is cancelled, D-248) apply only once something
+actually cancels the awaiting task.
 
 To make a disconnect cancel the work, watch for it yourself. For an endpoint
 without a request body, the watcher can own `receive`:
@@ -284,10 +291,13 @@ async def unless_disconnected(request: Request, work: Coroutine[Any, Any, T]) ->
     disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
         await asyncio.wait((job, disconnect), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        job.cancel()  # asyncio.wait does not cancel what it waits for
+        raise
     finally:
         disconnect.cancel()
     if not job.done():
-        job.cancel()  # queued: removed for good; started: finishes in the controller (D-182)
+        job.cancel()  # queued: removed for good; started: its job task is cancelled (D-248)
         await asyncio.wait({job})  # the caller side settles at once in both cases
         raise ClientDisconnectedError
     return job.result()
@@ -328,12 +338,11 @@ async def get_stock(
 An endpoint that reads a body needs a single receive owner instead: one task
 reads every message, forwards `http.request` chunks to the body consumer, and
 cancels the work on `http.disconnect`. Two readers of `receive` would steal
-each other's messages. To have a disconnect interrupt **started** work too, put
-the work in `inventory.slot()` inside the coroutine you pass: `slot()` runs in
-that task, so cancelling it reaches the block.
+each other's messages. Do not tie a call to the disconnect when it must finish
+once started, such as a payment: cancelling it leaves its outcome unknown.
 
-Test the two cases separately, because they promise different things. The
-helper is repeated so the test module runs on its own:
+Test the two cases separately: one never runs, the other runs and is stopped.
+The helper is repeated so the test module runs on its own:
 
 ```python
 import asyncio
@@ -345,6 +354,7 @@ from starlette.requests import Request
 from starlette.types import Message
 
 from limitful import JobFinished, JobStarted, LimitfulEvent, RateController
+from limitful.testing import settle
 
 T = TypeVar("T")
 
@@ -363,6 +373,9 @@ async def unless_disconnected(request: Request, work: Coroutine[Any, Any, T]) ->
     disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
         await asyncio.wait((job, disconnect), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        job.cancel()  # asyncio.wait does not cancel what it waits for
+        raise
     finally:
         disconnect.cancel()
     if not job.done():
@@ -410,7 +423,7 @@ async def test_disconnect_while_queued_removes_the_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_disconnect_after_start_lets_the_call_finish() -> None:
+async def test_disconnect_after_start_cancels_the_call() -> None:
     gone, release, running = asyncio.Event(), asyncio.Event(), asyncio.Event()
     outcomes: list[str] = []
 
@@ -429,10 +442,12 @@ async def test_disconnect_after_start_lets_the_call_finish() -> None:
             try:
                 with pytest.raises(ClientDisconnectedError):
                     await call
+                await settle()
+                assert inventory.snapshot().in_flight == 0  # stopped without being released
             finally:
                 release.set()  # never leave the job blocked, even if the assertion fails
             await inventory.aclose()  # drain while still subscribed
-    assert outcomes == ["cancelled"]  # it finished in the controller; the result was discarded
+    assert outcomes == ["cancelled"]
 ```
 
 ## Starlette and ASGI
@@ -459,7 +474,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from limitful import RateController, RejectedError, TimedOutError
+from limitful import JobCancelledError, RateController, RejectedError, TimedOutError
 
 
 class LoadShedding:
@@ -477,7 +492,7 @@ class LoadShedding:
             async with self.controller.slot(deadline=self.max_wait):
                 admitted = True
                 await self.app(scope, receive, send)
-        except (RejectedError, TimedOutError):
+        except (JobCancelledError, RejectedError, TimedOutError):
             if admitted:
                 raise  # raised by the app itself, not by admission
             busy = PlainTextResponse("server busy", status_code=503, headers={"Retry-After": "1"})
@@ -605,6 +620,8 @@ asyncio.run(main())
 
 Retrying `QueueFullError` after a backoff is reasonable for background work;
 for a user-facing request, prefer to fail fast and answer `503`.
+`limitful.retry` does not retry it unless `classify` opts it in
+([retry-decorator.md](./retry-decorator.md#how-it-behaves)).
 
 ## anyio and Trio
 

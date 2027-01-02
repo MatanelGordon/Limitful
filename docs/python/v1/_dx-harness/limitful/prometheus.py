@@ -1,15 +1,33 @@
 from collections.abc import Iterable, Sequence
 from datetime import timedelta
+from typing import Protocol
 
 from prometheus_client.core import Metric
+from prometheus_client.registry import Collector
 
-from ._resources import NamedResource, Resource
+from . import Clock
+from ._resources import Resource
 
 
-class LimitfulCollector(Resource):
-    """Copies frozen snapshots on the event loop; scrapes read the cached tuple."""
+class SnapshotSource(Protocol):
+    """What a collector can read: a name and a `snapshot()`."""
 
-    def __init__(self, targets: Sequence[NamedResource], *, every: float | timedelta = 5.0) -> None:
+    @property
+    def name(self) -> str:
+        raise NotImplementedError
+
+    def snapshot(self) -> object:
+        raise NotImplementedError
+
+
+class LimitfulCollector(Resource, Collector):
+    """Copies numbers from snapshots on the event loop; scrapes read only the copy."""
+
+    def __init__(self, targets: Sequence[SnapshotSource], *, every: float | timedelta = 5.0,
+                 clock: Clock | None = None) -> None:
+        raise NotImplementedError
+
+    def describe(self) -> Iterable[Metric]:
         raise NotImplementedError
 
     def collect(self) -> Iterable[Metric]:

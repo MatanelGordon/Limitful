@@ -2,9 +2,12 @@
 
 An adaptive policy lets a controller move its **effective** limit from observed
 conditions: back off when a dependency says "slow down", or temporarily go
-above a throughput's nominal rate when demand is sustained. It is off unless
-you pass one (D-142). The policy proposes; the controller validates, clamps,
-and decides ([D-167](../../decisions.md#d-167-adaptivecapacitypolicy-proposes-controllers-validate-and-clamp)).
+above a normal (nominal) value when demand is sustained. It is off unless you
+pass one (D-142). The policy proposes; the controller validates, clamps, and
+decides ([D-167](../../decisions.md#d-167-adaptivecapacitypolicy-proposes-controllers-validate-and-clamp)).
+The number you give the controller is the **hard ceiling**: no policy goes
+above it ([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)). A policy states only its
+nominal value.
 
 In Python a policy is a pure callable `(state, sample) -> (state, proposal)`
 with an `initial_state()`, or the shipped `DefaultOverclockPolicy`.
@@ -25,12 +28,12 @@ async def export_row(http: httpx.AsyncClient, row_id: int) -> None:
 
 async def main() -> None:
     exports = ThroughputController(
-        100,
+        150,  # the hard ceiling: never more than 150 starts per second
         1.0,
         strategy=SlidingWindow(),
         max_queued=50_000,
         adaptive=DefaultOverclockPolicy(
-            maximum=150,  # explicit absolute maximum: consent to exceed the nominal 100/s
+            nominal=100,  # the normal rate; going above it is the overclock
             enter_after=30.0,
             exit_after=5.0,
             max_duration=300.0,
@@ -47,33 +50,47 @@ asyncio.run(main())
 
 50,000 rows at a nominal 100/s keep the queue non-empty for minutes, so demand
 is genuinely sustained. After 30 seconds of saturation with work still queued,
-the rate jumps to 150/s for at most five minutes, then cools down for ten. A
-short burst (1,000 rows drain in 10 s) never qualifies.
+the rate jumps to the ceiling, 150/s, for at most five minutes, then cools down
+for ten. A short burst (1,000 rows drain in 10 s) never qualifies.
 
 ## How it behaves
 
 - **Sampling starts with work.** No sampler runs before the controller's first
   submission, and sampling stops while it is idle (nothing queued or running).
   While there is work, the controller samples every `evaluate_every`, builds an
-  immutable `AdaptiveSample`, calls the policy outside its locks, clamps the
-  proposal to `[sample.minimum, sample.maximum]`, and applies hysteresis,
-  dwell, and cooldown.
-- **Down is fast, up is slow.** A custom policy's reduction applies at the
-  sample that proposes it: moving down is always allowed for safety. Moving
-  up (recovery toward nominal, or overclock above it) needs dwell: the preset's
-  `enter_after` of sustained saturation with work still queued. One busy sample
-  never overclocks. A minimum hold time between ordinary adjustments is
-  `Undecided`
+  immutable `AdaptiveSample`, calls the policy outside its locks, and clamps
+  the proposal to `[sample.minimum, sample.maximum]`.
+- **The effective limit starts at the nominal value.** A policy's `nominal` of
+  `None` means the ceiling. `sample.maximum` is the ceiling, the number given
+  to the controller. A `nominal` above the ceiling is clamped to it, so
+  `sample.nominal` is then the ceiling, and the `check` warning says so.
+- **Hysteresis belongs to the policy.** A reduction applies at the sample that
+  proposes it. In v1 the controller adds no dwell, hold time or cooldown of its
+  own, so a custom policy's proposal applies as clamped: it can jump to the
+  ceiling on its first sample and stay there. Only `DefaultOverclockPolicy`
+  has dwell, expiry and cooldown. A minimum hold time between ordinary
+  adjustments is `Undecided`
   ([open item](../../utilities/adaptive-capacity-policy.md#open-items)).
-- `sample.maximum` is the nominal limit unless the policy declares a larger
-  `maximum`. `RateController` never goes above `concurrency`: a policy whose
-  `maximum` exceeds it is rejected with `ValueError` at construction (INV-4).
-- A policy that raises, returns an invalid proposal, or relies on a stale
-  signal ends any overclock at once, falls back toward nominal, and emits
-  `AdaptivePolicyFailed`; jobs are never failed by it. Falling back never jumps
-  *upward*: a controller running below nominal holds its lower value for a
-  grace period whose length is `Undecided`
-  ([throughput spec](../../utilities/throughput-controller.md#adaptive-failure-behavior)).
+- **A live change of the limit does not overrule the policy.** The effective
+  limit is what the policy last asked for, within the new ceiling, or the
+  nominal value if it has asked for nothing since it last returned to nominal.
+  So a ceiling that dips and comes back gives the policy's own value again, not
+  the ceiling. After shutdown starts, a change never raises the limit.
+- **A setup that can run but makes no sense is a warning, not an error.** The
+  controller's constructor calls `policy.check(ceiling)` and reports each
+  message it returns as a `LimitfulWarning`. A nominal value at or above the
+  ceiling is one: it leaves no room to overclock, and the ceiling still holds.
+  For a dynamic group's child the warnings are reported when the child is
+  created, that is at the first submission for that group.
+- A policy that raises or returns an invalid proposal ends any overclock at
+  once, falls back toward nominal, and emits `AdaptivePolicyFailed`; jobs are
+  never failed by it. The preset does this for an invalid `safety` reading, and
+  for a signal that goes stale during an overclock. Falling back never jumps
+  *upward*: a controller running below nominal holds its lower value until the
+  policy next answers (the neutral
+  [failure behavior](../../utilities/throughput-controller.md#adaptive-failure-behavior)
+  leaves a grace period `Undecided`). `KeyboardInterrupt`, `SystemExit` and
+  `GeneratorExit` also lower the limit, and then propagate.
 - Outcome classes come from the controller's `classify` function; without one,
   every failure counts as `"transient-failure"`, which is neutral (D-140).
   Cancellation is never counted.
@@ -81,19 +98,37 @@ short burst (1,000 rows drain in 10 s) never qualifies.
 
 Full contract: [AdaptiveCapacityPolicy](../../utilities/adaptive-capacity-policy.md).
 
+## How the preset decides
+
+These are provisional v1 defaults. The numbers are **not options**, and a later
+release may change them.
+
+| Question | `DefaultOverclockPolicy` in v1 |
+| --- | --- |
+| Is a sample saturated? | Work is queued and at least 0.9 of the limit is in use |
+| Enter | Saturated for `enter_after`, over at least two samples; jumps to the ceiling |
+| Exit on demand | The use has stayed at or below the nominal value for `exit_after` |
+| Safety veto | A `safety` reading above 0.8 |
+| Dependency pressure | A `throttled` or `overloaded` outcome ends or blocks the overclock; the preset never goes below nominal |
+| Missed samples | Samples more than 1.5 intervals apart restart the dwell |
+| Longest overclock | Ends at the last sample that fits in `max_duration`: it can end up to one interval early, and overrun at most by the lateness of one sample. A `max_duration` under one interval lasts one interval, with a warning |
+| Cooldown | `cooldown`, counted from when the overclock ended |
+
+An overclock also ends when the controller is found idle at a sampling tick.
+
 ## Recipes
 
 ### Back off when a dependency returns 429, within the ceiling
 
 ```python
 import asyncio
+from dataclasses import dataclass
 
 import httpx
 
 from limitful import (
     AdaptiveSample,
     CapacityProposal,
-    Keep,
     Nominal,
     OutcomeClass,
     RateController,
@@ -112,22 +147,34 @@ def classify(error: Exception) -> OutcomeClass:
     return "transient-failure"
 
 
-def back_off(calm_samples: int, sample: AdaptiveSample) -> tuple[int, CapacityProposal]:
+@dataclass(frozen=True)
+class Backoff:
+    target: int | None = None  # the reduced limit held; None: the configured one
+    calm: int = 0
+
+
+def back_off(state: Backoff, sample: AdaptiveSample) -> tuple[Backoff, CapacityProposal]:
     pressure = sample.outcomes.get("throttled", 0) + sample.outcomes.get("overloaded", 0)
     if pressure:
-        return 0, SetCapacity(max(sample.minimum, sample.effective // 2), "downstream-throttled")
-    if calm_samples >= 10 and sample.effective < sample.nominal:
-        return 0, SetCapacity(sample.effective + 1, "recovering")
-    if sample.effective == sample.nominal:
-        return calm_samples, Nominal("steady")
-    return calm_samples + 1, Keep("waiting-for-calm")
+        target = max(sample.minimum, sample.effective // 2)
+        return Backoff(target), SetCapacity(target, "downstream-throttled")
+    if state.target is None:
+        return state, Nominal("steady")
+    if state.target >= sample.nominal:
+        # A ceiling holds the limit down: calm here says nothing about more.
+        return Backoff(state.target), SetCapacity(state.target, "held-by-ceiling")
+    if state.calm < 9:
+        return Backoff(state.target, state.calm + 1), SetCapacity(state.target, "waiting-for-calm")
+    if state.target + 1 >= sample.nominal:
+        return Backoff(), Nominal("recovered")
+    return Backoff(state.target + 1), SetCapacity(state.target + 1, "recovering")
 
 
 async def main() -> None:
     search = RateController(
-        32,
+        32,  # the ceiling; with no nominal value the controller also starts here
         max_queued=1_000,
-        adaptive=adaptive_policy(back_off, initial=0, evaluate_every=1.0),
+        adaptive=adaptive_policy(back_off, initial=Backoff(), evaluate_every=1.0),
         classify=classify,
     )
     async with httpx.AsyncClient() as http, search:
@@ -143,7 +190,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Halve quickly, recover by one per ten calm samples: fast down, slow up.
+Halve quickly, recover by one per ten calm samples: fast down, slow up. The
+policy remembers its own reduced target, so a lowered ceiling that meets it does
+not look like recovery.
 
 ### Overclock with a safety veto from a Probe
 
@@ -171,16 +220,16 @@ async def main() -> None:
             def safety() -> float | None:
                 current = lag.current()
                 if current is None or not current.is_fresh:
-                    return None  # no fresh signal: the controller falls back to nominal
+                    return None  # no fresh signal: nominal, reported if it ends an overclock
                 return min(1.0, current.value / 10.0)  # 1.0 = maximum pressure
 
             writes = ThroughputController(
-                200,
+                300,
                 1.0,
                 strategy=TokenBucket(capacity=200),
                 max_queued=20_000,
                 adaptive=DefaultOverclockPolicy(
-                    maximum=300,
+                    nominal=200,
                     enter_after=20.0,
                     exit_after=5.0,
                     max_duration=120.0,
@@ -189,7 +238,7 @@ async def main() -> None:
                 ),
             )
             async with writes:
-                print(writes.snapshot().effective_limit)
+                print(writes.snapshot().effective_limit)  # 200, the nominal value
 
 
 asyncio.run(main())
@@ -238,13 +287,13 @@ asyncio.run(main())
 
 | Name | Where | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `adaptive` | `RateController`, `ThroughputController`, `GroupConfig` | `AdaptiveCapacityPolicy \| None` | `None` (off) | The policy |
-| `classify` | `RateController`, `ThroughputController`, `GroupConfig` | `Callable[[Exception], OutcomeClass] \| None` | `None`: failures are `"transient-failure"` | Feeds `sample.outcomes`. On a dynamic group, set it on the same `GroupConfig` as `adaptive`: each child samples and classifies only its own outcomes |
-| `adaptive_policy(fn, *, initial, maximum=None, evaluate_every=1.0)` | helper | — | `maximum=None`: never above nominal | Builds a policy from a pure function |
-| `DefaultOverclockPolicy.maximum` | preset | `int` | **required** | Absolute maximum; the explicit consent to overclock |
+| `adaptive` | `RateController`, `ThroughputController`, `GroupConfig` | `AdaptiveCapacityPolicy \| None` | `None` (off) | The policy. The controller's `concurrency` or `limit` is then the hard ceiling |
+| `classify` | `RateController`, `ThroughputController`, `GroupConfig` | `Callable[[Exception], OutcomeClass] \| None` | `None`: failures are `"transient-failure"` | A plain function (an async one is a `TypeError`, as for `fn` below). Feeds `sample.outcomes`. On a dynamic group, set it on the same `GroupConfig` as `adaptive`: each child samples and classifies only its own outcomes |
+| `adaptive_policy(fn, *, initial, nominal=None, evaluate_every=1.0)` | helper | — | `nominal=None`: the ceiling | Builds a policy from a pure function |
+| `DefaultOverclockPolicy.nominal` | preset | `int` | **required** | The normal value, where the controller starts; it may overclock from here to the ceiling |
 | `enter_after`, `exit_after` | preset | `float \| timedelta` | **required** | Distinct entry and exit dwell (hysteresis) |
-| `max_duration`, `cooldown` | preset | `float \| timedelta` | **required** | Longest overclock, then rest |
-| `safety` | preset | `Callable[[], float \| None] \| None` | `None` | 0..1 pressure; `None` from the callable means stale, which ends overclock |
+| `max_duration`, `cooldown` | preset | `float \| timedelta` | **required** | Longest overclock, checked at each sample, then rest |
+| `safety` | preset | `Callable[[], float \| None] \| None` | `None` | A plain function returning 0..1 pressure, or `None` when stale. Above 0.8 vetoes; `None` during an overclock, or any other value, is a policy failure |
 | `evaluate_every` | both | `float \| timedelta` | `1.0` (mirrors D-174; the adaptive interval is not specified) | Sampling interval |
 | Gradual ramps, step schedules | — | — | Deferred | Jump-to-maximum only |
 | Congestion preset | — | — | Later ([D-142](../../decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later)) | Write it as a custom policy today |
@@ -255,15 +304,33 @@ sample), `at`. Proposals: `Keep(reason)`, `Nominal(reason)`,
 `SetCapacity(capacity, reason)`. Reasons are short fixed strings, safe as
 metric labels.
 
+A policy satisfies the `AdaptiveCapacityPolicy` protocol with five members:
+
+| Member | Meaning |
+| --- | --- |
+| `nominal: int \| None` | The starting effective limit; `None` means the ceiling |
+| `check(ceiling: int) -> Sequence[str]` | Warnings for a setup that runs but makes no sense under this ceiling |
+| `evaluate_every` | Sampling interval |
+| `initial_state()` | The first state |
+| `__call__(state, sample)` | Returns `(state, proposal)` |
+
+When you write one: `Nominal` means "the configured limit is right", so do not
+return it only because the current limit equals the ceiling.
+
 ## Errors and outcomes
 
-Configuration errors raise at construction:
+A setup that runs but makes no sense builds, and warns. `LimitfulWarning` is a
+`UserWarning`, so the usual `warnings` filters apply; turn it into an error in
+tests if you want construction to fail:
 
 ```python
+import warnings
+
 from limitful import (
     AdaptiveSample,
     CapacityProposal,
     Keep,
+    LimitfulWarning,
     RateController,
     adaptive_policy,
 )
@@ -273,14 +340,14 @@ def steady(state: None, sample: AdaptiveSample) -> tuple[None, CapacityProposal]
     return None, Keep("steady")
 
 
-def build_search() -> RateController | None:
-    try:
-        return RateController(
-            8, max_queued=10, adaptive=adaptive_policy(steady, initial=None, maximum=12)
-        )
-    except ValueError as exc:  # a rate controller can never exceed its concurrency (INV-4)
-        print("rejected:", exc)
-        return None
+def build_search() -> RateController:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", LimitfulWarning)
+        policy = adaptive_policy(steady, initial=None, nominal=12)
+        search = RateController(8, max_queued=10, adaptive=policy)  # the ceiling stays 8
+    for warning in caught:
+        print("adaptive setup:", warning.message)  # no room to overclock: 12 is above 8
+    return search
 ```
 
 A policy that fails at runtime never fails a job. This test keeps a job
@@ -344,9 +411,10 @@ async def test_a_failing_policy_never_fails_jobs_or_jumps_upward() -> None:
 ## Cancellation and deadlines
 
 Cancellation carries no information about a dependency, so a cancelled job never
-reaches `classify` and never appears in `sample.outcomes` (INV-5). A
-`TimedOutError` from a stage timeout *is* an ordinary failure: classify it as
-`"overloaded"` if a slow dependency should shrink capacity.
+reaches `classify` and never appears in `sample.outcomes` (INV-5). The
+`TimedOutError` of an execution timeout does reach `classify`: return
+`"overloaded"` for it if a slow dependency should shrink capacity. A job that
+timed out before it started never ran, so it is not counted.
 
 ```python
 import httpx
@@ -373,7 +441,13 @@ import asyncio
 import httpx
 
 import limitful
-from limitful import OutcomeClass, RateController, RetryContext
+from limitful import (
+    OutcomeClass,
+    RateController,
+    RejectedError,
+    RetryContext,
+    TimedOutError,
+)
 
 
 def meaning(error: Exception) -> OutcomeClass:
@@ -384,6 +458,8 @@ def meaning(error: Exception) -> OutcomeClass:
 
 
 def retry_meaning(error: Exception, context: RetryContext) -> OutcomeClass:
+    if isinstance(error, RejectedError | TimedOutError):
+        return "ignore"  # keep retry's default: do not add load to a full queue
     return meaning(error)
 
 
@@ -437,7 +513,9 @@ asyncio.run(main())
 ```
 
 Every accepted change emits `EffectiveLimitChanged`; snapshots expose
-`effective_concurrency` (rate) or `effective_limit` (throughput).
+`effective_concurrency` (rate) or `effective_limit` (throughput). In v1 a
+refusal that changes nothing (a proposal clamped to the current limit, or a veto
+or cooldown while already at nominal) emits no event.
 
 ## Testing
 
@@ -502,20 +580,20 @@ from limitful import DefaultOverclockPolicy, SlidingWindow, ThroughputController
 from limitful.testing import ManualClock, settle
 
 
-async def test_overclock_waits_for_the_dwell_then_jumps_to_maximum() -> None:
+async def test_overclock_waits_for_the_dwell_then_jumps_to_the_ceiling() -> None:
     clock = ManualClock()
 
     async def ping() -> None:
         await asyncio.sleep(0)
 
     async with ThroughputController(
-        2,
+        4,  # the ceiling
         1.0,
         strategy=SlidingWindow(),
         max_queued=100,
         clock=clock,
         adaptive=DefaultOverclockPolicy(
-            maximum=4, enter_after=3.0, exit_after=1.0, max_duration=10.0, cooldown=30.0
+            nominal=2, enter_after=3.0, exit_after=1.0, max_duration=10.0, cooldown=30.0
         ),
     ) as api:
         backlog = [asyncio.create_task(api.run(ping)) for _ in range(60)]
@@ -524,7 +602,7 @@ async def test_overclock_waits_for_the_dwell_then_jumps_to_maximum() -> None:
         assert api.snapshot().effective_limit == 2
 
         await clock.advance(2.0)  # past enter_after and the next evaluation
-        assert api.snapshot().effective_limit == 4  # jump-to-maximum
+        assert api.snapshot().effective_limit == 4  # jumps to the ceiling
         await clock.advance(60.0)  # the backlog drains
         await asyncio.gather(*backlog)
 ```
@@ -537,5 +615,5 @@ async def test_overclock_waits_for_the_dwell_then_jumps_to_maximum() -> None:
 | Proposals | `{ type: "keep" \| "nominal" \| "set" }` | — | `Keep`, `Nominal`, `SetCapacity` dataclasses | [PY-025](./decisions.md#py-025-how-are-injection-points-and-values-typed) |
 | Outcome classes | `{ type: "throttled" }` objects | enum | `Literal` strings, `"throttled"` | [PY-025](./decisions.md#py-025-how-are-injection-points-and-values-typed) |
 | Preset | `createDefaultOverclockPolicy({ ... })` | preset | `DefaultOverclockPolicy(...)` | Contract name |
-| Consent to exceed nominal | Absolute maximum plus authorized policy | — | The policy's `maximum` | [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |
+| Room to overclock | The controller's number is the ceiling (D-266) | The same (D-266) | The controller's number is the ceiling; the policy states `nominal` | D-266 |
 | Policy failure | Returns to nominal | — | `AdaptivePolicyFailed` event; never an upward jump | Neutral [adaptive failure behavior](../../utilities/throughput-controller.md#adaptive-failure-behavior) |

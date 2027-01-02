@@ -47,8 +47,9 @@ refreshing ([PY-019](./decisions.md#py-019-what-shape-does-probe-take)).
 - The next refresh is scheduled `every` seconds after the previous one ends.
 - `current()` returns `ProbeValue(value, is_fresh, sampled_at, age,
   generation)` or `None` before the first success. It never invents a value.
-- `is_fresh` is `age <= fresh_for`. The probe reports data; it does not decide
-  what stale means for you.
+- `is_fresh` is `age < fresh_for`: a value stops being fresh when it is as old
+  as `fresh_for`, which is three intervals unless you set it. The probe reports
+  data; it does not decide what stale means for you.
 - Each read is cancelled if it exceeds `refresh_timeout` (default: `every`).
 - Probes sharing a `ProbeScheduler` share one due-time loop and an optional cap
   on concurrent refreshes ([D-177](../../decisions.md#d-177-probefactory-shares-due-time-scheduling-across-probes)).
@@ -171,7 +172,7 @@ for a policy that reads a probe as its safety signal.
 | --- | --- | --- | --- |
 | `read` (positional) | `Callable[[], Awaitable[T]]` | **required** | The measurement |
 | `every` | `float \| timedelta` | **required** | Time from one refresh's end to the next start |
-| `fresh_for` | `float \| timedelta \| None` | `None`: slightly longer than `every` per the spec; the exact factor is `Undecided` | Freshness allowance |
+| `fresh_for` | `float \| timedelta \| None` | `None`: 3 x `every`, so one slow or failed read does not mark a healthy value stale ([D-264](../../decisions.md#d-264-typescript-probe-behavior-timeouts-freshness-and-events) decided this for TypeScript; Python uses the same) | Freshness allowance |
 | `refresh_timeout` | `float \| timedelta \| None` | `None`: equal to `every` | Cancels a read that runs too long |
 | `scheduler` | `ProbeScheduler \| None` | `None`: a private scheduler | Share due-time scheduling |
 | `clock` | `Clock \| None` | loop clock | Time source |
@@ -228,7 +229,23 @@ A failed background refresh is recorded in `snapshot()` and emitted as
   resource is closed" on every Limitful resource.
 - Cancelling a caller awaiting `refresh()` stops that caller's wait; the shared
   refresh continues for the probe's sake.
-- `refresh_timeout` bounds each read.
+- `refresh_timeout` bounds each read, and every `refresh()` that waits for it.
+  At the deadline the read is cancelled, each waiting caller gets its own
+  `TimedOutError(stage="execution")` and the failure is recorded, whether or not
+  the read has stopped. A later `refresh()` gets the error at once until it has.
+- A `refresh()` that arrives while the read is running waits only for what is
+  left of that read's time. One whose read waits for the scheduler's cap waits at
+  most `refresh_timeout` from the call; the read stays queued and still runs.
+- Do not call `aclose()` from inside `read`: closing cancels the running read,
+  which is the code that asked for it.
+- `read` must not await its own probe's `refresh()`, directly, through another
+  task, or through another probe's read: it would wait for itself, so it gets a
+  `RuntimeError`. Use `current()` inside a read.
+- `read` must let `asyncio.CancelledError` through. A read that swallows it, or
+  that never finishes cleaning up, cannot be stopped: `refresh()` still times
+  out, but this probe reads nothing more, `aclose()` (the probe's, or its
+  scheduler's) does not return, and under `max_concurrent_refreshes` it keeps its
+  slot. Closing a scheduler still closes its other probes.
 
 ```python
 import asyncio
@@ -381,9 +398,9 @@ async def test_failure_keeps_the_last_good_value_until_it_goes_stale() -> None:
         await clock.advance(5.0)  # refresh fails
         await clock.advance(5.0)  # fails again
         current = probe.current()
-        assert current is not None and current.value == 10 and current.is_fresh  # age 10 <= 12
+        assert current is not None and current.value == 10 and current.is_fresh  # age 10 < 12
 
-        await clock.advance(2.001)
+        await clock.advance(2.0)
         current = probe.current()
         assert current is not None and not current.is_fresh
         assert probe.snapshot().consecutive_failures == 2

@@ -51,7 +51,8 @@ is 40,000 calls in flight.
   child; simultaneous first calls share one child. Later calls reuse it. A name
   that was evicted and returns is configured again.
 - A group is **idle** when its child has nothing queued and nothing running. It
-  becomes **evictable** only once it has been idle for `idle_time_to_live`.
+  becomes **evictable** only once it has been idle for `idle_time_to_live`, or
+  longer for a throughput group that has not recovered by then (see below).
   Whether that time counts from the last submission or from the moment the
   child became empty is `Undecided` ([open item](../../utilities/dynamic-group-controller-draft.md#open-items));
   the two differ only for long-running work. A group with live work is never
@@ -63,14 +64,36 @@ is 40,000 calls in flight.
   ([D-123](../../decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow)).
   Which evictable groups go first when several qualify is `Undecided`.
 - Eviction disposes the child **and its state**. For a throughput child that
-  includes credits spent in the current window and any quota balance: a
-  returning name starts fresh. If that matters, choose an `idle_time_to_live`
-  at least as long as the child's `per` (and quota period). Every eviction is
-  announced as `GroupEvicted`, so churn never resets a window unnoticed.
+  includes credits spent and any quota balance: a returning name starts fresh.
+  So that this never lets a name exceed its limit, a throughput group is kept
+  idle for `idle_time_to_live` or for the time its limits take to recover from
+  empty, whichever is longer. The one shortcut: a group that starts full and
+  never started a job (for example one whose only call was refused for its
+  `cost`) has nothing to recover and is kept for `idle_time_to_live` only. A
+  group told to start below full (`TokenBucket(initial_tokens=...)` or
+  `RefillQuota(initial_credits=...)` under the capacity) is kept the longer time
+  even before its first job, so that it can earn its first credits. Calls spaced
+  further apart than that time meet a new group, which starts below full again.
+  You do not have to size the TTL for the recovery:
+
+  | Limit | Time to recover |
+  | --- | --- |
+  | `FixedWindow`, `SlidingWindow` | `per`; with `adaptive=` and `smooth=True`, `limit * per`, the longest gap at one credit per period |
+  | `TokenBucket` | `capacity * per / limit`; with `adaptive=`, `capacity * per`, the refill at one credit per period |
+  | `minimum_start_spacing` | the spacing |
+  | `RefillQuota` | `ceil(capacity / credits) * every` |
+  | `ResetQuota` | `every` |
+
+  The longest of these applies. Until it has passed, the group still counts
+  toward `max_active_groups` and is not evicted to make room, so long periods or
+  large capacities need a larger limit. Every eviction is announced as
+  `GroupEvicted`.
 - Each child owns its own queue, timeouts, and cancellation; the owner adds no
   stage of its own. `global_concurrency` caps the total across children with the
   grouped controller's longest-waiting-first rule.
-- Closing the owner closes every child with the same mode (D-124).
+- Closing the owner closes every child with the same mode (D-124). One
+  `graceful_shutdown_period`, set on the owner, covers them all and counts from
+  the owner's first `aclose` ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
 - No background work before the first call; eviction is lazy plus one timer.
 
 Full contract: [DynamicGroupController](../../utilities/dynamic-group-controller-draft.md)
@@ -284,11 +307,19 @@ asyncio.run(main())
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `configure_group` | `Callable[[str], GroupConfig]` | **required** | Pure, cheap, synchronous; runs once per child creation |
-| `idle_time_to_live` | `float \| timedelta` | **required**; no "never" value | Idle time before a group may be evicted |
+| `idle_time_to_live` | `float \| timedelta` | **required**; no "never" value | Idle time before a group may be evicted; a throughput group is kept longer if its limits need longer to recover |
 | `max_active_groups` | `int` | **required**, finite | Cap on live children |
 | `global_concurrency` | `int \| None` | `None` — strongly recommended; whether it becomes mandatory is an [open item](../../utilities/dynamic-group-controller-draft.md#open-items) | Ceiling across all children |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `clock` | `Clock \| None` | loop clock | Owner lifecycle timing and the children's default clock |
 | `name` | `str \| None` | generated | Labels events |
+
+`wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
+`run(fn, *args, group, **job_options)`. `deduplicate_by` and `share_job_by`
+are exclusive ([call coalescing](./controller.md#call-coalescing)).
+`share_job_by` keys are per wrapper, not per group. Put the group in the key
+(`lambda tenant, sku: (tenant, sku)`), or one tenant can receive another
+tenant's result.
 
 There is no `default_group` and no `UnmatchedGroupError` here: those belong to
 the static [GroupedRateController](./grouped-rate-controller.md). Every name
@@ -305,17 +336,28 @@ to scan the keywords to learn what `limit` means
 | --- | --- | --- |
 | `limit` (positional) | In-flight ceiling | Credits per `per` |
 | `per` (positional or keyword) | Not accepted | **Required**: the period, seconds or `timedelta` |
-| `max_queued` | Optional: `32` per child ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Optional: `32` per child (D-240) |
+| `max_queued` | **Required**, no default ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)) | **Required**, no default (D-246) |
 | `strategy` | Not accepted | **Required**: `FixedWindow()`, `SlidingWindow()`, or `TokenBucket(...)` |
-| `minimum_start_spacing`, `smooth`, `quota` | Not accepted | Optional, as on `ThroughputController` |
+| `minimum_start_spacing`, `smooth` | Not accepted | Optional, as on `ThroughputController` |
+| `quota` | Not accepted | Optional `RefillQuota` or `ResetQuota`. `ManualQuota` raises `ValueError`: a dynamic group has no `adjust_quota` to top it up, so its jobs would queue for ever and `aclose` would not finish |
 | `overflow`, `pre_admission_timeout`, `queue_wait_timeout`, `execution_timeout` | As on `RateController` | As on `ThroughputController` |
 | `adaptive`, `classify` | Optional; `classify` feeds this child's adaptive samples | Same |
-| `synchronization` | This group's scope; needs the rate capabilities | This group's scope; needs the throughput capabilities |
+| `synchronization` | **Not built**: raises `ValueError`. Decided: this group's scope, with the rate capabilities | **Not built**: raises `ValueError`. Decided: this group's scope, with the throughput capabilities |
 | `clock` | Overrides the owner's `clock` for this child only | Same |
 
+- **Adaptation is per group.** With `adaptive=`, each live group has its own
+  policy state and effective limit, its own `limit` is the ceiling, and the
+  policy's warnings are reported when the group is created. An evicted group
+  forgets its state: the next one of that key starts again at nominal. Adaptive
+  events name the controller in `source` and do not yet name the group.
+- **Not wired yet.** `GroupConfig` refuses `synchronization=` with `ValueError`.
+  A child `clock` other than the owner's is refused with `ValueError` when the
+  group is first used.
 - `GroupConfig(...)` itself is not a public constructor. A throughput-only
-  argument on `GroupConfig.rate`, or `GroupConfig.throughput` without
-  `strategy`, is a type error, and a `TypeError` for an untyped caller.
+  argument on `GroupConfig.rate`, `GroupConfig.throughput` without `strategy`,
+  or either constructor without `max_queued`, is a type error, and a
+  `TypeError` for an untyped caller. A child has no default bound because it is
+  multiplied by `max_active_groups`.
 - The built value exposes `limit`, `per` (`None` for a rate child), and the
   rest as read-only fields, so code that inspects a policy still reads D-230's
   vocabulary.
@@ -378,11 +420,16 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+Group names are often credentials, such as API keys. The name is in
+`error.group` and never in the library's message, but your own exception,
+chained as `__cause__`, may still show it.
+
 ## Cancellation and deadlines
 
 Cancellation, timeouts, and deadlines belong to the child and behave exactly as
 on [RateController](./rate-controller.md#cancellation-and-deadlines) or
-[ThroughputController](./throughput-controller.md#cancellation-and-deadlines).
+[ThroughputController](./throughput-controller.md#cancellation-and-deadlines):
+a cancelled caller's running job is cancelled (D-248).
 Refusals at capacity, a failing `group_by`, and a failing `configure_group` all
 happen at submission, before any child queue is involved.
 
@@ -517,8 +564,9 @@ global ceiling.
 
 ## Testing
 
-Capacity is decided by the TTL, not by "idle": check both sides of the
-boundary, with a throughput child whose window still has spent credits.
+Capacity is decided by how long a group is kept, not by "idle": a throughput
+group whose window outlasts the TTL is kept until the window has recovered.
+Check both sides of that boundary.
 
 ```python
 import asyncio
@@ -564,7 +612,7 @@ async def test_only_groups_idle_for_the_full_ttl_make_room() -> None:
             # (last submission and becoming empty coincide here).
             await tenants.run(call, "metered", group="metered", cost=2)
             try:
-                await clock.advance(59.999)  # idle, but not for the full TTL
+                await clock.advance(299.999)  # past the TTL; the window is not over
                 with pytest.raises(GroupCapacityReachedError):
                     await tenants.run(call, "newcomer", group="newcomer")
 
@@ -576,7 +624,7 @@ async def test_only_groups_idle_for_the_full_ttl_make_room() -> None:
 
     assert calls == ["metered", "newcomer"]
     assert [event.group for event in events.of_type(GroupCapacityReached)] == ["newcomer"]
-    # The spent window was discarded with the child, and that was announced.
+    # The child was discarded once its window was over, and that was announced.
     assert [event.group for event in events.of_type(GroupEvicted)] == ["metered"]
     snapshot = tenants.snapshot()
     assert (snapshot.evictions, snapshot.refusals) == (1, 1)

@@ -3,8 +3,7 @@
 Written from the docs alone (README, controller.md, rate-controller.md,
 retry-decorator.md). Transient failures are retried with jittered backoff; each
 attempt is its own job with a latest-start deadline; each request has one
-overall budget that cancels queueing and backoff (a started attempt finishes
-in the controller, D-182, and its result is discarded).
+overall budget that cancels queueing, backoff, and a started attempt (D-248).
 """
 
 import asyncio

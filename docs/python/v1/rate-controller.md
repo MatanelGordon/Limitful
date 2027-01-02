@@ -38,17 +38,18 @@ start as slots free.
 ## How it behaves
 
 - `concurrency` is a hard ceiling on running jobs, enforced when a slot is
-  acquired (INV-4). An adaptive policy can lower the effective ceiling, never
-  raise it.
+  acquired (INV-4). An adaptive policy moves the effective limit below it or up
+  to it, never above ([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)).
 - The queue holds at most `max_queued` jobs, 1024 unless you set it. When it
   is full, the default `Reject()` overflow raises `QueueFullError` at once;
   `Wait(max_waiting=n)` lets up to `n` callers wait outside the queue ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)).
 - A failing job is isolated: its caller gets the exception, everything else
   continues (INV-12). `RateController` never retries (D-004).
 - `cost` is rejected: weighted concurrency is deferred (D-116).
-- Started jobs run in tasks the controller owns; cancelling a caller removes a
-  queued job but does not stop a started one
-  ([PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
+- Started jobs run in tasks the controller owns. Cancelling a caller removes a
+  queued job and cancels a running one; the slot stays held until the job's
+  task really ends ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped),
+  [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop)).
 
 The full contract is [RateController](../../utilities/rate-controller.md) and
 [queue and admission](../../subsystems/queue-and-admission.md).
@@ -116,6 +117,7 @@ controller bound how many threads write at once.
 
 ```python
 import asyncio
+import contextlib
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -134,7 +136,14 @@ def write_audit_row(actor: str, action: str) -> int:
 
 
 async def audit(actor: str, action: str) -> int:
-    return await asyncio.to_thread(write_audit_row, actor, action)  # a thread per write
+    write = asyncio.ensure_future(asyncio.to_thread(write_audit_row, actor, action))
+    try:
+        return await asyncio.shield(write)
+    except asyncio.CancelledError:
+        while not write.done():  # a second cancellation must not free the slot either
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({write})
+        raise
 
 
 async def main() -> None:
@@ -147,10 +156,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A thread cannot be cancelled. If the caller is cancelled, or `execution_timeout`
-fires, the `await` ends but the `INSERT` keeps running in its thread until it
-returns; the controller keeps the slot until then, so the count of writer
-threads stays honest.
+A thread cannot be cancelled. Cancelling `await asyncio.to_thread(...)` ends
+the `await` while the `INSERT` runs on, which would free the slot too early, so
+the job waits for its thread before it lets the cancellation through. A caller
+that is cancelled still hears at once; the slot is held until the thread ends,
+and the count of writer threads stays honest. A write that fails after the
+cancellation is not reported to anyone unless you read `write.exception()`
+before the `raise`.
 
 ### Shed load in a web handler before it queues
 
@@ -162,7 +174,7 @@ maps those outcomes too, never letting them become a 500.
 ```python
 import asyncio
 
-from limitful import RateController, RejectedError, TimedOutError, Wait
+from limitful import JobCancelledError, RateController, RejectedError, TimedOutError, Wait
 
 
 async def generate_thumbnail(image_id: str) -> bytes:
@@ -178,6 +190,8 @@ async def thumbnail_endpoint(
     try:
         body = await controller.run(generate_thumbnail, image_id, deadline=1.0)
     except RejectedError:  # queue or waiting room full, deadline unreachable, shutting down
+        return 503, {"Retry-After": "2"}, b""
+    except JobCancelledError:  # shutdown stopped it, queued or mid-run
         return 503, {"Retry-After": "2"}, b""
     except TimedOutError as exc:
         if exc.stage == "execution":  # it started; the work may be half done
@@ -240,7 +254,8 @@ asyncio.run(main())
 | `pre_admission_timeout` | `float \| timedelta \| None` | `None` | Limit on waiting to enter a full queue (`Wait` overflow) |
 | `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Limit on time in the queue; the job is removed when it expires |
 | `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job's task when it expires |
-| `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | May lower the effective ceiling ([adaptive-capacity-policy.md](./adaptive-capacity-policy.md)) |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
+| `adaptive` | `AdaptiveCapacityPolicy \| None` | `None` (off) | Moves the effective limit, never above `concurrency` ([adaptive-capacity-policy.md](./adaptive-capacity-policy.md)) |
 | `classify` | `Callable[[Exception], OutcomeClass] \| None` | `None`: every failure is `"transient-failure"` | Feeds the adaptive policy only |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Share the ceiling across processes ([synchronization-provider.md](./synchronization-provider.md)) |
 | `clock` | `Clock \| None` | the event loop's monotonic clock | Time source for every timer |
@@ -279,8 +294,10 @@ async def sync_one(crm: RateController, http: httpx.AsyncClient, contact_id: str
         return "busy: try again later"
     except TimedOutError as exc:
         return f"timed out during {exc.stage}"
-    except JobCancelledError:
-        return "dropped by cancel-pending shutdown, announced"
+    except JobCancelledError as exc:
+        if exc.stage == "executing":
+            return "stopped by shutdown mid-call: check the CRM"
+        return "dropped by shutdown before it was sent"
     except ControllerClosedError:
         return "shutting down"
     except InvalidJobOptionsError as exc:
@@ -324,11 +341,11 @@ async def main() -> None:
         running = asyncio.create_task(exports.run(slow_export, "exp-1", first_started, done))
         queued = asyncio.create_task(exports.run(slow_export, "exp-2", second_started, done))
         await first_started.wait()  # exp-1 holds the only slot, so exp-2 is queued
-        running.cancel()  # already started: keeps running, result discarded
         queued.cancel()  # still queued: removed, never runs (INV-7)
+        running.cancel()  # already started: its job task is cancelled (D-248)
         outcomes = await asyncio.gather(running, queued, return_exceptions=True)
         assert all(isinstance(o, asyncio.CancelledError) for o in outcomes)  # both, at once
-    print(done, second_started.is_set())  # ['exp-1'] False: drained on exit; exp-2 never ran
+    print(done, second_started.is_set())  # [] False: exp-1 was cancelled; exp-2 never ran
 
 
 asyncio.run(main())
@@ -339,9 +356,10 @@ asyncio.run(main())
   the queue ahead cannot clear in time at the ceiling); otherwise the job is
   removed with `TimedOutError(stage="queue-wait")` if it has not started by then
   ([D-115](../../decisions.md#d-115-deadline-aware-admission-rejects-at-submission-with-controller-bounded-accuracy)).
-- `execution_timeout` is the only way Limitful stops a running job: it cancels
-  the job's task and raises `TimedOutError(stage="execution")` to the caller.
-  The slot stays held until the job actually ends.
+- Limitful cancels a running job's task in three cases: its caller is cancelled,
+  shutdown stops it, or `execution_timeout` expires, which raises
+  `TimedOutError(stage="execution")` to the caller. In each case the slot stays
+  held until the job actually ends.
 - See [controller.md](./controller.md#cancellation-and-deadlines) for how these
   combine with `asyncio.timeout`.
 
@@ -438,8 +456,9 @@ asyncio.run(main())
 `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`,
 `max_queued`, `totals` (`accepted`, `started`, `succeeded`, `failed`,
 `rejected`, `cancelled`, `timed_out`), and `synchronization`. Events:
-`JobQueued`, `JobStarted`, `JobFinished`, `JobRejected`, `StateChanged`,
-`EffectiveLimitChanged`. See [observability.md](./observability.md).
+`JobQueued`, `JobStarted`, `JobFinished`, `JobRejected`, `CallCoalesced`,
+`StateChanged`, `EffectiveLimitChanged`. See
+[observability.md](./observability.md).
 
 ## Testing
 
@@ -497,7 +516,7 @@ More patterns: [testing.md](./testing.md).
 | Construction | `createRateController({ concurrency, maxQueued })` | `RateController.Create(fn, concurrency)` / `RateLimiter.Create` | `RateController(concurrency)`; `max_queued=` is optional (default 1024) | [PY-003](./decisions.md#py-003-one-controller-resource-or-a-controller-plus-a-shared-limiter), [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |
 | Submission | Wrapped function only | `RunAsync` | `run`, `wrap`, `slot`, `map` | [PY-002](./decisions.md#py-002-what-is-the-primary-entry-point) |
 | Worker-count sampler | None | Yes | None | [PY-017](./decisions.md#py-017-is-parallelworkers-exposed) |
-| Caller cancellation while running | Settles the caller; task sees an aborted signal | Caller gets `CancelledError(Running)`; work continues | Caller gets `CancelledError`; work continues in a controller task | [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop) |
+| Caller cancellation while running | Settles the caller; task sees an aborted signal | Caller gets `CancelledError(Running)`; the task's token is cancelled (D-248) | Caller gets `CancelledError`; the job's task is cancelled | [PY-001](./decisions.md#py-001-where-does-a-submitted-job-run-and-what-does-caller-cancellation-stop), D-248 |
 | Failures | `Outcome` | `Result` | Exceptions, `capture()` | [PY-007](./decisions.md#py-007-how-are-expected-outcomes-represented) |
 | `cost` | Type error and runtime error | Rejected | Excluded from `RateJobOptions`; runtime `InvalidJobOptionsError` | [PY-005](./decisions.md#py-005-how-are-per-job-options-attached) |
 | Durations | Milliseconds | `TimeSpan` | Seconds or `timedelta` | [PY-006](./decisions.md#py-006-how-is-a-utility-constructed-and-configured) |

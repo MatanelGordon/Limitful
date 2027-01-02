@@ -1,4 +1,4 @@
-"""Static model of the Python v1 proposal, not a Limitful implementation."""
+"""Static model of the Python v1 surface, not a Limitful implementation."""
 
 from __future__ import annotations
 
@@ -79,6 +79,10 @@ class Controller(Protocol):
 
     async def run(self, fn: Callable[[*Ts], Awaitable[T]], /, *args: *Ts) -> T:
         raise NotImplementedError
+
+
+class LimitfulWarning(UserWarning):
+    """A setup that runs but does not make sense, such as no room to overclock (D-266)."""
 
 
 # Exceptions and opt-in value outcomes (controller.md, PY-007..009).
@@ -237,6 +241,11 @@ class JobRejected(_JobEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class CallCoalesced(_JobEvent):
+    """A call attached to a shared job; `job_id` is that job's id (D-244)."""
+
+
+@dataclass(frozen=True, slots=True)
 class StateChanged(LimitfulEvent):
     previous: _State
     current: _State
@@ -297,6 +306,7 @@ class BatchFinished(LimitfulEvent):
     batch_id: str
     outcome: _Outcome
     duration: float
+    error: Exception | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +319,7 @@ class ItemCarriedOver(LimitfulEvent):
 class CompensationFailed(LimitfulEvent):
     batch_id: str
     error: Exception
+    affected: tuple[object, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +332,7 @@ class AttemptFailed(RetryEvent):
     attempt: int
     error: Exception
     classified_as: OutcomeClass
-    next_delay: float
+    next_delay: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,6 +411,18 @@ class ClaimIdentity:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ThroughputRule:
+    """How a rate limit refills, for a rate claim."""
+
+    period: float
+    strategy: FixedWindow | SlidingWindow | TokenBucket
+    minimum_start_spacing: float | None = None
+    smooth: bool = False
+    quota: ManualQuota | RefillQuota | ResetQuota | None = None
+    epoch: int = 1
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SynchronizationClaim:
     """The permission request; never the job's function or arguments."""
 
@@ -408,6 +431,7 @@ class SynchronizationClaim:
     cost: int = 1
     group: str | None = None
     global_limit: int | None = None
+    rate: ThroughputRule | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -506,11 +530,16 @@ CapacityProposal = Keep | Nominal | SetCapacity
 
 class AdaptiveCapacityPolicy(Protocol[S]):
     @property
-    def maximum(self) -> int | None:
+    def nominal(self) -> int | None:
+        """The starting effective limit; `None` means the ceiling (D-266)."""
         raise NotImplementedError
 
     @property
     def evaluate_every(self) -> _Duration:
+        raise NotImplementedError
+
+    def check(self, ceiling: int) -> Sequence[str]:
+        """Warnings for a setup that runs but makes no sense under `ceiling`."""
         raise NotImplementedError
 
     def initial_state(self) -> S:
@@ -522,20 +551,23 @@ class AdaptiveCapacityPolicy(Protocol[S]):
 
 def adaptive_policy(
     fn: Callable[[S, AdaptiveSample], tuple[S, CapacityProposal]], *,
-    initial: S, maximum: int | None = None, evaluate_every: _Duration = 1.0,
+    initial: S, nominal: int | None = None, evaluate_every: _Duration = 1.0,
 ) -> AdaptiveCapacityPolicy[S]:
     raise NotImplementedError
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DefaultOverclockPolicy:
-    maximum: int
+    nominal: int
     enter_after: _Duration
     exit_after: _Duration
     max_duration: _Duration
     cooldown: _Duration
     safety: Callable[[], float | None] | None = None
     evaluate_every: _Duration = 1.0
+
+    def check(self, ceiling: int) -> Sequence[str]:
+        raise NotImplementedError
 
     def initial_state(self) -> object:
         raise NotImplementedError
@@ -600,11 +632,10 @@ _Strategy = FixedWindow | SlidingWindow | TokenBucket
 _Overflow = Reject | Wait | UnboundedWait
 _Quota = ManualQuota | RefillQuota | ResetQuota
 
-# D-240: every queue owner that does not set max_queued gets 1024; a dynamic
-# group's child gets 32, because the active-group cap multiplies it. An unset
+# D-240: every queue owner that does not set max_queued gets 1024, except a
+# dynamic group's child, which has no default (D-246). An unset
 # execution_timeout (None) means no execution timeout.
 _DEFAULT_MAX_QUEUED = 1024
-_DEFAULT_CHILD_MAX_QUEUED = 32
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -623,6 +654,7 @@ class _CommonOptions(_QueueOptions):
     synchronization: SynchronizationScope | None = None
     clock: Clock | None = None
     name: str | None = None
+    graceful_shutdown_period: _Duration | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -694,9 +726,16 @@ class _Decorator(Protocol):
 
 
 class _Ungrouped(_NamedResource):
+    # deduplicate_by and share_job_by are exclusive: no overload accepts both.
     @overload
     def wrap(self, fn: Callable[P, Awaitable[T]], /, *, name: str | None = None,
-             deduplicate_by: Callable[P, Hashable] | None = None) -> Callable[P, Coroutine[Any, Any, T]]: ...
+             deduplicate_by: Callable[P, Hashable] | None = None,
+             share_job_by: None = None) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    @overload
+    def wrap(self, fn: Callable[P, Awaitable[T]], /, *, name: str | None = None,
+             deduplicate_by: None = None,
+             share_job_by: Callable[P, Hashable]) -> Callable[P, Coroutine[Any, Any, T]]: ...
 
     @overload
     def wrap(self, *, name: str | None = None) -> _Decorator: ...
@@ -713,7 +752,7 @@ class RateController(_Ungrouped):
         execution_timeout: _Duration | None = None, adaptive: AdaptiveCapacityPolicy[Any] | None = None,
         classify: Callable[[Exception], OutcomeClass] | None = None,
         synchronization: SynchronizationScope | None = None, clock: Clock | None = None,
-        name: str | None = None,
+        name: str | None = None, graceful_shutdown_period: _Duration | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -763,7 +802,7 @@ class ThroughputController(_Ungrouped):
         adaptive: AdaptiveCapacityPolicy[Any] | None = None,
         classify: Callable[[Exception], OutcomeClass] | None = None,
         synchronization: SynchronizationScope | None = None, clock: Clock | None = None,
-        name: str | None = None,
+        name: str | None = None, graceful_shutdown_period: _Duration | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -840,7 +879,7 @@ class GroupConfig(_QueueOptions):
     Build it with `GroupConfig.rate(limit, ...)` (`per` is None: `limit` is the
     in-flight ceiling) or `GroupConfig.throughput(limit, per, ...)` (`limit`
     credits per `per`, with a required strategy). There is no public `__init__`.
-    Both constructors default `max_queued` to 32 per child (D-240).
+    Both constructors require `max_queued`: a child has no default bound (D-246).
     """
 
     limit: int
@@ -858,14 +897,14 @@ class GroupConfig(_QueueOptions):
         raise NotImplementedError
 
     @classmethod
-    def rate(cls, limit: int, *, max_queued: int = _DEFAULT_CHILD_MAX_QUEUED,
+    def rate(cls, limit: int, *, max_queued: int,
              **options: Unpack[_ChildOptions]) -> Self:
         raise NotImplementedError
 
     @classmethod
     def throughput(
         cls, limit: int, per: _Duration, *, strategy: _Strategy,
-        max_queued: int = _DEFAULT_CHILD_MAX_QUEUED,
+        max_queued: int,
         minimum_start_spacing: _Duration | None = None, smooth: bool = False,
         quota: _Quota | None = None, **options: Unpack[_ChildOptions],
     ) -> Self:
@@ -898,6 +937,7 @@ class _GroupedOptions:
     synchronization: SynchronizationScope | None
     clock: Clock | None
     name: str | None
+    graceful_shutdown_period: _Duration | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -908,19 +948,30 @@ class _DynamicOptions:
     global_concurrency: int | None
     clock: Clock | None
     name: str | None
+    graceful_shutdown_period: _Duration | None
 
 
 class _Grouped(_NamedResource):
+    @overload
     def wrap(self, fn: Callable[P, Awaitable[T]], /, *, group_by: Callable[P, str],
              name: str | None = None,
-             deduplicate_by: Callable[P, Hashable] | None = None) -> Callable[P, Coroutine[Any, Any, T]]:
+             deduplicate_by: Callable[P, Hashable] | None = None,
+             share_job_by: None = None) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    @overload
+    def wrap(self, fn: Callable[P, Awaitable[T]], /, *, group_by: Callable[P, str],
+             name: str | None = None, deduplicate_by: None = None,
+             share_job_by: Callable[P, Hashable]) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    def wrap(self, *args: object, **kwargs: object) -> object:
         raise NotImplementedError
 
 
 class GroupedRateController(_Grouped):
     def __init__(self, *, groups: Mapping[str, Group], default_group: str | None = None,
                  global_concurrency: int | None = None, synchronization: SynchronizationScope | None = None,
-                 clock: Clock | None = None, name: str | None = None) -> None:
+                 clock: Clock | None = None, name: str | None = None,
+                 graceful_shutdown_period: _Duration | None = None) -> None:
         raise NotImplementedError
 
     @property
@@ -947,7 +998,8 @@ class GroupedRateController(_Grouped):
 class DynamicGroupController(_Grouped):
     def __init__(self, *, configure_group: Callable[[str], GroupConfig], idle_time_to_live: _Duration,
                  max_active_groups: int, global_concurrency: int | None = None,
-                 clock: Clock | None = None, name: str | None = None) -> None:
+                 clock: Clock | None = None, name: str | None = None,
+                 graceful_shutdown_period: _Duration | None = None) -> None:
         raise NotImplementedError
 
     @property
@@ -1085,7 +1137,9 @@ _Classifier = Callable[[Exception, RetryContext], OutcomeClass]
 
 @dataclass(frozen=True, slots=True, init=False)
 class RetryPolicy:
-    """Built only by `retry(...)`; exactly one of `delay`/`backoff` is set (PY-010).
+    """Built by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
+
+    Each attempt runs in its own task with a copy of the caller's context.
 
     A function it returns is an ordinary async function: controllers accept it
     (`controller.wrap(policy(fn))` is the documented usually-wrong order, PY-027).
@@ -1100,6 +1154,15 @@ class RetryPolicy:
     random: Random | None
     clock: Clock | None
 
+    def __init__(
+        self, *, attempts: int = 3, delay: _Duration | None = None,
+        backoff: _Backoff | None = None, on: _Eligible = Exception,
+        classify: _Classifier | None = None,
+        on_event: Callable[[RetryEvent], object] | None = None, random: Random | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        raise NotImplementedError
+
     def __call__(self, fn: Callable[P, Awaitable[T]], /) -> Callable[P, Coroutine[Any, Any, T]]:
         raise NotImplementedError
 
@@ -1107,11 +1170,11 @@ class RetryPolicy:
         raise NotImplementedError
 
 
-# Exactly one of `delay=` or `backoff=` is required while the portable default
-# delay is Undecided (S-002); both or neither is a ValueError at runtime.
+# D-249: 3 attempts and a fixed 0.1 s delay when neither `delay=` nor `backoff=`
+# is given; both together are a ValueError at runtime.
 @overload
 def retry(
-    *, attempts: int, delay: _Duration, backoff: None = None,
+    *, attempts: int = 3, delay: _Duration | None = None, backoff: None = None,
     on: _Eligible = Exception, classify: _Classifier | None = None,
     on_event: Callable[[RetryEvent], object] | None = None, random: Random | None = None,
     clock: Clock | None = None,
@@ -1120,7 +1183,7 @@ def retry(
 
 @overload
 def retry(
-    *, attempts: int, backoff: _Backoff, delay: None = None,
+    *, attempts: int = 3, backoff: _Backoff, delay: None = None,
     on: _Eligible = Exception, classify: _Classifier | None = None,
     on_event: Callable[[RetryEvent], object] | None = None, random: Random | None = None,
     clock: Clock | None = None,
@@ -1128,7 +1191,7 @@ def retry(
 
 
 def retry(
-    *, attempts: int, delay: _Duration | None = None, backoff: _Backoff | None = None,
+    *, attempts: int = 3, delay: _Duration | None = None, backoff: _Backoff | None = None,
     on: _Eligible = Exception, classify: _Classifier | None = None,
     on_event: Callable[[RetryEvent], object] | None = None, random: Random | None = None,
     clock: Clock | None = None,
