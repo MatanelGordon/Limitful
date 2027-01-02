@@ -305,6 +305,24 @@ fn repeated_updates_do_not_grow_the_log() {
     );
 }
 
+// TC-002: a sliding window that waits to take over stays as small as one in force
+#[test]
+fn a_staged_sliding_window_stays_small() {
+    let zero = Instant::now();
+    let fixed = ThroughputStrategy::FixedWindow;
+    let mut credits = credits(rule(100_000, 1_000_000, fixed), zero);
+    let staged = rule(1_000, 10, ThroughputStrategy::SlidingWindow);
+    credits.rate.update(staged, zero);
+    for ms in 0..2_000 {
+        credits.spend(1, zero + MS * ms);
+    }
+    assert!(
+        credits.rate.remembered() <= 11,
+        "{} entries for a period of 10 ms",
+        credits.rate.remembered()
+    );
+}
+
 #[test]
 fn a_switch_is_not_a_fresh_allowance() {
     let now = Instant::now();

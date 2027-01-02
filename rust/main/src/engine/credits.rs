@@ -229,6 +229,11 @@ impl Rate {
             // The switch waited for the last of them.
             self.older.clear();
         }
+        // A staged sliding window forgets as the one in force does, or it grows
+        // with every start until it lands.
+        if let Some(next) = &mut self.next {
+            next.window.roll(next.rule, next.rule.per, now);
+        }
         self.older.retain(|&(_, until)| until > now);
         let longest = self
             .older

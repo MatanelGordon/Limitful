@@ -419,6 +419,11 @@ impl Engine {
             if state.phase == ControllerState::Closed {
                 return Err(closed);
             }
+            // A job that will never run, though its caller has not taken it out
+            // yet, is in no change's way. What it frees is filled either way.
+            if engine.drop_stale(state, effects) {
+                engine.pump(state, effects);
+            }
             let queued_costs = state
                 .jobs
                 .values()
@@ -484,7 +489,10 @@ impl Engine {
         }
         let now = self.clock.now();
         let mut state = self.lock();
+        // The gate forgets what is older than this look, so no later commit may
+        // decide with an earlier reading of the clock.
         let now = now.max(state.now);
+        state.now = now;
         let cost = state.gate.cost(options).ok()?;
         let open = matches!(
             state.phase,
@@ -521,7 +529,9 @@ impl Engine {
     pub(crate) fn read(&self) -> Reading {
         let now = self.clock.now();
         let mut state = self.lock();
+        // As in `estimate`.
         let now = now.max(state.now);
+        state.now = now;
         Reading {
             state: state.phase,
             in_flight: state.in_flight,
