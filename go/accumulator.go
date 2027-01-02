@@ -30,9 +30,9 @@ type BatchOptions[I, O any] struct {
 	InputKey func(item I) string
 	// Compensate cleans up after a batch whose work some callers never heard of.
 	// It is called once, after the batch function has returned, if at least one
-	// caller had left, timed out or been stopped by a shutdown while the batch
-	// ran. The work may or may not have happened, so it must be safe when there
-	// is nothing to undo.
+	// caller had left, timed out or been stopped by a shutdown, of the
+	// accumulator or of its controller, while the batch ran. The work may or may
+	// not have happened, so it must be safe when there is nothing to undo.
 	//
 	// It runs outside the batch's slot and the controller. Close waits for it
 	// and never cancels its context. Its error is reported as the event
