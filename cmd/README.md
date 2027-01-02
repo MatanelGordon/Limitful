@@ -1,7 +1,7 @@
 # @limitful/cmd
 
-> **Status: proposed design. Nothing is implemented.** This document is the
-> contract to review before any code is written.
+> **Status: in development; the design below is the contract.** The package
+> builds and prints its help and version; the commands are being added one by one.
 
 Run many commands with a hard concurrency limit (on one PC or shared across
 several), or collapse a burst of changes into one run. Same behavior in bash, PowerShell, and cmd.
@@ -47,8 +47,8 @@ npm i -D @limitful/cmd        # project-local, gives the `limitful` binary
 npx @limitful/cmd --help      # or run without installing
 ```
 
-Requires Node 20+. No Rust toolchain is needed: the WebAssembly engine ships
-inside the package.
+Requires Node 20+. The engine is the TypeScript Limitful library (`limitful`
+and `@limitful/redis`); nothing else needs to be installed.
 
 ## Commands
 
@@ -762,26 +762,26 @@ already-running ones finish.
 ## Architecture
 
 ```text
- CLI (TypeScript)                       Engine (Rust → WebAssembly)
- ───────────────                        ───────────────────────────
- parse flags + limitful.toml ──────────►   RateController, ThroughputController,
-                                        GroupedRateController,
- resolve profile                        AsyncAccumulator (simple),
-                                        RetryDecorator
- spawn processes   ◄──── "start job 7" ─  decides WHEN each job may start
- watch files       ────► "job 7 done" ──►  and WHICH inputs form a batch
+ CLI glue (this package)                 Engine (the TypeScript library)
+ ───────────────────────                 ───────────────────────────────
+ parse flags + limitful.toml ─────────►  RateController, ThroughputController,
+                                         GroupedRateController,
+ resolve profile                         AsyncAccumulator, withRetry,
+                                         @limitful/redis synchronization
+ spawn processes   ◄─── job function ──  decides WHEN each job may start
+ watch files       ────► job result ───►  and WHICH inputs form a batch
  print output
 ```
 
-- The **Rust crate** in [`rust/main`](../rust/main) is compiled to WebAssembly
-  and owns every scheduling decision, so the CLI has exactly the behavior
-  specified in [docs/](../docs/README.md) and tested by the shared matrix in
-  [testing.md](../docs/testing.md). The engine is pure logic driven by events
-  and a clock; it never touches processes or files.
-- The **TypeScript host** owns the parts WebAssembly cannot do: spawning
-  processes, watching files, timers, and printing.
-- The package is one npm package with one `.wasm` file. There are no
-  per-platform native binaries and no postinstall download.
+- The **`limitful` library** owns every scheduling decision, so the CLI has
+  exactly the behavior specified in [docs/](../docs/README.md) and tested by the
+  shared matrix in [testing.md](../docs/testing.md). The CLI configures its
+  controllers from flags and `limitful.toml`, hands them a function that runs one
+  process, and never re-implements a queue, retry, backoff or batching rule.
+  Coordination between PCs is `@limitful/redis`.
+- The **CLI** owns what a library cannot: parsing, spawning processes, watching
+  files (Node `fs.watch`), timers for process timeouts, and printing.
+- The package is one npm package with no native code and no postinstall download.
 
 Package layout (proposed):
 
@@ -789,8 +789,13 @@ Package layout (proposed):
 cmd/
   package.json        # @limitful/cmd, bin: limitful
   README.md
-  src/                # CLI and process/file host (TypeScript)
-  engine/             # wasm-bindgen wrapper around rust/main
+  src/
+    config/           # limitful.toml, env injection, profiles, validation
+    args/             # command-line parsing
+    exec/             # process host: spawn, timeout, tree kill, output
+    input/            # inputs: :::, stdin, files, splitting
+    commands/         # each, batch, retry, config, status
+    glue/             # builds the library controllers from the resolved config
   test/
 ```
 
@@ -819,7 +824,6 @@ Anything here can be added later without breaking the v1 surface.
 | --- | --- | --- |
 | 1 | npm name: `@limitful/cmd` with binary `limitful`, or binary `lmf`? | `limitful` |
 | 2 | Is `:::` for inline inputs worth keeping, or should inputs only come from stdin and `--from`? | Keep; it is the easiest thing to type |
-| 3 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
 | 4 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
 | 5 | A different sync per group would need the library to support one controller talking to several backends; today a group and the ceiling are checked in one atomic operation. Accept one sync per rate controller, or change the library? | Accept for v1 |
 | 6 | Should a group match on something other than the raw input text, such as the host of a URL (`host = "api.github.com"`)? Globs on the text work but are clumsy for URLs | Keep globs in v1 |
@@ -828,4 +832,4 @@ Anything here can be added later without breaking the v1 surface.
 | 9 | `sync-id` on `[async-accumulator]` means "one PC runs a batch at a time". Is that the behavior wanted, and does the library spec define it enough? | Yes; needs a line in the library spec |
 | 10 | Should a group also set its own `command` and `timeout`? Groups already have `params` and `args`, which cover most of it | Not in v1 |
 | 11 | xargs has no fields and no CSV rules. We support xargs quoting (`--words`, `--sep words`) but not CSV quoting (`"a,b",c`). Is that enough? | Yes |
-| 12 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
+| 12 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, its own npm project that links to the built library packages (`file:../typescript/...`) |

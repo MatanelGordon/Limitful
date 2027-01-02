@@ -1,0 +1,68 @@
+{
+  "name": "@limitful/cmd",
+  "version": "0.0.0",
+  "description": "Run commands under a hard concurrency limit, collapse bursts of changes into one run, and retry flaky commands, built on Limitful",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MatanelGordon/Limitful.git",
+    "directory": "cmd"
+  },
+  "homepage": "https://github.com/MatanelGordon/Limitful#readme",
+  "bugs": {
+    "url": "https://github.com/MatanelGordon/Limitful/issues"
+  },
+  "keywords": [
+    "cli",
+    "rate-limiting",
+    "concurrency",
+    "xargs",
+    "retry",
+    "batch",
+    "debounce",
+    "limitful"
+  ],
+  "type": "module",
+  "bin": {
+    "limitful": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "npm run clean:dist && tsc --project tsconfig.build.json && node scripts/mark-executable.mjs dist/cli.js",
+    "test": "vitest run --no-coverage",
+    "test:coverage": "vitest run --coverage",
+    "lint": "oxlint --type-aware --config ../typescript/.oxlintrc.json --deny-warnings --no-error-on-unmatched-pattern src test",
+    "typecheck": "tsc --project tsconfig.json",
+    "format:check": "prettier --check --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mjs\" \"*.{json,ts,mts}\" .prettierrc",
+    "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mjs\" \"*.{json,ts,mts}\" .prettierrc",
+    "clean": "node scripts/clean.mjs dist coverage",
+    "clean:dist": "node scripts/clean.mjs dist",
+    "ci": "npm run typecheck && npm run lint && npm run format:check && npm run build && npm run test:coverage"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@limitful/redis": "file:../typescript/redis",
+    "limitful": "file:../typescript/main",
+    "picomatch": "^4.0.7",
+    "redis": "^6.4.0",
+    "smol-toml": "^1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@types/picomatch": "4.0.3",
+    "@vitest/coverage-v8": "5.0.3",
+    "oxlint": "1.100.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "prettier": "3.9.10",
+    "typescript": "7.0.2",
+    "vitest": "5.0.3"
+  }
+}
