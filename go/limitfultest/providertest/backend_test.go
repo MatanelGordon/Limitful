@@ -17,6 +17,9 @@ type backend struct {
 	down      bool
 	instances []*instance
 	calls     atomic.Int64 // about single claims
+	// settle, if set, lets work go on after each instance is back, so that the
+	// first one asks before anybody else could have done anything more.
+	settle func()
 }
 
 // instance is a provider on a backend, made only of what the module exports.
@@ -60,17 +63,26 @@ func (b *backend) open(t *testing.T, loose bool) *instance {
 func (b *backend) outage(t *testing.T, down bool) {
 	t.Helper()
 	b.down = down
-	for _, i := range b.instances {
-		if down {
+	if down {
+		for _, i := range b.instances {
 			live := i.members()
 			i.become(limitful.ProviderSnapshot{LiveInstances: live, LimitDivisor: live, Degraded: true}, limitful.Degraded)
-			continue
 		}
+		return
+	}
+	// Every instance reports what it runs before any of them asks the backend
+	// again, or it would grant what another one already runs.
+	for _, i := range b.instances {
 		health := i.Snapshot()
 		health.Reconciling = true
 		i.become(health, limitful.Reconciling)
 		i.reconcile(t)
+	}
+	for _, i := range b.instances {
 		i.become(limitful.ProviderSnapshot{}, limitful.Recovered)
+		if b.settle != nil {
+			b.settle()
+		}
 	}
 }
 

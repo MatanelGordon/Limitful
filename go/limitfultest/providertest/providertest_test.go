@@ -125,7 +125,7 @@ func TestControllersGoOnDuringAnOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const limit = 4
 		clock := limitfultest.NewManualClock(start)
-		b := &backend{clock: clock, store: inMemory(t, clock)}
+		b := &backend{clock: clock, store: inMemory(t, clock), settle: synctest.Wait}
 		defer b.store.Close()
 		var controllers []*limitful.RateController
 		for range 2 {

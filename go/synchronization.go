@@ -99,9 +99,10 @@ type ClaimDecision struct {
 // be reached, within a bounded time for each call, Claim itself decides with
 // this instance's finite part of the limit: the limit divided by the number of
 // instances last known. That part never grows before the backend is back and
-// its state is reconciled. An instance that starts during the outage knows no
-// number; it uses the provider's own default limit, and without one the
-// claim's whole limit.
+// its state is reconciled, which means that the backend knows what every
+// instance runs, not only this one: granting from it earlier can exceed the
+// limit. An instance that starts during the outage knows no number; it uses the
+// provider's own default limit, and without one the claim's whole limit.
 type SynchronizationScope interface {
 	Name() string
 	// Capabilities returns what holds for this scope. Another scope of the same
