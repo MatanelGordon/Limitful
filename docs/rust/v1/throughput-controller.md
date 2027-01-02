@@ -62,6 +62,9 @@ async fn main() -> anyhow::Result<()> {
 - One timer for the earliest eligibility; credit math is lazy. A late timer
   delays a start; it never creates a catch-up burst
   ([D-166](../../decisions.md#d-166-throughputcontroller-uses-one-bounded-event-driven-scheduler)).
+  When many jobs may start at the same moment, the scheduler starts them 256
+  at a time and lets go of its lock in between; the next 256 follow at once,
+  at the same moment.
 - Queue order is preserved: a cheap job does not overtake an expensive head.
 - Eligibility that depends only on time is computable, so `estimated_start_at`
   returns a `Computed` estimate and deadline rejection at submission is sound.
@@ -70,6 +73,13 @@ async fn main() -> anyhow::Result<()> {
   `adjust_quota`, so the estimate is `None` (unknown), never an invented
   instant, and a deadline is not rejected up front — it expires in the queue
   instead.
+- The estimate plays the line forward as the scheduler will: priorities, costs,
+  callers waiting outside a full queue, and the timeouts of the jobs ahead. A
+  job ahead whose token has fired, or whose own waiting time runs out before
+  its turn, is not counted, so it cannot make a reachable deadline look
+  unreachable. Jobs ahead that may still be cancelled later do count: the line
+  as it stands is the proof. There is no estimate (`None`) for a job that would
+  be refused, whether the queue or the waiting room is what is full.
 - `update` changes the configuration atomically, staged so that no job ever
   becomes eligible earlier than both the old and the new rules allow;
   `adjust_quota` changes only the quota balance, at once
@@ -345,7 +355,7 @@ force, which is the old one until a staged change lands:
 | `FixedWindow` limit or period | From the next window boundary. The current window keeps its allowance and committed count |
 | `SlidingWindow` limit or period | From the update, against the trailing window that still contains every committed start. Until one old period has passed, a start must satisfy the old limit too, so a raise never acts retroactively. A longer period reaches back past what the old window still remembers: there it assumes the limits so far were used in full (a full new window when the controller used another strategy then), so the first starts after the change can come later than the real history asks, never earlier |
 | `TokenBucket` rate or capacity | From the update. The current token count is kept (clamped to a smaller capacity), whatever `start` the new strategy names; refill continues at the new rate with no credit for time already elapsed |
-| Strategy switch | As a window change: from the next boundary of the old strategy, never with a fresh full allowance. A sliding window's boundary is the moment the last limit it still enforces runs out. Sending the same switch again before it lands does not put it off |
+| Strategy switch | As a window change: from the next boundary of the old strategy, never with a fresh full allowance. A sliding window's boundary is the moment the last limit it still enforces runs out. Sending the same switch again before it lands does not put it off. A new sliding window whose period reaches back further than the old strategy remembers assumes the most the old rule allowed there (a full limit for each earlier fixed window; a full bucket plus its refill), so its first period never holds more than its limit |
 | `pacing`, `minimum_start_spacing` | The next start is spaced by the stricter of the old and new spacing from the last committed start; later starts use the new spacing. A zero spacing is `Invalid`; `without_minimum_start_spacing()` removes it |
 | `quota` | Replenishment rules and anchor from the next quota boundary; a smaller capacity clamps the balance at once |
 | `max_queued` | At once. A smaller bound evicts nothing; new submissions fail until the depth falls below it |

@@ -6,6 +6,7 @@
 
 mod ceiling;
 mod credits;
+mod forecast;
 mod gate;
 mod queue;
 mod schedule;
@@ -30,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use ceiling::Ceiling;
 pub(crate) use credits::{Balance, Change, Credits, Rate, Spacing};
-pub(crate) use gate::{Gate, Readiness};
+pub(crate) use gate::{Gate, GateReading, Readiness};
 pub(crate) use ticket::{Step, Ticket};
 pub(crate) use window::Rule;
 
@@ -175,6 +176,10 @@ struct Effects {
     wakers: Vec<Waker>,
     wake_ceiling: bool,
     closed: Option<Completer<()>>,
+    /// Jobs started under this hold of the lock.
+    starts: usize,
+    /// More jobs can start: they do under the next hold, which follows at once.
+    more: bool,
 }
 
 /// The parts of an engine that change while it runs.
@@ -197,6 +202,10 @@ pub(crate) struct Reading {
     pub(crate) waiting: usize,
     pub(crate) rejected: u64,
     pub(crate) sampler_panics: u64,
+    /// How long until the next queued job may start. Zero when something other
+    /// than time holds it, `None` with an empty queue or a manual quota in the way.
+    pub(crate) next_start_in: Option<Duration>,
+    pub(crate) gate: GateReading,
 }
 
 /// A process-wide submission number, so jobs of different engines can be ordered.
@@ -358,22 +367,31 @@ impl Engine {
         if state.queue.is_empty() && state.waiting.is_empty() {
             return match state.readiness(cost, now) {
                 Readiness::Ready => Some(Duration::ZERO),
-                Readiness::At(at) if state.max_queued > 0 => Some(at - now),
+                Readiness::At(at) if state.max_queued > 0 => {
+                    Some(at.saturating_duration_since(now))
+                }
                 Readiness::At(_) | Readiness::Blocked => None,
             };
         }
-        let refused =
-            state.queue.len() >= state.max_queued && self.settings.overflow == Overflow::Reject;
-        if refused {
+        let no_place = match self.settings.overflow {
+            Overflow::Reject => true,
+            Overflow::Wait { max_waiting } => state.waiting.len() >= max_waiting,
+            Overflow::UnboundedWait => false,
+        };
+        if state.queue.len() >= state.max_queued && no_place {
             return None;
         }
-        state
-            .start_behind_queue(cost, options.priority.unwrap_or(0), now)
-            .map(|at| at - now)
+        let newcomer = (cost, options.priority.unwrap_or(0));
+        let start = state.start_of(&self.settings, forecast::NEWCOMER, newcomer, now, None);
+        start.map(|at| at.saturating_duration_since(now))
     }
 
+    /// Reads the counters and the gate under one lock, so that a job which starts
+    /// meanwhile is in all of the numbers or in none.
     pub(crate) fn read(&self) -> Reading {
-        let state = self.lock();
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let now = now.max(state.now);
         Reading {
             state: state.phase,
             in_flight: state.in_flight,
@@ -381,24 +399,11 @@ impl Engine {
             waiting: state.waiting.len(),
             rejected: state.rejected,
             sampler_panics: state.sampling.panics,
+            next_start_in: state
+                .eligible_at
+                .map(|at| at.saturating_duration_since(now)),
+            gate: state.gate.read(now),
         }
-    }
-
-    pub(crate) fn with_gate<R>(&self, read: impl FnOnce(&mut Gate, Instant) -> R) -> R {
-        let now = self.clock.now();
-        let mut state = self.lock();
-        let now = now.max(state.now);
-        read(&mut state.gate, now)
-    }
-
-    /// How long until the next queued job may start. Zero when something other
-    /// than time holds it, `None` with an empty queue or a manual quota in the way.
-    pub(crate) fn next_start_in(&self) -> Option<Duration> {
-        let now = self.clock.now();
-        let state = self.lock();
-        state
-            .eligible_at
-            .map(|at| at.saturating_duration_since(now))
     }
 
     /// Runs the sampler once before the first job, so its value applies from the
@@ -459,6 +464,19 @@ impl Engine {
     /// Changes the state under the lock, then runs the effects without it.
     /// The timer task is started or moved as the change requires.
     fn commit<R>(&self, change: impl FnOnce(&Self, &mut State, &mut Effects) -> R) -> R {
+        let (result, mut more) = self.commit_once(change);
+        // A long run of starts is split up, so that nobody waits long for the lock.
+        while more {
+            more = self.commit_once(Self::pump).1;
+        }
+        result
+    }
+
+    /// One hold of the lock. Also returns whether more jobs can start at once.
+    fn commit_once<R>(
+        &self,
+        change: impl FnOnce(&Self, &mut State, &mut Effects) -> R,
+    ) -> (R, bool) {
         let now = self.clock.now();
         let mut effects = Effects::default();
         let result = {
@@ -479,7 +497,7 @@ impl Engine {
             ceiling.wake();
         }
         self.hub.deliver();
-        result
+        (result, effects.more)
     }
 
     /// Queues an event, stamped with the controller and the time of the commit.
@@ -654,7 +672,8 @@ impl Watch {
         let now = self.engine.clock.now();
         let state = self.engine.lock();
         let now = now.max(state.now);
-        let start = state.start_of(self.ticket.seq, 1, 0, now);
+        let settings = &self.engine.settings;
+        let start = state.start_of(settings, self.ticket.seq, (1, 0), now, Some(start_by));
         start_by >= now && start.is_none_or(|start| start <= start_by)
     }
 }

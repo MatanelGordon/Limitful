@@ -129,9 +129,18 @@ impl Window {
     }
 
     /// The window of a different strategy that takes over at `at`. It starts with
-    /// what this one remembers, so a switch is never a fresh allowance.
+    /// what this one remembers, so a switch is never a fresh allowance. A sliding
+    /// window whose period reaches back further than that counts the most that
+    /// the old rule can have let start there.
     pub(super) fn hand_over(&self, old: Rule, new: Rule, at: Instant, now: Instant) -> Self {
         let mut next = Self::open(new, at);
+        // How far a new sliding period reaches back beyond `from`.
+        let reach = if new.is_sliding() {
+            new.per
+        } else {
+            Duration::ZERO
+        };
+        let unseen = |from: Instant| reach.saturating_sub(at.saturating_duration_since(from));
         match &mut next {
             Self::Bucket(bucket) => bucket.level = 0,
             // What started before it opens did so under another strategy.
@@ -139,7 +148,13 @@ impl Window {
             Self::Fixed { .. } => {}
         }
         match self {
-            Self::Fixed { used, .. } => next.carry(new, *used, now),
+            Self::Fixed { start, used } => {
+                // One full limit for every earlier window the period reaches.
+                let windows = unseen(*start).as_nanos().div_ceil(nanos_of(old.per));
+                let before = clamp(windows.saturating_mul(u128::from(old.limit)));
+                next.carry(new, before.min(new.limit), *start);
+                next.carry(new, *used, now);
+            }
             Self::Sliding(log) => {
                 for &(at, cost) in &log.entries {
                     next.carry(new, cost, at);
@@ -147,7 +162,16 @@ impl Window {
             }
             Self::Bucket(bucket) => {
                 let missing = old.max_cost().saturating_sub(bucket.tokens(old));
-                next.carry(new, missing, now);
+                // At most a full bucket, and what the rate added meanwhile.
+                let span = unseen(now).as_nanos();
+                let added = (span * u128::from(old.limit)).div_ceil(nanos_of(old.per));
+                let most = clamp(added).saturating_add(old.max_cost()).min(new.limit);
+                let assumed = if span == 0 {
+                    missing
+                } else {
+                    most.max(missing)
+                };
+                next.carry(new, assumed, now);
             }
         }
         next
@@ -333,6 +357,14 @@ impl Log {
         self.entries.push_front((lost, assumed));
         self.total += u64::from(assumed);
     }
+}
+
+fn nanos_of(per: Duration) -> u128 {
+    per.as_nanos().max(1)
+}
+
+fn clamp(credits: u128) -> u32 {
+    u32::try_from(credits).unwrap_or(u32::MAX)
 }
 
 /// The end of the step that `at` falls into, counted from `origin`. Never before `at`.

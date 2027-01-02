@@ -72,24 +72,11 @@ impl Credits {
         self.roll(now);
     }
 
-    /// Plays these costs forward in order and returns when the last one starts.
-    /// `None` means that time alone does not get there.
-    pub(super) fn start_of_last(
-        &self,
-        costs: impl IntoIterator<Item = u32>,
-        now: Instant,
-    ) -> Option<Instant> {
-        let mut future = self.clone();
-        let mut at = now;
-        for cost in costs {
-            at = match future.play_to(cost, at) {
-                Readiness::Ready => at,
-                Readiness::At(next) => next,
-                Readiness::Blocked => return None,
-            };
-            future.spend(cost, at);
-        }
-        Some(at)
+    /// One look for a copy that is played forward: ready now, or not before the
+    /// moment given, which is worth another look.
+    pub(super) fn look(&mut self, cost: u32, now: Instant) -> Readiness {
+        self.roll(now);
+        self.check(cost, now)
     }
 
     /// The most a job may cost under the newest configuration.

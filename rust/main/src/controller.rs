@@ -186,7 +186,9 @@ macro_rules! admission_methods {
         /// estimate exists. It reserves nothing.
         ///
         /// The estimate does not look at `deadline`: a start after it is still
-        /// reported, so that you can tell a client how long to wait.
+        /// reported, so that you can tell a client how long to wait. Jobs ahead
+        /// count unless their token has fired or their own waiting time runs out
+        /// before their turn. A job that would be refused has no estimate.
         #[must_use]
         pub fn estimated_start_at(
             &self,

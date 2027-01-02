@@ -7,7 +7,7 @@ use crate::{
     Shutdown, Subscription, TokioClock,
     builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
     controller::{admission_methods, sealed::Sealed},
-    engine::{Admission, Engine, Gate, Sampler},
+    engine::{Admission, Engine, Gate, GateReading, Sampler},
     events::{Hub, Listener},
 };
 
@@ -67,10 +67,11 @@ impl RateController {
     #[must_use]
     pub fn snapshot(&self) -> RateSnapshot {
         let reading = self.engine.read();
-        let (concurrency, effective_concurrency) = self.engine.with_gate(|gate, _| match gate {
-            Gate::Slots { limit, effective } => (*limit, *effective),
-            Gate::Credits(_) => unreachable!("a rate controller is built with a slot gate"),
-        });
+        let (concurrency, effective_concurrency) = match reading.gate {
+            GateReading::Slots { limit, effective } => (limit, effective),
+            // The builder always makes a slot gate.
+            GateReading::Credits { .. } => (usize::MAX, usize::MAX),
+        };
         RateSnapshot {
             state: reading.state,
             concurrency,

@@ -90,7 +90,7 @@ fn simulate(dice: &mut Dice, first: Rule, change: Option<Rule>) -> Played {
             now += MS * dice.roll(150);
         }
         let cost = 1 + dice.roll(credits.max_cost());
-        let predicted = credits.start_of_last([cost], now);
+        let predicted = looked(&credits, cost, now);
         match credits.readiness(cost, now) {
             Readiness::Ready => assert_eq!(predicted, Some(now)),
             Readiness::At(at) => {
@@ -111,6 +111,33 @@ fn simulate(dice: &mut Dice, first: Rule, change: Option<Rule>) -> Played {
         starts,
         changed_at,
         landed_at,
+    }
+}
+
+/// The most credits in the trailing period of a start made under the new rule,
+/// with the starts before the change counted too.
+fn fullest_trailing(played: &Played, per: Duration) -> u32 {
+    let starts = played.starts.iter().enumerate();
+    let under_new = starts.filter(|&(job, &(at, _))| job >= CHANGE && at >= played.landed_at);
+    let spent = under_new.map(|(_, &(at, _))| {
+        let trailing = played.starts.iter().filter(|each| {
+            let age = at.checked_sub(each.0);
+            age.is_some_and(|age| age < per)
+        });
+        trailing.map(|(_, cost)| cost).sum()
+    });
+    spent.max().unwrap_or(0)
+}
+
+/// When the job starts, found by single looks at a copy, as a forecast does.
+fn looked(credits: &Credits, cost: u32, now: Instant) -> Option<Instant> {
+    let (mut copy, mut at) = (credits.clone(), now);
+    loop {
+        match copy.look(cost, at) {
+            Readiness::Ready => return Some(at),
+            Readiness::At(next) => at = next,
+            Readiness::Blocked => return None,
+        }
     }
 }
 
@@ -186,14 +213,8 @@ fn a_changed_sliding_window_obeys_both_rules() {
         let played = simulate(&mut dice, old, Some(new));
         let before = played.before(played.changed_at + old.per);
         assert!(obeys(old, &before, Duration::ZERO), "seed {seed}");
-        for &(at, _) in &played.starts[CHANGE..] {
-            let trailing = played.starts.iter().filter(|each| {
-                let age = at.checked_sub(each.0);
-                age.is_some_and(|age| age < new.per)
-            });
-            let spent: u32 = trailing.map(|(_, cost)| cost).sum();
-            assert!(spent <= new.limit, "seed {seed}: {spent} at {at:?}");
-        }
+        let spent = fullest_trailing(&played, new.per);
+        assert!(spent <= new.limit, "seed {seed}: {spent}");
     }
 }
 
@@ -209,6 +230,12 @@ fn every_strategy_change_keeps_both_limits() {
         let [before, after] = played.around_the_change();
         assert!(obeys(old, &before, Duration::ZERO), "seed {seed}: old");
         assert!(obeys(new, &after, played.landed_at), "seed {seed}: new");
+        // A sliding window also counts what started before it took over.
+        let spent = fullest_trailing(&played, new.per);
+        assert!(
+            !new.is_sliding() || spent <= new.limit,
+            "seed {seed}: {spent}"
+        );
     }
 }
 
