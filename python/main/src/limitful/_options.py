@@ -4,7 +4,7 @@ Every value here is frozen and validates itself on construction.
 """
 
 from collections.abc import Mapping
-from contextvars import ContextVar, Token
+from contextvars import Context, ContextVar, Token, copy_context
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal, TypedDict
@@ -180,6 +180,18 @@ def reset_current_job(token: Token[JobInfo | None]) -> None:
     _current_job.reset(token)
 
 
+def clear_current_job() -> Token[JobInfo | None]:
+    """Make `current_job()` return `None` in this context; undo with `reset_current_job`."""
+    return _current_job.set(None)
+
+
+def context_without_job() -> Context:
+    """A copy of the current context in which `current_job()` is `None`."""
+    context = copy_context()
+    context.run(clear_current_job)
+    return context
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedJobOptions:
     """One submission's options, validated once and frozen with the queued job."""
@@ -218,10 +230,12 @@ def parse_job_options(
     """
     for key in options:
         if key not in _JOB_OPTION_KEYS:
-            raise TypeError(
-                f"{method}() got an unexpected keyword '{key}'; bind the job's keyword "
-                "arguments with functools.partial"
+            advice = (
+                "; bind the job's keyword arguments with functools.partial"
+                if method == "run"
+                else ""
             )
+            raise TypeError(f"{method}() got an unexpected keyword '{key}'{advice}")
     if not options:
         return ParsedJobOptions()
     parsed: dict[str, object] = {}

@@ -63,7 +63,8 @@ for ten. A short burst (1,000 rows drain in 10 s) never qualifies.
   dwell, and cooldown.
 - **The effective limit starts at the nominal value.** A policy's `nominal` of
   `None` means the ceiling. `sample.maximum` is the ceiling, the number given
-  to the controller.
+  to the controller. A `nominal` above the ceiling is clamped to it, so
+  `sample.nominal` is then the ceiling, and the `check` warning says so.
 - **Down is fast, up is slow.** A custom policy's reduction applies at the
   sample that proposes it: moving down is always allowed for safety. Moving
   up (recovery toward nominal, or overclock above it) needs dwell: the preset's
@@ -75,6 +76,8 @@ for ten. A short burst (1,000 rows drain in 10 s) never qualifies.
   controller's constructor calls `policy.check(ceiling)` and reports each
   message it returns as a `LimitfulWarning`. A nominal value at or above the
   ceiling is one: it leaves no room to overclock, and the ceiling still holds.
+  For a dynamic group's child the warnings are reported when the child is
+  created, that is at the first submission for that group.
 - A policy that raises, returns an invalid proposal, or relies on a stale
   signal ends any overclock at once, falls back toward nominal, and emits
   `AdaptivePolicyFailed`; jobs are never failed by it. Falling back never jumps
@@ -367,8 +370,8 @@ async def test_a_failing_policy_never_fails_jobs_or_jumps_upward() -> None:
 
 Cancellation carries no information about a dependency, so a cancelled job never
 reaches `classify` and never appears in `sample.outcomes` (INV-5). A
-`TimedOutError` from a stage timeout *is* an ordinary failure: classify it as
-`"overloaded"` if a slow dependency should shrink capacity.
+`TimedOutError` from a stage timeout does reach `classify`: return
+`"overloaded"` for it if a slow dependency should shrink capacity.
 
 ```python
 import httpx

@@ -319,7 +319,7 @@ start is never revoked. A stale `expected_generation` raises `ValueError`.
 | `overflow` | `Reject \| Wait \| UnboundedWait` | `Reject()` | Full-queue behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `float \| timedelta \| None` | `None` | Stage timeouts |
 | `execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
-| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `minimum_start_spacing` | `float \| timedelta \| None` | `None` | Minimum time between two starts |
 | `smooth` | `bool` | `False` | Spread starts evenly through the period |
 | `quota` | `ManualQuota(capacity, initial_credits)` \| `RefillQuota(capacity, initial_credits, credits, every)` \| `ResetQuota(capacity, credits, every)` \| `None` | `None` | Stored allowance independent of the pace. `every` is counted from the controller's activation on its `clock`; wall-clock alignment is `Undecided` |

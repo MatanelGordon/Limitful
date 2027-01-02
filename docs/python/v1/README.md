@@ -227,7 +227,9 @@ async def checkout(
             | TimedOutError(stage="pre-admission" | "queue-wait")
         ):
             print("never sent to the PSP; the client may retry with the same key")
-        case Err(error=TaskFailedError(cause=httpx.HTTPStatusError() as refused)):
+        case Err(error=TaskFailedError(cause=httpx.HTTPStatusError() as refused)) if (
+            refused.response.status_code < 500
+        ):
             print("the PSP declined the charge:", refused.response.status_code)
         case Err(
             error=TimedOutError(stage="execution")

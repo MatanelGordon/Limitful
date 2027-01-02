@@ -185,7 +185,7 @@ import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from limitful import RateController, RejectedError, TimedOutError
+from limitful import JobCancelledError, RateController, RejectedError, TimedOutError
 
 
 @asynccontextmanager
@@ -213,6 +213,11 @@ async def on_rejected(request: Request, exc: RejectedError) -> JSONResponse:
 async def on_timed_out(request: Request, exc: TimedOutError) -> JSONResponse:
     status = 503 if exc.stage != "execution" else 504
     return JSONResponse({"detail": f"timed out during {exc.stage}"}, status_code=status)
+
+
+@app.exception_handler(JobCancelledError)
+async def on_cancelled(request: Request, exc: JobCancelledError) -> JSONResponse:
+    return JSONResponse({"detail": "shutting down"}, status_code=503)
 
 
 def inventory_controller(request: Request) -> RateController:
@@ -286,6 +291,9 @@ async def unless_disconnected(request: Request, work: Coroutine[Any, Any, T]) ->
     disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
         await asyncio.wait((job, disconnect), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        job.cancel()  # asyncio.wait does not cancel what it waits for
+        raise
     finally:
         disconnect.cancel()
     if not job.done():
@@ -365,6 +373,9 @@ async def unless_disconnected(request: Request, work: Coroutine[Any, Any, T]) ->
     disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
         await asyncio.wait((job, disconnect), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        job.cancel()  # asyncio.wait does not cancel what it waits for
+        raise
     finally:
         disconnect.cancel()
     if not job.done():
@@ -463,7 +474,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from limitful import RateController, RejectedError, TimedOutError
+from limitful import JobCancelledError, RateController, RejectedError, TimedOutError
 
 
 class LoadShedding:
@@ -481,7 +492,7 @@ class LoadShedding:
             async with self.controller.slot(deadline=self.max_wait):
                 admitted = True
                 await self.app(scope, receive, send)
-        except (RejectedError, TimedOutError):
+        except (JobCancelledError, RejectedError, TimedOutError):
             if admitted:
                 raise  # raised by the app itself, not by admission
             busy = PlainTextResponse("server busy", status_code=503, headers={"Retry-After": "1"})
