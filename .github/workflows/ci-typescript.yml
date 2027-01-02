@@ -45,12 +45,12 @@ jobs:
       LIMITFUL_REDIS_URL: redis://127.0.0.1:6379
     steps:
       - name: Check out
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '24'
           package-manager-cache: false
@@ -99,6 +99,8 @@ jobs:
             unit-tests: false
           - node: '22'
             unit-tests: true
+          - node: '26'
+            unit-tests: true
     services:
       # For the integration tests of @limitful/redis, which are skipped without
       # LIMITFUL_REDIS_URL. Nothing else needs it.
@@ -115,12 +117,12 @@ jobs:
       LIMITFUL_REDIS_URL: redis://127.0.0.1:6379
     steps:
       - name: Check out
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
