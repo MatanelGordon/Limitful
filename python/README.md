@@ -81,9 +81,10 @@ command.
 
 ### Redis tests
 
-No test is marked `redis` yet. The Redis work adds those tests, together with
-the skip for runs where `LIMITFUL_TEST_REDIS_URL` is not set. This is how to
-run them against a real server:
+The business cases run against `limitful.testing.FakeRedisAdapter` and need no
+server. Tests marked `redis` run the Lua scripts and `RedisPyAdapter` against a
+real one. They are skipped unless `LIMITFUL_TEST_REDIS_URL` is set; when it is
+set and the server cannot be reached, they fail.
 
 ```sh
 docker run --rm --detach --name limitful-redis -p 6379:6379 redis:7
@@ -98,7 +99,8 @@ $env:LIMITFUL_TEST_REDIS_URL = "redis://localhost:6379/0"
 uv --directory python run pytest -m redis
 ```
 
-pytest exits with code 5 when it selects no test.
+Use a server of your own: the tests flush its script cache and reset its command
+statistics. Each test works under a random key prefix and deletes its keys.
 
 ### Build and smoke test
 

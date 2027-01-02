@@ -10,8 +10,9 @@ from typing import TypeVar
 
 from ._errors import describe
 from ._events import LimitfulEvent
+from ._redis._fake import FakeRedisAdapter
 
-__all__ = ["EventRecorder", "ManualClock", "settle"]
+__all__ = ["EventRecorder", "FakeRedisAdapter", "ManualClock", "settle"]
 
 E = TypeVar("E", bound=LimitfulEvent)
 
