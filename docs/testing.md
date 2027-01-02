@@ -537,17 +537,19 @@ Every queue-owning utility must pass this suite against its own surface.
 
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
-| LC-001 | Drain mode: queued jobs all complete, then disposal returns | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | Ready |
+| LC-001 | Drain mode: queued and running jobs all complete, however long they take without a `gracefulShutdownPeriod`, then disposal returns | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-002 | Cancel-pending mode: queued-but-not-started jobs complete as cancelled | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | Ready |
-| LC-003 | Cancel-pending mode: already-executing jobs are not cancelled and may finish normally | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | Ready |
+| LC-003 | Cancel-pending mode: running jobs have their signal aborted, at once or when the `gracefulShutdownPeriod` ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-004 | Both modes refuse new enqueues immediately with cancellation | [D-071](./decisions.md#d-071-enqueues-stop-immediately-once-shutdown-begins) | Ready |
 | LC-005 | Disposal returns only after every worker has drained to dead | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
-| LC-006 | No worker is cancelled mid-task by either shutdown mode | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
+| LC-006 | A drain without a `gracefulShutdownPeriod` never aborts running work | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-007 | With coordination enabled, disposal releases provider claims and removes membership before completing | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
 | LC-008 | Whether disposal is idempotent, and what a second disposal does | — | **Blocked** — not decided |
 | LC-009 | Durable persistence across process exit | [D-072](./decisions.md#d-072-job-persistence-across-restarts-is-out-of-scope) | Not applicable — out of scope by decision |
-| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation; running jobs finish normally | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
+| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation, and stops running jobs as cancel-pending does | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
+| LC-012 | TypeScript, `@limitful/node`: SIGTERM drains with a grace period; SIGINT drains, and a second one is cancel-pending; the process then ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
+| LC-013 | Core installs no process signal handler and has no check for its runtime | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 
 ### SynchronizationProvider (SP)
 
