@@ -1,7 +1,7 @@
 """Drain, cancel-pending, and the escalation between them."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import pytest
@@ -25,6 +25,18 @@ from limitful._options import reset_current_job, set_current_job
 from limitful.testing import EventRecorder, ManualClock, settle
 
 pytestmark = pytest.mark.parametrize("kind", KINDS)
+
+
+@pytest.fixture(autouse=True)
+async def nothing_left_behind(
+    clock: ManualClock, loop_errors: list[dict[str, Any]]
+) -> AsyncIterator[None]:
+    """Every lifecycle test ends with no armed timer, no error and no task left."""
+    yield
+    await settle()
+    assert clock.pending_timers == 0
+    assert loop_errors == []
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 async def closing(acc: Any, **kwargs: Any) -> "asyncio.Task[None]":

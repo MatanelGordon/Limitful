@@ -1,7 +1,7 @@
 """Compensation for callers who did not receive their entry."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import pytest
@@ -21,6 +21,18 @@ from limitful import (
 from limitful.testing import EventRecorder, ManualClock, settle
 
 pytestmark = pytest.mark.parametrize("kind", KINDS)
+
+
+@pytest.fixture(autouse=True)
+async def nothing_left_behind(
+    clock: ManualClock, loop_errors: list[dict[str, Any]]
+) -> AsyncIterator[None]:
+    """Every lifecycle test ends with no armed timer, no error and no task left."""
+    yield
+    await settle()
+    assert clock.pending_timers == 0
+    assert loop_errors == []
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 class Undo:

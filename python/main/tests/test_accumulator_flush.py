@@ -1,6 +1,7 @@
 """Manual flush."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
@@ -10,6 +11,18 @@ from limitful import BatchStarted
 from limitful.testing import EventRecorder, ManualClock, settle
 
 pytestmark = pytest.mark.parametrize("kind", KINDS)
+
+
+@pytest.fixture(autouse=True)
+async def nothing_left_behind(
+    clock: ManualClock, loop_errors: list[dict[str, Any]]
+) -> AsyncIterator[None]:
+    """Every lifecycle test ends with no armed timer, no error and no task left."""
+    yield
+    await settle()
+    assert clock.pending_timers == 0
+    assert loop_errors == []
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 # AA-027: manual flush closes the current batch immediately, without waiting out the window
