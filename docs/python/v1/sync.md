@@ -137,6 +137,33 @@ if __name__ == "__main__":
 exactly as with `controller.run`: bind keyword arguments with
 `functools.partial`.
 
+## Close it before the interpreter starts to exit
+
+Closing is what drains your queues, so close the bridge while the program is
+still running: with `with LoopThread(...) as bridge:` around the program's main
+code, or from the shutdown hook of whatever runs your code.
+
+| Your code runs in | Close the bridge from |
+| --- | --- |
+| A script, cron job or management command | `with LoopThread(...) as bridge:` around its main code |
+| Flask or Django under Gunicorn | the `worker_exit` server hook ([Flask](#flask)) |
+| Flask's development server | `with app.extensions["limitful"]:` around `app.run()` |
+| A Celery prefork pool | the `worker_process_shutdown` signal ([Celery](#celery)) |
+| A Celery `threads` or `solo` pool | the `worker_shutdown` signal ([Celery](#celery)) |
+
+**Do not rely on `atexit.register(bridge.close)`: it is too late.** Python
+shuts its thread pools down *before* it runs `atexit` callbacks. The drain
+still starts, but every job in it that needs a thread fails with `RuntimeError:
+cannot schedule new futures after shutdown` (or `can't register
+atexit after shutdown` in a process that had not used a thread pool yet). That
+is every job that uses `asyncio.to_thread` or `loop.run_in_executor` with the default executor,
+and every host name lookup, which asyncio also runs in a thread, so opening a
+new connection to a named host fails too.
+
+A drain also needs time. A server that stops a worker gives it a limited one
+(Gunicorn: `graceful_timeout`) and then kills it. Give the controller a
+`graceful_shutdown_period` shorter than that when jobs can be slow.
+
 ## Flask
 
 Create the bridge in your app factory. It starts on the first request each
@@ -202,7 +229,8 @@ app = create_app()
 ```
 
 Limitful registers nothing behind your back, so close the bridge when Gunicorn
-stops a worker, in `gunicorn.conf.py` (loaded by Gunicorn, importing your app
+stops a worker. `worker_exit` runs in the worker process before its interpreter
+exits; put it in `gunicorn.conf.py` (loaded by Gunicorn, importing your app
 module, so it does not run on its own):
 
 <!-- dx: fragment -->
@@ -250,7 +278,7 @@ async def shipping_lifespan() -> AsyncGenerator[Shipping]:
         yield Shipping(http, quotes)
 
 
-bridge = LoopThread(shipping_lifespan, name="shipping-bridge")  # close it from a worker-exit hook
+bridge = LoopThread(shipping_lifespan, name="shipping-bridge")  # closed by gunicorn.conf.py, below
 
 
 async def quote_shipping(http: httpx.AsyncClient, postcode: str) -> float:
@@ -270,8 +298,21 @@ def shipping_quote(request: HttpRequest, postcode: str) -> JsonResponse:
     return JsonResponse({"postcode": postcode, "price": price})
 ```
 
-Close it from your server's worker-exit hook (Gunicorn's `worker_exit`, as in
-the Flask section), or `atexit.register(bridge.close)` as a fallback. Async
+Django has no shutdown hook of its own, so use your server's. With Gunicorn,
+in `gunicorn.conf.py`:
+
+<!-- dx: fragment -->
+```python
+def worker_exit(server, worker):
+    from shop.shipping import bridge
+
+    bridge.close()
+```
+
+A management command that uses the bridge closes it itself, with `with bridge:`
+around the body of `handle`. Under another server, call `bridge.close()` from
+that server's per-worker shutdown hook, not from `atexit`
+([why](#close-it-before-the-interpreter-starts-to-exit)). Async
 Django views under an ASGI server can `await quotes.run(...)` directly,
 provided the controller is created inside that server's loop; never call
 `bridge.call` from async code, which would block its loop. Under WSGI, async
@@ -280,7 +321,9 @@ views run in a fresh loop per request, so they use the bridge too.
 ## Celery
 
 A prefork worker process starts its bridge on its first task, after the fork,
-and closes it through `worker_process_shutdown`.
+and closes it through `worker_process_shutdown`. Only a prefork pool sends that
+signal. The `threads` and `solo` pools run tasks in the worker itself, which
+sends `worker_shutdown` after its pool has stopped, so connect both.
 
 ```python
 from collections.abc import AsyncGenerator
@@ -289,7 +332,7 @@ from dataclasses import dataclass
 
 import httpx
 from celery import Celery
-from celery.signals import worker_process_shutdown
+from celery.signals import worker_process_shutdown, worker_shutdown
 
 from limitful import RateController
 from limitful.sync import LoopThread
@@ -315,7 +358,8 @@ async def geo_lifespan() -> AsyncGenerator[Geo]:
 bridge = LoopThread(geo_lifespan, name="geocoder-bridge")
 
 
-@worker_process_shutdown.connect
+@worker_process_shutdown.connect  # prefork: sent in each child process
+@worker_shutdown.connect  # threads and solo pools: there are no child processes
 def stop_limits(**kwargs: object) -> None:
     bridge.close()  # drains in-flight geocodes, then closes the client
 
@@ -404,9 +448,10 @@ no single place that owns shutdown order; `LoopThread` adds exactly those.
   closes, then stops the loop and joins the thread. It is idempotent; a later
   `call` or `resources` raises `ControllerClosedError`.
 - **No hidden registration.** The thread is a daemon and the bridge registers
-  no `atexit` hook or signal handler: close it from a worker-exit hook,
-  `worker_process_shutdown`, or `with`. A process that exits without closing
-  loses whatever was still queued, as any process exit does (INV-14).
+  no `atexit` hook or signal handler: close it from a shutdown hook or with
+  `with` ([where](#close-it-before-the-interpreter-starts-to-exit)). A process
+  that exits without closing loses whatever was still queued, as any process
+  exit does (INV-14).
 - **Never from its own loop.** `call` from code already running on the
   bridge's loop would wait for itself; it raises `RuntimeError` instead. Async
   code awaits the controller directly.
