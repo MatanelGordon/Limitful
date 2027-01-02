@@ -1,11 +1,13 @@
 import type { ThroughputRule } from "../../throughput-rule.js";
 import { maxCostOf, ThroughputMeter } from "../throughput/meter.js";
+import type { QuotaLedger } from "../throughput/quota-ledger.js";
 import { RecentMap } from "./recent-map.js";
 
 type VersionedRule = Readonly<{ rule: ThroughputRule; epoch: number }>;
 
 const REMEMBERED_CONTROLLERS = 1_024;
 const REMEMBERED_SPENDS = 1_024;
+const REMEMBERED_QUOTAS = 256;
 
 /**
  * Spends the credits of one shared time limit, or this process's share of it.
@@ -22,6 +24,8 @@ export class SharedMeter {
     string,
     Readonly<{ rule: EnforcedRule; epoch: number }>
   >();
+  /** What rules that are gone had left of their quotas, by the quota. */
+  readonly #spent = new RecentMap<QuotaLedger>(REMEMBERED_QUOTAS);
   /** Controllers that have left. A claim of theirs may still be under way. */
   readonly #gone = new RecentMap<true>(REMEMBERED_CONTROLLERS);
 
@@ -54,12 +58,12 @@ export class SharedMeter {
     if (known !== undefined) known.rule.users--;
     this.#controllers.set(controllerId, { rule: next, epoch });
     const before = this.#rules.length;
-    this.#rules = this.#rules.filter((it) => it.users > 0);
+    this.#dropUnused(now);
     return this.#rules.length < before;
   }
 
   /** Ends the part of a controller for good. Returns whether a rule is gone with it. */
-  forget(controllerId: string): boolean {
+  forget(controllerId: string, now: number): boolean {
     this.#gone.set(controllerId, true);
     const known = this.#controllers.get(controllerId);
     if (known === undefined) return false;
@@ -67,7 +71,7 @@ export class SharedMeter {
     known.rule.users--;
     // Without the last rule, the starts that were made would be forgotten.
     if (known.rule.users > 0 || this.#rules.length === 1) return false;
-    this.#rules = this.#rules.filter((it) => it !== known.rule);
+    this.#dropUnused(now);
     return true;
   }
 
@@ -104,10 +108,26 @@ export class SharedMeter {
 
   /** When a new meter would allow nothing that this one does not. */
   freshAt(now: number): number {
-    return this.#rules.reduce(
-      (latest, rule) => Math.max(latest, rule.freshAt(now)),
-      -Infinity,
-    );
+    let at = -Infinity;
+    for (const rule of this.#rules) at = Math.max(at, rule.freshAt(now));
+    for (const quota of this.#spent.values()) {
+      at = Math.max(at, quota.wholeAt(now));
+    }
+    return at;
+  }
+
+  /** Ends the rules that no controller has, but not what they spent of a quota. */
+  #dropUnused(now: number): void {
+    for (const { users, meter } of this.#rules) {
+      const { quota } = meter;
+      if (users > 0 || quota === undefined) continue;
+      const known = this.#spent.get(quota.key);
+      // The least is left. A copy, because a newer rule may go on with this one.
+      if (known === undefined || quota.balance(now) <= known.balance(now)) {
+        this.#spent.set(quota.key, quota.clone());
+      }
+    }
+    this.#rules = this.#rules.filter((it) => it.users > 0);
   }
 
   /** Worked out before anything changes, because `share` is user code. */
@@ -136,8 +156,18 @@ export class SharedMeter {
     const next =
       source?.continueAs(rule, now, source === previous ? 1 : 0) ??
       new EnforcedRule(new ThroughputMeter(rule, now));
+    this.#takeOver(next.meter, now);
     this.#rules.push(next);
     return next;
+  }
+
+  /** A new rule has no more left of its quota than a rule that went before it. */
+  #takeOver(meter: ThroughputMeter, now: number): void {
+    const key = meter.quota?.key;
+    const spent = key === undefined ? undefined : this.#spent.get(key);
+    if (key === undefined || spent === undefined) return;
+    this.#spent.delete(key);
+    meter.restoreQuota(spent, now);
   }
 }
 

@@ -190,3 +190,84 @@ it.each(Array.from({ length: 60 }, (_, seed) => seed + 1))(
     }
   },
 );
+
+describe("a quota of a rule that no controller has anymore", () => {
+  const online: ThroughputRule = {
+    limit: 100,
+    per: seconds(1),
+    strategy: { type: "sliding-window" },
+  };
+  const daily: Quota = {
+    type: "reset",
+    capacity: 10,
+    credits: 10,
+    every: minutes(1_440),
+  };
+  const batch: ThroughputRule = { ...online, quota: daily };
+  const DAY = 86_400_000;
+
+  // SP-015: another rule keeps the scope alive, so the rule of batch goes
+  it("stays spent when the controller closes and another joins", async () => {
+    const { clock, scope, spendAll } = setup();
+    await spendAll("online", online);
+    clock.skip(1_000);
+    expect(await spendAll("batch-1", batch)).toBe(10);
+    scope.forgetRule("batch-1");
+    clock.skip(2_000);
+    expect(await spendAll("batch-2", batch)).toBe(0);
+    clock.skip(DAY);
+    expect(await spendAll("batch-2", batch)).toBe(10);
+  });
+
+  // SP-015: update() can take the quota away and bring it back
+  it("stays spent through a rule without it", async () => {
+    const { clock, ask, spendAll } = setup();
+    const claim = { type: "throughput", cost: 1, epoch: 1 } as const;
+    await ask(claimOf({ ...claim, rule: online }, "online"));
+    expect(await spendAll("batch", batch)).toBe(10);
+    await ask(claimOf({ ...claim, epoch: 2, rule: online }, "batch"));
+    clock.skip(2_000);
+    expect(await spendAll("batch", batch, 3)).toBe(0);
+  });
+
+  // SP-015
+  it("is refilled while the rule is gone", async () => {
+    const { clock, scope, spendAll } = setup();
+    const refilled: ThroughputRule = {
+      ...online,
+      quota: {
+        type: "refill",
+        capacity: 10,
+        initialCredits: 10,
+        credits: 1,
+        every: minutes(1),
+      },
+    };
+    await spendAll("online", online);
+    clock.skip(1_000);
+    expect(await spendAll("batch-1", refilled)).toBe(10);
+    scope.forgetRule("batch-1");
+    clock.skip(180_000);
+    expect(await spendAll("batch-2", refilled)).toBe(3);
+  });
+
+  // SP-015: a scope is not forgotten while a quota period runs
+  it("stays spent while other scopes come and go", async () => {
+    const clock = new VirtualClock();
+    const provider = createInMemorySynchronization({ clock });
+    const claim = async (name: string, id: string, rule: ThroughputRule) => {
+      const request = { type: "throughput", cost: 1, rule, epoch: 1 } as const;
+      const answer = await provider
+        .scope(name)
+        .claim(claimOf(request, id), { signal });
+      return valueOf(answer).type;
+    };
+    await claim("x", "online", online);
+    clock.skip(1_000);
+    for (let i = 0; i < 10; i++) await claim("x", "batch-1", batch);
+    provider.scope("x").forgetRule("batch-1");
+    clock.skip(2_000);
+    for (let i = 0; i < 200; i++) await claim(`other-${i}`, "online", online);
+    expect(await claim("x", "batch-2", batch)).toBe("denied");
+  });
+});

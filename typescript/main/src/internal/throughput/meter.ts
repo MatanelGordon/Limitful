@@ -70,6 +70,12 @@ export class ThroughputMeter {
     return this.#quota;
   }
 
+  /** Takes over what is left of the same quota elsewhere, if that is less. */
+  restoreQuota(left: QuotaLedger, now: number): void {
+    if (this.#quota === undefined) return;
+    if (left.balance(now) < this.#quota.balance(now)) this.#quota = left;
+  }
+
   /** Never NaN: a time that cannot be worked out is not one to start at. */
   eligibleAt(cost: number, now: number): number {
     const at = Math.max(
