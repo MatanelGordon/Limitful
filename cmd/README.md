@@ -1,0 +1,322 @@
+# @limitful/cmd
+
+> **Status: proposed design. Nothing is implemented.** This document is the
+> contract to review before any code is written.
+
+Run many commands with a hard concurrency limit, or collapse many file changes
+into one build. Same behavior in bash, PowerShell, and cmd.
+
+```sh
+npx @limitful/cmd each -j 4 -- npm test {}  ::: pkg-a pkg-b pkg-c pkg-d pkg-e
+npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
+```
+
+- [Scope](#scope)
+- [Install](#install)
+- [Commands](#commands)
+- [Shell-neutral by design](#shell-neutral-by-design)
+- [The `.limitful` file](#the-limitful-file)
+- [Precedence](#precedence)
+- [Exit codes](#exit-codes)
+- [Architecture](#architecture)
+- [Deliberately left out](#deliberately-left-out)
+- [Open questions](#open-questions)
+
+## Scope
+
+Two jobs, nothing else.
+
+| Command | Job | Limitful utility behind it |
+| --- | --- | --- |
+| `each` | Run one command per input, never more than `N` at once | [RateController](../docs/utilities/rate-controller.md) (+ optional [ThroughputController](../docs/utilities/throughput-controller.md)) |
+| `batch` | Gather inputs (lines or changed files) and run **one** command per batch | [AsyncAccumulator](../docs/utilities/async-accumulator.md) |
+
+A single command is just `each` with one input. There is no third verb.
+
+## Install
+
+```sh
+npm i -D @limitful/cmd        # project-local, gives the `limitful` binary
+npx @limitful/cmd --help      # or run without installing
+```
+
+Requires Node 20+. No Rust toolchain is needed: the WebAssembly engine ships
+inside the package.
+
+## Commands
+
+### `limitful each`
+
+Run a command once per input with bounded concurrency.
+
+```sh
+# inputs after `:::`
+limitful each -j 4 -- npm test {} ::: pkg-a pkg-b pkg-c
+
+# inputs from stdin, one per line
+git ls-files "*.png" | limitful each -j 8 -- oxipng {}
+
+# inputs from a file
+limitful each --from urls.txt --rate 10/s -- curl -fsS {}
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-j, --concurrency <n>` | `4` | Hard ceiling on commands running at once |
+| `--rate <n>/<s\|m>` | off | Also cap how many *start* per second or minute |
+| `--retries <n>` | `0` | Re-run a failed command up to `n` more times |
+| `--timeout <dur>` | off | Kill a command that runs longer (`30s`, `2m`) |
+| `--keep-going` | off | Do not stop launching after the first failure |
+| `--from <file>` | stdin | Read inputs, one per line, from a file |
+
+`{}` is replaced by the input. Use `{}` more than once if you need to. Without
+`{}`, the input is appended as the last argument.
+
+Output of each command is **buffered and printed whole** when it finishes, so
+parallel jobs never interleave lines. Use `--stream` to print live with a
+`[input]` prefix instead.
+
+### `limitful batch`
+
+Gather inputs over a short window and run the command **once** for the whole
+batch.
+
+```sh
+# rebuild once per burst of saves, not once per file
+limitful batch --watch "src/**/*.ts" -- tsc -p .
+
+# pass the changed files to the command
+limitful batch --watch "src/**/*.ts" --window 300ms -- eslint {files}
+
+# batch stdin lines
+tail -f access.log | limitful batch --max 500 --window 2s -- ./ingest {files}
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--watch <glob>` | off | Inputs are changed files matching the glob (repeatable) |
+| `--ignore <glob>` | `node_modules`, `.git` | Skip matching paths (repeatable) |
+| `--window <dur>` | `200ms` | Quiet time after the last input before the batch runs |
+| `--max <n>` | `1000` | Run immediately once this many inputs are waiting |
+| `--keep-going` | off | Keep watching after a batch fails |
+
+`{files}` expands to the batch's inputs as **separate arguments** (never one
+joined string), de-duplicated, in first-seen order. Without `{files}` the
+command runs with no extra arguments. Without `--watch`, inputs come from stdin.
+
+Only one batch runs at a time. Changes that arrive while a batch is running
+form the next batch; they are never dropped and never start a second copy.
+The batch queue is bounded (`--max` × 10); when it is full, inputs merge into
+the pending batch rather than being lost, because a file path only needs to be
+listed once.
+
+## Shell-neutral by design
+
+Differences between bash, PowerShell, and cmd cause most script breakage. The
+tool removes the class of problem instead of papering over it:
+
+1. **No shell by default.** The command after `--` is split by *your* shell
+   once, then started directly with those exact arguments. Limitful never
+   re-parses a string, so an input containing spaces, quotes, `$`, `&`, or `%`
+   is one argument on every platform.
+2. **No shell-specific syntax in the tool.** The separator is `--`, inputs use
+   `:::`, and placeholders are `{}` / `{files}`. None of these are special in
+   bash, PowerShell, or cmd.
+3. **Paths are normalized** to the platform's native form before substitution;
+   glob patterns always use `/` in config and flags.
+4. **Shell features are opt-in, per profile or per run.** When a command needs
+   pipes, redirects, or builtins, say which shell:
+
+   ```sh
+   limitful each --shell pwsh -- "Get-Item {} | Measure-Object" ::: a.txt b.txt
+   ```
+
+   `--shell` accepts `bash`, `sh`, `pwsh`, `powershell`, `cmd`, or `auto`
+   (`$SHELL`, else `pwsh`/`cmd` on Windows, else `sh`). With a shell selected,
+   the whole quoted string is passed to it and each input is escaped for that
+   shell.
+
+Examples for the same job:
+
+```sh
+# bash / zsh
+limitful each -j 4 -- npm test {} ::: pkg-a pkg-b
+```
+```powershell
+# PowerShell
+limitful each -j 4 -- npm test '{}' ::: pkg-a pkg-b
+```
+```bat
+:: cmd
+limitful each -j 4 -- npm test {} ::: pkg-a pkg-b
+```
+
+(PowerShell needs `'{}'` quoted because it treats a bare `{}` as a script
+block; this is the one documented quirk, and `limitful` also accepts `@@` as a
+synonym for `{}` so no quoting is ever required.)
+
+## The `.limitful` file
+
+A TOML file named `.limitful`. It is found by walking up from the current
+directory to the filesystem root; then `~/.limitful` is used as a fallback.
+Only the nearest project file is read, plus the home file underneath it.
+
+Top-level keys are the defaults. `[profiles.<name>]` tables override them.
+Select a profile with `--profile <name>` or `LIMITFUL_PROFILE`.
+
+```toml
+# .limitful
+concurrency = 4
+timeout     = "5m"
+
+[profiles.ci]
+concurrency = 2
+retries     = 1
+keep_going  = false
+
+[profiles.api]                 # polite to a rate-limited API
+concurrency = 5
+rate        = "10/s"
+retries     = 3
+
+[profiles.build]               # used with `limitful batch`
+watch   = ["src/**/*.ts", "package.json"]
+ignore  = ["**/*.test.ts"]
+window  = "300ms"
+max     = 200
+command = ["tsc", "-p", "."]   # runs when no `--` command is given
+
+[profiles.win-scripts]
+shell   = "pwsh"
+extends = "ci"                 # inherit everything from `ci`, then override
+```
+
+```sh
+limitful each --profile api --from urls.txt -- curl -fsS {}
+limitful batch --profile build          # no command needed: it is in the profile
+```
+
+### Keys
+
+| Key | Type | Used by | Default |
+| --- | --- | --- | --- |
+| `concurrency` | integer ≥ 1 | `each` | `4` |
+| `rate` | string `"<n>/s"` or `"<n>/m"` | `each` | unset |
+| `retries` | integer ≥ 0 | `each` | `0` |
+| `timeout` | duration string | both | unset |
+| `keep_going` | boolean | both | `false` |
+| `shell` | `"none"`, `"auto"`, `"bash"`, `"sh"`, `"pwsh"`, `"powershell"`, `"cmd"` | both | `"none"` |
+| `stream` | boolean | `each` | `false` |
+| `watch` | array of globs | `batch` | unset |
+| `ignore` | array of globs | `batch` | `["**/node_modules/**", "**/.git/**"]` |
+| `window` | duration string | `batch` | `"200ms"` |
+| `max` | integer ≥ 1 | `batch` | `1000` |
+| `command` | array of strings | both | unset |
+| `extends` | profile name | profiles only | unset |
+
+Rules:
+
+- **Unknown keys are errors**, with the file, line, and a nearest-match
+  suggestion. A typo such as `concurency` must not be silently ignored.
+- `extends` may chain but **cycles are errors**; the chain is printed.
+- `command` is an **array**, not a string, so it carries no shell quoting.
+  On the command line, `--` always wins over `command`.
+- Durations are a number plus `ms`, `s`, `m`, or `h`.
+- Relative paths resolve from the directory containing the `.limitful` file.
+- The file is read-only configuration. It never executes anything by itself.
+
+### Inspecting what will run
+
+```sh
+limitful config                  # print the resolved config, and where each value came from
+limitful config --profile api
+```
+
+This is the only non-`each`/`batch` command; it exists because layered config
+is impossible to debug without it.
+
+## Precedence
+
+Highest wins:
+
+1. Command-line flags
+2. Environment (`LIMITFUL_CONCURRENCY`, `LIMITFUL_PROFILE`, … one per key, upper-cased)
+3. The selected profile (after resolving `extends`)
+4. Top-level keys in the project `.limitful`
+5. Top-level keys in `~/.limitful`
+6. Built-in defaults above
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every command succeeded |
+| `1` | At least one command failed after its retries (the first failing command's own code is printed in the summary) |
+| `2` | Usage or configuration error; nothing was run |
+| `130` | Interrupted (Ctrl+C) |
+
+On Ctrl+C, running commands are sent a terminate signal (Windows: the process
+tree is terminated), queued commands are discarded, and a one-line summary is
+printed (`3 done, 1 running, 6 not started`).
+
+Without `--keep-going`, the first failure stops launching new commands;
+already-running ones finish.
+
+## Architecture
+
+```text
+ CLI (TypeScript)                       Engine (Rust → WebAssembly)
+ ───────────────                        ───────────────────────────
+ parse flags + .limitful  ──────────►   RateController, ThroughputController,
+ resolve profile                        AsyncAccumulator, retry/backoff
+ spawn processes   ◄──── "start job 7" ─  decides WHEN each job may start
+ watch files       ────► "job 7 done" ──►  and WHICH inputs form a batch
+ print output
+```
+
+- The **Rust crate** in [`rust/main`](../rust/main) is compiled to WebAssembly
+  and owns every scheduling decision, so the CLI has exactly the behavior
+  specified in [docs/](../docs/README.md) and tested by the shared matrix in
+  [testing.md](../docs/testing.md). The engine is pure logic driven by events
+  and a clock; it never touches processes or files.
+- The **TypeScript host** owns the parts WebAssembly cannot do: spawning
+  processes, watching files, timers, and printing.
+- The package is one npm package with one `.wasm` file. There are no
+  per-platform native binaries and no postinstall download.
+
+Package layout (proposed):
+
+```text
+cmd/
+  package.json        # @limitful/cmd, bin: limitful
+  README.md
+  src/                # CLI and process/file host (TypeScript)
+  engine/             # wasm-bindgen wrapper around rust/main
+  test/
+```
+
+## Deliberately left out
+
+To keep the first version small, these are **not** in v1:
+
+- A JavaScript API. It is a CLI; use the `limitful` library package from code.
+- Redis or any cross-machine coordination.
+- Adaptive concurrency, probes, or grouped/keyed limits.
+- Job dependencies, pipelines, DAGs, or task-runner features.
+- Persistent queues or resuming an interrupted run.
+- JSON, TAP, or other output formats.
+- Plugins, hooks, or config in formats other than TOML.
+- Per-input environment or working-directory templates.
+
+Anything here can be added later without breaking the v1 surface.
+
+## Open questions
+
+| # | Question | Leaning |
+| --- | --- | --- |
+| 1 | npm name: `@limitful/cmd` with binary `limitful`, or binary `lmf`? | `limitful` |
+| 2 | Is `:::` for inline inputs worth keeping, or should inputs only come from stdin and `--from`? | Keep; it is the easiest thing to type |
+| 3 | Should `batch` also accept `--watch` without a long-lived process (`--once` for "files changed since last run")? | Not in v1 |
+| 4 | `.limitful` merge: should `~/.limitful` profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
+| 5 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
+| 6 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
