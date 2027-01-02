@@ -128,7 +128,7 @@ It is a transparent wrapper, so it can sit inside other scripts:
 - Each failed attempt prints one line to stderr (`limitful: attempt 1/3 failed
   (exit 1), retrying in 2s`); stdout stays clean for piping.
 - Ctrl+C stops the command, cancels any pending delay, and is never retried.
-- No concurrency limit, no `[sync]`, no `{}` placeholder. For those, use `each`.
+- No concurrency limit, no syncs, no `{}` placeholder. For those, use `each`.
 
 ### `limitful batch`
 
@@ -164,7 +164,7 @@ That is the whole surface. It is intentionally stupid:
 - Stdin mode flushes what is left when stdin closes. Watch mode runs until Ctrl+C.
 - Always ignores `.git` and `node_modules`. Build output inside a watched glob
   will retrigger itself, so choose a glob that excludes it.
-- Local to this PC: `batch` does not use `[sync]`.
+- Local to this PC: `batch` does not use syncs.
 - No `--keep-going`, `--stream`, or ignore lists. A retried batch re-runs the
   same batch; inputs that arrive meanwhile wait for the next one.
 
@@ -172,24 +172,22 @@ That is the whole surface. It is intentionally stupid:
 
 Give different kinds of input different limits, under one overall ceiling. This is
 the library's [GroupedRateController](../docs/utilities/grouped-rate-controller.md).
-It is configured in `limitful.toml` only; there are no flags for it.
+Each group is a **named table**, `[groups.<name>]`, in `limitful.toml`. There are
+no flags for it.
 
 ```toml
 concurrency   = 6                    # the overall ceiling, across all groups
 default_group = "other"              # inputs that match nothing go here
 
-[[groups]]
-name        = "github"
+[groups.github]
 match       = ["https://api.github.com/**"]
 concurrency = 2
 
-[[groups]]
-name        = "internal"
+[groups.internal]
 match       = ["https://*.corp.example/**"]
 concurrency = 5
 
-[[groups]]
-name        = "other"
+[groups.other]
 concurrency = 3
 ```
 
@@ -198,23 +196,27 @@ limitful each --from urls.txt -- curl -fsS {}
 # at most 2 github + 5 internal + 3 other, and never more than 6 in total
 ```
 
+| Key (in `[groups.<name>]`) | Default | Meaning |
+| --- | --- | --- |
+| `match` | none | Globs tested against the input text (`{}`). `*` is anything except `/`, `**` is anything |
+| `concurrency` | required | This group's maximum |
+| `sync` | the top-level `sync` | Which [sync](#several-machines-one-limit) shares this group's limit across PCs. `"local"` means this PC only |
+
 Rules:
 
 - A group's `concurrency` is a **maximum**, not a reservation. If `github` is idle,
   its share is not held back; the others may use it, up to the overall ceiling.
-- **Matching** is on the input text (`{}`), with `*` (anything except `/`) and `**`
-  (anything). The **first** matching group in file order wins, which is why groups
-  are an array, not named tables.
+- **An input may match exactly one group.** Order in the file never matters. An
+  input that matches two groups is an error, naming both, so overlaps are found
+  instead of silently resolved.
 - **No match:** the input goes to `default_group` if set. Otherwise it is an
-  error: with inputs known up front (`:::`, `--from`) nothing runs and the tool
-  exits `2`, naming the input; with stdin, that one input fails and is not run.
-- Without any `[[groups]]`, there is just the overall `concurrency`, as before.
-  To make groups fully independent, set `concurrency` to at least their sum.
-- An array in a profile **replaces** the whole list; it does not merge with the
-  top-level groups.
-- With `[sync]`, every group limit and the overall ceiling are shared across PCs
-  under the same `key`, in the same `accurate` or `loose` mode. `loose` divides
-  each group's limit by the number of live machines.
+  error. With inputs known up front (`:::`, `--from`), all inputs are checked
+  before anything runs, and the tool exits `2` naming the input. With stdin, that
+  one input fails and is not run.
+- Without any groups there is just the overall `concurrency`, as before. To make
+  groups fully independent, set `concurrency` to at least their sum.
+- In a profile, `[profiles.ci.groups.github]` overrides single keys of the
+  top-level group of the same name, and can add new groups.
 - `--dry-run` shows the group each command would run in, and `status` lists each
   group separately.
 - `retry` and `batch` do not use groups.
@@ -363,9 +365,11 @@ limitful batch --profile build          # everything comes from the profile
 | `command` | array of strings | all | unset |
 | `env_file` | string or array of paths | all | unset |
 | `env` | table of strings | all | unset |
-| `groups` | array of tables (`name`, `match`, `concurrency`) | `each` | unset |
+| `groups` | tables `[groups.<name>]` | `each` | unset |
 | `default_group` | group name | `each` | unset (no match is an error) |
-| `sync` | table, see [below](#several-machines-one-limit) | `each` | unset (no coordination) |
+| `syncs` | tables `[syncs.<name>]`, see [below](#several-machines-one-limit) | `each` | unset |
+| `sync` | name of a sync, or `"local"` | `each` | `"local"` |
+| `machine` | string | `each` | hostname |
 | `extends` | profile name | profiles only | unset |
 
 Rules:
@@ -433,36 +437,77 @@ Spawned commands inherit the parent environment as usual; `[env]` adds to it.
 
 ## Several machines, one limit
 
-Without a `sync` table, limits apply to this process only. Add one and
-`concurrency` becomes a limit shared by **every machine using the same
-`key`**, so several PCs never run more than `N` commands in total.
+Without a sync, limits apply to this process only. A **sync** is a named
+connection to Redis plus a shared-limit name. Declare as many as you need under
+`[syncs.<name>]`, then point the overall ceiling and each group at the one it
+should use.
 
 ```toml
-# limitful.toml (committed; the secret stays in the environment)
-concurrency = 6                        # total across all machines
+# limitful.toml (committed; secrets stay in the environment)
+concurrency   = 8
+sync          = "lan"                # the overall ceiling is shared through "lan"
+default_group = "other"
 
-[sync]
+[syncs.lan]
 backend = "redis"
-url     = "${LIMITFUL_REDIS_URL}"      # e.g. redis://:pw@host:6379/0
-key     = "team/nightly-build"         # same key = same shared limit
-mode    = "accurate"                   # or "loose"
+url     = "${LAN_REDIS_URL}"         # e.g. redis://:***@10.0.0.5:6379/0
+key     = "team/nightly"             # same key = same shared limit
+mode    = "accurate"                 # or "loose"
 
-[profiles.lan]                          # tables merge key by key, so `url` and `mode` are inherited
-sync.key = "team/lan-jobs"             # a separate pool per profile
+[syncs.cloud]
+backend = "redis"
+url     = "${CLOUD_REDIS_URL}"
+key     = "acme/api-quota"
+mode    = "accurate"
+
+[groups.video]
+match       = ["**/*.mov", "**/*.mp4"]
+concurrency = 2                      # uses the top-level sync: "lan"
+
+[groups.api]
+match       = ["https://api.acme.com/**"]
+concurrency = 4
+sync        = "cloud"                # shared with another team's machines
+
+[groups.scratch]
+match       = ["tmp/**"]
+concurrency = 1
+sync        = "local"                # this PC only
+
+[groups.other]
+concurrency = 2
 ```
 
 ```sh
-# on PC 1, PC 2, PC 3 (same limitful.toml, each has its own LIMITFUL_REDIS_URL)
-limitful each --profile lan --from tasks.txt -- ./run-task {}
+# on every PC (each has its own LAN_REDIS_URL and CLOUD_REDIS_URL)
+limitful each --from my-inputs.txt -- ./process {}
 ```
+
+How syncs are chosen:
+
+- The top-level `sync` is used by the overall ceiling and by every group that does
+  not name its own. `sync = "local"` means no sharing.
+- A job must be granted by **every limit that applies to it**: its group's and the
+  overall ceiling's. With two different syncs that is two Redis calls in
+  `accurate` mode; the job starts only when both grant.
+- Syncs are independent. `lan` being down does not affect `cloud`.
+- Two groups using the same sync are told apart by group name inside that sync's
+  `key`, so they never collide.
+- A sync that no group or top-level key uses is an error (probably a typo).
+- In a profile, `[profiles.lan.syncs.lan]` overrides single keys of the sync of the
+  same name, for example `key`.
+
+Each sync table:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `backend` | required | `"redis"` (the only backend in v1) |
 | `url` | required | Connection string; use `${...}` |
-| `key` | required | Name of the shared limit. Machines with different keys do not affect each other |
-| `name` | hostname | How this machine is shown in `limitful status`. Must be unique per machine |
-| `mode` | `"accurate"` | `accurate`: each start asks Redis, and the total never exceeds `concurrency` (one round trip per start and one per finish). `loose`: each machine enforces `concurrency ÷ live machines` locally with no per-job Redis call |
+| `key` | required | Name of the shared limits. Machines with different keys do not affect each other |
+| `mode` | `"accurate"` | `accurate`: each start asks Redis, and the total never exceeds the limit (one round trip per start and one per finish). `loose`: each machine enforces `limit ÷ live machines` locally with no per-job Redis call |
+
+One more key, top-level: `machine` (default: the hostname) is how this PC is shown
+in `limitful status`. It must be unique per machine.
 
 This maps to the library's `RedisSynchronization` and `LooseRedisSynchronization`
 ([synchronization-provider.md](../docs/utilities/synchronization-provider.md),
@@ -487,27 +532,27 @@ What is shared and what is not:
   [D-199](../docs/decisions.md#d-199-losing-the-synchronization-backend-never-stops-the-application)).
   During an outage the total can therefore exceed `concurrency`; a warning is
   printed once.
-- With `limitful config`, the `key` and `mode` are shown; the `url` is not.
+- With `limitful config`, each sync's `key` and `mode` are shown; the `url` is not.
 
 ### Seeing the shared limit
 
 ```sh
-limitful status                 # uses the sync table of the selected profile
-limitful status --profile lan
+limitful status                 # shows every sync of the selected profile
+limitful status --profile ci
 ```
 
 ```text
-key: team/nightly-build   mode: accurate   limit: 6   in use: 5
-  group github    2 of 2
-  group internal  3 of 5
-  group other     0 of 3
+sync lan   key: team/nightly   mode: accurate   limit: 8   in use: 5
+  group video    2 of 2
+  group other    0 of 2
   pc-studio   3 running   oldest 4m12s
   pc-laptop   2 running   oldest 0m41s
   pc-nas      0 running   (live, last seen 2s ago)
+sync cloud key: acme/api-quota  mode: accurate   group api   1 of 4
 ```
 
 It only reads Redis. It is for answering "why is nothing starting?" Exit `0` if
-it could read Redis, `2` with no `[sync]` configured, `1` if Redis is
+it could read Redis, `2` with no sync configured, `1` if Redis is
 unreachable. In `loose` mode there are no per-job claims, so it shows each live
 machine and its share (`limit ÷ machines`) instead of running counts. The
 `url` is never printed.
@@ -517,7 +562,7 @@ machine and its share (`limit ÷ machines`) instead of running counts. The
 Highest wins:
 
 1. Command-line flags
-2. Environment (`LIMITFUL_CONCURRENCY`, `LIMITFUL_PROFILE`, … one per top-level key, upper-cased; `sync` keys use `LIMITFUL_SYNC_URL`, `LIMITFUL_SYNC_KEY`, `LIMITFUL_SYNC_MODE`)
+2. Environment (`LIMITFUL_CONCURRENCY`, `LIMITFUL_PROFILE`, … one per top-level key, upper-cased; sync keys use `LIMITFUL_SYNCS_<NAME>_URL`, `_KEY`, `_MODE`, for example `LIMITFUL_SYNCS_LAN_URL`)
 3. The selected profile (after resolving `extends`)
 4. Top-level keys in the project `limitful.toml`
 5. Top-level keys in the per-user `limitful.toml`
@@ -601,6 +646,6 @@ Anything here can be added later without breaking the v1 surface.
 | 3 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
 | 4 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
 | 5 | Should a group match on something other than the raw input text, such as the host of a URL (`host = "api.github.com"`)? Globs on the text work but are clumsy for URLs | Keep globs in v1 |
-| 6 | `limitful status` needs each claim to carry the machine `name` and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
-| 7 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
+| 6 | `limitful status` needs each claim to carry the `machine` name and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
+| 7 | Should `LIMITFUL_SYNCS_LAN_URL` alone (no `[syncs.lan]` table) be enough to enable that sync, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
 | 8 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
