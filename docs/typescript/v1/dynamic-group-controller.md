@@ -114,8 +114,8 @@ by their first call.
   budget is as good as new, so a client cannot get a fresh one by waiting for the
   removal. With a `per` or a quota of a day, one call can keep its group for a day.
   Choose `maxActiveGroups` for that.
-- When `maxActiveGroups` exist, a call for a new key first removes groups that have
-  been idle long enough. If there are none, the call fails with
+- When `maxActiveGroups` exist, a call for a new key first removes a group that has
+  been idle long enough. If there is none, the call fails with
   `group-capacity-reached`.
 
 ## The limit across all groups
@@ -238,8 +238,8 @@ if (maxConcurrency.type === "computed") {
 ```
 
 `canStartNow()` and `estimateStart()` need the group. They never create one. For a
-group that does not exist, they tell whether there is room for it. This can remove
-groups that have been idle long enough, as a call would.
+group that does not exist, they tell whether there is room for it. This can remove a
+group that has been idle long enough, as a call would.
 
 The snapshot adds up all groups. It has the
 [common fields](./observability.md#snapshots) and:

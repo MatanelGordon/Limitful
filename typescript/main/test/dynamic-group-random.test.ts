@@ -101,6 +101,7 @@ async function play(seed: number, variant: Variant) {
   const running = new Map<number, { key: string; end: () => void }>();
   const startsOf = new Map<string, number[]>();
   const live = new Set<string>();
+  const queued = new Set<string>();
   const calls: Promise<unknown>[] = [];
   const keyOf = new Map<string, string>();
   let pending = 0;
@@ -173,6 +174,10 @@ async function play(seed: number, variant: Variant) {
 
   controller.subscribe((event: DynamicGroupEvent) => {
     const { group } = event as { group?: string };
+    if (event.type === "job-queued") queued.add(event.jobId);
+    if (event.type === "job-started" || event.type === "job-finished") {
+      queued.delete(event.jobId);
+    }
     if (event.type === "group-created") {
       if (live.has(event.group)) problems.push(`"${group}" created twice`);
       live.add(event.group);
@@ -231,10 +236,14 @@ async function play(seed: number, variant: Variant) {
     }
   };
   const check = (): void => {
-    const { activeGroups, inFlight } = controller.snapshot();
+    const snapshot = controller.snapshot();
+    const { activeGroups, inFlight } = snapshot;
     if (activeGroups > maxActiveGroups) problems.push(`has ${activeGroups}`);
     if (inFlight !== running.size) {
       problems.push(`counts ${inFlight} of ${running.size} tasks`);
+    }
+    if (snapshot.queued !== queued.size) {
+      problems.push(`counts ${snapshot.queued} of ${queued.size} queued`);
     }
   };
 

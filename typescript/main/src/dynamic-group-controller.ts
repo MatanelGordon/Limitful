@@ -227,7 +227,7 @@ export interface DynamicGroupController<
  *
  * `canStartNow` and `estimateStart` create no group. For one that does not exist
  * yet, they assume that its first call may start, and make room as a call would
- * by removing groups that have been idle for long enough.
+ * by removing a group that has been idle for long enough.
  */
 export function createDynamicGroupController<
   Input extends object,

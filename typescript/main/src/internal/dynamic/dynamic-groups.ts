@@ -39,6 +39,9 @@ export type DynamicGroupsOptions = Readonly<{
 
 type CloseMode = "drain" | "cancel-pending";
 
+/** Groups looked at before other work on the event loop gets a turn. */
+const EXPIRIES_PER_TURN = 256;
+
 /** What a caller without types may ask about by leaving out the call. */
 const NO_GROUP = {} as DynamicGroupAdmission<string>;
 
@@ -98,9 +101,11 @@ export class DynamicGroups {
       options.globalConcurrency === undefined
         ? undefined
         : new GlobalLimit(options.globalConcurrency);
-    this.#expiries = new TimeQueue(clock, () => this.#expiries.runDue(), {
-      background: true,
-    });
+    this.#expiries = new TimeQueue(
+      clock,
+      () => this.#expiries.runDue(EXPIRIES_PER_TURN),
+      { background: true },
+    );
     this.#timers = new TimeQueue(clock, () => this.#timers.runDue());
     this.#backgroundTimers = new TimeQueue(
       clock,
@@ -267,11 +272,12 @@ export class DynamicGroups {
     );
   }
 
-  /** Removes groups that are due, if that is needed for a new one. */
+  /** Removes as many groups that are due as a new one needs. */
   #makeRoom(): boolean {
-    const { maxActiveGroups } = this.#options;
-    if (this.#active.size >= maxActiveGroups) this.#expiries.runDue();
-    return this.#active.size < maxActiveGroups;
+    while (this.#active.size >= this.#options.maxActiveGroups) {
+      if (this.#expiries.runDue(1) === 0) return false;
+    }
+    return true;
   }
 
   #refuseGroup(group: string, jobId: string): Refusal {
