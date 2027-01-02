@@ -101,30 +101,31 @@ func (r *replica) Snapshot() limitful.ProviderSnapshot {
 
 func (r *replica) Claim(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
 	r.fleet.delay()
-	decision, err := r.decide(claim)
+	decision, err := r.decide(ctx, claim)
 	r.fleet.delay()
 	// A provider may notice that nobody waits any more, or answer all the same.
 	if r.fleet.roll(2) == 0 && ctx.Err() != nil {
 		if decision.Granted != nil {
-			r.give(*decision.Granted, limitful.SynchronizationScope.Withdraw)
+			r.give(ctx, *decision.Granted, limitful.SynchronizationScope.Withdraw)
 		}
 		return limitful.ClaimDecision{}, ctx.Err()
 	}
 	return decision, err
 }
 
-func (r *replica) decide(claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
+func (r *replica) decide(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
+	ctx = context.WithoutCancel(ctx)
 	f := r.fleet
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.down {
-		decision, err := r.part.ClaimPart(context.Background(), claim, len(f.replicas))
+		decision, err := r.part.ClaimPart(ctx, claim, len(f.replicas))
 		if decision.Granted != nil {
 			r.held[claim.ID] = claim
 		}
 		return decision, err
 	}
-	decision, err := r.SynchronizationScope.Claim(context.Background(), claim)
+	decision, err := r.SynchronizationScope.Claim(ctx, claim)
 	if decision.Granted != nil {
 		r.held[claim.ID] = claim
 		err = r.part.Adopt(claim, len(f.replicas))
@@ -132,7 +133,7 @@ func (r *replica) decide(claim limitful.SynchronizationClaim) (limitful.ClaimDec
 	return decision, err
 }
 
-func (r *replica) give(grant limitful.GrantedClaim, back func(limitful.SynchronizationScope, context.Context, limitful.GrantedClaim) error) {
+func (r *replica) give(ctx context.Context, grant limitful.GrantedClaim, back func(limitful.SynchronizationScope, context.Context, limitful.GrantedClaim) error) {
 	r.fleet.mu.Lock()
 	if _, held := r.held[grant.Claim.ID]; !held {
 		r.fleet.t.Errorf("%s is given back but not held", grant.Claim.ID)
@@ -140,21 +141,21 @@ func (r *replica) give(grant limitful.GrantedClaim, back func(limitful.Synchroni
 	delete(r.held, grant.Claim.ID)
 	r.fleet.mu.Unlock()
 	for _, scope := range []limitful.SynchronizationScope{r.part, r.SynchronizationScope} {
-		if err := back(scope, context.Background(), grant); err != nil {
+		if err := back(scope, context.WithoutCancel(ctx), grant); err != nil {
 			r.fleet.t.Error(err)
 		}
 	}
 }
 
-func (r *replica) Release(_ context.Context, grant limitful.GrantedClaim) error {
+func (r *replica) Release(ctx context.Context, grant limitful.GrantedClaim) error {
 	r.fleet.delay()
-	r.give(grant, limitful.SynchronizationScope.Release)
+	r.give(ctx, grant, limitful.SynchronizationScope.Release)
 	return nil
 }
 
-func (r *replica) Withdraw(_ context.Context, grant limitful.GrantedClaim) error {
+func (r *replica) Withdraw(ctx context.Context, grant limitful.GrantedClaim) error {
 	r.fleet.delay()
-	r.give(grant, limitful.SynchronizationScope.Withdraw)
+	r.give(ctx, grant, limitful.SynchronizationScope.Withdraw)
 	return nil
 }
 
