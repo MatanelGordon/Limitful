@@ -63,9 +63,8 @@ export type SchedulerOptions = Readonly<{
   dispatchBatch?: number;
   /** Receives the outcome of every job that started. */
   onOutcome?: ((outcome: JobOutcome) => void) | undefined;
-  /** Called during a state change, for every job that has to wait. */
+  /** Called during a state change: for a job that has to wait, and when the last work has ended. */
   onQueued?: (() => void) | undefined;
-  /** Called during a state change, each time the last work has ended. */
   onIdle?: (() => void) | undefined;
 }>;
 
