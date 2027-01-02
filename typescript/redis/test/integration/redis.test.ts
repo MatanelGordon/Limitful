@@ -199,7 +199,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     await take(a.scope, concurrency(1));
     const leaseEnd = async () => {
       const [claim] = await redis.client.zRangeWithScores(
-        `${prefix}:claims:s`,
+        `${prefix}:claims-of:s`,
         0,
         -1,
       );
@@ -236,7 +236,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     await vi.waitFor(() => {
       expect(a.scope.snapshot().health).toBe("healthy");
     }, 10_000);
-    expect(await redis.client.zCard(`${prefix}:claims:s`)).toBe(4);
+    expect(await redis.client.zCard(`${prefix}:claims-of:s`)).toBe(4);
     expect(await takeAll(b.scope, () => concurrency(6))).toHaveLength(2);
     expect(a.events.map(({ type }) => type)).toEqual(["degraded", "recovered"]);
   });

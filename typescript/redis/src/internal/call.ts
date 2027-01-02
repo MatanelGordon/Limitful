@@ -21,14 +21,10 @@ export function callRedis(
       reject(error);
       controller.abort(error);
     };
-    // After the event loop was blocked, timers run before replies that already
-    // arrived. One more turn lets such a reply win.
-    let timer = clock.setTimer(() => {
-      timer = clock.setTimer(expire, 0);
-    }, timeout);
+    const cancel = setDeadline(clock, timeout, expire);
     const settle = <T>(finish: (value: T) => void) => {
       return (value: T) => {
-        timer.cancel();
+        cancel();
         finish(value);
       };
     };
@@ -46,4 +42,18 @@ async function runAdapter(
   signal: AbortSignal,
 ): Promise<RedisReply> {
   return await adapter.execute(operation, { signal });
+}
+
+/** Calls `onLate` after `delay`. Returns a function that prevents it. */
+export function setDeadline(
+  clock: Clock,
+  delay: number,
+  onLate: () => void,
+): () => void {
+  // After the event loop was blocked, timers run before replies that already
+  // arrived. One more turn lets such a reply win.
+  let timer = clock.setTimer(() => {
+    timer = clock.setTimer(onLate, 0);
+  }, delay);
+  return () => timer.cancel();
 }

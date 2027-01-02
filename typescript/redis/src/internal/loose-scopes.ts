@@ -27,14 +27,18 @@ export class LooseScopes {
   }
 
   get instances(): number | undefined {
-    return this.#sample?.instances;
+    if (this.#sample === undefined) return undefined;
+    // More processes count at once. Fewer wait for the next sample, so that a
+    // restart does not change every share twice.
+    return Math.max(this.#sample.instances, this.#membership.instances ?? 1);
   }
 
   async claim(
     name: string,
     request: SynchronizationClaim,
   ): Promise<ClaimDecision | undefined> {
-    await this.#membership.ready();
+    // A recovery changes nothing here, so nobody waits for it.
+    await this.#membership.joined(this.#now);
     if (this.#isClosed) return undefined;
     const before = this.instances;
     this.#resampleIfDue();

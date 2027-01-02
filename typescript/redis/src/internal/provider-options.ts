@@ -36,6 +36,8 @@ export type ResolvedMembership = Readonly<{
 
 export function readMembership(
   options: OwnedHealthcheck | SharedHealthcheck,
+  /** More options that only the healthcheck uses. */
+  healthcheckOnly: readonly string[] = [],
 ): ResolvedMembership {
   const { healthcheck } = options;
   if (healthcheck === undefined) {
@@ -49,9 +51,7 @@ export function readMembership(
       "healthcheck must come from createRedisHealthcheck() of the same copy of @limitful/redis.",
     );
   }
-  const unused = HEALTHCHECK_ONLY.find(
-    (name) => (options as Partial<Record<string, unknown>>)[name] !== undefined,
-  );
+  const unused = findGiven(options, [...HEALTHCHECK_ONLY, ...healthcheckOnly]);
   if (unused !== undefined) {
     throw new TypeError(
       `${unused} belongs to createRedisHealthcheck() when a healthcheck is given.`,
@@ -67,6 +67,26 @@ const HEALTHCHECK_ONLY = [
   "staleAfter",
   "clock",
 ] as const;
+
+/** Throws if one of these options is given, because it would do nothing. */
+export function rejectOptions(
+  options: object,
+  names: readonly string[],
+  owner: string,
+): void {
+  const given = findGiven(options, names);
+  if (given !== undefined) {
+    throw new TypeError(`${given} is an option of ${owner} only.`);
+  }
+}
+
+const findGiven = (
+  options: object,
+  names: readonly string[],
+): string | undefined =>
+  names.find(
+    (name) => (options as Partial<Record<string, unknown>>)[name] !== undefined,
+  );
 
 /** Divides a limit by the processes that share it. */
 export function readShare(

@@ -2,6 +2,7 @@ import { describe } from "vitest";
 import { describeSynchronizationProvider } from "../../../main/test/support/synchronization-conformance.js";
 import { VirtualClock } from "../../../main/test/support/virtual-clock.js";
 import {
+  createLooseRedisSynchronization,
   createRedisAdapter,
   createRedisSynchronization,
   type RedisAdapter,
@@ -29,6 +30,14 @@ describe.skipIf(REDIS_URL === undefined)("on a real Redis", () => {
     };
   };
 
+  const advanceBoth = (clock: VirtualClock) => async (time: number) => {
+    // In steps that leave every heartbeat time for its real round trips.
+    for (let left = time; left > 0; left -= 5_000) {
+      await clock.advance(Math.min(left, 5_000));
+      for (let trip = 0; trip < 8; trip++) await redis.client.ping();
+    }
+  };
+
   describeSynchronizationProvider("RedisSynchronization", () => {
     const clock = new VirtualClock();
     const keyPrefix = redis.prefix();
@@ -41,13 +50,19 @@ describe.skipIf(REDIS_URL === undefined)("on a real Redis", () => {
     return {
       provider: connect(),
       peer: connect(),
-      advance: async (ms) => {
-        // In steps that leave every heartbeat time for its real round trips.
-        for (let left = ms; left > 0; left -= 5_000) {
-          await clock.advance(Math.min(left, 5_000));
-          for (let trip = 0; trip < 8; trip++) await redis.client.ping();
-        }
-      },
+      advance: advanceBoth(clock),
+    };
+  });
+
+  describeSynchronizationProvider("LooseRedisSynchronization", () => {
+    const clock = new VirtualClock();
+    return {
+      provider: createLooseRedisSynchronization({
+        adapter: adapterAt(clock),
+        clock,
+        keyPrefix: redis.prefix(),
+      }),
+      advance: advanceBoth(clock),
     };
   });
 });

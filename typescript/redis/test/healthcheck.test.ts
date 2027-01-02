@@ -276,6 +276,7 @@ describe("RedisHealthcheck", () => {
     ["keyPrefix", { keyPrefix: "" }],
     ["keyPrefix", { keyPrefix: "a{b}" }],
     ["instanceId", { instanceId: "" }],
+    ["keyPrefix", { keyPrefix: "a:claims-of:b" }],
     ["heartbeatEvery", { heartbeatEvery: 0 }],
     ["staleAfter", { staleAfter: 20_000 }],
     ["backendTimeout", { backendTimeout: Number.NaN }],

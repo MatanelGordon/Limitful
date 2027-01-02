@@ -12,7 +12,7 @@ import type {
   SynchronizationProvider,
   SynchronizationScope,
 } from "limitful";
-import { EventHub } from "./event-hub.js";
+import { callSafely, EventHub } from "./event-hub.js";
 import type { Membership } from "./membership.js";
 import { fail, succeed, toLimitfulPromise } from "./results.js";
 import { requireText } from "./validate.js";
@@ -46,6 +46,9 @@ export function createProvider<Mode extends "accurate" | "loose">(
 ): SynchronizationProvider & Readonly<{ mode: Mode }> {
   const { capabilities, membership, mode } = parts;
   const events = new EventHub<SynchronizationEvent>(parts.onListenerError);
+  /** Claims without an answer, and those of them that were already given back. */
+  const asking = new Set<string>();
+  const givenUp = new Set<string>();
   let closing: LimitfulPromise<void, SynchronizationCloseError> | undefined;
   let synchronizing: Promise<void> = Promise.resolve();
 
@@ -74,14 +77,23 @@ export function createProvider<Mode extends "accurate" | "loose">(
     name: string,
     request: SynchronizationClaim,
   ): Promise<LimitfulResult<ClaimDecision, SynchronizationError>> => {
+    const key = keyOf(name, request);
+    asking.add(key);
     try {
       const decision =
         closing === undefined ? await parts.claim(name, request) : undefined;
+      asking.delete(key);
+      if (givenUp.has(key) && decision?.type === "granted") {
+        await parts.release(name, decision.claim);
+      }
       return decision === undefined
         ? fail({ type: "synchronization-closed" })
         : succeed(decision);
     } catch (cause) {
       return fail({ type: "synchronization-failed", cause });
+    } finally {
+      asking.delete(key);
+      givenUp.delete(key);
     }
   };
 
@@ -89,6 +101,12 @@ export function createProvider<Mode extends "accurate" | "loose">(
     name: string,
     granted: GrantedClaim,
   ): Promise<LimitfulResult<void, SynchronizationError>> => {
+    const key = keyOf(name, granted.request);
+    if (asking.has(key)) {
+      // There may be nothing to give back yet, so the answer does it.
+      givenUp.add(key);
+      return succeed(undefined);
+    }
     try {
       await parts.release(name, granted);
       return succeed(undefined);
@@ -133,7 +151,10 @@ export function createProvider<Mode extends "accurate" | "loose">(
           if (closing === undefined) parts.forgetRule(name, controllerId);
         },
         snapshot,
-        onChange: (listener) => parts.onChange(name, listener),
+        onChange: (listener) =>
+          parts.onChange(name, () =>
+            callSafely(listener, parts.onListenerError),
+          ),
       });
     },
     snapshot: () => {
@@ -149,3 +170,6 @@ export function createProvider<Mode extends "accurate" | "loose">(
     },
   });
 }
+
+const keyOf = (scope: string, { identity }: SynchronizationClaim): string =>
+  `${identity.controllerId}|${identity.reservation}|${scope}`;

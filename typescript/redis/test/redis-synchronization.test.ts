@@ -43,8 +43,10 @@ const startProcess = (options: Partial<RedisSynchronizationOptions> = {}) => {
   return { adapter, synchronization, scope, events, signals };
 };
 
+const oneStart = () => throughput(slidingRule(1, 60_000));
+
 const claimsOf = (scope = "vendor") =>
-  redis.sets.get(`limitful:claims:${scope}`)?.size ?? 0;
+  redis.sets.get(`limitful:claims-of:${scope}`)?.size ?? 0;
 
 /** What the calls of one throughput operation said about each controller. */
 const rulesOf = (operation: "touch" | "forget"): string[][] =>
@@ -329,6 +331,64 @@ describe("RedisSynchronization while Redis is healthy", () => {
     await clock.advance(10_000);
     expect(claimsOf()).toBe(2);
   });
+
+  // RDS-014
+  it("says so when Redis has lost its data, and brings it back at once", async () => {
+    const [a] = await startPair();
+    await takeAll(a.scope, () => concurrency(3));
+    redis.sets.clear();
+    await clock.advance(10_000);
+    expect(a.events).toMatchObject([
+      {
+        type: "degraded",
+        cause: { message: expect.stringMatching(/lost data/) },
+      },
+      { type: "recovered" },
+    ]);
+    expect(claimsOf()).toBe(3);
+  });
+
+  it("takes back a claim that was released before its answer came", async () => {
+    const { scope } = startProcess();
+    await giveBack(scope, await take(scope, concurrency(1)));
+    redis.latency = 50;
+    for (const next of [() => concurrency(1), oneStart, oneStart]) {
+      const request = next();
+      const pending = take(scope, request);
+      await settle();
+      await giveBack(scope, { request, coordinated: false });
+      await clock.advance(200);
+      await pending;
+      expect(claimsOf()).toBe(0);
+    }
+  });
+
+  it("removes a claim that was released while the answer about its lease got lost", async () => {
+    const [a] = await startPair();
+    const held = await take(a.scope, concurrency(2));
+    redis.latency = 50;
+    const { execute } = a.adapter;
+    a.adapter.execute = async (operation, options) => {
+      const reply = await execute(operation, options);
+      if (operation.script.name === "hold") {
+        // The release overtakes the lease, so Redis has the claim again.
+        await new Promise<void>((resolve) => clock.setTimer(resolve, 200));
+        redis.sets
+          .get("limitful:claims-of:vendor")
+          ?.set(operation.args[1] as string, Infinity);
+        throw new Error("connection reset");
+      }
+      return reply;
+    };
+    await clock.advance(10_060);
+    const released = giveBack(a.scope, held);
+    await clock.advance(400);
+    await released;
+    a.adapter.execute = execute;
+    await clock.advance(5_000);
+    expect(a.scope.snapshot().health).toBe("healthy");
+    expect(claimsOf()).toBe(0);
+  });
 });
 
 describe("RedisSynchronization during an outage", () => {
@@ -436,6 +496,80 @@ describe("RedisSynchronization during an outage", () => {
     expect(redis.names).not.toContain("claim");
     await clock.advance(1_000);
     expect(await pending).toMatchObject({ claim: { coordinated: true } });
+  });
+
+  // SP-032, SP-034
+  it("holds a claim no longer than one call may take", async () => {
+    const [a] = await startPair();
+    redis.isDown = true;
+    const held = await takeAll(a.scope, () => concurrency(10), 2);
+    await giveBack(a.scope, item(held, 0));
+    redis.isDown = false;
+    // Every call of the recovery is slow, but not slow enough to count as down.
+    redis.latency = 400;
+    await clock.advance(1_401);
+    expect(redis.names.at(-1)).toBe("release");
+    const pending = ask(a.scope, concurrency(10));
+    await clock.advance(500);
+    expect(await pending).toMatchObject({ claim: { coordinated: false } });
+    expect(a.scope.snapshot().health).toBe("degraded");
+    redis.latency = 0;
+    await clock.advance(2_000);
+    // Redis learns about it as soon as it is back, and not with a heartbeat.
+    expect(a.scope.snapshot().health).toBe("healthy");
+    expect(claimsOf()).toBe(2);
+  });
+
+  it("never sends what started and ended without Redis", async () => {
+    const { scope } = startProcess();
+    const rule = slidingRule(100, 60_000);
+    await take(scope, concurrency(2));
+    redis.isDown = true;
+    for (let round = 0; round < 50; round++) {
+      await giveBack(scope, await take(scope, concurrency(2)));
+      await giveBack(scope, await take(scope, throughput(rule)));
+    }
+    redis.calls.length = 0;
+    redis.isDown = false;
+    await clock.advance(1_000);
+    expect(redis.names).toEqual(["heartbeat", "release", "hold"]);
+    // Only the claim that found out was ever sent.
+    expect(redis.calls[1]?.args).toHaveLength(1);
+  });
+
+  it("does not flood Redis with what is running", async () => {
+    const { scope } = startProcess();
+    redis.isDown = true;
+    await takeAll(scope, () => concurrency(5_000), 5_000);
+    redis.calls.length = 0;
+    redis.isDown = false;
+    redis.latency = 100;
+    await clock.advance(1_150);
+    expect(redis.names).toEqual(["heartbeat", "hold", "hold", "hold", "hold"]);
+    await clock.advance(1_000);
+    expect(claimsOf()).toBe(5_000);
+    expect(scope.snapshot().health).toBe("healthy");
+  });
+
+  it("reports a listener that throws and tells the others", async () => {
+    const errors: unknown[] = [];
+    const { events, scope, signals } = startProcess({
+      onListenerError: (error) => errors.push(error),
+    });
+    const failure = new Error("listener");
+    scope.onChange(() => {
+      throw failure;
+    });
+    const late = startProcess().scope;
+    late.onChange(async () => {
+      throw failure;
+    });
+    await take(scope, concurrency(9));
+    redis.isDown = true;
+    await clock.advance(10_000);
+    expect(events.map(({ type }) => type)).toEqual(["degraded"]);
+    expect(signals.count).toBe(1);
+    expect(errors).toEqual([failure]);
   });
 
   it("stays degraded while a part of the recovery fails", async () => {
@@ -622,6 +756,7 @@ describe("options of RedisSynchronization", () => {
       () => ({ healthcheck: createHealthcheck(), staleAfter: ms(1) }),
     ],
     ["backendTimeout", () => ({ backendTimeout: -1 })],
+    ["resampleEvery", () => ({ resampleEvery: ms(1) })],
   ])("rejects a wrong %s at creation", (name, options) => {
     expect(() =>
       createRedisSynchronization({

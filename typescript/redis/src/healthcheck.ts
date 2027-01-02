@@ -10,6 +10,7 @@ import {
   systemClock,
 } from "limitful";
 import type { RedisAdapter } from "./adapter.js";
+import { SCOPE_SEGMENT } from "./internal/keys.js";
 import { Membership } from "./internal/membership.js";
 import {
   requireDuration,
@@ -103,6 +104,11 @@ export function createMembership(options: RedisHealthcheckOptions): Membership {
   if (/[{}]/.test(requireText("keyPrefix", keyPrefix))) {
     throw new TypeError(
       `keyPrefix must not contain braces, because they decide the cluster slot. Received ${keyPrefix}.`,
+    );
+  }
+  if (keyPrefix.split(":").includes(SCOPE_SEGMENT)) {
+    throw new TypeError(
+      `keyPrefix must not contain "${SCOPE_SEGMENT}", because its keys could be those of another prefix. Received ${keyPrefix}.`,
     );
   }
   const heartbeatEvery = requireDuration(

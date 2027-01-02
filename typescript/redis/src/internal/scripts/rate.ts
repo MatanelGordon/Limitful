@@ -23,7 +23,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "1c1e0eb023e4a7b0639619a0c500b481e3fa850b",
+  "c081380ff7079990666e7a8e1f0d504eff9d3c42",
   `
 local STATE, LOG = KEYS[1], KEYS[2]
 local RULES = KEYS[3]
@@ -262,7 +262,16 @@ local function change(old, rule)
   end
 end
 
+-- A rule that is less strict than the one in force changes nothing. This is the
+-- common case, and then the other rules need not be read.
 local haveRulesChanged = false
+
+local function isStricter(wire)
+  if not state or wire == state.rule then return false end
+  local speed, cost = strictness(parse(wire))
+  local speedInForce, costInForce = strictness(parse(state.rule))
+  return speed < speedInForce or (speed == speedInForce and cost < costInForce)
+end
 
 -- Adds the rule of a live controller, or extends its lease.
 local function keep(controller, epoch, wire, isLeaseExtended)
@@ -273,12 +282,11 @@ local function keep(controller, epoch, wire, isLeaseExtended)
     if tonumber(knownEpoch) >= epoch then
       if not isLeaseExtended then return end
       epoch, wire = tonumber(knownEpoch), knownWire
-    else
+    elseif state and knownWire == state.rule and wire ~= knownWire then
       haveRulesChanged = true
     end
-  else
-    haveRulesChanged = true
   end
+  haveRulesChanged = haveRulesChanged or isStricter(wire)
   redis.call('HSET', RULES, controller, string.format('%d|%.0f|%s', epoch,
     now + lease, wire))
 end
@@ -316,11 +324,11 @@ elseif operation == 'forget' then
   for index = 3, #ARGV, 2 do
     local known = redis.call('HGET', RULES, ARGV[index])
     -- A newer rule may have overtaken this call.
-    if known
-      and tonumber(string.match(known, '^%d+')) <= tonumber(ARGV[index + 1]) then
+    local epoch, wire = string.match(known or '', '^(%d+)|%d+|(.*)$')
+    if epoch and tonumber(epoch) <= tonumber(ARGV[index + 1]) then
       redis.call('HDEL', RULES, ARGV[index])
       -- The next start decides, because it may bring the rule that follows.
-      if state then state.checked = 0 end
+      if state and wire == state.rule then state.checked = 0 end
     end
   end
 end

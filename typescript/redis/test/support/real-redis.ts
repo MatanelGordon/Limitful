@@ -33,21 +33,34 @@ export type Client = Awaited<ReturnType<typeof connect>>;
 export function useRedis() {
   // Real round trips take their time on a busy machine.
   vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
-  let client: Client;
+  let connected: Client | undefined;
+  const client = (): Client => {
+    if (connected === undefined) throw new Error("There is no connection.");
+    return connected;
+  };
   beforeAll(async () => {
-    client = await connect();
+    // Without this, a Redis that is missing would only look like a slow one.
+    const probe = createClient({
+      url: REDIS_URL as string,
+      socket: { reconnectStrategy: false },
+    });
+    probe.on("error", () => undefined);
+    await probe.connect();
+    probe.destroy();
+    connected = await connect();
   });
   afterAll(async () => {
-    const mine = await client.keys(`${RUN}*`);
-    for (const key of mine) await client.del(key);
-    await client.close();
+    if (connected === undefined) return;
+    const mine = await connected.keys(`${RUN}*`);
+    for (const key of mine) await connected.del(key);
+    await connected.close();
   });
   return {
     get client(): Client {
-      return client;
+      return client();
     },
     get adapter() {
-      return createNodeRedisAdapter(client satisfies NodeRedisClient);
+      return createNodeRedisAdapter(client() satisfies NodeRedisClient);
     },
     prefix: () => `${RUN}:${randomUUID().slice(0, 8)}`,
   };

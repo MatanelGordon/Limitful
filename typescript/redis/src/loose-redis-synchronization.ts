@@ -13,6 +13,7 @@ import {
   type OwnedHealthcheck,
   readMembership,
   readShare,
+  rejectOptions,
   type SharedHealthcheck,
 } from "./internal/provider-options.js";
 import {
@@ -26,7 +27,10 @@ export interface LooseRedisSynchronization extends SynchronizationProvider {
 }
 
 type LooseOptions = Readonly<{
-  /** How often the number of live processes is taken over. Defaults to 1 minute. */
+  /**
+   * How often a lower number of live processes is taken over. A higher one
+   * counts from the next heartbeat. Defaults to 1 minute.
+   */
   resampleEvery?: Duration | undefined;
   outage?: OutageOptions | undefined;
 }>;
@@ -54,13 +58,17 @@ const CAPABILITIES: ReadonlySet<SynchronizationCapability> = new Set([
 export function createLooseRedisSynchronization(
   options: LooseRedisSynchronizationOptions,
 ): LooseRedisSynchronization {
+  rejectOptions(options, ["recheckEvery"], "createRedisSynchronization()");
   const { onListenerError } = options;
   const resampleEvery = requireDuration(
     "resampleEvery",
     options.resampleEvery ?? minutes(1),
   );
   requireOptionalFunction("onListenerError", onListenerError);
-  const { membership, isOwned } = readMembership(options);
+  const { membership, isOwned } = readMembership(options, [
+    "adapter",
+    "backendTimeout",
+  ]);
   const share = readShare(options.outage, () => scopes.instances);
   const scopes: LooseScopes = new LooseScopes(
     membership,

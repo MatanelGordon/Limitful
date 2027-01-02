@@ -33,6 +33,8 @@ type ThroughputClaim = Extract<
 
 const LEASE = "45000";
 
+const rulesKey = (prefix: string) => `{${prefix}}:rate:rules`;
+
 const waitOf = (decision: ClaimDecision): number => {
   if (decision.type === "granted") return 0;
   const { retry } = decision;
@@ -214,6 +216,22 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     await run("touch", "live", 1, loose);
     clock.skip(100);
     expect(await run("claim", "live", 1, loose, "5", 5)).toEqual([1, 0]);
+  });
+
+  // Groups come and go, each with an ID of its own.
+  it("keeps no rule of controllers that are gone", async () => {
+    const clock = new VirtualClock();
+    const prefix = redis.prefix();
+    const run = scriptAt(clock, prefix);
+    const loose = encodeRule(sliding);
+    const many = Array.from({ length: 300 }, (_, index) => `group/${index}`);
+    await Promise.all(many.map((id) => run("claim", id, 1, loose, id, 1)));
+    await run("forget", ...many.slice(0, 200).flatMap((id) => [id, 1]));
+    expect(await redis.client.hLen(rulesKey(prefix))).toBe(100);
+    // The process of the others has crashed.
+    clock.skip(60_000);
+    await run("claim", "live", 1, loose, "last", 1);
+    expect(await redis.client.hKeys(rulesKey(prefix))).toEqual(["live"]);
   });
 
   it("does not lose a newer rule to a call that was overtaken", async () => {

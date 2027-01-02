@@ -12,7 +12,7 @@ import type {
   RedisHealthEvent,
   RedisHealthSnapshot,
 } from "../healthcheck.js";
-import { callRedis, type Connection } from "./call.js";
+import { callRedis, type Connection, setDeadline } from "./call.js";
 import { EventHub } from "./event-hub.js";
 import { type Keys, keysFor } from "./keys.js";
 import { fail, succeed, toLimitfulPromise } from "./results.js";
@@ -61,9 +61,12 @@ export class Membership implements RedisHealthcheck {
   #generation = 0;
   #beat: Promise<void> | undefined;
   #timer: ClockTimer | undefined;
-  /** Claims wait for this: the first heartbeat, or a recovery in progress. */
-  #settling: Promise<void> | undefined;
+  /** The first heartbeat, until it is answered. */
+  #joining: Promise<void> | undefined;
+  /** The heartbeat that is bringing Redis up to date after an outage. */
+  #recovering: Promise<void> | undefined;
   #isStarted = false;
+  #hasJoined = false;
   #closed: LimitfulPromise<void, RedisCloseError> | undefined;
 
   constructor(options: MembershipOptions) {
@@ -87,13 +90,17 @@ export class Membership implements RedisHealthcheck {
     return this.#generation;
   }
 
-  /** Joins on first use, and then waits while the health is being settled. */
-  async ready(): Promise<void> {
-    if (!this.#isStarted && this.#closed === undefined) {
-      this.#isStarted = true;
-      this.#settling = this.#startBeat();
-    }
-    while (this.#settling !== undefined) await this.#settling;
+  /**
+   * Joins on first use, and waits for the answer. Resolves to false if that
+   * took longer than one call may take, counted from `since`.
+   */
+  joined(since: number): Promise<boolean> {
+    return this.#waitFor(() => this.#joining, since);
+  }
+
+  /** The same, and also waits for a recovery in progress. */
+  settled(since: number): Promise<boolean> {
+    return this.#waitFor(() => this.#joining ?? this.#recovering, since);
   }
 
   /** Reports a failed call that was sent in `generation`. */
@@ -129,10 +136,35 @@ export class Membership implements RedisHealthcheck {
     return this.#closed;
   }
 
+  async #waitFor(
+    pending: () => Promise<void> | undefined,
+    since: number,
+  ): Promise<boolean> {
+    if (!this.#isStarted && this.#closed === undefined) {
+      this.#isStarted = true;
+      this.#joining = this.#startBeat();
+    }
+    const { clock, timeout } = this.connection;
+    for (let work = pending(); work !== undefined; work = pending()) {
+      const left = Math.max(0, since + timeout - clock.now());
+      const isInTime = await new Promise<boolean>((resolve) => {
+        const cancel = setDeadline(clock, left, () => resolve(false));
+        // A heartbeat never rejects.
+        void work?.then(() => {
+          cancel();
+          resolve(true);
+        });
+      });
+      if (!isInTime) return false;
+    }
+    return true;
+  }
+
   #startBeat(): Promise<void> {
     const beat = this.#runBeat().finally(() => {
       this.#beat = undefined;
-      this.#settling = undefined;
+      this.#joining = undefined;
+      this.#recovering = undefined;
       this.#schedule();
     });
     this.#beat = beat;
@@ -140,8 +172,7 @@ export class Membership implements RedisHealthcheck {
   }
 
   async #runBeat(): Promise<void> {
-    const generation = this.#generation;
-    const isRecovering = this.#health === "degraded";
+    let generation = this.#generation;
     try {
       const reply = (await callRedis(this.connection, {
         script: HEARTBEAT,
@@ -149,10 +180,20 @@ export class Membership implements RedisHealthcheck {
         args: [this.instanceId, String(this.staleAfter)],
       })) as readonly RedisReply[];
       const count = Number(reply[0]);
-      this.#announceEvicted(reply.slice(1));
+      if (this.#hasJoined && Number(reply[1]) === 1) {
+        // Its claims are probably gone too, so this is an outage like any other.
+        const cause = new Error(
+          "Redis no longer knew this process. It lost data, or this process was silent for longer than staleAfter.",
+        );
+        this.lost(cause, generation);
+        generation = this.#generation;
+      }
+      this.#hasJoined = true;
+      const isRecovering = this.#health === "degraded";
+      this.#announceEvicted(reply.slice(2));
       this.#count(count);
       // Nothing new starts until Redis knows what is running.
-      if (isRecovering) this.#settling = this.#beat;
+      if (isRecovering) this.#recovering = this.#beat;
       await this.#synchronize();
       if (!isRecovering || this.#closed !== undefined) return;
       this.#changeHealth("healthy", count);

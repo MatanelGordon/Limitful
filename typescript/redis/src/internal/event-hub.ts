@@ -20,23 +20,28 @@ export class EventHub<Event extends object> {
   emit(event: Event): void {
     Object.freeze(event);
     for (const { listener } of Array.from(this.#listeners)) {
-      try {
-        // `void` in the listener type also admits async functions.
-        const returned: unknown = listener(event);
-        if (returned instanceof Promise) {
-          returned.catch((error: unknown) => this.#report(error));
-        }
-      } catch (error) {
-        this.#report(error);
-      }
+      callSafely(() => listener(event), this.#onListenerError);
     }
   }
+}
 
-  #report(error: unknown): void {
+/** Runs code of the application, and reports what it throws now or later. */
+export function callSafely(
+  // `void` in the type of a listener also admits async functions.
+  call: () => unknown,
+  onError: ((error: unknown) => void) | undefined,
+): void {
+  const report = (error: unknown): void => {
     try {
-      this.#onListenerError?.(error);
+      onError?.(error);
     } catch {
       // The hook is the last place a telemetry failure can go.
     }
+  };
+  try {
+    const returned = call();
+    if (returned instanceof Promise) returned.catch(report);
+  } catch (error) {
+    report(error);
   }
 }

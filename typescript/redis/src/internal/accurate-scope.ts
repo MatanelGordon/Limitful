@@ -26,14 +26,8 @@ type Denial = Extract<ClaimDecision, Readonly<{ type: "denied" }>>;
 
 type Entry = readonly [id: string, request: SynchronizationClaim];
 
-/** A start that Redis may not know about. */
-type Uncounted = Readonly<{
-  request: ThroughputClaim;
-  /** Local time of the start. */
-  at: number;
-  /** It was sent, so Redis may have counted it although no answer came. */
-  wasSent: boolean;
-}>;
+/** A start that Redis has not counted yet, and the local time of it. */
+type Uncounted = Readonly<{ request: ThroughputClaim; at: number }>;
 
 export type AccurateScopeOptions = Readonly<{
   name: string;
@@ -50,6 +44,8 @@ const REMEMBERED_DENIALS = 1_024;
 const REMEMBERED_CONTROLLERS = 1_024;
 /** Keeps one script call short, because Redis does nothing else meanwhile. */
 const BATCH = 500;
+/** Batches on their way at the same time, so that a recovery does not flood Redis. */
+const PARALLEL_BATCHES = 4;
 
 type UsedRule = Readonly<{ wire: string; epoch: number }>;
 
@@ -63,6 +59,8 @@ export class AccurateScope {
   /** Claims that Redis may still hold although they are over. */
   readonly #removals = new Map<string, SynchronizationClaim>();
   readonly #uncounted = new Map<string, Uncounted>();
+  /** Granted locally, and never mentioned to Redis. */
+  readonly #unsent = new Set<string>();
   readonly #denials = new RecentMap<Denial>(REMEMBERED_DENIALS);
   readonly #working = new Set<Promise<unknown>>();
   /** The newest rule of every open controller. Heartbeats extend their leases. */
@@ -99,13 +97,10 @@ export class AccurateScope {
     const { request } = claim;
     const id = this.#idOf(request.identity);
     void this.#options.local.release(claim, { signal: NEVER });
-    if (request.type === "throughput") {
-      const uncounted = this.#uncounted.get(id);
-      this.#uncounted.delete(id);
-      if (uncounted !== undefined && !uncounted.wasSent) return;
-    } else if (!this.#held.delete(id)) {
-      return;
-    }
+    this.#uncounted.delete(id);
+    const wasHeld = this.#held.delete(id);
+    if (this.#unsent.delete(id)) return;
+    if (request.type !== "throughput" && !wasHeld) return;
     this.#removals.set(id, request);
     // While closing, `close` removes it.
     if (!this.#isClosed) await this.#track(this.#removeNow([[id, request]]));
@@ -130,8 +125,9 @@ export class AccurateScope {
   /** Listeners ask again, because what they know about the limit is outdated. */
   healthChanged(): void {
     this.#listeners.signal();
-    if (this.#isHealthy && this.#removals.size > 0) {
-      void this.#track(this.#removeNow(Array.from(this.#removals)));
+    if (this.#isHealthy && this.#removals.size + this.#unsent.size > 0) {
+      // What ended or started while the recovery was finishing.
+      void this.#track(this.#tell(() => this.#catchUp()));
     }
   }
 
@@ -145,7 +141,10 @@ export class AccurateScope {
     this.#listeners.signal();
     await Promise.allSettled(Array.from(this.#working));
     this.#stopLocal();
-    for (const [id, { request }] of this.#held) this.#removals.set(id, request);
+    for (const [id, { request }] of this.#held) {
+      if (!this.#unsent.has(id)) this.#removals.set(id, request);
+    }
+    this.#unsent.clear();
     this.#held.clear();
     this.#uncounted.clear();
     await this.#remove(Array.from(this.#removals));
@@ -166,15 +165,18 @@ export class AccurateScope {
   ): Promise<ClaimDecision | undefined> {
     const { membership } = this.#options;
     const id = this.#idOf(request.identity);
+    const askedAt = membership.connection.clock.now();
     let wasSent = false;
     for (;;) {
-      await membership.ready();
+      const isSettled = await membership.settled(askedAt);
       if (this.#isClosed) break;
       const held = this.#held.get(id);
       if (held !== undefined) return { type: "granted", claim: held };
       const denial = this.#denials.get(id);
       if (denial !== undefined) return denial;
-      if (!this.#isHealthy) return this.#decideLocally(id, request, wasSent);
+      if (!isSettled || !this.#isHealthy) {
+        return this.#decideLocally(id, request, wasSent);
+      }
 
       const { generation } = membership;
       wasSent = true;
@@ -255,10 +257,11 @@ export class AccurateScope {
     // Registered before the first await, so a recovery cannot miss it.
     if (request.type === "throughput") {
       const at = this.#options.membership.connection.clock.now();
-      this.#uncounted.set(id, { request, at, wasSent });
+      this.#uncounted.set(id, { request, at });
     } else {
       this.#held.set(id, claim);
     }
+    if (!wasSent) this.#unsent.add(id);
     const answer = await this.#options.local.claim(request, { signal: NEVER });
     const decision = valueOf(answer);
     if (decision.type === "granted") {
@@ -267,6 +270,7 @@ export class AccurateScope {
     }
     this.#held.delete(id);
     this.#uncounted.delete(id);
+    this.#unsent.delete(id);
     // Redis may have granted it before the answer got lost.
     if (wasSent) this.#removals.set(id, request);
     return decision;
@@ -278,6 +282,7 @@ export class AccurateScope {
     for (const [id, { at, request }] of this.#uncounted) {
       if (at + memoryOf(request.rule) > now) return;
       this.#uncounted.delete(id);
+      this.#unsent.delete(id);
     }
   }
 
@@ -307,7 +312,7 @@ export class AccurateScope {
 
   async #reconcile(): Promise<void> {
     await this.#remove(Array.from(this.#removals));
-    await this.#extendLeases();
+    await this.#extendLeases(Array.from(this.#held.keys()));
     await this.#countStarts();
     await this.#extendRules();
     // What ended while its lease was being extended.
@@ -315,6 +320,13 @@ export class AccurateScope {
     // Another process may have returned credits or changed the rule, and there
     // is no message about it. So waiting jobs ask again once per heartbeat.
     this.#signalWaiting();
+  }
+
+  /** Sends only what Redis has not heard of. */
+  async #catchUp(): Promise<void> {
+    await this.#remove(Array.from(this.#removals));
+    await this.#extendLeases(Array.from(this.#unsent));
+    await this.#countStarts();
   }
 
   /** Removes these claims. They leave `#removals` only when Redis has confirmed. */
@@ -335,17 +347,24 @@ export class AccurateScope {
     });
   }
 
-  async #extendLeases(): Promise<void> {
-    const held = Array.from(
-      this.#held,
-      ([id, { request }]) => [id, request] as const,
-    );
+  async #extendLeases(ids: readonly string[]): Promise<void> {
+    const held = ids.flatMap((id): Entry[] => {
+      const claim = this.#held.get(id);
+      return claim === undefined ? [] : [[id, claim.request]];
+    });
     await this.#inBatches(held, async (batch) => {
       const [[, first]] = batch as [[string, ConcurrencyClaim]];
-      const ids = batch.map(([id]) => id);
-      await this.#run(HOLD, this.#keysOf(first), [this.#lease, ...ids]);
-      for (const [id, request] of batch) {
-        if (!this.#held.has(id)) this.#removals.set(id, request);
+      for (const [id] of batch) this.#unsent.delete(id);
+      try {
+        await this.#run(HOLD, this.#keysOf(first), [
+          this.#lease,
+          ...batch.map(([id]) => id),
+        ]);
+      } finally {
+        // Redis may have extended it after it was removed.
+        for (const [id, request] of batch) {
+          if (!this.#held.has(id)) this.#removals.set(id, request);
+        }
       }
     });
   }
@@ -389,6 +408,7 @@ export class AccurateScope {
         const { cost } = request as ThroughputClaim;
         return [id, String(cost), String(Math.max(0, now - at))];
       });
+      for (const [id] of batch) this.#unsent.delete(id);
       await this.#rate("record", [...this.#ruleOf(first), ...operands]);
       for (const [id, request] of batch) {
         if (!this.#uncounted.delete(id)) this.#removals.set(id, request);
@@ -417,9 +437,13 @@ export class AccurateScope {
       }
       batch.push(entry);
     }
-    const outcomes = await Promise.allSettled(sending.map(send));
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected") throw outcome.reason;
+    while (sending.length > 0) {
+      const outcomes = await Promise.allSettled(
+        sending.splice(0, PARALLEL_BATCHES).map(send),
+      );
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") throw outcome.reason;
+      }
     }
   }
 

@@ -95,12 +95,13 @@ export class FakeRedis {
     switch (script.name) {
       case "heartbeat": {
         const members = this.#set(keys[0] as string);
+        const isNew = members.has(first) ? 0 : 1;
         members.set(first, this.now);
         const dead = [...members].filter(
           ([, at]) => at < this.now - Number(second),
         );
         for (const [member] of dead) members.delete(member);
-        return [members.size, ...dead.map(([member]) => member)];
+        return [members.size, isNew, ...dead.map(([member]) => member)];
       }
       case "leave":
         return Number(this.#set(keys[0] as string).delete(first));

@@ -15,11 +15,14 @@ export type Keys = Readonly<{
   rate: (scope: string) => readonly [string, string, string];
 }>;
 
+/** Separates a scope name from the prefix. A prefix must not contain it. */
+export const SCOPE_SEGMENT = "claims-of";
+
 export function keysFor(prefix: string): Keys {
   const tagged = (scope: string) => `${prefix}:{${prefix}:${escape(scope)}}`;
   return Object.freeze<Keys>({
     members: `${prefix}:members`,
-    claims: (scope) => [`${prefix}:claims:${escape(scope)}`],
+    claims: (scope) => [`${prefix}:${SCOPE_SEGMENT}:${escape(scope)}`],
     groupedClaims: (scope, group) => [
       `${tagged(scope)}:group:${group}`,
       `${tagged(scope)}:groups`,

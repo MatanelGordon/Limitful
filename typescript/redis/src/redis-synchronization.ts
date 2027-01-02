@@ -14,6 +14,7 @@ import {
   type OwnedHealthcheck,
   readMembership,
   readShare,
+  rejectOptions,
   type SharedHealthcheck,
 } from "./internal/provider-options.js";
 import { ScopeMap } from "./internal/scope-map.js";
@@ -72,6 +73,11 @@ const CAPABILITIES: ReadonlySet<SynchronizationCapability> = new Set([
 export function createRedisSynchronization(
   options: RedisSynchronizationOptions,
 ): RedisSynchronization {
+  rejectOptions(
+    options,
+    ["resampleEvery"],
+    "createLooseRedisSynchronization()",
+  );
   const { backendTimeout, onListenerError } = options;
   const recheckEvery = requireDuration(
     "recheckEvery",

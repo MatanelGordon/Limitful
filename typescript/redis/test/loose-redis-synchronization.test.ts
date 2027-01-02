@@ -4,6 +4,8 @@ import { ManualTask } from "../../main/test/support/tasks.js";
 import { settle, VirtualClock } from "../../main/test/support/virtual-clock.js";
 import {
   createLooseRedisSynchronization,
+  createRedisHealthcheck,
+  createRedisSynchronization,
   type LooseRedisSynchronizationOptions,
 } from "../src/index.js";
 import {
@@ -67,6 +69,9 @@ const joinTwo = async () => {
   return [item(all, 0), item(all, 1)] as const;
 };
 
+const createHealthcheck = () =>
+  createRedisHealthcheck({ adapter: redis.adapter(), clock });
+
 const inGroup = (group: string) => () => grouped(group, 4, 6);
 
 describe("LooseRedisSynchronization", () => {
@@ -107,19 +112,57 @@ describe("LooseRedisSynchronization", () => {
   });
 
   // SP-025
-  it("exceeds the limit after a join only until the next sample", async () => {
+  it("exceeds the limit after a join only until the next heartbeat", async () => {
     const a = item(await join(1), 0);
     const held = await takeAll(a.scope, () => concurrency(4));
     expect(held).toHaveLength(4);
     const b = startProcess();
     expect(await takeAll(b.scope, () => concurrency(4))).toHaveLength(2);
-    await clock.advance(59_000);
     await giveBack(a.scope, item(held, 0));
-    expect(await takeAll(a.scope, () => concurrency(4))).toHaveLength(1);
-    await clock.advance(1_000);
+    await giveBack(a.scope, await take(a.scope, concurrency(4)));
+    await clock.advance(10_000);
+    expect(a.scope.snapshot().instances).toBe(2);
     await giveBack(a.scope, item(held, 1));
     expect(await takeAll(a.scope, () => concurrency(4))).toHaveLength(0);
-    expect(a.scope.snapshot().instances).toBe(2);
+  });
+
+  // SP-025
+  it("takes over a lower count with the next sample", async () => {
+    const [a, b] = await joinTwo();
+    (await b.synchronization.close()).orThrow();
+    await clock.advance(30_000);
+    expect(await takeAll(a.scope, () => concurrency(4))).toHaveLength(2);
+    await clock.advance(30_000);
+    expect(await takeAll(a.scope, () => concurrency(4))).toHaveLength(2);
+    expect(a.scope.snapshot().instances).toBe(1);
+  });
+
+  it("takes back a claim that was released before its answer came", async () => {
+    redis.latency = 50;
+    const { scope } = startProcess();
+    const request = concurrency(1);
+    const pending = take(scope, request);
+    await settle();
+    await giveBack(scope, { request, coordinated: false });
+    await clock.advance(50);
+    await pending;
+    await take(scope, concurrency(1));
+  });
+
+  it("does not wait for the recovery of an accurate synchronizer", async () => {
+    const healthcheck = createHealthcheck();
+    const accurate = createRedisSynchronization({ healthcheck }).scope("a");
+    const loose = createLooseRedisSynchronization({ healthcheck }).scope("b");
+    await take(accurate, concurrency(4));
+    redis.isDown = true;
+    await clock.advance(10_000);
+    redis.isDown = false;
+    redis.latency = 400;
+    await clock.advance(1_500);
+    expect(redis.names.at(-1)).toBe("hold");
+    const before = clock.now();
+    await take(loose, concurrency(4));
+    expect(clock.now()).toBe(before);
   });
 
   it("asks a denied job to come back for the next sample", async () => {
@@ -185,10 +228,25 @@ describe("LooseRedisSynchronization", () => {
     expect(clock.pendingTimers).toBe(0);
   });
 
-  it("rejects a wrong option at creation", () => {
-    expect(() => startProcess({ resampleEvery: ms(0) })).toThrow(
-      "resampleEvery",
-    );
+  it.each<[string, () => Record<string, unknown>]>([
+    ["resampleEvery", () => ({ resampleEvery: -1 })],
+    ["recheckEvery", () => ({ recheckEvery: ms(5) })],
+    ["adapter", () => ({ healthcheck: createHealthcheck(), adapter: {} })],
+    [
+      "backendTimeout",
+      () => ({
+        healthcheck: createHealthcheck(),
+        backendTimeout: ms(5),
+      }),
+    ],
+  ])("rejects a wrong %s at creation", (name, options) => {
+    const given = options();
+    expect(() =>
+      createLooseRedisSynchronization({
+        ...("healthcheck" in given ? {} : { adapter: redis.adapter() }),
+        ...given,
+      } as LooseRedisSynchronizationOptions),
+    ).toThrow(name);
   });
 
   // SP-027
