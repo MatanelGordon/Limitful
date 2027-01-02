@@ -176,6 +176,8 @@ impl Log<ControllerEvent> {
     }
 }
 
+// Awaited by most test files; the lint fires in those that do not use it.
+#[allow(clippy::unused_async)]
 pub async fn ok() -> Result<(), Infallible> {
     Ok(())
 }

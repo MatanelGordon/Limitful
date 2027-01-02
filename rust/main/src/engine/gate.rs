@@ -2,7 +2,7 @@
 
 use tokio::time::Instant;
 
-use super::credits::Credits;
+use super::{credits::Credits, window::Rule};
 use crate::{Error, JobOptions, error::Refusal};
 
 /// Whether a job could start at the moment asked about.
@@ -25,7 +25,39 @@ pub(crate) enum Gate {
     Credits(Box<Credits>),
 }
 
+/// What a gate shows at one moment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GateReading {
+    Slots {
+        limit: usize,
+        effective: usize,
+    },
+    Credits {
+        /// The rule in force.
+        rule: Rule,
+        available: u32,
+        quota_balance: Option<u32>,
+        generation: u64,
+    },
+}
+
 impl Gate {
+    pub(super) fn read(&mut self, now: Instant) -> GateReading {
+        match self {
+            Self::Slots { limit, effective } => GateReading::Slots {
+                limit: *limit,
+                effective: *effective,
+            },
+            Self::Credits(credits) => GateReading::Credits {
+                // First, because it applies a staged rule that is due.
+                available: credits.available(now),
+                rule: credits.rate.rule,
+                quota_balance: credits.quota.as_ref().map(|quota| quota.credits),
+                generation: credits.generation,
+            },
+        }
+    }
+
     /// `now` must not go back between calls.
     pub(crate) fn readiness(&mut self, cost: u32, in_flight: usize, now: Instant) -> Readiness {
         match self {

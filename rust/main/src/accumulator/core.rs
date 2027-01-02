@@ -185,11 +185,14 @@ where
             }
             closed = closed.or(effects.closed);
         }
-        self.hub.deliver();
-        // After the events: whoever waits for `closed` has been told everything.
         if let Some(closer) = closed {
-            let _ = closer.complete(());
+            // Behind the last event, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers.
+            self.hub.push_then(move || {
+                let _ = closer.complete(());
+            });
         }
+        self.hub.deliver();
     }
 
     /// Hands one item over. Runs on the first poll of its `Submit`.

@@ -243,6 +243,9 @@ impl StartEstimate {
 #[must_use]
 pub struct Subscription(());
 impl Subscription {
+    pub fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
+        todo!()
+    }
     pub fn detach(self) {
         todo!()
     }

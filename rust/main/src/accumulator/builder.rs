@@ -288,7 +288,8 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     /// one: the listeners given earlier stay.
     ///
     /// Listeners run one at a time, in commit order, with no lock held, on the
-    /// task that caused the event: keep them cheap.
+    /// task that caused the event: keep them cheap. Call it once per listener:
+    /// each call adds one, and they are called in the order they were added.
     pub fn on_event(self, listener: impl Fn(&AccumulatorEvent) + Send + Sync + 'static) -> Self {
         self.with(|config| config.listeners.push(Arc::new(listener)))
     }
@@ -469,13 +470,7 @@ where
             tokio_time: config.clock.is_none(),
         };
         let clock = config.clock.unwrap_or_else(|| Arc::new(TokioClock));
-        // Every listener stays, in the order given.
-        let mut listeners = config.listeners.into_iter();
-        let hub = Hub::new(listeners.next());
-        for listener in listeners {
-            hub.subscribe(move |event: &AccumulatorEvent| listener(event))
-                .detach();
-        }
+        let hub = Hub::new(config.listeners);
         Ok(AsyncAccumulator::from_inner(Inner::new(
             limits,
             config.parts,

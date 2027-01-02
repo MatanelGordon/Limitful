@@ -72,7 +72,8 @@ impl Engine {
     /// A panicking sampler holds the current value and is counted.
     fn call_sampler(&self, sampler: &Sampler, context: SampleContext) -> Option<usize> {
         let sampled = catch_unwind(AssertUnwindSafe(|| (sampler.sample)(&context)));
-        sampled.unwrap_or_else(|_| {
+        sampled.unwrap_or_else(|payload| {
+            crate::events::drop_quietly(payload);
             self.lock().sampling.panics += 1;
             None
         })
