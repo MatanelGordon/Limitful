@@ -74,6 +74,48 @@ describe("the limit on active groups", () => {
     expect(controller.snapshot().activeGroups).toBe(2);
   });
 
+  // DGC-016
+  it("removes only as many expired groups as a call needs", async () => {
+    const { clock, controller, finishAll, ofType, run } = setup({
+      maxActiveGroups: 3,
+    });
+    for (const [id, key] of ["a", "b", "c"].entries()) void run(call(id, key));
+    await finishAll();
+    clock.skip(TTL);
+    void run(call(3, "d"));
+    expect(ofType("group-evicted")).toMatchObject([{ group: "a" }]);
+    await clock.advance(0);
+    expect(controller.snapshot()).toMatchObject({
+      activeGroups: 1,
+      evictedGroups: 3,
+    });
+  });
+
+  // DGC-009: one timer callback must not hold up the event loop for long
+  it("removes many expired groups in several turns", async () => {
+    const source = setup();
+    const { clock } = source;
+    const evictedPerTurn: number[] = [];
+    const { controller, finishAll, run } = setup({
+      maxActiveGroups: 1_000,
+      clock: {
+        now: () => clock.now(),
+        setTimer: (callback, delay) =>
+          clock.setTimer(() => {
+            const before = controller.snapshot().evictedGroups;
+            callback();
+            evictedPerTurn.push(controller.snapshot().evictedGroups - before);
+          }, delay),
+      },
+    });
+    for (let id = 0; id < 1_000; id++) void run(call(id, `t${id}`));
+    await finishAll();
+    await clock.advance(TTL);
+    expect(controller.snapshot().activeGroups).toBe(0);
+    expect(Math.max(...evictedPerTurn)).toBeLessThanOrEqual(256);
+    expect(clock.pendingTimers).toBe(0);
+  });
+
   // DGC-017
   it("holds when a resolver or a listener creates groups itself", () => {
     const { controller, run } = setup({

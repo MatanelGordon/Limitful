@@ -291,6 +291,60 @@ describe("eviction of a group with an adaptive policy", () => {
   });
 });
 
+/** Samples far less often than idle groups are removed. */
+const slowPolicy = () =>
+  setupAdaptive(
+    rate(4),
+    {},
+    {
+      every: seconds(10),
+      classify: ({ ok }) => ({ type: ok ? "success" : "throttled" }),
+    },
+  );
+
+describe("outcomes that the policy has not seen yet", () => {
+  // DGC-009, AC-012: a burst shorter than a sample would never be answered
+  it("keep the group of a throttled call until the next sample", async () => {
+    const { clock, controller, finishAll, load, manual, task } = slowPolicy();
+    manual.propose = ({ outcome }) =>
+      outcome.type === "throttled" ? set(1) : NOMINAL;
+    load(1);
+    await settle();
+    task.fail(0, new Error("429"));
+    await clock.advance(9_999);
+    expect(controller.snapshot().activeGroups).toBe(1);
+    await clock.advance(1);
+    expect(manual.samples).toMatchObject([{ outcomes: { throttled: 1 } }]);
+
+    load(4);
+    await settle();
+    expect(controller.snapshot()).toMatchObject({ inFlight: 1, queued: 3 });
+    for (let turn = 0; turn < 4; turn++) await finishAll();
+    await clock.advance(20_000);
+    expect(controller.snapshot().activeGroups).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("go once the sample has been answered with the normal limit", async () => {
+    const { clock, controller, load, manual, task } = slowPolicy();
+    load(1);
+    await settle();
+    task.fail(0, new Error("429"));
+    await clock.advance(10_000 + TTL);
+    expect(manual.samples).toHaveLength(1);
+    expect(controller.snapshot().activeGroups).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("do not keep the group if nothing was throttled", async () => {
+    const { clock, controller, finishAll, load } = slowPolicy();
+    load(1);
+    await finishAll();
+    await clock.advance(TTL);
+    expect(controller.snapshot().activeGroups).toBe(0);
+  });
+});
+
 /** Knows which pending timers would keep a process running. */
 const recordingClock = (clock: Clock) => {
   const foreground = new Set<object>();

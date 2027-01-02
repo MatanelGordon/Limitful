@@ -1,7 +1,6 @@
 import type {
   CloseOptions,
   ControllerState,
-  JobTotals,
   StartEstimate,
 } from "../../controller.js";
 import type { Duration } from "../../duration.js";
@@ -16,12 +15,14 @@ import { deferResult, type LimitfulPromise, succeed } from "../../result.js";
 import type { SynchronizationSnapshot } from "../../synchronization/types.js";
 import { invalidCallOptions } from "../call-options.js";
 import { readCloseMode, waitUnlessAborted } from "../closing.js";
+import { Counts } from "../counts.js";
 import { Effects } from "../effects.js";
 import { EventHub } from "../event-hub.js";
 import { createCounter, createId } from "../identity.js";
 import type { CallError } from "../job.js";
 import type { Owner } from "../options.js";
 import { type CallIdentity, type EventBody, Reporter } from "../reporter.js";
+import { RecentMap } from "../synchronization/recent-map.js";
 import { TimeQueue } from "../time-queue.js";
 import type { Destination, Refusal, Route } from "../wrap.js";
 import { GlobalLimit } from "./global-limit.js";
@@ -38,6 +39,9 @@ export type DynamicGroupsOptions = Readonly<{
 }>;
 
 type CloseMode = "drain" | "cancel-pending";
+
+/** Groups looked at before other work on the event loop gets a turn. */
+const EXPIRIES_PER_TURN = 256;
 
 /** What a caller without types may ask about by leaving out the call. */
 const NO_GROUP = {} as DynamicGroupAdmission<string>;
@@ -56,11 +60,16 @@ export class DynamicGroups {
   readonly events: EventHub<DynamicGroupEvent>;
   readonly #options: DynamicGroupsOptions;
   readonly #effects = new Effects();
+  readonly #counts = new Counts();
   readonly #reporter: Reporter;
   /** Groups that calls can go to. */
   readonly #active = new Map<string, Group>();
   /** Also the evicted ones that have not closed yet. */
   readonly #open = new Set<Group>();
+  /** The open ones that have a synchronization scope. */
+  readonly #synchronized = new Set<Group>();
+  /** Of evicted groups with a scope, for when they come back while it is lost. */
+  readonly #lastInstances: RecentMap<number>;
   readonly #globalLimit: GlobalLimit | undefined;
   /** One entry per active group. Its time may be too early, never too late. */
   readonly #expiries: TimeQueue;
@@ -80,8 +89,6 @@ export class DynamicGroups {
   #peak = 0;
   #evicted = 0;
   #refused = 0;
-  /** Totals of groups that no longer exist. */
-  #pastTotals: JobTotals;
 
   constructor(options: DynamicGroupsOptions) {
     const { clock, onListenerError } = options.owner;
@@ -90,17 +97,20 @@ export class DynamicGroups {
     this.#reporter = new Reporter(
       this.id,
       () => clock.now(),
-      this.events as unknown as EventHub<Readonly<{ type: string }>>,
+      this.events,
       this.#effects,
+      this.#counts,
     );
-    this.#pastTotals = this.#reporter.totals();
+    this.#lastInstances = new RecentMap(options.maxActiveGroups);
     this.#globalLimit =
       options.globalConcurrency === undefined
         ? undefined
         : new GlobalLimit(options.globalConcurrency);
-    this.#expiries = new TimeQueue(clock, () => this.#expiries.runDue(), {
-      background: true,
-    });
+    this.#expiries = new TimeQueue(
+      clock,
+      () => this.#expiries.runDue(EXPIRIES_PER_TURN),
+      { background: true },
+    );
     this.#timers = new TimeQueue(clock, () => this.#timers.runDue());
     this.#backgroundTimers = new TimeQueue(
       clock,
@@ -167,20 +177,12 @@ export class DynamicGroups {
 
   snapshot(): DynamicGroupSnapshot {
     const { globalConcurrency, maxActiveGroups } = this.#options;
-    let inFlight = 0;
-    let queued = 0;
-    let waitingForQueue = 0;
-    let totals = addTotals(this.#pastTotals, this.#reporter.totals());
+    const { inFlight, queued, waiting: waitingForQueue } = this.#counts;
     let synchronization: SynchronizationSnapshot = { type: "none" };
-    for (const { scheduler } of this.#open) {
-      const child = scheduler.snapshot();
-      inFlight += child.inFlight;
-      queued += child.queued;
-      waitingForQueue += child.waitingForQueue;
-      totals = addTotals(totals, child.totals);
+    for (const { scheduler } of this.#synchronized) {
       synchronization = combineSynchronization(
         synchronization,
-        child.synchronization,
+        scheduler.snapshot().synchronization,
       );
     }
     const snapshot: DynamicGroupSnapshot = {
@@ -188,7 +190,7 @@ export class DynamicGroups {
       inFlight,
       queued,
       waitingForQueue,
-      totals: Object.freeze(totals),
+      totals: this.#reporter.totals(),
       synchronization,
       activeGroups: this.#active.size,
       maxActiveGroups,
@@ -267,11 +269,12 @@ export class DynamicGroups {
     );
   }
 
-  /** Removes groups that are due, if that is needed for a new one. */
+  /** Removes as many groups that are due as a new one needs. */
   #makeRoom(): boolean {
-    const { maxActiveGroups } = this.#options;
-    if (this.#active.size >= maxActiveGroups) this.#expiries.runDue();
-    return this.#active.size < maxActiveGroups;
+    while (this.#active.size >= this.#options.maxActiveGroups) {
+      if (this.#expiries.runDue(1) === 0) return false;
+    }
+    return true;
   }
 
   #refuseGroup(group: string, jobId: string): Refusal {
@@ -306,9 +309,10 @@ export class DynamicGroups {
         owner,
         clock: shareClock(owner.clock, this.#timers, this.#backgroundTimers),
         events: this.events,
-        effects: this.#effects,
+        shared: { effects: this.#effects, counts: this.#counts },
         globalLimit: this.#globalLimit,
         claimantId: `${this.id}/${this.#nextGroupNumber()}`,
+        lastInstances: this.#lastInstances.get(key),
       });
     } finally {
       this.#resolving.delete(key);
@@ -326,14 +330,20 @@ export class DynamicGroups {
   #add(group: Group): void {
     this.#active.set(group.key, group);
     this.#open.add(group);
+    if (group.policy.connection.scope !== undefined) {
+      this.#synchronized.add(group);
+    }
     this.#peak = Math.max(this.#peak, this.#active.size);
     this.#count(group, 1);
     this.#expireLater(group);
-    this.#announce(() => ({
-      type: "group-created",
-      group: group.key,
-      policy: group.policy.limit.type,
-    }));
+    this.#effects.change(() => {
+      this.#announce(() => ({
+        type: "group-created",
+        group: group.key,
+        policy: group.policy.limit.type,
+      }));
+      group.scheduler.announceStart();
+    });
   }
 
   #count({ policy }: Group, change: 1 | -1): void {
@@ -357,6 +367,12 @@ export class DynamicGroups {
 
   #evict(group: Group): void {
     const { idleForMs } = group;
+    const { lastInstances } = group.scheduler;
+    if (lastInstances !== undefined) {
+      // First deleted, so that it counts as the latest one.
+      this.#lastInstances.delete(group.key);
+      this.#lastInstances.set(group.key, lastInstances);
+    }
     this.#effects.change(() => {
       this.#removeActive(group);
       this.#evicted++;
@@ -408,9 +424,8 @@ export class DynamicGroups {
 
   #forget(group: Group): void {
     if (!this.#open.delete(group)) return;
+    this.#synchronized.delete(group);
     this.#removeActive(group);
-    const { totals } = group.scheduler.snapshot();
-    this.#pastTotals = addTotals(this.#pastTotals, totals);
     this.#finishClosing();
   }
 
@@ -436,16 +451,4 @@ export class DynamicGroups {
   #announce(body: () => EventBody): void {
     this.#effects.change(() => this.#reporter.emit(body));
   }
-}
-
-function addTotals(a: JobTotals, b: JobTotals): JobTotals {
-  return {
-    accepted: a.accepted + b.accepted,
-    started: a.started + b.started,
-    succeeded: a.succeeded + b.succeeded,
-    failed: a.failed + b.failed,
-    rejected: a.rejected + b.rejected,
-    cancelled: a.cancelled + b.cancelled,
-    timedOut: a.timedOut + b.timedOut,
-  };
 }

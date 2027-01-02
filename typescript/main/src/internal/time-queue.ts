@@ -61,15 +61,17 @@ export class TimeQueue {
     this.#arm();
   }
 
-  /** Runs every callback whose time has come, earliest first. */
-  runDue(): void {
-    for (;;) {
+  /** Runs callbacks whose time has come, earliest first. Returns how many, at most `most`. */
+  runDue(most = Infinity): number {
+    let count = 0;
+    for (; count < most; count++) {
       const next = this.#heap.first;
       if (next === undefined || next.at > this.#clock.now()) break;
       this.#heap.remove(next);
       next.run();
     }
     this.#arm();
+    return count;
   }
 
   #arm(): void {

@@ -46,13 +46,15 @@ export type DynamicGroupQueueOptions = Omit<QueueOptions, "maxQueued"> &
     /**
      * Shares the limit of this group with other processes. Use a scope of its
      * own for each group, or their limits are one. `globalConcurrency` is never
-     * shared: it counts the tasks of this controller.
+     * shared: it counts the tasks of this controller, and a call takes one of
+     * its slots while the scope decides. A slow scope can hold up other groups.
      */
     synchronization?: SynchronizationScope | undefined;
     /**
      * Moves the limit of this group with the load, never above `limit`. Not
      * together with `synchronization`. A group is kept while its policy holds
-     * the limit below normal, and until the cooldown after an overclock ends.
+     * the limit below normal, until the cooldown after an overclock ends, and
+     * until the policy has seen every throttled or overloaded call.
      * A policy that never returns to normal without work keeps its groups.
      */
     adaptive?: AdaptiveCapacityPolicy | undefined;
@@ -115,7 +117,11 @@ export type DynamicGroupControllerOptions<
      * group in use is removed. Idle groups that `idleTimeToLive` keeps count too.
      */
     maxActiveGroups: number;
-    /** The most tasks that may run at the same time across all groups. Recommended: group limits add up. */
+    /**
+     * The most tasks that may run at the same time across all groups.
+     * Recommended: group limits add up. With `synchronization`, a call that waits
+     * for the answer of its scope counts too.
+     */
     globalConcurrency?: number | undefined;
   }>;
 
@@ -163,6 +169,7 @@ export type GroupLifecycleEvent =
       Readonly<{ type: "group-created"; policy: "rate" | "throughput" }>)
   | (GroupEnvelope &
       Readonly<{
+        /** Ends the health of its scope too: no `synchronization-recovered` follows. */
         type: "group-evicted";
         policy: "rate" | "throughput";
         idleForMs: number;
@@ -227,7 +234,7 @@ export interface DynamicGroupController<
  *
  * `canStartNow` and `estimateStart` create no group. For one that does not exist
  * yet, they assume that its first call may start, and make room as a call would
- * by removing groups that have been idle for long enough.
+ * by removing a group that has been idle for long enough.
  */
 export function createDynamicGroupController<
   Input extends object,

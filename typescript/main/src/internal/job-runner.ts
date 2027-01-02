@@ -2,6 +2,7 @@ import type { LimitfulError } from "../errors.js";
 import { LimitfulException } from "../result.js";
 import type { Effects } from "./effects.js";
 import type { Job, JobOutcome } from "./job.js";
+import { JobList } from "./job-list.js";
 import type { Lane } from "./lane.js";
 import { threw, timedOut } from "./outcomes.js";
 import type { CallIdentity, JobEventBody, Reporter } from "./reporter.js";
@@ -43,7 +44,7 @@ export const identityOf = (job: Job, lane: Lane): CallIdentity => ({
 export class JobRunner {
   readonly #options: JobRunnerOptions;
   readonly #parts: Parts;
-  readonly #running = new Set<Job>();
+  readonly #running = new JobList();
 
   constructor(options: JobRunnerOptions, parts: Parts) {
     this.#options = options;
@@ -51,7 +52,7 @@ export class JobRunner {
   }
 
   /** The jobs that hold capacity, also those whose caller has gone. */
-  get running(): ReadonlySet<Job> {
+  get running(): JobList {
     return this.#running;
   }
 
@@ -63,7 +64,7 @@ export class JobRunner {
     this.#options.gate.confirm(lane.index, job.cost, job.reservedAt);
     job.stage = "executing";
     job.startedAt = now;
-    this.#running.add(job);
+    this.#running.append(job);
     lane.inFlight++;
     reporter.countStarted();
     const timeout = lane.options.executionTimeout;
@@ -159,7 +160,7 @@ export class JobRunner {
     const lane = this.#laneOf(job);
     this.#parts.effects.change(() => {
       this.settle(job, outcome);
-      this.#running.delete(job);
+      this.#running.remove(job);
       lane.inFlight--;
       this.#options.gate.release(lane.index, job.cost);
       this.#parts.onFreed(job);
@@ -174,7 +175,7 @@ export class JobRunner {
   }
 
   #reportSlot(job: Job, type: "slot-acquired" | "slot-released"): void {
-    const inFlight = this.#running.size;
+    const inFlight = this.#running.length;
     this.#emit(job, () => ({ type, inFlight }));
   }
 

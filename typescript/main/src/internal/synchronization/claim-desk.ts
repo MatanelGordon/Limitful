@@ -23,6 +23,8 @@ export type ClaimSource = Readonly<{
   heldWhileRunning: boolean;
   /** The `controllerId` of every claim. No other scheduler may have the same one. */
   claimantId: string;
+  /** How many processes shared the limit when someone last knew. */
+  lastInstances?: number | undefined;
   describe: (
     identity: ClaimIdentity,
     job: Readonly<{ cost: number }>,
@@ -114,7 +116,7 @@ export class ClaimDesk {
       type: "coordinated",
       mode: scope.mode,
       health: "healthy",
-      instances: undefined,
+      instances: source.lastInstances,
     };
     this.#local = new LocalLimit(
       (limit) => limit / (this.#look().instances ?? 1),
@@ -145,6 +147,11 @@ export class ClaimDesk {
     return (
       this.deciding.size > 0 || this.#unsent > 0 || !this.#returns.isSettled
     );
+  }
+
+  /** What the scope said last, without asking it again. */
+  get lastInstances(): number | undefined {
+    return this.#lastSeen.instances;
   }
 
   /** When a new local share would allow nothing that this one does not. */
@@ -321,6 +328,13 @@ export class ClaimDesk {
   #setBroken(isBroken: boolean): void {
     if (this.#isBroken === isBroken) return;
     this.#isBroken = isBroken;
+    this.#announceHealth();
+  }
+
+  /** For a scope that was degraded already, when nobody could listen yet. */
+  announceStart(): void {
+    if (this.#announcedHealth === "healthy") return;
+    this.#announcedHealth = "healthy";
     this.#announceHealth();
   }
 
