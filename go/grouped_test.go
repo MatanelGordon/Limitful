@@ -524,7 +524,6 @@ func TestGroupsRefuseWhatTheyCannotHonour(t *testing.T) {
 		t.Fatal(err)
 	}
 	share := limitful.WithSynchronization(provider.Scope("a"))
-	policy := limitful.DefaultOverclockPolicy(1)
 	rate := func(options ...limitful.ThroughputOption) limitful.GroupConfig {
 		return limitful.ThroughputGroup(1, 1, limitful.FixedWindow(), limitful.MaxQueued(1), options...)
 	}
@@ -533,12 +532,8 @@ func TestGroupsRefuseWhatTheyCannotHonour(t *testing.T) {
 		options []limitful.DynamicOption
 		want    []string
 	}{
-		"shared slots":  {slotsFor(1, share), nil, []string{"WithSynchronization", "owns the group"}},
-		"shared rate":   {rate(share), nil, []string{"WithSynchronization", "owns the group"}},
-		"adapted slots": {slotsFor(1, limitful.WithAdaptive(policy)), nil, []string{"WithAdaptive", "RateController"}},
-		"adapted rate":  {rate(limitful.WithAdaptive(policy)), nil, []string{"WithAdaptive", "ThroughputController"}},
-		"classified":    {slotsFor(1, limitful.WithClassify(func(error) limitful.OutcomeClass { return 0 })), nil, []string{"WithClassify", "RateController"}},
-		"with safety":   {slotsFor(1, limitful.WithSafety(func() (bool, bool) { return true, true })), nil, []string{"WithSafety", "RateController"}},
+		"shared slots": {slotsFor(1, share), nil, []string{"WithSynchronization", "owns the group"}},
+		"shared rate":  {rate(share), nil, []string{"WithSynchronization", "owns the group"}},
 	} {
 		_, err := limitful.NewDynamicGroupController(sameKey, test.group, 1, 1, test.options...)
 		wantMentions(t, name, err, test.want)

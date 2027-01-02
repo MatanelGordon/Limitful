@@ -317,6 +317,7 @@ func TestGroupsRefuseWhatAScopeCannotDo(t *testing.T) {
 	}{
 		"smooth":   {rate(limitful.WithSmooth(true)), shared, []string{"WithSmooth"}},
 		"spaced":   {rate(limitful.WithMinimumStartSpacing(1)), shared, []string{"WithMinimumStartSpacing"}},
+		"adapted":  {slotsFor(1, limitful.WithAdaptive(limitful.DefaultOverclockPolicy(1))), shared, []string{"WithAdaptive", "WithSynchronization"}},
 		"weak":     {slotsFor(1), limitful.WithSynchronization(weakScope{newManualScope()}), []string{"DynamicGroupController", "AtomicGroupedClaim"}},
 		"timeless": {rate(), limitful.WithSynchronization(timelessScope{newManualScope()}), []string{"AuthoritativeTime"}},
 	} {
@@ -325,6 +326,9 @@ func TestGroupsRefuseWhatAScopeCannotDo(t *testing.T) {
 	}
 	_, err := limitful.NewGroupedRateController(cardAndBank(1, 1), limitful.WithSynchronization(weakScope{newManualScope()}))
 	wantMentions(t, "static", err, []string{"GroupedRateController", "Leases"})
+	adapted := cardAndBank(1, 1, limitful.WithAdaptive(limitful.DefaultOverclockPolicy(1)))
+	_, err = limitful.NewGroupedRateController(adapted, shared)
+	wantMentions(t, "static adapted", err, []string{"WithAdaptive", "WithSynchronization"})
 
 	c, err := limitful.NewDynamicGroupControllerFunc(sameKey,
 		func(string) limitful.GroupConfig { return rate(limitful.WithSmooth(true)) }, time.Minute, 1, shared)

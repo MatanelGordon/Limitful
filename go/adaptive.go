@@ -93,6 +93,15 @@ func (w ConfigWarning) String() string { return w.Setting + ": " + w.Message }
 // or stale, or an outcome could not be classified, no target above Nominal is
 // followed.
 //
+// A lowered limit is no bound for one job with a large Cost. Under a
+// [FixedWindow] or [SlidingWindow] a job that costs more than the limit in
+// force starts once its window is empty, and runs alone in it, so it never
+// holds up the queue for good. It never costs more than the controller's own
+// number.
+//
+// A shutdown ends an overclock, and the policy is not asked any more: a drain
+// runs at the limit in force when it began, which may be a lowered one.
+//
 // Each move of the limit is a [CapacityChanged] event and each refused target a
 // [CapacityRejected] one. Two that happen at the same moment may be delivered
 // in either order, so read the limit in force from the controller's Snapshot

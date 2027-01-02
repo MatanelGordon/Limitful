@@ -99,6 +99,7 @@ type (
 	// AdaptiveOption applies to every utility with an adaptable limit.
 	AdaptiveOption interface {
 		ControllerOption
+		GroupOption
 		WorkerOption
 	}
 	// SamplingOption applies to every utility with a sampled worker count.

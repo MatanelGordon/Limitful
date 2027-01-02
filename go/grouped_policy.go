@@ -32,6 +32,7 @@ type GroupConfig struct {
 	// config is shared by every group with this policy and read-only. Its clock
 	// is nil if the groups follow the one of their owner.
 	config  *config
+	plan    *adaptivePlan // nil without WithAdaptive
 	problem error
 }
 
@@ -52,13 +53,15 @@ const (
 // the owner of all groups: [WithGracefulShutdownPeriod] and [WithObserver].
 // [WithMaxQueued] is refused too, in favor of maxQueued. A mistake is reported
 // by the controller that is given the result.
+//
+// With [WithAdaptive] every group adapts on its own, below limit. See
+// [NewDynamicGroupController] for what becomes of a limit that was lowered.
 func ConcurrencyGroup(limit int, maxQueued QueueBound, options ...RateOption) GroupConfig {
 	g := GroupConfig{kind: concurrencyGroup, limit: limit}
 	g.config, g.problem = resolve(options, RateOption.rateOption)
 	if g.problem == nil {
 		g.problem = errors.Join(
 			g.takeBound(maxQueued),
-			refuseUnsupported(g.config),
 			g.config.checkOverflow(),
 			g.config.checkSampling(),
 		)
@@ -66,6 +69,7 @@ func ConcurrencyGroup(limit int, maxQueued QueueBound, options ...RateOption) Gr
 	if limit <= 0 {
 		g.problem = errors.Join(invalid("limit", "must be positive, got %d", limit), g.problem)
 	}
+	g.planAdaptive()
 	return g
 }
 
@@ -86,7 +90,6 @@ func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, 
 	if g.problem == nil {
 		g.problem = errors.Join(
 			g.takeBound(maxQueued),
-			refuseUnsupported(g.config),
 			g.config.checkOverflow(),
 			g.config.checkShared(),
 		)
@@ -94,7 +97,18 @@ func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, 
 			g.problem = errors.Join(g.problem, invalid("WithQuota", "ManualQuota cannot be refilled in a group"))
 		}
 	}
+	g.planAdaptive()
 	return g
+}
+
+// planAdaptive checks the policy of [WithAdaptive] once for all groups.
+func (g *GroupConfig) planAdaptive() {
+	if g.problem == nil {
+		g.problem = g.config.checkAdaptive()
+	}
+	if g.problem == nil && g.limit > 0 {
+		g.plan, g.problem = g.config.planAdaptive(g.limit)
+	}
 }
 
 // takeBound applies the queue bound, leaves the choice of a clock to the owner
@@ -141,18 +155,6 @@ func (g GroupConfig) newGate(owner *config) (gate, error) {
 		clock = owner.clock
 	}
 	return newThroughputGate(g.limit, g.per, g.strategy, g.config, clock.Now())
-}
-
-// refuseUnsupported refuses the options that a grouping controller and its
-// groups cannot honour.
-func refuseUnsupported(c *config) error {
-	for _, name := range []string{"WithAdaptive", "WithClassify", "WithSafety"} {
-		if c.has(name) {
-			return invalid(name,
-				"cannot be honoured by a group, whose limit is not adapted; use a RateController or ThroughputController of its own")
-		}
-	}
-	return nil
 }
 
 // within says which setting a configuration error is about.

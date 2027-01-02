@@ -32,7 +32,8 @@ type dynamicGroup[K comparable] struct {
 // group with work is not among them. So whoever needs room finds it at the
 // front, however many groups there are, or knows that there is none. Nothing
 // runs in the background: the front is looked at whenever the table is used, and
-// a group with a sampler also looks at itself before each sample.
+// a group also looks at itself before each sample and before each evaluation of
+// its [AdaptiveCapacityPolicy].
 type groupTable[K comparable] struct {
 	owner      *groupOwner
 	timeToLive time.Duration
@@ -120,6 +121,7 @@ func (t *groupTable[K]) complete(g *dynamicGroup[K], policy GroupConfig, gate ga
 	g.policy = policy
 	g.engine = newEngine(o.domain, gate, policy.config, o.hub, g.name)
 	o.share(g.engine, g.name, SynchronizationClaim{Limit: policy.limit, Per: policy.per, Strategy: policy.strategy})
+	g.engine.adapt(policy.plan)
 	g.engine.activity = func(active bool) {
 		if active {
 			heap.Remove(&t.idle, g.index)
@@ -129,6 +131,9 @@ func (t *groupTable[K]) complete(g *dynamicGroup[K], policy GroupConfig, gate ga
 	}
 	if g.engine.sampler != nil {
 		g.engine.sampler.retire = func() { t.retire(g) }
+	}
+	if g.engine.adaptation != nil {
+		g.engine.adaptation.retire = func() { t.retire(g) }
 	}
 	t.rest(g)
 	t.count(g, 1)
@@ -162,8 +167,7 @@ func (t *groupTable[K]) restored(g *dynamicGroup[K], now time.Time) time.Time {
 	}
 	// The gate answers on the group's clock, so only the difference counts here.
 	theirs := g.engine.clock.Now()
-	restored, _ := spent.restoredAt(theirs) // always known without a ManualQuota
-	return now.Add(restored.Sub(theirs))
+	return now.Add(g.engine.restoredAt(theirs, spent).Sub(theirs))
 }
 
 // sweepSteps bounds the work that one job does for the groups of other keys: it
@@ -171,11 +175,11 @@ func (t *groupTable[K]) restored(g *dynamicGroup[K], now time.Time) time.Time {
 // than the one group a job can add, so the table still shrinks.
 //
 // A full table needs only the first of them, because a group at the front that
-// is due can go. There are two exceptions, and each group that turns out to be
+// is due can go. There are three exceptions, and each group that turns out to be
 // one moves back in the order: a call has found the group and for a whole time
-// to live not reached its queue, or the group's own clock is slower than the
-// owner's. A newcomer that meets nothing else is refused, and the next one goes
-// on from there.
+// to live not reached its queue, the group's own clock is slower than the
+// owner's, or an [AdaptiveCapacityPolicy] still moves its limit. A newcomer that
+// meets nothing else is refused, and the next one goes on from there.
 const sweepSteps = 8
 
 // sweep evicts groups that have been idle long enough and returns their names.
@@ -195,9 +199,12 @@ func (t *groupTable[K]) sweep(now time.Time) (evicted []string) {
 // evictable reports whether g, which is idle, can be evicted now. If not, it
 // gives g a later turn.
 func (t *groupTable[K]) evictable(g *dynamicGroup[K], now time.Time) bool {
-	if g.pins.Load() > 0 {
+	switch a := g.engine.adaptation; {
+	case g.pins.Load() > 0:
 		g.due = now.Add(t.timeToLive)
-	} else {
+	case a != nil && a.settling(now):
+		g.due = now.Add(evaluateEvery)
+	default:
 		g.due = later(g.due, t.restored(g, now))
 	}
 	heap.Fix(&t.idle, g.index)
@@ -212,10 +219,10 @@ func (t *groupTable[K]) evict(g *dynamicGroup[K]) {
 	t.evicted++
 }
 
-// retire evicts g if it has been idle long enough. Its sampler calls it, because
-// it would otherwise take samples for a key that nobody uses any more until the
-// next job of another key. It leaves the other groups alone: if an observer ends
-// this goroutine, only the sampling of g ends with it.
+// retire evicts g if it has been idle long enough. Its sampler and its
+// adaptation call it, because they would otherwise work for a key that nobody
+// uses any more until the next job of another key. It leaves the other groups
+// alone: if an observer ends this goroutine, only the work for g ends with it.
 func (t *groupTable[K]) retire(g *dynamicGroup[K]) {
 	o := t.owner
 	o.Lock()

@@ -19,6 +19,8 @@ type adaptiveOwner interface {
 	// must read that under its own lock: then the last of several concurrent
 	// calls always applies the newest limit.
 	adaptiveResize()
+	// emit delivers an event to the owner's listeners.
+	emit(Event)
 }
 
 // adaptiveLoad is the demand on an owner at one instant.
@@ -35,16 +37,18 @@ type adaptiveLoad struct {
 // One timer drives it, and only while the owner has work or the limit has yet
 // to settle. A second one ends an overclock, because a function of the caller
 // may hold up the evaluations. The policy, the classifier and the safety
-// function never run under a lock. An owner may call begin, effective and
-// snapshot under its own lock, but not finished and stop, which run caller code.
+// function never run under a lock. An owner may hold its own lock when it calls
+// a method, except for finished, stop and end, which run caller code.
 type adaptation struct {
 	policy   AdaptiveCapacityPolicy
 	classify func(error) OutcomeClass
 	safety   func() (safe, fresh bool)
 	clock    Clock
-	hub      *eventHub
 	owner    adaptiveOwner
 	advice   []ConfigWarning
+	// retire, if set, is called without a lock before every evaluation. It may
+	// abandon the adaptation because nobody needs the limit any more.
+	retire func()
 
 	evaluations sync.WaitGroup // grows only under mu and before closed
 
@@ -56,6 +60,7 @@ type adaptation struct {
 	active, touched bool
 	stopTimer       func() bool
 	stopExpiry      func() bool // set while overclocked
+	patience        time.Time   // end of settling for an owner without work, or zero
 	closed          bool
 }
 
@@ -83,31 +88,18 @@ func (c *config) checkAdaptive() error {
 	return nil
 }
 
-// newAdaptation prepares c.adaptive, which must be set, for an owner whose
-// limit stays between one and ceiling. Nothing runs before begin, and the owner
-// starts with the limit that effective returns.
-func newAdaptation(c *config, ceiling int, hub *eventHub, owner adaptiveOwner) (*adaptation, error) {
-	nominal := ceiling
-	if p, ok := c.adaptive.(overclockPolicy); ok {
-		if p.nominal <= 0 {
-			return nil, invalid("DefaultOverclockPolicy", "nominal must be positive, got %d", p.nominal)
-		}
-		nominal = min(p.nominal, ceiling)
-	}
-	var warnings []ConfigWarning
-	if err := protect(func() error { warnings = c.adaptive.Check(ceiling); return nil }); err != nil {
-		return nil, invalid("WithAdaptive", "Check failed: %w", err)
-	}
+// newAdaptation returns an adaptation of owner that follows plan. Nothing runs
+// before begin, and the owner starts with the limit that effective returns.
+func newAdaptation(plan *adaptivePlan, clock Clock, owner adaptiveOwner) *adaptation {
 	return &adaptation{
-		policy:   c.adaptive,
-		classify: c.classify,
-		safety:   c.safety,
-		clock:    c.clock,
-		hub:      hub,
+		policy:   plan.config.adaptive,
+		classify: plan.config.classify,
+		safety:   plan.config.safety,
+		clock:    clock,
 		owner:    owner,
-		advice:   slices.Clone(warnings),
-		limit:    adaptiveLimit{minimum: 1, nominal: nominal, ceiling: ceiling, effective: nominal},
-	}, nil
+		advice:   plan.warnings,
+		limit:    adaptiveLimit{minimum: 1, nominal: plan.nominal, ceiling: plan.ceiling, effective: plan.nominal},
+	}
 }
 
 // warnings returns what the policy's check found.
@@ -133,12 +125,14 @@ func (a *adaptation) snapshot() CapacitySnapshot {
 	}
 }
 
-// begin is called for every submission. It starts the evaluations unless they
-// are going on already.
+// begin is called for every job that the owner takes in, under the owner's lock:
+// an evaluation then sees the job or comes before this call. It starts the
+// evaluations unless they are going on already.
 func (a *adaptation) begin() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.touched = true
+	a.patience = time.Time{}
 	if a.active || a.closed {
 		return
 	}
@@ -227,7 +221,6 @@ func (a *adaptation) count(startedAt time.Time, class OutcomeClass, failure erro
 // verdict is what the caller's functions said in one evaluation.
 type verdict struct {
 	window      adaptiveWindow
-	busy        bool
 	safe, fresh bool
 	safetyErr   error
 	proposal    CapacityProposal
@@ -236,6 +229,9 @@ type verdict struct {
 
 // evaluate is the timer's function.
 func (a *adaptation) evaluate() {
+	if a.retire != nil {
+		a.retire()
+	}
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -246,15 +242,18 @@ func (a *adaptation) evaluate() {
 	a.mu.Unlock()
 	defer a.evaluations.Done()
 
+	// The steps below are deferred, and every failure is assumed until it did
+	// not happen, because runtime.Goexit skips everything else. Even the owner
+	// calls an observer when it starts jobs that are due.
+	busy, seen := true, 0
+	defer func() { a.rearm(busy, seen) }()
 	load := a.owner.adaptiveLoad()
 	window, o := a.observe(load)
-	// The steps below are deferred, and every failure is assumed until it did
-	// not happen, because runtime.Goexit skips everything else.
+	busy, seen = load.busy, o.Effective
 	v := verdict{
-		window: window, busy: load.busy, safe: true, fresh: true,
+		window: window, safe: true, fresh: true,
 		proposal: CapacityProposal{Target: o.Nominal, Reason: reasonPolicyFailed},
 	}
-	defer func() { a.rearm(v.busy, o.Effective) }()
 	defer func() { a.conclude(v) }()
 	if a.safety != nil {
 		v.safetyErr = errGoexit
@@ -386,7 +385,7 @@ func (a *adaptation) publish(moved bool, events ...Event) {
 	}
 	for _, e := range events {
 		if moved || e.Kind != CapacityChanged {
-			a.hub.emit(e)
+			a.owner.emit(e)
 		}
 	}
 }
@@ -411,15 +410,54 @@ func (a *adaptation) rearm(busy bool, seen int) {
 // function is running. Later calls of the other methods change nothing. Call it
 // without a lock and before the hub closes, never from a function of the caller.
 func (a *adaptation) stop() {
+	defer a.evaluations.Wait()
+	a.end()
+}
+
+// end is stop without the wait.
+func (a *adaptation) end() {
 	a.mu.Lock()
-	a.closed = true
-	if a.stopTimer != nil {
-		a.stopTimer()
-	}
+	a.close()
 	previous := a.limit.effective
 	a.limit.endOverclock(reasonShutdown, a.clock.Now())
 	change, moved := a.settle(previous)
 	a.mu.Unlock()
 	a.publish(moved, change)
-	a.evaluations.Wait()
+}
+
+// close makes sure that no evaluation starts any more. The lock is held.
+func (a *adaptation) close() {
+	a.closed = true
+	if a.stopTimer != nil {
+		a.stopTimer()
+	}
+}
+
+// abandon is end for an owner that is gone: nobody has to enforce its limit or
+// hear of it.
+func (a *adaptation) abandon() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.close()
+	if a.stopExpiry != nil {
+		a.stopExpiry()
+		a.stopExpiry = nil
+	}
+}
+
+// settleFor is how long an owner without work is kept for the sake of a limit
+// that still moves. A limit that was lowered usually needs twelve seconds to
+// return.
+const settleFor = 5 * time.Minute
+
+// settling reports whether the limit of an owner without work still moves, for
+// at most settleFor from the first time this is asked: a policy may also never
+// settle, or block. A new job starts that over.
+func (a *adaptation) settling(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active && a.patience.IsZero() {
+		a.patience = now.Add(settleFor)
+	}
+	return a.active && now.Before(a.patience)
 }

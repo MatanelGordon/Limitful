@@ -23,6 +23,12 @@ const (
 // second, have asked for it and a job has succeeded meanwhile. It ends an
 // overclock after one minute, and allows the next one a minute later.
 //
+// The minute bounds the time that the limit is raised. Under [TokenBucket] it
+// bounds the extra work too. A [FixedWindow] or [SlidingWindow] counts its whole
+// current period against the limit in force, so a raise lets the full ceiling
+// start in that period, whenever it comes. With a period of a minute or more,
+// nearly every one can reach the ceiling while demand lasts.
+//
 // A controller refuses a nominal value that is not positive. One at or above
 // its ceiling leaves no room to overclock: that is a warning, and the
 // controller runs at its ceiling.
@@ -31,7 +37,7 @@ const (
 // nominal value of a policy that wraps this one, and takes its own number. It
 // then starts there instead of at nominal and has no time limit or cooldown
 // for an overclock, so this policy never asks for one: at every evaluation it
-// asks for nominal. The numbers in this comment hold for now and may change.
+// asks for nominal, for the reason "wrapped". The numbers in this comment hold for now and may change.
 func DefaultOverclockPolicy(nominal int) AdaptiveCapacityPolicy {
 	return overclockPolicy{nominal: nominal}
 }
@@ -51,7 +57,7 @@ func (p overclockPolicy) Propose(o Observation) CapacityProposal {
 	case o.Overloaded > 0:
 		return CapacityProposal{Target: nominal, Reason: "overloaded"}
 	case o.Nominal != nominal: // the controller would not bound an overclock
-		return CapacityProposal{Target: nominal, Reason: "steady"}
+		return CapacityProposal{Target: nominal, Reason: "wrapped"}
 	case o.Effective > nominal && used < exitUtilization*float64(nominal):
 		return CapacityProposal{Target: nominal, Reason: "demand-fell"}
 	case o.Effective > nominal, o.Queued > 0 && o.Utilization >= enterUtilization:

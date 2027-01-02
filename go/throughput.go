@@ -70,8 +70,7 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 	if err := errors.Join(c.checkOverflow(), c.checkShared(), c.checkAdaptive(), c.checkCoordination("ThroughputController", throughputNeeds)); err != nil {
 		return nil, err
 	}
-	now := c.clock.Now()
-	gate, err := newThroughputGate(limit, per, strategy, c, now)
+	gate, err := newThroughputGate(limit, per, strategy, c, c.clock.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -83,14 +82,12 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 		hub:     hub,
 		done:    make(chan struct{}),
 	}
-	if c.adaptive != nil {
-		a, err := newAdaptation(c, limit, hub, controller)
-		if err != nil {
-			return nil, err
-		}
-		controller.adaptation, controller.engine.adaptation = a, a
-		gate.resize(now, a.effective())
+	plan, err := c.planAdaptive(limit)
+	if err != nil {
+		return nil, err
 	}
+	controller.engine.adapt(plan)
+	controller.adaptation = controller.engine.adaptation
 	if c.scope != nil {
 		controller.shared = controller.engine.coordinate(c.scope, SynchronizationClaim{Limit: limit, Per: per, Strategy: strategy})
 	}
@@ -155,9 +152,6 @@ func (c *ThroughputController) DoWith(ctx context.Context, job JobOptions, fn fu
 }
 
 func (c *ThroughputController) submit(ctx context.Context, s submission) error {
-	if c.adaptation != nil {
-		c.adaptation.begin()
-	}
 	if c.shared != nil {
 		c.shared.begin()
 	}
@@ -217,38 +211,6 @@ func (c *ThroughputController) Warnings() []ConfigWarning {
 	return c.adaptation.warnings()
 }
 
-// adaptiveLoad implements [adaptiveOwner]. It first starts what may start by
-// now: an evaluation may come at the instant at which a window begins.
-func (c *ThroughputController) adaptiveLoad() adaptiveLoad {
-	var fx effects
-	e := c.engine
-	e.Lock()
-	now := e.clock.Now()
-	e.pump(now, &fx)
-	front := 0
-	if j := e.queue.next(); j != nil {
-		front = j.cost
-	}
-	state := e.snapshot()
-	queued := state.Queued + state.Waiting
-	load := adaptiveLoad{used: c.credits.inUse(now, front), queued: queued, busy: queued+state.InFlight > 0}
-	e.Unlock()
-	fx.apply()
-	return load
-}
-
-// adaptiveResize implements [adaptiveOwner].
-func (c *ThroughputController) adaptiveResize() {
-	var fx effects
-	e := c.engine
-	e.Lock()
-	now := e.clock.Now()
-	c.credits.resize(now, c.adaptation.effective())
-	e.pump(now, &fx)
-	e.Unlock()
-	fx.apply()
-}
-
 // Snapshot returns the controller's state now.
 func (c *ThroughputController) Snapshot() ThroughputSnapshot {
 	c.engine.Lock()
@@ -278,7 +240,8 @@ func (c *ThroughputController) Subscribe(buffer int) *Subscription { return c.hu
 // queued jobs, no faster than the rate and the quota allow: with an empty
 // [ManualQuota] it waits for [ThroughputController.AdjustQuota].
 // [CancelPending] cancels them, and cancels the contexts of running jobs at
-// once unless [WithGracefulShutdownPeriod] gives them time.
+// once unless [WithGracefulShutdownPeriod] gives them time. The policy of
+// [WithAdaptive] has no say in a drain, which keeps a rate that was lowered.
 //
 // Close may be called again: CancelPending cuts a drain in progress short, and
 // every call returns when the one shutdown is over. Do not call it from a job

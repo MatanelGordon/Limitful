@@ -107,7 +107,7 @@ type engine struct {
 	desk    *claimDesk // nil without a synchronization scope
 	clock   Clock      // of config, or else the owner's
 
-	adaptation *adaptation // hears how jobs end, or nil
+	adaptation *adaptation // hears of every job and how it ends, or nil
 
 	queue   jobQueue
 	waiting jobList // callers outside a full queue
@@ -152,6 +152,7 @@ func (e *engine) retire() {
 	if e.sampler != nil {
 		e.sampler.stop()
 	}
+	e.retireAdaptation()
 }
 
 // effects is what a state change leaves to be done without the lock.
@@ -280,6 +281,9 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 		return fx, true
 	}
 	e.setActive(true)
+	if e.adaptation != nil {
+		e.adaptation.begin()
+	}
 	if e.desk == nil && e.queue.len == 0 && !e.ceiling.full() && e.gate.check(now, j.cost).ready {
 		e.start(j, now, &fx)
 		return fx, true

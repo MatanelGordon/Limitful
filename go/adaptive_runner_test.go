@@ -140,7 +140,7 @@ func TestWrappedDefaultPolicyStaysAtItsNominal(t *testing.T) {
 		p.adaptation.begin()
 		p.evaluations(1, true)
 		p.wantLimit(t, 100)
-		p.wantEvents(t, "120->100 steady")
+		p.wantEvents(t, "120->100 wrapped")
 		p.load(100, 5)
 		p.evaluations(3*raiseAfter, true)
 		p.wantLimit(t, 100)
@@ -685,6 +685,38 @@ func TestStop(t *testing.T) {
 	})
 }
 
+// AC-025: stop also waits until the end of an overclock has been announced, so
+// no event comes after it.
+func TestStopWaitsForAnExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		p := newPlant(t, 120, WithAdaptive(DefaultOverclockPolicy(100)), WithSafety(func() (bool, bool) {
+			return true, true
+		}))
+		p.overclock(t)
+		p.hub.observer = func(e Event) {
+			if e.Reason == reasonExpired {
+				<-release
+			}
+			p.record(e)
+		}
+		p.evaluations(int(overclockFor/evaluateEvery)+1, false)
+		stopped := make(chan struct{})
+		go func() { p.adaptation.stop(); close(stopped) }()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("stop returned while the expiry was being announced")
+		default:
+		}
+		close(release)
+		<-stopped
+		if got := p.take(); !slices.Contains(got, "120->100 expired") {
+			t.Errorf("got events %q", got)
+		}
+	})
+}
+
 func TestAdaptationConfiguration(t *testing.T) {
 	policy := WithAdaptive(DefaultOverclockPolicy(5))
 	classify := WithClassify(classifyForTest)
@@ -711,7 +743,7 @@ func TestAdaptationConfiguration(t *testing.T) {
 		"negative nominal":  DefaultOverclockPolicy(-5),
 		"check that panics": panickingCheck{},
 	} {
-		_, err := newAdaptation(&config{adaptive: policy, clock: systemClock{}}, 10, nil, &plant{})
+		_, err := (&config{adaptive: policy}).planAdaptive(10)
 		if !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("%s: got %v", name, err)
 		}

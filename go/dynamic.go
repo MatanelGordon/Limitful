@@ -12,8 +12,8 @@ import (
 // keys that are known only at run time, such as tenants, API keys or addresses.
 // A key gets its group with its first job. A group that has been without work
 // for the idle time to live is removed when the controller is next used, or
-// instead of its next sample if it has a [WithSample] function. One with queued
-// or running work never is.
+// instead of its next sample or evaluation if it has a [WithSample] function or
+// a [WithAdaptive] policy. One with queued or running work never is.
 //
 // The limits of the groups add up. [WithGlobalConcurrency] bounds the jobs
 // running in all groups together, as it does for a [GroupedRateController].
@@ -41,7 +41,13 @@ type DynamicGroupController[I any, K comparable] struct {
 // as described at [NewRateController] and [NewThroughputController]. Keys share a
 // limit across instances when [fmt.Sprint] writes them alike, so a key must be
 // written the same in every instance, which a pointer is not. A [ThroughputGroup]
-// then refuses the options that [NewThroughputController] refuses with a scope.
+// then refuses the options that [NewThroughputController] refuses with a scope,
+// and no group can have [WithAdaptive].
+//
+// A group returns with the normal limit of its policy, so one that [WithAdaptive]
+// has lowered stays while the policy is raising it again, for up to five minutes
+// more. After that, or if the policy leaves the limit low, the group goes like
+// any other.
 //
 // The error matches [ErrInvalidConfig] and names the setting that is missing or
 // invalid.
@@ -58,6 +64,7 @@ func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group Gro
 		c.owner.checkLimit("every group", group.limit)
 	}
 	c.owner.listen()
+	c.owner.warnings = append(c.owner.warnings, group.plan.warningsOf("every group")...)
 	return c, nil
 }
 
@@ -97,7 +104,7 @@ func newDynamic[I any, K comparable](groupBy func(I) K, idleTimeToLive time.Dura
 	if problem := positive(maxActiveGroups); problem != "" {
 		problems = append(problems, invalid("maxActiveGroups", "%s", problem))
 	}
-	problems = append(problems, refuseUnsupported(c), c.checkCoordination("DynamicGroupController", groupedNeeds))
+	problems = append(problems, c.checkCoordination("DynamicGroupController", groupedNeeds))
 	if err := errors.Join(problems...); err != nil {
 		return nil, err
 	}
@@ -207,8 +214,9 @@ func (c *DynamicGroupController[I, K]) Snapshot() DynamicSnapshot {
 }
 
 // Warnings returns what the configuration says that cannot work as written, such
-// as a limit above [WithGlobalConcurrency]. The controller runs all the same. The
-// policies of [NewDynamicGroupControllerFunc] are not known here.
+// as a limit above [WithGlobalConcurrency], and what the check of the
+// [WithAdaptive] policy found. The controller runs all the same. The policies of
+// [NewDynamicGroupControllerFunc] are not known here.
 func (c *DynamicGroupController[I, K]) Warnings() []ConfigWarning {
 	return slices.Clone(c.owner.warnings)
 }

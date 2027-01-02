@@ -13,6 +13,7 @@ import (
 	"time"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
+	"github.com/MatanelGordon/Limitful/go/limitfultest"
 )
 
 // starts notes when each job started and what it cost.
@@ -314,4 +315,68 @@ func TestThroughputNeverExceedsItsCeilingWhileTheLimitMoves(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A raise starts the queued jobs at that instant and not at the next evaluation.
+func TestThroughputRaiseStartsQueuedJobs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var target atomic.Int64
+		target.Store(1)
+		c := newThroughput(t, 3, time.Hour, limitful.FixedWindow(), limitful.WithAdaptive(limitful.AdaptiveCapacityFunc(
+			func(limitful.Observation) limitful.CapacityProposal {
+				return limitful.CapacityProposal{Target: int(target.Load())}
+			})))
+		defer c.Close(limitful.CancelPending)
+		s := newStarts()
+		wantNil(t, c.Do(t.Context(), nothing))
+		passEvaluations(evaluation + evaluation/2) // the limit is 1, and the window is spent
+		target.Store(3)
+		for range 2 {
+			submit(t.Context(), c, s.job(1, nil))
+		}
+		passEvaluations(sustained)
+		raised := sustained + evaluation
+		if !slices.Equal(s.at, []time.Duration{raised, raised}) {
+			t.Errorf("started at %v, want both at %v", s.at, raised)
+		}
+	})
+}
+
+// An evaluation may start the jobs that are due at its instant and so call the
+// observer. One that leaves there through runtime.Goexit ends neither the
+// adaptation nor its timer.
+func TestThroughputObserverThatLeavesAnEvaluation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		var spent, asked atomic.Int32
+		c := newThroughput(t, 1, time.Second, limitful.FixedWindow(), limitful.WithClock(clock),
+			limitful.WithObserver(func(e limitful.Event) {
+				if e.Kind == limitful.CreditsSpent && spent.Add(1) == 2 {
+					runtime.Goexit()
+				}
+			}),
+			limitful.WithAdaptive(limitful.AdaptiveCapacityFunc(func(o limitful.Observation) limitful.CapacityProposal {
+				asked.Add(1)
+				return limitful.CapacityProposal{Target: o.Nominal}
+			})))
+		wantNil(t, c.Do(t.Context(), nothing)) // arms the evaluation and spends the window
+		second := submit(t.Context(), c, nothing)
+		synctest.Wait()
+		left := make(chan struct{})
+		go func() { defer close(left); clock.Advance(evaluation) }()
+		<-left
+		wantNil(t, <-second)
+		if got := asked.Load(); got != 0 {
+			t.Fatalf("the observer left too late: the policy was asked %d times", got)
+		}
+		clock.Advance(evaluation)
+		synctest.Wait()
+		if got := asked.Load(); got == 0 {
+			t.Errorf("the policy is never asked again; %d timers are armed", clock.Pending())
+		}
+		c.Close(limitful.Drain)
+		if got := clock.Pending(); got != 0 {
+			t.Errorf("%d timers are left", got)
+		}
+	})
 }

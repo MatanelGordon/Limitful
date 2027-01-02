@@ -228,7 +228,8 @@ one also needs what the utility uses:
 A claim carries a limit or a rate and nothing else, so these are refused with
 `ErrInvalidConfig` together with `WithSynchronization`: `WithQuota`,
 `WithMinimumStartSpacing`, `WithSmooth` and `WithAdaptive`. A grouping
-controller takes the scope itself, not its group policies. Workers and
+controller takes the scope itself, not its group policies, and then no group can
+have `WithAdaptive`. Workers and
 accumulators refuse `WithSynchronization` itself; give an accumulator a
 synchronized controller through [`WithController`](async-accumulator.md#composition).
 See the [requirement matrix](../../utilities/synchronization-provider.md#requirement-matrix).

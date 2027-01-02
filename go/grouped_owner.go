@@ -85,16 +85,6 @@ func (o *groupOwner) checkLimit(group string, limit int) {
 	}
 }
 
-// end finishes the shutdown.
-func (o *groupOwner) end(last func()) {
-	// Deferred, because the scope is caller code.
-	defer close(o.done)
-	defer o.hub.close()
-	o.wait()
-	o.leave()
-	last()
-}
-
 // refuse settles a job that has reached no group. Once the shutdown has begun,
 // that is the reason.
 func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
@@ -129,11 +119,22 @@ func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
 func (o *groupOwner) close(mode ShutdownMode, last func()) {
 	// Deferred, because shut calls the observer, which may leave through
 	// runtime.Goexit.
-	defer func() {
-		if o.stopped.CompareAndSwap(false, true) {
-			o.end(last)
-		}
-		<-o.done
-	}()
+	defer o.finish(last)
 	o.shut(mode)
+}
+
+func (o *groupOwner) finish(last func()) {
+	if !o.stopped.CompareAndSwap(false, true) {
+		<-o.done
+		return
+	}
+	defer func() {
+		// Deferred, because the scope is caller code.
+		defer close(o.done)
+		defer o.hub.close()
+		o.wait()
+		o.leave()
+		last()
+	}()
+	o.stopAdaptations()
 }

@@ -36,6 +36,7 @@ func classifyForTest(err error) OutcomeClass {
 // one it reads the adaptation under its own lock.
 type plant struct {
 	adaptation *adaptation
+	hub        *eventHub
 
 	mu     sync.Mutex
 	demand adaptiveLoad
@@ -54,6 +55,8 @@ func (p *plant) adaptiveResize() {
 	defer p.mu.Unlock()
 	p.limit = p.adaptation.effective()
 }
+
+func (p *plant) emit(e Event) { p.hub.emit(e) }
 
 func (p *plant) snapshot() CapacitySnapshot {
 	p.mu.Lock()
@@ -115,10 +118,12 @@ func newPlant(t *testing.T, ceiling int, options ...RateOption) *plant {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.adaptation, err = newAdaptation(c, ceiling, newEventHub("plant", c.clock, c.observer), p)
+	plan, err := c.planAdaptive(ceiling)
 	if err != nil {
 		t.Fatal(err)
 	}
+	p.hub = newEventHub("plant", c.clock, c.observer)
+	p.adaptation = newAdaptation(plan, c.clock, p)
 	p.adaptiveResize()
 	return p
 }
