@@ -115,8 +115,9 @@
 //! # Events and snapshots
 //!
 //! A controller reports each change as a [`ControllerEvent`] to the listeners
-//! given to `on_event` on its builder or to `subscribe`. Listeners are called
-//! one at a time, in the order of the changes, with no lock held. An
+//! given to `on_event` on its builder or to `subscribe`. Each thread calls the
+//! listeners for what it did, with no lock held, so calls may overlap and
+//! events may arrive out of order: write listeners that tolerate both. An
 //! accumulator reports [`AccumulatorEvent`]s the same way. `snapshot` returns
 //! the state at one moment as a plain value, such as a [`RateSnapshot`].
 //!

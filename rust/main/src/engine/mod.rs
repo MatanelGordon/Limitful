@@ -555,6 +555,8 @@ impl Engine {
         &self,
         change: impl FnOnce(&Self, &mut State, &mut Effects) -> R,
     ) -> (R, bool) {
+        // This thread delivers what it commits, however it leaves from here.
+        let _delivery = self.hub.delivery();
         let now = self.clock.now();
         let parent_now = self.parent_now();
         let mut effects = Effects::default();
@@ -582,8 +584,8 @@ impl Engine {
             shielded(|| self.closing.notify_waiters());
         }
         if let Some(closer) = effects.closed {
-            // Behind the last event, so that `closed` resolves only once the
-            // listeners have seen everything, whichever thread delivers.
+            // Behind every event so far, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers it.
             self.hub.push_then(move || {
                 let _ = closer.complete(());
             });
@@ -592,7 +594,6 @@ impl Engine {
         if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
             ceiling.wake();
         }
-        self.hub.deliver();
         (result, effects.more)
     }
 
@@ -600,6 +601,19 @@ impl Engine {
     fn announce(&self, state: &State, event: impl FnOnce(Arc<str>, Instant) -> ControllerEvent) {
         self.hub
             .push(|| event(Arc::clone(&self.settings.name), state.now));
+    }
+
+    /// [`announce`](Self::announce) for a job that starts: `wake`, if the job
+    /// is asleep, happens once the listeners were told. Returns `wake` if
+    /// there is no listener to wait for.
+    fn announce_start(
+        &self,
+        state: &State,
+        wake: Option<Waker>,
+        event: impl FnOnce(Arc<str>, Instant) -> ControllerEvent,
+    ) -> Option<Waker> {
+        let event = || event(Arc::clone(&self.settings.name), state.now);
+        self.hub.push_start(event, wake)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

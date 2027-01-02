@@ -546,7 +546,8 @@ impl ThroughputController {
 
     /// Attaches a listener until the returned [`Subscription`] is dropped.
     ///
-    /// Listeners run one at a time, in commit order, with no lock held.
+    /// Each thread calls the listeners for what it did, with no lock held, so
+    /// calls may overlap and events may arrive out of order.
     ///
     /// A listener that owns a handle to this controller keeps it alive, and the
     /// controller keeps the listener, also after `close`. Drop the

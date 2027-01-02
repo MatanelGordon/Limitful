@@ -203,6 +203,8 @@ where
 
     /// Everything that may call the caller's code or start a task.
     pub(super) fn perform(&self, effects: Effects<I>) {
+        // This thread delivers what it committed, however it leaves from here.
+        let _delivery = self.hub.delivery();
         let me = self.me.upgrade();
         let mut closed = None;
         // A batch that no runtime can run ends at once and may make the next
@@ -227,13 +229,12 @@ where
             closed = closed.or(effects.closed);
         }
         if let Some(closer) = closed {
-            // Behind the last event, so that `closed` resolves only once the
-            // listeners have seen everything, whichever thread delivers.
+            // Behind every event so far, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers it.
             self.hub.push_then(move || {
                 let _ = closer.complete(());
             });
         }
-        self.hub.deliver();
     }
 
     /// Hands one item over. Runs on the first poll of its `Submit`.

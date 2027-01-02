@@ -362,3 +362,49 @@ fn a_grace_period_ends_for_groups_whose_jobs_sit_on_an_idle_runtime() {
 fn a_grace_period_ends_for_a_caller_that_waited_for_the_groups() {
     within(PATIENCE, || a_drain_with_a_job_on_an_idle_runtime(true));
 }
+
+// D-268, LC-005: an event committed on a thread is delivered there also when
+// the caller's code panics on the way, so `closed` does not wait for it for ever
+#[test]
+fn a_panicking_key_leaves_no_event_undelivered() {
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    struct Key;
+    impl Clone for Key {
+        fn clone(&self) -> Self {
+            assert!(!ARMED.load(Ordering::SeqCst), "the key's `Clone`");
+            Key
+        }
+    }
+    impl PartialEq for Key {
+        fn eq(&self, _: &Self) -> bool {
+            true
+        }
+    }
+    impl Eq for Key {}
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, _: &mut H) {}
+    }
+    impl fmt::Display for Key {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("k")
+        }
+    }
+    let tenants = DynamicGroupController::builder(a_second_of_grace::<Key>)
+        .idle_time_to_live(TTL)
+        .max_active_groups(4)
+        .build()
+        .unwrap();
+    let _events = record(&tenants);
+    let other = tenants.clone();
+    // The thread ends with the panic, so nothing else would deliver for it.
+    let died = thread::spawn(move || {
+        let group = other.group(Key);
+        ARMED.store(true, Ordering::SeqCst);
+        futures::executor::block_on(group.run(ok()))
+    })
+    .join();
+    assert!(died.is_err(), "the key did not panic");
+    ARMED.store(false, Ordering::SeqCst);
+    tenants.close(Shutdown::Drain);
+    assert!(tenants.closed().now_or_never().is_some());
+}

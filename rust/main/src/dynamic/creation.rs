@@ -143,6 +143,9 @@ impl<K: DynamicKey> Owner<K> {
                 return found;
             }
             let now = self.config.clock.now();
+            // What `begin` announces is delivered by this thread or by nobody,
+            // also when a key's code panics on the way.
+            let _delivery = self.config.hub.delivery();
             // Printing a key is the caller's code: it runs before the lock.
             let label = key.to_string();
             let outcome = match self.begin(key, &label, now) {
@@ -240,6 +243,10 @@ impl<K: DynamicKey> Owner<K> {
         label: String,
         pending: Arc<Pending>,
     ) -> Result<Arc<Engine>, Refusal> {
+        // `begin` may have announced the controller's start, and this thread is
+        // the only one to deliver it, however this ends. Declared first, so it
+        // delivers after the room is given back.
+        let _delivery = self.config.hub.delivery();
         // Gives the room back and wakes the waiting threads however this ends,
         // a panic in `configure_group` included.
         let reservation = Reservation {
@@ -265,13 +272,11 @@ impl<K: DynamicKey> Owner<K> {
         drop(reservation);
         // Whatever is left over is dropped here, outside the locks, with
         // whatever its policy owned.
-        let outcome = match added {
+        match added {
             Added::Live(_evicted) => Ok(engine),
             Added::Closed(_unused) => Err(Error::Closed),
             Added::Full(_unused) => Err(self.full()),
-        };
-        self.config.hub.deliver();
-        outcome
+        }
     }
 
     /// Adds a created child in place of its reservation. This is where an idle

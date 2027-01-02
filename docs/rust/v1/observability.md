@@ -44,28 +44,31 @@ they are called in the order they were added. The same holds for
 
 ## Delivery guarantees
 
-- **Commit order, one listener call at a time, per utility.** Each state
-  change appends its events to the utility's delivery queue while the change
-  is committed, so queue order is commit order. The thread that committed then
-  delivers the queue **after** releasing every internal lock — unless another
-  thread is already delivering for that utility, in which case that thread
-  delivers these events too, in order. Listeners of one utility therefore
-  never run concurrently with each other, and there is no order across
-  utilities.
-- **Keep listeners quick: the delivery queue has no bound.** While events
-  arrive faster than your listeners handle them, the queue grows, and the thread
-  that is delivering stays in that loop: its own call does not return until the
-  queue is empty. A slow listener under overload therefore delays one caller by
-  as long as the overload lasts. Hand slow work to a bounded channel
-  ([below](#forward-events-to-an-async-consumer)).
+- **Each thread delivers what it did.** A state change queues its events for
+  the thread that made it, and that thread calls your listeners **after**
+  releasing every internal lock, before its call returns. Nobody delivers for
+  another thread, so a slow listener holds only the callers whose events it is
+  given, and no queue grows behind it.
+- **No ordering promise, and concurrent calls.** Listeners of one utility may
+  run on several threads at once, and events can arrive out of order, also two
+  events of one job. Write listeners that tolerate both: count, do not assume
+  that `JobQueued` came before `JobStarted`, and order by what an event says,
+  not by when it arrives. TypeScript differs: there calls never overlap and
+  follow commit order
+  ([D-268](../../decisions.md#d-268-rust-calls-listeners-on-the-thread-that-committed-the-event)).
+  On a `current_thread` runtime with no other threads (every `#[tokio::test]`)
+  nothing runs concurrently.
+- **A start is announced before the job is woken.** A job that was waiting is
+  woken as soon as its own start has been announced, before the other events of
+  the same change, so a slow listener of the job before it does not keep it
+  asleep. When one change lets several jobs start, each also waits for the
+  start announcements ahead of its own.
 - **Re-entrant calls are safe.** A listener may call back into the utility —
   `snapshot()`, `run`, `close` — without deadlock: no lock is held while it
-  runs, and the events its own call produces are queued and delivered after
-  it returns, never recursively.
-- **Synchronous, but not always on your thread.** Unless another thread was
-  mid-delivery, the call that committed a change has delivered its events
-  before it returns; on a `current_thread` runtime (every `#[tokio::test]`)
-  that is always the case.
+  runs, and the events its own call produces are delivered after it returns,
+  never recursively. Do not block inside a listener until something that your
+  own call set off in the same utility has happened (a job it let start,
+  `closed()`): that waits for the listener to return.
 - **Payloads.** Controller, accumulator, probe, and synchronization
   events are owned `'static` values (`Clone`): nothing in them is a live view
   of internal state, and you can send them to another task as they are.
@@ -91,8 +94,8 @@ they are called in the order they were added. The same holds for
   utility alive, and the utility keeps the listener, also after `close`: the
   two are never freed. Drop the `Subscription` when you are done, or let the
   listener own a channel or a `Weak` of your own state instead of the handle.
-- Keep listeners cheap and non-blocking: a slow listener delays every later
-  event of that utility. Hand slow work to a channel
+- Keep listeners cheap and non-blocking: a slow listener holds up the calls
+  whose events it is given. Hand slow work to a channel
   ([below](#forward-events-to-an-async-consumer)).
 - With no listeners, no event payload is built.
 - Events never replace a caller's result.
