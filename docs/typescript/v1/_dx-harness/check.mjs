@@ -1,17 +1,17 @@
-// Checks the `ts` blocks of ../*.md against the package in typescript/main.
+// Checks the `ts` blocks of ../*.md against the packages in typescript/.
 //
-// The package is built and laid out like an installed one, so the examples see
-// its real `exports`. Every block is a module of its own. A comment on the line
+// They are built and laid out like installed ones, so the examples see their real
+// `exports`. Every block is a module of its own. A comment on the line
 // above a block changes that:
 //
 //   <!-- dx: continues -->   Uses names of the block before it.
 //   <!-- dx: run NAME -->    The same, and the module is also run, with NAME.ts of
 //                            this folder at its end.
-//   <!-- dx: reference -->   Shows types of the package. Each must equal the real one.
+//   <!-- dx: reference -->   Shows types of a package. Each must equal the real one.
 //   <!-- dx: later -->       Needs something that is not built yet. Left out.
 //
-// Names exported by `limitful` are imported automatically, unless the block has
-// its own import. Names of the reader's application are declared in app.d.ts.
+// Names exported by these packages are imported automatically, unless the block
+// imports from one of them itself. Names of the reader's application are declared in app.d.ts.
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
@@ -33,9 +33,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  * The check fails once a package exports that creator. Remove the page from this
  * list then, and its examples are checked too.
  */
-const PAGES_FOR_LATER = new Map([
-  ["redis-synchronization.md", "createRedisSynchronization"],
-]);
+const PAGES_FOR_LATER = new Map([]);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const guide = dirname(here);
@@ -106,15 +104,76 @@ function toModules(blocks) {
   return modules;
 }
 
-const exportedNames = (declarations) =>
-  [...declarations.matchAll(/export (?:type )?\{([^}]*)\}/g)]
+const exportedNames = (declarations) => {
+  const listed = [...declarations.matchAll(/export (?:type )?\{([^}]*)\}/g)]
     .flatMap((match) => match[1].split(","))
-    .map((name) => name.trim().split(" ").pop())
-    .filter(Boolean);
+    .map((name) => name.trim().split(" ").pop());
+  const declared = declarations.matchAll(
+    /^export (?:declare )?(?:type|interface|class|function|const) (\w+)/gm,
+  );
+  return [...listed, ...[...declared].map((match) => match[1])].filter(Boolean);
+};
 
-/** The names that index.ts exports. */
-const readPackageNames = (dist) =>
-  new Set(exportedNames(readFileSync(join(dist, "index.d.ts"), "utf8")));
+/** The packages that are published, `limitful` first because the others need it. */
+function findPackages() {
+  const packages = readdirSync(workspace)
+    .map((folder) => join(workspace, folder))
+    .filter((folder) => existsSync(join(folder, "src/index.ts")))
+    .map((folder) => ({
+      folder,
+      manifest: JSON.parse(readFileSync(join(folder, "package.json"), "utf8")),
+    }));
+  return packages.sort(
+    (a, b) =>
+      (b.manifest.name === "limitful") - (a.manifest.name === "limitful"),
+  );
+}
+
+/**
+ * Builds a package into `modules`, like an installed one. Adds the names that it
+ * exports to `names`, each with the path to import it from.
+ */
+function install({ folder, manifest }, modules, names) {
+  const installed = join(modules, manifest.name);
+  mkdirSync(installed, { recursive: true });
+  const project = join(installed, "tsconfig.json");
+  writeFileSync(
+    project,
+    JSON.stringify({
+      extends: join(folder, "tsconfig.json"),
+      compilerOptions: {
+        outDir: join(installed, "dist"),
+        // The workspace may not be built, or may have an old build.
+        paths: { limitful: [join(modules, "limitful/dist/index.d.ts")] },
+        typeRoots: [join(workspace, "node_modules/@types")],
+      },
+    }),
+  );
+  const build = node(tsc, "--project", project, "--pretty", "false");
+  if (build.status !== 0) {
+    throw new Error(
+      `${manifest.name} does not compile.\n${build.stdout}${build.stderr}`,
+    );
+  }
+  rmSync(project);
+  copyFileSync(join(folder, "package.json"), join(installed, "package.json"));
+  for (const [path, { types }] of Object.entries(manifest.exports)) {
+    const from = manifest.name + path.slice(1);
+    const declarations = readFileSync(join(installed, types), "utf8");
+    for (const name of exportedNames(declarations)) {
+      if (!names.has(name)) names.set(name, from);
+    }
+  }
+  // Required ones only. An example that needs another one has to import it, and
+  // app.d.ts can declare it.
+  for (const peer of Object.keys(manifest.peerDependencies ?? {})) {
+    const isOptional = manifest.peerDependenciesMeta?.[peer]?.optional;
+    if (isOptional || existsSync(join(modules, peer))) continue;
+    cpSync(join(workspace, "node_modules", peer), join(modules, peer), {
+      recursive: true,
+    });
+  }
+}
 
 /** Whether any package of the workspace exports `name`. */
 const isBuilt = (name) =>
@@ -168,11 +227,11 @@ function compareWithPackage(text, names, at) {
   const types = text.matchAll(/^export (?:type|interface|class) (\w+)/gm);
   for (const { 0: head, 1: name, index } of types) {
     if (!names.has(name)) {
-      throw new Error(`${at}: the package has no type called ${name}`);
+      throw new Error(`${at}: no package has a type called ${name}`);
     }
     const args = sampleArguments(text.slice(index + head.length));
     lines.push(
-      `const same${name}: Same<${name}${args}, import("limitful").${name}${args}> = "same";`,
+      `const same${name}: Same<${name}${args}, import("${names.get(name)}").${name}${args}> = "same";`,
     );
   }
   return lines;
@@ -194,16 +253,16 @@ function render(blocks, names) {
   const importPattern = /^import [^;]*;$/gm;
   const ownImports = text.match(importPattern) ?? [];
   for (const line of ownImports) add(line.replace(/\s*\n\s*/g, " "), at);
-  if (!ownImports.some((line) => line.includes('"limitful"'))) {
+  if (!ownImports.some((line) => /"(?:limitful|@limitful\/.*)"/.test(line))) {
     const declared = new Set(
       [
         ...text.matchAll(/\b(?:type|interface|class|function|const) (\w+)/g),
       ].map((match) => match[1]),
     );
     const words = new Set(text.match(/\w+/g));
-    for (const name of names) {
+    for (const [name, from] of names) {
       if (words.has(name) && !declared.has(name)) {
-        add(`import { ${name} } from "limitful";`, at);
+        add(`import { ${name} } from "${from}";`, at);
       }
     }
   }
@@ -234,28 +293,10 @@ function render(blocks, names) {
 }
 
 function main(folder) {
-  const installed = join(folder, "node_modules/limitful");
-  const dist = join(installed, "dist");
-  mkdirSync(installed, { recursive: true });
-  const build = node(
-    tsc,
-    "--project",
-    join(workspace, "main/tsconfig.json"),
-    "--outDir",
-    dist,
-    "--pretty",
-    "false",
-  );
-  if (build.status !== 0) {
-    return fail(
-      `The package does not compile.\n${build.stdout}${build.stderr}`,
-    );
+  const names = new Map();
+  for (const entry of findPackages()) {
+    install(entry, join(folder, "node_modules"), names);
   }
-  copyFileSync(
-    join(workspace, "main/package.json"),
-    join(installed, "package.json"),
-  );
-  const names = readPackageNames(dist);
 
   const pages = readdirSync(guide).filter((file) => file.endsWith(".md"));
   for (const [page, creator] of PAGES_FOR_LATER) {
@@ -341,7 +382,7 @@ function main(folder) {
     }
   }
   console.log(
-    `Checked ${examples} examples and ran ${runs.length} modules. Left out until built:\n  ${leftOut.join("\n  ")}`,
+    `Checked ${examples} examples and ran ${runs.length} modules. Left out until built:\n  ${leftOut.join("\n  ") || "none"}`,
   );
 }
 

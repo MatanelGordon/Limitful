@@ -1,0 +1,462 @@
+import {
+  type ClaimDecision,
+  createInMemorySynchronization,
+  type Duration,
+  type GrantedClaim,
+  type SynchronizationClaim,
+  type SynchronizationScope,
+  type ThroughputRule,
+} from "limitful";
+import { describe, expect, it } from "vitest";
+import { valueOf } from "../../../main/test/support/synchronization-conformance.js";
+import { VirtualClock } from "../../../main/test/support/virtual-clock.js";
+import { encodeRule } from "../../src/internal/rule-wire.js";
+import { RATE } from "../../src/internal/scripts/rate.js";
+import { item } from "../support/claims.js";
+import { REDIS_URL, useRedis } from "../support/real-redis.js";
+
+const ms = (value: number) => value as Duration;
+const { signal } = new AbortController();
+
+/** A small generator with a seed, so that a failure can be repeated. */
+function randomFrom(seed: number) {
+  let state = seed;
+  return (below: number) => {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return Math.floor((state / 2_147_483_648) * below);
+  };
+}
+
+type ThroughputClaim = Extract<
+  SynchronizationClaim,
+  Readonly<{ type: "throughput" }>
+>;
+
+const LEASE = "45000";
+
+const rulesKey = (prefix: string) => `{${prefix}}:rate:rules`;
+
+const waitOf = (decision: ClaimDecision): number => {
+  if (decision.type === "granted") return 0;
+  const { retry } = decision;
+  return retry.type === "after" ? Math.ceil(retry.delay - 1e-6) : -1;
+};
+
+describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
+  const redis = useRedis();
+
+  // The time travels in an extra key, so that Redis compiles the script once.
+  const source = RATE.source.replace(
+    "redis.call('TIME')",
+    () => "{ string.match(KEYS[4], '(%d+):(%d+)$') }",
+  );
+
+  /** Runs the real script, with the server clock replaced by `clock`. */
+  const scriptAt = (clock: VirtualClock, prefix: string) => {
+    const keys = ["", ":log", ":rules"].map((end) => `{${prefix}}:rate${end}`);
+    return async (operation: string, ...rest: (string | number)[]) => {
+      const now = clock.now();
+      const time = `{${prefix}}:${Math.floor(now / 1_000)}:${(now % 1_000) * 1_000}`;
+      return (await redis.client.eval(source, {
+        keys: [...keys, time],
+        arguments: [operation, LEASE, ...rest.map(String)],
+      })) as [number, number];
+    };
+  };
+
+  const rules: Record<string, ThroughputRule> = {
+    fixed: { limit: 5, per: ms(100), strategy: { type: "fixed-window" } },
+    sliding: { limit: 5, per: ms(100), strategy: { type: "sliding-window" } },
+    token: {
+      limit: 5,
+      per: ms(100),
+      strategy: { type: "token-bucket", capacity: 7, initialTokens: 3 },
+    },
+    "smooth with spacing": {
+      limit: 5,
+      per: ms(100),
+      strategy: { type: "sliding-window" },
+      smooth: true,
+      minimumStartSpacing: ms(25),
+    },
+    "refill quota": {
+      limit: 5,
+      per: ms(100),
+      strategy: { type: "fixed-window" },
+      quota: {
+        type: "refill",
+        capacity: 8,
+        initialCredits: 4,
+        credits: 3,
+        every: ms(130),
+      },
+    },
+    "reset quota": {
+      limit: 5,
+      per: ms(100),
+      strategy: { type: "token-bucket", capacity: 5 },
+      quota: { type: "reset", capacity: 12, credits: 9, every: ms(270) },
+    },
+    "manual quota": {
+      limit: 5,
+      per: ms(100),
+      strategy: { type: "sliding-window" },
+      quota: { type: "manual", capacity: 60, initialCredits: 50 },
+    },
+  };
+  const all = Object.entries(rules);
+
+  type Controller = { id: string; rule: ThroughputRule; epoch: number };
+
+  /** Applies the same random history to the script and to the in-memory limit. */
+  const compare = async (
+    seed: number,
+    controllers: readonly Controller[],
+    change?: (
+      step: number,
+      model: SynchronizationScope,
+    ) => Controller | undefined,
+    /** Older starts are not given back. */
+    refundWithin = Infinity,
+  ) => {
+    const random = randomFrom(seed);
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const model = createInMemorySynchronization({ clock }).scope("model");
+    let granted: Readonly<{ claim: GrantedClaim; at: number }>[] = [];
+    // Sent without waiting for each reply. Redis keeps their order.
+    const replies: Promise<unknown>[] = [];
+    const expectations: unknown[] = [];
+    for (let step = 0; step < 120; step++) {
+      const changed = change?.(step, model);
+      if (changed !== undefined) {
+        replies.push(run("forget", changed.id, changed.epoch - 1));
+        expectations.push(expect.anything());
+      }
+      granted = granted.filter(({ at }) => clock.now() - at < refundWithin);
+      if (random(8) === 0 && granted.length > 0) {
+        const index = random(3) === 0 ? random(granted.length) : -1;
+        const { claim } = item(granted.splice(index, 1), 0);
+        const { cost, identity } = claim.request as ThroughputClaim;
+        replies.push(run("refund", identity.reservation, cost));
+        expectations.push(expect.anything());
+        await model.release(claim, { signal });
+      } else {
+        const { epoch, id, rule } = controllers[
+          random(controllers.length)
+        ] as Controller;
+        // More than some rule allows at once is the subject of another test.
+        const cost = 1 + random(3);
+        const request: SynchronizationClaim = {
+          type: "throughput",
+          identity: { controllerId: id, jobId: "j", reservation: step },
+          cost,
+          rule,
+          epoch,
+        };
+        const expected = valueOf(await model.claim(request, { signal }));
+        const label = `seed ${seed}, step ${step}, cost ${cost}`;
+        replies.push(
+          run("claim", id, epoch, encodeRule(rule), step, cost).then(
+            (reply) => [label, ...reply],
+          ),
+        );
+        expectations.push([
+          label,
+          expected.type === "granted" ? 1 : 0,
+          waitOf(expected),
+        ]);
+        if (expected.type === "granted") {
+          granted.push({ claim: expected.claim, at: clock.now() });
+        }
+      }
+      // In memory, starts of the same millisecond are not told apart. So none
+      // of them is made in the one in which a rule changes.
+      const atLeast = change === undefined ? 0 : 1;
+      clock.skip(atLeast + (random(3) === 0 ? random(90) : random(12)));
+    }
+    expect(await Promise.all(replies)).toEqual(expectations);
+  };
+
+  const fixed = rules["fixed"] as ThroughputRule;
+  const sliding = rules["sliding"] as ThroughputRule;
+
+  // SP-029, RDS-022
+  it.each(all)("decides like the in-memory limit: %s", async (_, rule) => {
+    for (const seed of [1, 2, 3]) {
+      await compare(seed, [{ id: "a", rule, epoch: 1 }]);
+    }
+  });
+
+  // SP-015
+  it.each([
+    ["fixed-window", [100]],
+    // Only this one knows the exact time of every start in memory too.
+    ["sliding-window", [60, 100, 250]],
+    ["token-bucket", [100]],
+  ] as const)(
+    "follows the strictest rule like the in-memory limit: %s",
+    async (type, periods) => {
+      const family = Object.values(rules).filter(
+        ({ strategy }) => strategy.type === type,
+      );
+      for (const seed of [4, 5, 6, 7, 8, 9]) {
+        const random = randomFrom(seed * 31);
+        const controllers = ["a", "b", "c"].map((id) => ({
+          id,
+          rule: family[0] as ThroughputRule,
+          epoch: 1,
+        }));
+        await compare(
+          seed,
+          controllers,
+          (step, model) => {
+            if (step % 9 !== 8) return undefined;
+            const base = family[random(family.length)] as ThroughputRule;
+            const changed = controllers[random(3)] as Controller;
+            const per = ms(periods[random(periods.length)] as number);
+            changed.rule = { ...base, per, limit: 3 + random(6) };
+            changed.epoch++;
+            model.forgetRule(changed.id);
+            return changed;
+            // A longer period makes the in-memory limit count a start again that
+            // was given back after it had expired. The script does not.
+          },
+          periods.length > 1 ? Math.min(...periods) : undefined,
+        );
+      }
+    },
+  );
+
+  const bucket: ThroughputRule = {
+    limit: 10,
+    per: ms(1_000),
+    strategy: { type: "token-bucket", capacity: 10 },
+  };
+  const tenPer = (
+    type: "fixed-window" | "sliding-window",
+    per: number,
+  ): ThroughputRule => ({ limit: 10, per: ms(per), strategy: { type } });
+
+  /** Claims single credits under one rule until the script denies. */
+  const claimAll = async (
+    run: ReturnType<typeof scriptAt>,
+    epoch: number,
+    rule: ThroughputRule,
+  ): Promise<number> => {
+    for (let granted = 0; ; granted++) {
+      const id = `${epoch}/${granted}`;
+      const [isGranted] = await run(
+        "claim",
+        "a",
+        epoch,
+        encodeRule(rule),
+        id,
+        1,
+      );
+      if (isGranted !== 1) return granted;
+    }
+  };
+
+  // INV-4 for time
+  it.each([
+    [
+      "sliding",
+      tenPer("sliding-window", 100),
+      150,
+      tenPer("sliding-window", 1_000),
+    ],
+    ["fixed", tenPer("fixed-window", 100), 150, tenPer("fixed-window", 1_000)],
+    [
+      "sliding to fixed",
+      tenPer("sliding-window", 100),
+      150,
+      tenPer("fixed-window", 1_000),
+    ],
+    [
+      "fixed to sliding",
+      tenPer("fixed-window", 300),
+      350,
+      tenPer("sliding-window", 1_000),
+    ],
+    ["bucket to sliding", bucket, 500, tenPer("sliding-window", 1_000)],
+    ["bucket to fixed", bucket, 500, tenPer("fixed-window", 1_000)],
+    // Longer than the script keeps the exact time of a start.
+    [
+      "sliding, much later",
+      tenPer("sliding-window", 100),
+      30_000,
+      tenPer("sliding-window", 60_000),
+    ],
+  ] as const)(
+    "counts starts again that no longer counted: %s",
+    async (_, before, wait, after) => {
+      const clock = new VirtualClock();
+      const run = scriptAt(clock, redis.prefix());
+      expect(await claimAll(run, 1, before)).toBe(10);
+      clock.skip(wait);
+      await run("touch", "a", 1, encodeRule(before));
+      expect(await claimAll(run, 2, after)).toBe(0);
+      clock.skip(after.per);
+      expect(await claimAll(run, 2, after)).toBe(10);
+    },
+  );
+
+  it("remembers starts through changes in between", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    expect(await claimAll(run, 1, tenPer("sliding-window", 100))).toBe(10);
+    clock.skip(150);
+    for (const [index, rule] of [
+      bucket,
+      tenPer("fixed-window", 100),
+      tenPer("sliding-window", 100),
+    ].entries()) {
+      await run("touch", "a", 2 + index, encodeRule(rule));
+    }
+    expect(await claimAll(run, 9, tenPer("sliding-window", 1_000))).toBe(0);
+    clock.skip(1_000);
+    expect(await claimAll(run, 9, tenPer("sliding-window", 1_000))).toBe(10);
+  });
+
+  it("gives a start back only to the quota that it was taken from", async () => {
+    // The time stands still while a server clock that stepped back catches up.
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const plain = encodeRule(fixed);
+    const quota = {
+      type: "manual",
+      capacity: 9,
+      initialCredits: 2,
+    } as const;
+    const limited = encodeRule({ ...fixed, quota });
+    expect(await run("claim", "a", 1, plain, "1", 2)).toEqual([1, 0]);
+    await run("touch", "a", 2, limited);
+    await run("refund", "1", 2);
+    clock.skip(100);
+    expect(await run("claim", "a", 2, limited, "2", 2)).toEqual([1, 0]);
+    expect(await run("claim", "a", 2, limited, "3", 1)).toEqual([0, -1]);
+  });
+
+  // INV-4 for time, with every start ever made on record
+  it("never exceeds a sliding window that changes lead to", async () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const random = randomFrom(seed);
+      const clock = new VirtualClock();
+      const run = scriptAt(clock, redis.prefix());
+      const starts: number[] = [];
+      let rule = tenPer("sliding-window", 1_000);
+      for (let epoch = 1; epoch <= 40; epoch++) {
+        for (let turn = random(4); turn >= 0; turn--) {
+          for (let left = random(4); left > 0; left--) {
+            const id = `${epoch}/${turn}/${left}`;
+            const [isGranted] = await run(
+              "claim",
+              "a",
+              epoch,
+              encodeRule(rule),
+              id,
+              1,
+            );
+            if (isGranted !== 1) continue;
+            const now = clock.now();
+            starts.push(now);
+            if (rule.strategy.type !== "sliding-window") continue;
+            const inWindow = starts.filter((at) => at > now - rule.per);
+            expect(inWindow.length, `seed ${seed}`).toBeLessThanOrEqual(
+              rule.limit,
+            );
+          }
+          clock.skip(random(5) === 0 ? random(15_000) : random(250));
+        }
+        const per = [100, 400, 1_000, 30_000][random(4)] as number;
+        const next = [
+          tenPer("sliding-window", per),
+          tenPer("sliding-window", per),
+          tenPer("fixed-window", per),
+          { ...bucket, per: ms(per) },
+        ][random(4)] as ThroughputRule;
+        rule = { ...next, limit: 3 + random(6) };
+      }
+    }
+  });
+
+  // SP-015
+  it("forgets the rule of a dead controller when its lease ends", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const strict = encodeRule({ ...sliding, limit: 1 });
+    const loose = encodeRule(sliding);
+    expect(await run("claim", "dead", 9, strict, "1", 1)).toEqual([1, 0]);
+    expect(await run("claim", "live", 1, loose, "2", 1)).toEqual([0, 100]);
+    clock.skip(40_000);
+    await run("touch", "live", 1, loose);
+    expect(await run("claim", "live", 1, loose, "3", 1)).toEqual([1, 0]);
+    expect(await run("claim", "live", 1, loose, "4", 1)).toEqual([0, 100]);
+    clock.skip(20_000);
+    await run("touch", "live", 1, loose);
+    clock.skip(100);
+    expect(await run("claim", "live", 1, loose, "5", 5)).toEqual([1, 0]);
+  });
+
+  // Groups come and go, each with an ID of its own.
+  it("keeps no rule of controllers that are gone", async () => {
+    const clock = new VirtualClock();
+    const prefix = redis.prefix();
+    const run = scriptAt(clock, prefix);
+    const loose = encodeRule(sliding);
+    const many = Array.from({ length: 300 }, (_, index) => `group/${index}`);
+    await Promise.all(many.map((id) => run("claim", id, 1, loose, id, 1)));
+    await run("forget", ...many.slice(0, 200).flatMap((id) => [id, 1]));
+    expect(await redis.client.hLen(rulesKey(prefix))).toBe(100);
+    // The process of the others has crashed.
+    clock.skip(60_000);
+    await run("claim", "live", 1, loose, "last", 1);
+    expect(await redis.client.hKeys(rulesKey(prefix))).toEqual(["live"]);
+  });
+
+  it("does not lose a newer rule to a call that was overtaken", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const strict = encodeRule({ ...sliding, limit: 1 });
+    await run("claim", "a", 2, strict, "1", 1);
+    await run("claim", "b", 1, encodeRule(sliding), "2", 1);
+    await run("forget", "a", 1);
+    clock.skip(100);
+    expect(await run("claim", "b", 1, encodeRule(sliding), "3", 1)).toEqual([
+      1, 0,
+    ]);
+    expect(await run("claim", "b", 1, encodeRule(sliding), "4", 1)).toEqual([
+      0, 100,
+    ]);
+  });
+
+  it("starts a job that costs more than the strictest rule allows at once", async () => {
+    const quota = {
+      type: "refill",
+      capacity: 2,
+      initialCredits: 2,
+      credits: 1,
+      every: ms(100),
+    } as const;
+    for (const rule of [
+      { ...sliding, limit: 2 },
+      { ...fixed, limit: 2 },
+      { ...sliding, limit: 2, strategy: { type: "token-bucket", capacity: 2 } },
+      { ...sliding, quota },
+    ] satisfies ThroughputRule[]) {
+      const clock = new VirtualClock();
+      const run = scriptAt(clock, redis.prefix());
+      await run("claim", "a", 1, encodeRule(rule), "1", 1);
+      const claim = async (id: string) =>
+        run("claim", "b", 1, encodeRule({ ...sliding, limit: 9 }), id, 6);
+      const [, wait] = await claim("2");
+      expect(wait).toBeGreaterThan(0);
+      clock.skip(wait);
+      expect(await claim("3")).toEqual([1, 0]);
+      // It is paid for with time: six credits at the speed of the rule.
+      const [, pause] = await run("claim", "a", 1, encodeRule(rule), "4", 1);
+      expect(pause).toBeGreaterThanOrEqual(6 * 50);
+    }
+  });
+});

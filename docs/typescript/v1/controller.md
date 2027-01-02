@@ -367,7 +367,6 @@ Invalid configuration throws a `TypeError` or `RangeError` at creation instead.
 The optional `@limitful/neverthrow` package converts between these results and
 neverthrow's:
 
-<!-- dx: later -->
 ```ts
 import { asResultAsync } from "@limitful/neverthrow";
 import { createRateController } from "limitful";
