@@ -63,6 +63,17 @@ const users = await Promise.all(
 );
 ```
 
+A function of your own that only forwards a call keeps `orThrow()` if it returns
+the pending call and is not `async`:
+
+<!-- dx: continues -->
+```ts
+const loadOwner = (team: Readonly<{ ownerId: string }>) =>
+  loadUser({ userId: team.ownerId });
+
+render(await loadOwner({ ownerId: "7" }).orThrow());
+```
+
 The types:
 
 <!-- dx: reference -->
@@ -199,7 +210,7 @@ A call starts at once if the limit allows it. Otherwise it goes into the queue.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `maxQueued` | 1024 | Calls that may wait in the queue |
+| `maxQueued` | 1024. **Required** for each group of a [DynamicGroupController](./dynamic-group-controller.md#what-you-have-to-decide) | Calls that may wait in the queue |
 | `overflow` | `{ type: "reject" }` | What happens when the queue is full |
 | `queueWaitTimeout` | none | The longest wait in the queue |
 | `executionTimeout` | none | The longest run of a task |
@@ -223,6 +234,11 @@ const controller = createRateController({
 `"unbounded"`, but then nothing limits the memory that waiting callers use, and
 the controller reports a [warning](#warnings).
 
+`preAdmissionTimeout` is the longest wait for room in the queue. When it passes, the
+call fails with `timed-out` and the stage `pre-admission`. Without it, a caller waits
+until there is room, its signal aborts or the controller closes. `queueWaitTimeout`
+starts later, when the call enters the queue.
+
 ### Ask before you call
 
 `canStartNow()` tells whether a call would start immediately. `estimateStart()`
@@ -241,8 +257,13 @@ if (estimate.type === "at") console.log(`in ${estimate.startsIn} ms`);
 
 The estimate is `now`, `at` or `unknown`. It is `unknown` when time alone does
 not decide, as in a rate controller, where a running task has to end first. It is
-also `unknown` when the queue is full or callers wait for room. Neither method
-reserves anything.
+also `unknown` when the queue is full, when callers wait for room, and always with
+[`synchronization`](./synchronization-provider.md#what-changes-for-a-controller).
+Neither method reserves anything.
+
+An `at` estimate also has a `basis`. It is `computed`: the time follows from the
+limit and the queue as they are now. The type also allows `statistical`, for an
+estimate from past run times. No controller returns that today.
 
 ## Duplicate calls
 
@@ -324,12 +345,18 @@ export type TaskFailed<E extends object> = Readonly<{
 ```
 
 - `stage` says how far the job got. A job that was never `executing` or in
-  `execution` did not run.
+  `execution` did not run. `pre-admission` is the wait for room in the queue, and
+  `queued` or `queue-wait` is the wait in it. A call whose signal had already
+  aborted is also cancelled at `pre-admission`.
 - `reason` says who cancelled: the caller's signal, or the controller closing.
 - `deadline-unreachable` means that the start deadline certainly cannot be met.
   The call is then refused at once. A rate controller can know that only for a
   deadline of zero. A deadline that passes later gives `timed-out`.
 - JavaScript can throw anything, so the `cause` of `task-threw` is `unknown`.
+
+[Grouped](./grouped-rate-controller.md#calls-without-a-group) and
+[dynamic](./dynamic-group-controller.md#errors) controllers add errors about the
+group of a call.
 
 Invalid configuration throws a `TypeError` or `RangeError` at creation instead.
 
@@ -339,13 +366,18 @@ neverthrow's:
 <!-- dx: later -->
 ```ts
 import { asResultAsync } from "@limitful/neverthrow";
+import { createRateController } from "limitful";
 
-const safeLoad = asResultAsync(loadUser);
+const controller = createRateController({ concurrency: 8 });
+const loadUser = asResultAsync(controller.wrap(fetchUser));
 
-safeLoad({ userId: "42" })
+const name = await loadUser({ userId: "42" })
   .map((user) => user.name)
-  .mapErr((error) => audit(error));
+  .unwrapOr("unknown");
 ```
+
+`asResult` converts a settled result. `fromResult` lets `wrapResult` control a
+function that returns a neverthrow result.
 
 ## Cancellation and execution timeout
 
@@ -380,6 +412,7 @@ has ended. You can call it again safely.
 | Running tasks, no `gracefulShutdownPeriod` | Finish | Signals abort at once |
 | Running tasks, with one | Signals abort when it ends | Signals abort when it ends |
 
+- Without a period, a drain waits for as long as the work takes.
 - When the period of a drain ends, calls that are still queued are cancelled too.
 - Callers that wait for queue room, and `map` items that are not submitted yet,
   are cancelled in both modes.
@@ -390,9 +423,43 @@ has ended. You can call it again safely.
 - `close({ signal })` lets you stop waiting. You then get `close-cancelled`, and
   the controller goes on closing.
 
-> **Open:** [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)
-> can be read to abort running work at once on a `drain` without a period, too.
-> The package lets it finish. This is not settled yet.
+### Stop on a process signal
+
+Limitful never listens for process signals, so it works the same in a browser. In
+Node.js, your application decides what each signal does:
+
+| Signal | Recommended |
+| --- | --- |
+| `SIGTERM`, from a deploy or a stop | Drain with a grace period |
+| `SIGINT`, from Ctrl+C | Drain. A second press is `cancel-pending` |
+| `SIGABRT` | Nothing. You cannot rely on it |
+
+```ts
+const controller = createRateController({
+  concurrency: 8,
+  gracefulShutdownPeriod: seconds(10),
+});
+
+async function stop(mode: "drain" | "cancel-pending") {
+  await controller.close({ mode });
+  process.exit();
+}
+
+let presses = 0;
+process.on("SIGTERM", () => void stop("drain"));
+process.on("SIGINT", () => {
+  presses++;
+  void stop(presses === 1 ? "drain" : "cancel-pending");
+});
+```
+
+A handler replaces the default of Node.js, which is to exit. End the process
+yourself, as `stop` does, after you have closed everything else, such as your server.
+
+The grace period belongs to the controller, so here it also applies to `SIGINT`. Keep
+it shorter than the time your platform waits before it kills the process.
+
+The package `@limitful/node` will do the same for you. It is not available yet.
 
 ## Options every controller takes
 
@@ -404,7 +471,14 @@ Next to the [queue options](#queue-and-admission):
 | `onWarning` | none | Receives each configuration [warning](#warnings) |
 | `onListenerError` | none | Receives errors thrown by [event](./observability.md) listeners |
 | `clock` | the system clock | The time source, for tests |
-| `synchronization` | none | Shares the limit [between processes](./synchronization-provider.md). Not available yet: passing it throws |
+| `synchronization` | none | A scope that [shares the limit](./synchronization-provider.md) with other controllers or processes. On a dynamic group controller, each group has its own |
+
+Rate and throughput controllers also take
+[`adaptive`](./adaptive-capacity-policy.md), which moves the limit with the load.
+`adaptive` and `synchronization` together are refused.
+
+The `id` of a controller is generated. Its events carry it as `controllerId`, so you
+can tell controllers apart that share a listener.
 
 ### Warnings
 
@@ -420,7 +494,13 @@ const controller = createGroupedRateController({
 });
 ```
 
-The codes are `unbounded-waiting` and, as here, `group-limit-above-global`.
+| Code | Meaning |
+| --- | --- |
+| `unbounded-waiting` | `maxWaiting` is `"unbounded"` |
+| `group-limit-above-global` | A group can never reach its limit, as here |
+
+[Adaptive policies](./adaptive-capacity-policy.md#warnings) and
+[accumulators](./async-accumulator.md#warnings) add their own.
 
 ### Test with your own clock
 

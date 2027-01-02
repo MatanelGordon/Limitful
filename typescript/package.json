@@ -17,6 +17,7 @@
     "format:check": "npm run format:check:root && turbo run format:check",
     "format:check:root": "prettier --check \"scripts/**/*.mjs\" \"*.{json,ts,mts}\" .oxlintrc.json .prettierrc",
     "check:package": "turbo run check:package",
+    "check:docs": "node ../docs/typescript/v1/_dx-harness/check.mjs",
     "smoke": "turbo run build && node scripts/smoke.mjs",
     "clean": "turbo run clean",
     "ci": "npm run lint:root && npm run format:check:root && turbo run ci"

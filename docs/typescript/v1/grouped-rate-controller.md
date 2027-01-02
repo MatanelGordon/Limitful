@@ -88,8 +88,8 @@ Each group takes `concurrency`, which is required, and its own
 `queueWaitTimeout` and `executionTimeout`.
 
 The [options every controller takes](./controller.md#options-every-controller-takes),
-such as `gracefulShutdownPeriod` and `clock`, belong to the controller, not to a
-group.
+such as `gracefulShutdownPeriod`, `clock` and `synchronization`, belong to the
+controller, not to a group. `adaptive` is refused.
 
 A group limit above `globalConcurrency` can never be reached. The controller
 reports that as a [warning](./controller.md#warnings).

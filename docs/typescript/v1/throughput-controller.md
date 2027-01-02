@@ -123,8 +123,10 @@ export type Quota =
 
 `adjustQuota()` takes `add`, `subtract` or `set`. The balance never exceeds the
 capacity. Subtracting more than the balance changes nothing and gives
-`insufficient-credits`. The other errors are `no-quota`, `invalid-adjustment` and
-`controller-closed`.
+`insufficient-credits`. The other errors are `no-quota`, `invalid-adjustment`,
+`controller-closed`, and `quota-is-shared` with
+[`synchronization`](./synchronization-provider.md#what-changes-for-a-controller),
+which also refuses a `manual` quota.
 
 `every` is at least 1 ms. With a `reset` quota, keep the cost of a call at or below
 `credits`. A more expensive call, up to `capacity`, is accepted, but it holds up
@@ -177,6 +179,7 @@ job could never start under the new rule.
 | `smooth` | `false` | See [even spacing](#spread-starts-evenly) |
 | `minimumStartSpacing` | none | See [even spacing](#spread-starts-evenly) |
 | `quota` | none | See [quotas](#add-a-quota) |
+| `adaptive` | none | A policy that [moves the limit with the load](./adaptive-capacity-policy.md), never above `limit` |
 
 Plus the [queue options](./controller.md#queue-and-admission) and the
 [options every controller takes](./controller.md#options-every-controller-takes).
@@ -232,9 +235,12 @@ const resilient = withRetry(callVendor);
 
 ## Snapshot and events
 
-The snapshot adds `limit`, `per`, `strategy`, `generation`, `availableCredits`,
-`spentCredits`, `quota` and `nextStartIn` to the
-[common fields](./observability.md#snapshots). The events `credits-spent`,
+The snapshot adds `limit`, `effectiveLimit`, `per`, `strategy`, `generation`,
+`availableCredits`, `spentCredits`, `quota` and `nextStartIn` to the
+[common fields](./observability.md#snapshots). `effectiveLimit` differs from `limit`
+only with an [adaptive policy](./adaptive-capacity-policy.md#see-what-it-does).
+
+The events `credits-spent`,
 `eligibility-delayed`, `quota-adjusted` and `configuration-updated` come in
 addition to the [common ones](./observability.md#controller-events).
 
