@@ -41,7 +41,7 @@ where
     assert!(finished.is_ok(), "the test panicked or never ended");
 }
 
-fn needs_time<T: std::fmt::Debug>(outcome: &Result<T, Error<std::convert::Infallible>>) -> bool {
+fn needs_time<T, E>(outcome: &Result<T, Error<E>>) -> bool {
     matches!(outcome, Err(Error::InvalidJobOptions { reason }) if reason.contains("time enabled"))
 }
 
@@ -96,6 +96,58 @@ fn a_timeout_on_a_runtime_without_time_is_refused_not_ignored() {
         let deadline = JobOptions::new().deadline(StartDeadline::within(SECOND));
         assert!(needs_time(&untimed.run_with(deadline, ok()).await));
     });
+}
+
+// QA-014, D-252 (R05b-8): a call that shares a job is refused like a plain one
+// when its deadline cannot be timed where it is made, whether it would start
+// the job or join one
+#[test]
+fn a_shared_call_with_a_deadline_needs_time_too() {
+    let within = || JobOptions::new().deadline(StartDeadline::within(SECOND));
+    let share = |limit: &RateController| {
+        limit
+            .wrap(|n: u32| async move {
+                std::future::pending::<()>().await;
+                Ok::<_, std::convert::Infallible>(n)
+            })
+            .share_job_by(u32::to_string)
+    };
+
+    // The first caller, which would start the job.
+    without_time(move || async move {
+        let limit = RateController::builder(1).build().unwrap();
+        let events = record(&limit);
+        let load = share(&limit);
+        assert!(needs_time(&load.call_with(1, within()).await));
+        assert_eq!(limit.snapshot().totals.rejected, 1);
+        assert_eq!(limit.snapshot().in_flight, 0);
+        assert_eq!(events.outcomes(), [], "no job was made");
+    });
+
+    // A caller that joins: the job lives on a runtime that has time, and only
+    // the joiner's has none.
+    for queued in [false, true] {
+        let timed = runtime(false);
+        let limit = RateController::builder(1).build().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut holder = Box::pin(limit.run(forever()));
+        if queued {
+            assert!(holder.as_mut().poll(&mut cx).is_pending());
+        }
+        let load = share(&limit);
+        let mut job = Box::pin(load.call(1));
+        timed.block_on(async { assert!(futures::poll!(job.as_mut()).is_pending()) });
+        assert_eq!(limit.snapshot().queued, usize::from(queued));
+        let joiner = load.clone();
+        without_time(move || async move {
+            assert!(needs_time(&joiner.call_with(1, within()).await));
+            // Without a deadline there is nothing to time, and the caller joins.
+            let mut joined = std::pin::pin!(joiner.call(1));
+            assert!(futures::poll!(joined.as_mut()).is_pending());
+        });
+        assert_eq!(limit.snapshot().totals.rejected, 1);
+        drop((job, holder));
+    }
 }
 
 // QA-014: a clock of your own needs no tokio timer, so its timeouts work on a

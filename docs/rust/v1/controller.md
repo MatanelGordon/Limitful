@@ -123,7 +123,8 @@ throughput limit) is refused with `InvalidJobOptions` when it is submitted
 where nothing can time it: outside a tokio runtime, or on a runtime built
 without `enable_time`. `#[tokio::main]` and `#[tokio::test]` enable time. A
 `Clock` of your own that needs none of tokio's timers, such as `ManualClock`,
-works on a runtime without them.
+works on a runtime without them. A call that shares a job follows the rule
+for its own deadline, whether it starts the job or joins one.
 
 `StartDeadline::at` takes a `tokio::time::Instant`, the clock every Limitful
 timer reads ([RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested)).
