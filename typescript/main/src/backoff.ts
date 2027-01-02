@@ -1,5 +1,5 @@
 import type { Duration } from "./duration.js";
-import { requireDuration } from "./internal/validate.js";
+import { requireDuration, requireInteger } from "./internal/validate.js";
 
 /** Returns a number from 0 up to, but not including, 1. `Math.random` is one. */
 export type RandomSource = () => number;
@@ -26,7 +26,8 @@ export function exponentialBackoff(
       jitter?: RandomSource | undefined;
     }>,
 ): Duration {
-  const { attempt, factor = 2, jitter } = options;
+  const { factor = 2, jitter } = options;
+  const attempt = requireInteger("attempt", options.attempt);
   const base = requireDuration("base", options.base);
   const max = requireDuration("max", options.max);
   if (!Number.isFinite(factor) || factor < 1) {
@@ -34,8 +35,16 @@ export function exponentialBackoff(
       `factor must be a number of at least 1. Received ${String(factor)}.`,
     );
   }
-  const delay = Math.min(max, base * factor ** Math.max(0, attempt - 1));
-  return (jitter === undefined ? delay : delay * jitter()) as Duration;
+  const delay = Math.min(max, base * factor ** (attempt - 1));
+  return (jitter === undefined ? delay : delay * shareFrom(jitter)) as Duration;
+}
+
+function shareFrom(jitter: RandomSource): number {
+  const share = jitter();
+  if (share >= 0 && share <= 1) return share;
+  throw new RangeError(
+    `jitter must return a number from 0 to 1, as Math.random does. Received ${String(share)}.`,
+  );
 }
 
 /** {@link exponentialBackoff} as a `backoff` option. `jitter: true` uses the retry's own random source. */

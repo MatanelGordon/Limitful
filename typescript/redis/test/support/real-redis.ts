@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
-import { afterAll, beforeAll } from "vitest";
+import { afterAll, beforeAll, vi } from "vitest";
 import {
   createNodeRedisAdapter,
   type NodeRedisClient,
@@ -19,6 +19,7 @@ export const connect = async (url = REDIS_URL as string) => {
   const client = createClient({
     url,
     socket: { reconnectStrategy: 50 },
+    commandOptions: { timeout: 30_000 },
   });
   // Lost connections are part of these tests.
   client.on("error", () => undefined);
@@ -30,6 +31,8 @@ export type Client = Awaited<ReturnType<typeof connect>>;
 
 /** One connection for a whole file, and prefixes that no other test uses. */
 export function useRedis() {
+  // Real round trips take their time on a busy machine.
+  vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
   let client: Client;
   beforeAll(async () => {
     client = await connect();

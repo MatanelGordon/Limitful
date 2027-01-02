@@ -10,7 +10,14 @@ export const isAdmissionRefusal = (error: object): boolean => {
     case "deadline-unreachable":
     case "already-queued":
     case "group-capacity-reached":
+    case "unmatched-group":
+    case "group-resolution-failed":
       return true;
+    case "retry-exhausted":
+      return (
+        "errors" in error &&
+        (error.errors as readonly object[]).every(isAdmissionRefusal)
+      );
     case "timed-out":
       return "stage" in error && error.stage !== "execution";
     default:
@@ -18,12 +25,29 @@ export const isAdmissionRefusal = (error: object): boolean => {
   }
 };
 
+/**
+ * What first went wrong. It looks through the layers that a controller and
+ * `orThrow()` add when they are used inside a task.
+ */
+function rootOf(error: unknown): unknown {
+  if (error instanceof LimitfulException) return rootOf(error.error);
+  return isLibraryError(error) &&
+    (error.type === "task-threw" || error.type === "task-failed") &&
+    "cause" in error
+    ? rootOf(error.cause)
+    : error;
+}
+
 /** No policy can turn these into another attempt (D-012, D-250). */
-export const isTerminal = (error: object): boolean =>
-  isLibraryError(error) &&
-  (error.type === "cancelled" ||
-    error.type === "controller-closed" ||
-    error.type === "invalid-call-options");
+export const isTerminal = (error: object): boolean => {
+  const root = rootOf(error);
+  return (
+    isLibraryError(root) &&
+    (root.type === "cancelled" ||
+      root.type === "controller-closed" ||
+      root.type === "invalid-call-options")
+  );
+};
 
 /**
  * Whether a failure is retried when the caller has no classifier: what the task
@@ -31,12 +55,5 @@ export const isTerminal = (error: object): boolean =>
  * A refusal inside the task, from a nested controller or retry, counts as a
  * refusal too.
  */
-export function isOrdinary(error: unknown): boolean {
-  if (error instanceof LimitfulException) return isOrdinary(error.error);
-  if (!isLibraryError(error)) return true;
-  return (
-    (error.type === "task-threw" || error.type === "task-failed") &&
-    "cause" in error &&
-    isOrdinary(error.cause)
-  );
-}
+export const isOrdinary = (error: unknown): boolean =>
+  !isLibraryError(rootOf(error));

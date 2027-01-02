@@ -126,6 +126,8 @@ function control<
     }
     const route = call.route ?? host.route(input, id);
     if (!route.ok) return refuse(route.error);
+    // Selectors are user code. None may run between opening a queue and submitting to it.
+    const key = keyOf?.read(input as Readonly<Input>);
     const destination = route.open();
     if (!destination.ok) return refuse(destination.error);
     const { lane, maxCost, scheduler } = destination;
@@ -143,7 +145,7 @@ function control<
       call.onLeftQueue?.();
       call.settle(outcome);
     };
-    if (keyOf === undefined) {
+    if (keyOf === undefined || key === undefined) {
       const request = {
         ...base,
         ...metadata(call.options),
@@ -153,7 +155,6 @@ function control<
       return scheduler.submit(scheduler.createJob(request));
     }
 
-    const key = keyOf.read(input as Readonly<Input>);
     if (!key.ok) return invalid(key.reason);
     if (keyOf.mode === "reject") {
       const request = {
@@ -208,15 +209,14 @@ function control<
     return promise;
   };
 
-  const map = (
-    items: Iterable<Readonly<Input>>,
-    mapOptions?: MapOptions<Options>,
+  const mapWithIds = (
+    inputs: readonly object[],
+    ids: readonly string[],
+    shared: CallOptions,
   ): LimitfulPromise<Value, Failure>[] => {
-    const shared = readCallOptions(mapOptions);
-    refuseSingleCallOptions(shared);
-    const entries = Array.from(items, (input) => ({
+    const entries = inputs.map((input, index) => ({
       input,
-      id: host.createJobId(),
+      id: ids[index] as string,
       route: undefined as Route | Refusal | undefined,
       ...pending<Value, Failure>(),
     }));
@@ -246,7 +246,20 @@ function control<
     return entries.map((entry) => entry.promise);
   };
 
+  const map = (
+    items: Iterable<Readonly<Input>>,
+    mapOptions?: MapOptions<Options>,
+  ): LimitfulPromise<Value, Failure>[] => {
+    const shared = readCallOptions(mapOptions);
+    refuseSingleCallOptions(shared);
+    const inputs = Array.from(items);
+    const ids = inputs.map(() => host.createJobId());
+    return mapWithIds(inputs, ids, shared);
+  };
+
   return markControlled(Object.freeze(Object.assign(controlled, { map })), {
+    hasQueue: true,
+    mapWithIds,
     acceptsPriority: keyOf?.mode !== "share",
   });
 }

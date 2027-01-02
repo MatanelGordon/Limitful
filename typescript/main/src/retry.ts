@@ -1,6 +1,7 @@
 import type { RandomSource } from "./backoff.js";
 import type { Clock } from "./clock.js";
 import type {
+  Awaitable,
   CallOptions,
   ConcurrencyCallOptions,
   ControlledFunction,
@@ -32,6 +33,7 @@ import { requireFunction } from "./internal/validate.js";
 import {
   fail,
   type LimitfulPromise,
+  type LimitfulResult,
   settledResult,
   toLimitfulPromise,
 } from "./result.js";
@@ -71,6 +73,7 @@ export type RetryPriority =
   /** Ahead of it with this probability. */
   | Readonly<{ type: "probabilistic"; probability: number }>;
 
+/** An attempt failed. Cancellation, a closed controller and invalid call options are not announced. */
 export type RetryEvent<Failure extends object> = Readonly<{
   type: "attempt-failed";
   callId: string;
@@ -106,6 +109,7 @@ export type RetryOptions<
   /** Defaults to `none`. Only a function wrapped by a controller has a queue. */
   retryPriority?: RetryPriority | undefined;
   random?: RandomSource | undefined;
+  /** Defaults to the system clock, also if the function's controller has another one. */
   clock?: Clock | undefined;
   /** Receives every failed attempt. */
   onEvent?: ((event: RetryEvent<Failure>) => void) | undefined;
@@ -124,7 +128,7 @@ export type RetryExhaustedError<Failure extends object> = Readonly<{
   errors: readonly Failure[];
 }>;
 
-/** `classify` or `backoff` threw or returned something unusable. */
+/** `classify`, `backoff`, `random` or the clock threw or returned something unusable. */
 export type RetryPolicyError<Failure extends object> = Readonly<{
   type: "retry-policy-threw";
   jobId: string;
@@ -144,11 +148,15 @@ export type TaskThrewError = Extract<LimitfulError, { type: "task-threw" }>;
 /** Call options of a retried function that no controller wraps. */
 export type RetryCallOptions = Pick<CallOptions, "id" | "signal">;
 
-/** A function that returns what a controlled function returned to it. */
-type LimitfulTask<Input extends object, Value, Failure extends object> = (
+/** A function that returns what a controlled function returned to it, also if it is async. */
+export type LimitfulTask<
+  Input extends object,
+  Value,
+  Failure extends object,
+> = (
   input: Readonly<Input>,
   context: TaskContext,
-) => LimitfulPromise<Value, Failure>;
+) => Awaitable<LimitfulResult<Value, Failure>>;
 
 /**
  * Repeats a function's failed calls: up to 3 attempts, 100 ms apart, unless the
@@ -159,8 +167,10 @@ type LimitfulTask<Input extends object, Value, Failure extends object> = (
  * `controller.wrapResult(withRetry(task))`, one slot is held for all attempts
  * and the waits between them.
  *
- * A function that is not controlled reports failure by throwing. Its `map`
- * starts every item at once.
+ * A function that is not controlled reports failure by throwing, or by returning
+ * the result of a controlled function. Any other object it returns is its value,
+ * also `{ ok: false }`: use `controller.wrapResult` for that. Its `map` has no
+ * queue to wait for, so it starts every item at once.
  */
 export function withRetry<
   Input extends object,
@@ -233,7 +243,7 @@ export function withRetry(
     const id = jobIdOf(read, createCallId);
     const reason = invalidRetryCall(read, starter);
     return reason === undefined
-      ? run(input, read, id, (attempt) => starter.start(input, attempt))
+      ? run(input, read, id, (perAttempt) => starter.start(input, perAttempt))
       : settledResult(
           fail(
             libraryError({ type: "invalid-call-options", jobId: id, reason }),
@@ -241,42 +251,47 @@ export function withRetry(
         );
   };
 
+  const mapWithIds = (
+    inputs: readonly object[],
+    ids: readonly string[],
+    shared: CallOptions,
+  ): LimitfulPromise<unknown, object>[] => {
+    const { controlled } = starter;
+    if (controlled === undefined) {
+      return inputs.map((input, index) =>
+        call(input, { ...shared, id: ids[index] }),
+      );
+    }
+    // Items of a controlled `map` wait for queue room, so their retries do too.
+    const first = controlled.mapWithIds(inputs, ids, shared);
+    const signal = isSignal(shared.signal) ? shared.signal : undefined;
+    return inputs.map((input, index) => {
+      const id = ids[index] as string;
+      return run(input, { ...shared, signal }, id, ({ priority }, attempt) => {
+        const [started] =
+          attempt === 1
+            ? [first[index]]
+            : controlled.mapWithIds([input], [id], { ...shared, priority });
+        return started as Promise<AttemptResult>;
+      });
+    });
+  };
+
   const map = (
     items: Iterable<object>,
     mapOptions?: MapOptions,
   ): LimitfulPromise<unknown, object>[] => {
-    const inputs = Array.from(items);
     const shared = readCallOptions(mapOptions);
     refuseSingleCallOptions(shared);
-    if (starter.controlled === undefined) {
-      return inputs.map((input) => call(input, shared));
-    }
-    // Items of a controlled `map` wait for queue room, so their retries do too.
-    const controlled = task as unknown as ControlledFunction<
-      object,
-      unknown,
-      object
-    >;
-    const signal = isSignal(shared.signal) ? shared.signal : undefined;
-    const first = controlled.map(inputs, shared);
-    return inputs.map((input, index) =>
-      run(
-        input,
-        { ...shared, signal },
-        createCallId(),
-        ({ priority }, attempt) =>
-          attempt === 1
-            ? (first[index] as Promise<AttemptResult>)
-            : (controlled.map([input], {
-                ...shared,
-                priority,
-              })[0] as Promise<AttemptResult>),
-      ),
-    );
+    const inputs = Array.from(items);
+    const ids = inputs.map(() => createCallId());
+    return mapWithIds(inputs, ids, shared);
   };
 
   return markControlled(Object.freeze(Object.assign(call, { map })), {
+    hasQueue: starter.controlled?.hasQueue ?? false,
     acceptsPriority: starter.controlled?.acceptsPriority ?? false,
+    mapWithIds,
   });
 }
 
@@ -285,11 +300,10 @@ function invalidRetryCall(
   options: CallOptions,
   { controlled }: Starter,
 ): string | undefined {
-  // The controller checks everything itself, with the cost it allows.
+  // The controller checks the rest itself, with the cost it allows.
   if (controlled !== undefined) {
-    return options.signal === undefined || isSignal(options.signal)
-      ? undefined
-      : invalidCallOptions({ signal: options.signal }, { maxCost: undefined });
+    const { id, signal } = options;
+    return invalidCallOptions({ id, signal }, { maxCost: undefined });
   }
   for (const name of ["priority", "cost", "startDeadline"] as const) {
     if (options[name] !== undefined) {

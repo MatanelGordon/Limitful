@@ -104,11 +104,13 @@ export class ClaimDesk {
       share: (limit) => limit / (this.#look().instances ?? 1),
     }).scope("local share");
     this.#announcedHealth = this.snapshot().health;
-    this.#stopListening = scope.onChange(() => {
+    const onSignal = (): void => {
       this.#signals++;
       this.#announceHealth();
       hooks.onCapacity();
-    });
+    };
+    this.#local.onChange(onSignal);
+    this.#stopListening = scope.onChange(onSignal);
   }
 
   /** True while the scope owes an answer. */
@@ -159,7 +161,6 @@ export class ClaimDesk {
     this.#effects.push(() => {
       void this.#release(grant).then(() => {
         this.#releasing--;
-        this.#signals++;
         done();
       });
     });

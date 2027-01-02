@@ -14,7 +14,11 @@ export type AttemptResult = LimitfulResult<unknown, object>;
 /** How a retry calls its function: with call options if Limitful wrapped it, else with a context. */
 export type Starter = Readonly<{
   controlled: Controlled | undefined;
-  /** Calls the function once. The promise settles when the call has really ended, and never rejects. */
+  /**
+   * Calls the function once. The promise never rejects. That of a controlled
+   * function settles with its outcome, and a cancelled task may still run then:
+   * the controller owns it. Any other settles when the function has really ended.
+   */
   start: (
     input: object,
     call: CallOptions & Readonly<{ id: string }>,
@@ -73,7 +77,7 @@ export function requireQueueFor(
     return;
   }
   throw new TypeError(
-    controlled === undefined
+    !controlled?.hasQueue
       ? "retryPriority needs a function wrapped by a controller, because only that has a queue."
       : "retryPriority cannot be used with shareJobBy, because a shared job has no priority of its own.",
   );

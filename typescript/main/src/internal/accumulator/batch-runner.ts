@@ -1,0 +1,311 @@
+import type {
+  AccumulatorError,
+  BatchError,
+  BatchFunction,
+  CompensationContext,
+} from "../../async-accumulator.js";
+import type { Duration } from "../../duration.js";
+import { libraryError } from "../../errors.js";
+import { fail, LimitfulException, succeed } from "../../result.js";
+import type { Effects } from "../effects.js";
+import type { TimeQueue } from "../time-queue.js";
+import { type Correlated, correlate } from "./correlate.js";
+import type { Batch, Item, ItemOutcome } from "./items.js";
+import type { AccumulatorSettings } from "./options.js";
+import type { AccumulatorReporter } from "./reporter.js";
+
+type Compensation = CompensationContext<object, unknown, object>;
+type Interruption = NonNullable<Compensation["interruptedBy"]>;
+type ControlledRun = (
+  input: Readonly<{ batch: Batch }>,
+  options: Readonly<{ id: string; signal: AbortSignal }>,
+) => PromiseLike<
+  Readonly<{ ok: true }> | Readonly<{ ok: false; error: object }>
+>;
+
+/** What the runner needs from the batcher that owns it. */
+export type RunnerHost = Readonly<{
+  effects: Effects;
+  timers: TimeQueue;
+  reporter: AccumulatorReporter;
+  now: () => number;
+  /** Applies a state change, then starts whatever it made possible. */
+  change: (apply: () => void) => void;
+  /** Gives a caller its outcome, unless it already has one. */
+  settle: (item: Item, outcome: ItemOutcome) => void;
+  /** Drops the items whose callers have left or ran out of time. */
+  dropExpired: (items: readonly Item[]) => void;
+}>;
+
+/** Calls the batch function and follows each call until it has really ended. */
+export class BatchRunner {
+  /** Every batch that holds a slot, also before its function is called. */
+  readonly batches = new Set<Batch>();
+  /** Compensation functions that have not ended. */
+  compensating = 0;
+  readonly #call: BatchFunction<object, unknown, object>;
+  readonly #settings: AccumulatorSettings;
+  readonly #host: RunnerHost;
+  readonly #controlled: ControlledRun | undefined;
+
+  constructor(
+    call: BatchFunction<object, unknown, object>,
+    settings: AccumulatorSettings,
+    host: RunnerHost,
+  ) {
+    this.#call = call;
+    this.#settings = settings;
+    this.#host = host;
+    this.#controlled = settings.controller?.wrap(
+      ({ batch }: Readonly<{ batch: Batch }>, { signal }) =>
+        this.#run(batch, signal),
+    );
+  }
+
+  /** Takes a slot and calls the function, as soon as the controller allows it. */
+  start(batch: Batch): void {
+    this.batches.add(batch);
+    const controlled = this.#controlled;
+    if (controlled === undefined) void this.#run(batch, batch.abort.signal);
+    else {
+      this.#host.effects.push(() => void this.#submit(controlled, batch));
+    }
+  }
+
+  /** Releases every caller that still waits. The slot stays taken until the function ends. */
+  interrupt(
+    batch: Batch,
+    by: Interruption,
+    errorOf: (item: Item) => AccumulatorError,
+  ): void {
+    batch.interruptedBy ??= by;
+    for (const item of batch.items) {
+      if (!item.settled) this.#host.settle(item, fail(errorOf(item)));
+    }
+    this.stop(batch, by);
+  }
+
+  /** Asks the function to stop, or takes the batch back from the controller. */
+  stop(batch: Batch, by: Interruption | "abandoned"): void {
+    this.#host.effects.push(() => {
+      batch.abort.abort(
+        new LimitfulException({
+          type: "batch-stopped",
+          stage: by,
+          batchId: batch.id,
+        }),
+      );
+    });
+  }
+
+  async #submit(controlled: ControlledRun, batch: Batch): Promise<void> {
+    let cause: unknown;
+    try {
+      const result = await controlled(
+        { batch },
+        { id: batch.id, signal: batch.abort.signal },
+      );
+      if (result.ok) return;
+      cause = result.error;
+    } catch (error) {
+      cause = error;
+    }
+    this.#host.change(() => {
+      if (batch.ended) return;
+      const error = batchFailed(batch, cause);
+      if (batch.startedAt !== undefined) {
+        // The controller stopped waiting, but the function may still run.
+        this.interrupt(batch, "controller", () => error);
+        return;
+      }
+      for (const item of batch.items) this.#host.settle(item, fail(error));
+      batch.ended = true;
+      this.batches.delete(batch);
+    });
+  }
+
+  /** Resolves when the batch function has really ended. */
+  #run(batch: Batch, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      this.#host.change(() => {
+        this.#begin(batch);
+        this.#host.effects.push(() => {
+          void this.#invoke(batch, signal).then(resolve);
+        });
+      });
+    });
+  }
+
+  #begin(batch: Batch): void {
+    const { now, reporter } = this.#host;
+    const settings = this.#settings;
+    this.#host.dropExpired(batch.items);
+    batch.items = batch.items.filter((item) => !item.settled);
+    if (batch.items.length === 0) return;
+    const startedAt = now();
+    batch.startedAt = startedAt;
+    for (const item of batch.items) {
+      item.stage = "executing";
+      this.#host.timers.remove(item.timer);
+      item.timer = undefined;
+    }
+    const size = batch.items.length;
+    const weight = batch.pendingWeight;
+    reporter.emit(() => ({
+      type: "batch-started",
+      batchId: batch.id,
+      size,
+      weight,
+      trigger: batch.trigger,
+    }));
+    const after = (delay: Duration | undefined, run: () => void) =>
+      delay === undefined
+        ? []
+        : [this.#host.timers.add(startedAt + delay, run)];
+    batch.timers = [
+      ...after(settings.itemExecutionTimeout, () => {
+        for (const item of batch.items) {
+          if (!item.settled) {
+            this.#host.settle(item, fail(timedOut(item, "execution")));
+          }
+        }
+      }),
+      ...after(settings.batchExecutionTimeout, () =>
+        this.interrupt(batch, "batch-timeout", (item) =>
+          timedOut(item, "batch-execution"),
+        ),
+      ),
+    ];
+  }
+
+  async #invoke(batch: Batch, signal: AbortSignal): Promise<void> {
+    // An event listener may have sent everyone away since the batch began.
+    if (batch.pending === 0) {
+      this.#host.change(() => this.#end(batch, undefined));
+      return;
+    }
+    this.#host.reporter.batchCalled();
+    const inputs = Object.freeze(batch.items.map((item) => item.input));
+    let ending: Correlated;
+    try {
+      const returned = await this.#call(
+        inputs,
+        Object.freeze({ batchId: batch.id, signal }),
+      );
+      ending = correlate(inputs, returned, this.#settings.correlation);
+    } catch (cause) {
+      ending = { type: "failed", cause };
+    }
+    this.#host.change(() => this.#end(batch, ending));
+  }
+
+  /** `ending` is undefined if the function was not called after all. */
+  #end(batch: Batch, ending: Correlated | undefined): void {
+    batch.ended = true;
+    this.batches.delete(batch);
+    for (const timer of batch.timers) this.#host.timers.remove(timer);
+    const { startedAt } = batch;
+    if (startedAt === undefined) return;
+
+    const error = batchErrorOf(batch, ending);
+    const results = ending?.type === "matched" ? ending.results : [];
+    // Their callers gave up while the batch was running.
+    const abandoned = batch.items.flatMap((item, index) =>
+      item.settled
+        ? [{ jobId: item.id, input: item.input, result: results[index] }]
+        : [],
+    );
+    batch.items.forEach((item, index) => {
+      this.#host.settle(
+        item,
+        error === undefined ? outcomeOf(batch, results[index]) : fail(error),
+      );
+    });
+    const durationMs = this.#host.now() - startedAt;
+    this.#host.reporter.emit(() => ({
+      type: "batch-finished",
+      batchId: batch.id,
+      durationMs,
+      ...(error === undefined ? {} : { error }),
+    }));
+    const { compensate } = this.#settings;
+    if (
+      ending === undefined ||
+      compensate === undefined ||
+      abandoned.length === 0
+    ) {
+      return;
+    }
+    this.compensating++;
+    const context: Compensation = Object.freeze({
+      batchId: batch.id,
+      items: Object.freeze(abandoned.map((it) => Object.freeze(it))),
+      interruptedBy: batch.interruptedBy,
+      error,
+    });
+    this.#host.effects.push(() => void this.#compensate(compensate, context));
+  }
+
+  async #compensate(
+    compensate: (context: Compensation) => unknown,
+    context: Compensation,
+  ): Promise<void> {
+    let failure: { error: unknown } | undefined;
+    try {
+      await compensate(context);
+    } catch (error) {
+      failure = { error };
+    }
+    this.#host.change(() => {
+      this.compensating--;
+      if (failure === undefined) return;
+      const { error } = failure;
+      this.#host.reporter.emit(() => ({
+        type: "compensation-failed",
+        batchId: context.batchId,
+        jobIds: context.items.map((it) => it.jobId),
+        error,
+      }));
+    });
+  }
+}
+
+const timedOut = (
+  item: Item,
+  stage: "execution" | "batch-execution",
+): AccumulatorError =>
+  libraryError({ type: "timed-out", stage, jobId: item.id });
+
+const batchFailed = (batch: Batch, cause: unknown): BatchError =>
+  libraryError({ type: "batch-failed", batchId: batch.id, cause });
+
+const contractViolated = (batch: Batch, reason: string): BatchError =>
+  libraryError({ type: "batch-contract-violated", batchId: batch.id, reason });
+
+function batchErrorOf(
+  batch: Batch,
+  ending: Correlated | undefined,
+): BatchError | undefined {
+  switch (ending?.type) {
+    case "failed":
+      return batchFailed(batch, ending.cause);
+    case "violated":
+      return contractViolated(batch, ending.reason);
+    default:
+      return undefined;
+  }
+}
+
+function outcomeOf(
+  batch: Batch,
+  result: Extract<Correlated, { type: "matched" }>["results"][number],
+): ItemOutcome {
+  if (result === undefined) {
+    return fail(
+      contractViolated(batch, "The batch returned no result for this item."),
+    );
+  }
+  return result.ok
+    ? succeed(result.value)
+    : fail(libraryError({ type: "task-failed", cause: result.error }));
+}

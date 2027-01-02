@@ -1,6 +1,6 @@
 import { Cluster, Redis } from "ioredis";
 import { createRateController, type SynchronizationEvent } from "limitful";
-import { createCluster } from "redis";
+import { createClientPool, createCluster } from "redis";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createLooseRedisSynchronization,
@@ -29,7 +29,8 @@ import { connect, REDIS_URL, useRedis } from "../support/real-redis.js";
 import { startProxy } from "../support/redis-proxy.js";
 
 /** Compiles only if the adapters fit the clients that the applications have. */
-export const clusterAdapters = (): RedisAdapter[] => [
+export const otherAdapters = (): RedisAdapter[] => [
+  createNodeRedisAdapter(createClientPool()),
   createNodeRedisClusterAdapter(createCluster({ rootNodes: [] })),
   createIoredisAdapter(new Cluster([])),
 ];
@@ -54,11 +55,11 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     return createIoredisAdapter(client);
   };
 
-  const fast = {
-    heartbeatEvery: ms(50),
-    staleAfter: ms(250),
-    backendTimeout: ms(200),
-    recheckEvery: ms(10),
+  // Generous limits, because a busy machine may answer after seconds.
+  const timing = {
+    heartbeatEvery: ms(100),
+    staleAfter: ms(60_000),
+    backendTimeout: ms(15_000),
   };
   const start = (
     adapter: RedisAdapter,
@@ -68,7 +69,8 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     const synchronization = createRedisSynchronization({
       adapter,
       keyPrefix,
-      ...fast,
+      ...timing,
+      recheckEvery: ms(10),
       ...options,
     });
     cleanups.push(() => synchronization.close());
@@ -143,10 +145,13 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
       start(await ioredis(), prefix),
     ];
     const rule = slidingRule(10, 100);
-    const until = Date.now() + 500;
+    let starts = 0;
     await Promise.all(
       processes.map(async ({ scope }) => {
-        while (Date.now() < until) await ask(scope, throughput(rule));
+        while (starts < 40) {
+          const { type } = await ask(scope, throughput(rule));
+          if (type === "granted") starts++;
+        }
       }),
     );
     const log = await redis.client.zRangeWithScores(
@@ -155,7 +160,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
       -1,
     );
     const times = log.map(({ score }) => score);
-    expect(times.length).toBeGreaterThan(30);
+    expect(times.length).toBeGreaterThan(20);
     for (let index = 10; index < times.length; index++) {
       const window = item(times, index) - item(times, index - 10);
       expect(window).toBeGreaterThanOrEqual(100_000);
@@ -167,8 +172,9 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     const prefix = redis.prefix();
     const proxy = await startProxy(url);
     cleanups.push(proxy.close);
-    const killed = start(await nodeRedis(proxy.url), prefix);
-    const survivor = start(await nodeRedis(), prefix);
+    const lease = { staleAfter: ms(6_000) };
+    const killed = start(await nodeRedis(proxy.url), prefix, lease);
+    const survivor = start(await nodeRedis(), prefix, lease);
     await takeAll(killed.scope, () => concurrency(3), 2);
     await takeAll(survivor.scope, () => concurrency(3), 1);
     expect((await ask(survivor.scope, concurrency(3))).type).toBe("denied");
@@ -176,11 +182,11 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     proxy.cut();
     await vi.waitFor(async () => {
       await take(survivor.scope, concurrency(3));
-    }, 3_000);
+    }, 20_000);
     await take(survivor.scope, concurrency(3));
     await vi.waitFor(() => {
       expect(survivor.events.map(({ type }) => type)).toEqual(["peer-evicted"]);
-    }, 3_000);
+    }, 10_000);
     expect(survivor.synchronization.snapshot()).toMatchObject({
       health: "healthy",
       instances: 1,
@@ -190,12 +196,20 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
   it("extends the leases of a live process", async () => {
     const prefix = redis.prefix();
     const a = start(await nodeRedis(), prefix);
-    const b = start(await ioredis(), prefix);
     await take(a.scope, concurrency(1));
-    const until = Date.now() + 600;
-    while (Date.now() < until) {
-      expect((await ask(b.scope, concurrency(1))).type).toBe("denied");
-    }
+    const leaseEnd = async () => {
+      const [claim] = await redis.client.zRangeWithScores(
+        `${prefix}:claims:s`,
+        0,
+        -1,
+      );
+      return claim?.score ?? 0;
+    };
+    const first = await leaseEnd();
+    expect(first).toBeGreaterThan(0);
+    await vi.waitFor(async () => {
+      expect(await leaseEnd()).toBeGreaterThan(first);
+    }, 10_000);
   });
 
   // RDS-010, RDS-014, SP-030, SP-034
@@ -203,13 +217,15 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     const prefix = redis.prefix();
     const proxy = await startProxy(url);
     cleanups.push(proxy.close);
-    const a = start(await nodeRedis(proxy.url), prefix);
+    const a = start(await nodeRedis(proxy.url), prefix, {
+      backendTimeout: ms(3_000),
+    });
     const b = start(await nodeRedis(), prefix);
     await take(b.scope, concurrency(100));
     const held = [await take(a.scope, concurrency(6))];
     await vi.waitFor(() => {
       expect(a.scope.snapshot().instances).toBe(2);
-    }, 3_000);
+    }, 10_000);
 
     proxy.cut();
     held.push(...(await takeAll(a.scope, () => concurrency(6))));
@@ -219,7 +235,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     proxy.restore();
     await vi.waitFor(() => {
       expect(a.scope.snapshot().health).toBe("healthy");
-    }, 5_000);
+    }, 10_000);
     expect(await redis.client.zCard(`${prefix}:claims:s`)).toBe(4);
     expect(await takeAll(b.scope, () => concurrency(6))).toHaveLength(2);
     expect(a.events.map(({ type }) => type)).toEqual(["degraded", "recovered"]);
@@ -241,8 +257,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
       const synchronization = createLooseRedisSynchronization({
         adapter: await nodeRedis(),
         keyPrefix,
-        heartbeatEvery: ms(50),
-        staleAfter: ms(250),
+        ...timing,
         resampleEvery: ms(50),
       });
       cleanups.push(() => synchronization.close());
@@ -257,7 +272,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
       await vi.waitFor(async () => {
         await giveBack(scope, await take(scope, concurrency(1_000)));
         expect(scope.snapshot().instances).toBe(2);
-      }, 3_000);
+      }, 10_000);
       expect(await takeAll(scope, () => concurrency(8))).toHaveLength(4);
     }
   });

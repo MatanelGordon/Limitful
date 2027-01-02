@@ -49,6 +49,8 @@ const REMEMBERED_DENIALS = 1_024;
 /** Keeps one script call short, because Redis does nothing else meanwhile. */
 const BATCH = 500;
 
+type UsedRule = Readonly<{ wire: string; epoch: number }>;
+
 /** One limit that Redis keeps. Every start is a claim that one atomic script grants. */
 export class AccurateScope {
   readonly #options: AccurateScopeOptions;
@@ -61,8 +63,8 @@ export class AccurateScope {
   readonly #uncounted = new Map<string, Uncounted>();
   readonly #denials = new RecentMap<Denial>(REMEMBERED_DENIALS);
   readonly #working = new Set<Promise<unknown>>();
-  /** The rule this process used last. It stays in force while the process lives. */
-  #rule: Readonly<{ wire: string; epoch: number }> | undefined;
+  /** The newest rule this process uses. Heartbeats keep it in force. */
+  #rule: (UsedRule & Readonly<{ usedAt: number }>) | undefined;
   /** A claim was denied since listeners were last told to ask again. */
   #isAwaited = false;
   #isClosed = false;
@@ -105,7 +107,12 @@ export class AccurateScope {
   }
 
   onChange(listener: () => void): () => void {
-    return this.#listeners.add(listener);
+    const stop = this.#listeners.add(listener);
+    return () => {
+      stop();
+      // The last controller is gone. The next one counts epochs from 1 again.
+      if (this.#listeners.size === 0) this.#rule = undefined;
+    };
   }
 
   /** Listeners ask again, because what they know about the limit is outdated. */
@@ -173,15 +180,27 @@ export class AccurateScope {
     return undefined;
   }
 
+  /** An older rule counts again when the newest one was not used for a lease. */
+  #remember(rule: UsedRule): void {
+    const { connection, staleAfter } = this.#options.membership;
+    const usedAt = connection.clock.now();
+    const newest = this.#rule;
+    const isOld =
+      newest !== undefined &&
+      rule.epoch < newest.epoch &&
+      usedAt - newest.usedAt <= staleAfter;
+    if (!isOld) this.#rule = { ...rule, usedAt };
+  }
+
   /** Resolves to the denial, or to undefined for a grant. */
   async #ask(
     id: string,
     request: SynchronizationClaim,
   ): Promise<Denial["retry"] | undefined> {
     if (request.type === "throughput") {
-      const wire = encodeRule(request.rule);
-      this.#rule = { wire, epoch: request.epoch };
-      const reply = (await this.#rate("claim", this.#rule, [
+      const rule = { wire: encodeRule(request.rule), epoch: request.epoch };
+      this.#remember(rule);
+      const reply = (await this.#rate("claim", rule, [
         id,
         String(request.cost),
       ])) as readonly RedisReply[];
@@ -275,9 +294,7 @@ export class AccurateScope {
     await this.#remove(Array.from(this.#removals));
     await this.#extendLeases();
     await this.#countStarts();
-    if (this.#rule !== undefined && this.#listeners.size > 0) {
-      await this.#rate("touch", this.#rule, []);
-    }
+    if (this.#rule !== undefined) await this.#rate("touch", this.#rule, []);
     // What ended while its lease was being extended.
     await this.#remove(Array.from(this.#removals));
     // Another process may have returned credits or changed the rule, and there

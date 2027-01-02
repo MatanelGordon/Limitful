@@ -1,4 +1,9 @@
 import type {
+  AdaptiveCapacityPolicy,
+  AdaptiveEvent,
+  AdaptiveSnapshot,
+} from "./adaptive-capacity.js";
+import type {
   CommonControllerOptions,
   Controller,
   ControllerEvent,
@@ -15,8 +20,9 @@ import {
 } from "./internal/options.js";
 import { maxCostOf, ThroughputMeter } from "./internal/throughput/meter.js";
 import { readThroughputRule } from "./internal/throughput/read-rule.js";
+import { SpendRate } from "./internal/throughput/spend-rate.js";
 import { readScope } from "./internal/synchronization/read-scope.js";
-import { requireInteger } from "./internal/validate.js";
+import { refuseSharedAdaptive, requireInteger } from "./internal/validate.js";
 import {
   fail,
   type LimitfulPromise,
@@ -26,7 +32,11 @@ import {
 import type { ThroughputRule, ThroughputStrategy } from "./throughput-rule.js";
 
 export type ThroughputControllerOptions = CommonControllerOptions &
-  ThroughputRule;
+  ThroughputRule &
+  Readonly<{
+    /** Moves the limit with the load, never above `limit`. Without it, the limit is fixed. */
+    adaptive?: AdaptiveCapacityPolicy | undefined;
+  }>;
 
 /**
  * A complete new rule. Settings it leaves out are turned off, not kept.
@@ -66,6 +76,10 @@ export type QuotaAdjustmentError =
 export type ThroughputSnapshot = ControllerSnapshot &
   Readonly<{
     limit: number;
+    /** The limit in force now. It differs from `limit` only with an adaptive policy. */
+    effectiveLimit: number;
+    /** Only with an adaptive policy. */
+    adaptive?: AdaptiveSnapshot;
     per: Duration;
     strategy: ThroughputStrategy;
     /** Rises by one with every accepted `update()`. Starts at 1. */
@@ -116,7 +130,8 @@ export type ThroughputOnlyEvent =
       previousGeneration: number;
     }>;
 
-export type ThroughputEvent = ControllerEvent | ThroughputOnlyEvent;
+export type ThroughputEvent =
+  ControllerEvent | ThroughputOnlyEvent | AdaptiveEvent;
 
 /** Limits how much work starts over time. */
 export interface ThroughputController extends Controller<
@@ -136,7 +151,10 @@ export interface ThroughputController extends Controller<
 }
 
 /** Starts committed before other work on the event loop gets a turn. */
-const DISPATCH_BATCH = 256;
+export const DISPATCH_BATCH = 256;
+
+/** The share of a limit that counts as all of it. Late timers hide the rest. */
+const NEARLY_ALL = 0.95;
 
 /**
  * Creates a controller that starts at most `limit` credits of work per `per`
@@ -148,6 +166,7 @@ const DISPATCH_BATCH = 256;
 export function createThroughputController(
   options: ThroughputControllerOptions,
 ): ThroughputController {
+  refuseSharedAdaptive(options);
   const scope = readScope("ThroughputController", options.synchronization);
   const readRule = (from: ThroughputRule): ThroughputRule => {
     const next = readThroughputRule(from);
@@ -164,27 +183,42 @@ export function createThroughputController(
     new ThroughputMeter(localRule(rule), clock.now()),
   );
   let generation = 1;
-  const { controller, scheduler } = createScheduledController<ThroughputEvent>({
-    idPrefix: "throughput",
-    owner,
-    warnings: queueWarnings(lane),
-    lanes: [lane],
-    gate,
-    claims: scope && {
-      scope,
-      heldWhileRunning: false,
-      describe: (identity, { cost }) => ({
-        type: "throughput",
-        identity,
-        cost,
-        rule,
-        epoch: generation,
-      }),
-    },
-    maxCost: () => gate.meter.maxCost,
-    announces: "credits",
-    dispatchBatch: DISPATCH_BATCH,
-  });
+  const spendRate = new SpendRate();
+  const { adaptation, controller, scheduler } =
+    createScheduledController<ThroughputEvent>({
+      idPrefix: "throughput",
+      owner,
+      warnings: queueWarnings(lane),
+      lanes: [lane],
+      gate,
+      claims: scope && {
+        scope,
+        heldWhileRunning: false,
+        describe: (identity, { cost }) => ({
+          type: "throughput",
+          identity,
+          cost,
+          rule,
+          epoch: generation,
+        }),
+      },
+      maxCost: () => gate.meter.maxCost,
+      announces: "credits",
+      dispatchBatch: DISPATCH_BATCH,
+      adaptive: options.adaptive && {
+        policy: options.adaptive,
+        ceiling: rule.limit,
+        setCapacity: (capacity, now) => gate.meter.setLimit(capacity, now),
+        onResume: (now) => spendRate.restart(gate.spentCredits, now),
+        used: (now) =>
+          spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
+        holdsBack: (cost, used, now) =>
+          gate.meter.isLimiting(cost, now) ||
+          // A large batch of starts may still be under way.
+          (gate.meter.eligibleAt(cost, now) <= now &&
+            used >= gate.meter.limit * NEARLY_ALL),
+      },
+    });
 
   // A drain may need either method to be able to finish.
   const isClosed = (): boolean => scheduler.snapshot().state === "closed";
@@ -214,7 +248,12 @@ export function createThroughputController(
       () => {
         generation++;
         rule = nextRule;
-        gate.meter = gate.meter.replaceRule(localRule(rule), clock.now());
+        adaptation?.setCeiling(rule.limit);
+        gate.meter = gate.meter.replaceRule(
+          localRule(rule),
+          clock.now(),
+          adaptation?.effective,
+        );
         if (maxQueued !== undefined) scheduler.setMaxQueued(0, maxQueued);
       },
       () => ({ type: "configuration-updated", generation, previousGeneration }),
@@ -264,6 +303,8 @@ export function createThroughputController(
       return Object.freeze({
         ...scheduler.snapshot(),
         limit,
+        effectiveLimit: meter.limit,
+        ...(adaptation && { adaptive: adaptation.snapshot() }),
         per,
         strategy,
         generation,
@@ -323,7 +364,7 @@ function invalidAdjustment(
 }
 
 /** Spends credits at the start of a job and never gives them back when it ends. */
-class ThroughputGate implements Gate {
+export class ThroughputGate implements Gate {
   meter: ThroughputMeter;
   spentCredits = 0;
 
@@ -349,7 +390,10 @@ class ThroughputGate implements Gate {
 
   release(): void {}
 
-  trial(now: number): ThroughputMeter {
-    return this.meter.clone(now);
+  trial(now: number, atCeiling = false): ThroughputMeter {
+    const copy = this.meter.clone(now);
+    const { limit } = copy.rule;
+    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now);
+    return copy;
   }
 }

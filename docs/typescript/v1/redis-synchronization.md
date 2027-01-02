@@ -150,6 +150,8 @@ server time and then write.
   example after a deployment.
 - A concurrency denial names a wait of `recheckEvery`, because a script-only
   adapter cannot be told when another process releases a claim.
+- A throughput denial names the exact wait. Waiting jobs also ask again once per
+  heartbeat, because another process may have refunded credits by then.
 - Every key expires once no process needs it.
 
 ## Outage behavior

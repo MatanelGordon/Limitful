@@ -198,6 +198,37 @@ describe("RedisSynchronization while Redis is healthy", () => {
     expect(signals.count).toBe(1);
   });
 
+  // SP-012, SP-015
+  it("keeps the newest rule in force only while a controller uses it", async () => {
+    const scope = startProcess().synchronization.scope("rate");
+    const stop = scope.onChange(() => {});
+    await take(scope, throughput(slidingRule(1, 1_000), { epoch: 7 }));
+    // A job that started to ask before the rule changed.
+    await ask(scope, throughput(slidingRule(9, 1_000), { epoch: 6 }));
+    await clock.advance(10_000);
+    expect(touches()).toEqual(["7"]);
+
+    stop();
+    await clock.advance(20_000);
+    expect(touches()).toEqual(["7"]);
+    // The next controller in this process counts its rules from 1 again.
+    scope.onChange(() => {});
+    await take(scope, throughput(slidingRule(9, 1_000), { epoch: 1 }));
+    await clock.advance(10_000);
+    expect(touches()).toEqual(["7", "1"]);
+  });
+
+  it("lets a new controller replace one that stays open unused", async () => {
+    const scope = startProcess().synchronization.scope("rate");
+    scope.onChange(() => {});
+    await take(scope, throughput(slidingRule(1, 1_000), { epoch: 7 }));
+    await clock.advance(50_000);
+    await take(scope, throughput(slidingRule(9, 1_000), { epoch: 1 }));
+    redis.calls.length = 0;
+    await clock.advance(10_000);
+    expect(touches()).toEqual(["1"]);
+  });
+
   it("signals after a release if a claim was denied", async () => {
     const { scope, signals } = startProcess();
     const first = await take(scope, concurrency(2));
@@ -449,7 +480,7 @@ describe("RedisSynchronization during an outage", () => {
 });
 
 describe("closing RedisSynchronization", () => {
-  // RDS-009
+  // RDS-009, LC-007
   it("gives back its claims and leaves, and stops all timers", async () => {
     const a = startProcess();
     const b = startProcess();
@@ -531,6 +562,12 @@ describe("closing RedisSynchronization", () => {
     expect(await takeAll(scope, () => concurrency(3))).toHaveLength(2);
   });
 });
+
+/** The epochs of the rules that heartbeats kept in force. */
+const touches = () =>
+  redis.calls
+    .filter(({ args }) => args[0] === "touch")
+    .map(({ args }) => args[1]);
 
 const createHealthcheck = () =>
   createRedisHealthcheck({ adapter: redis.adapter(), clock });

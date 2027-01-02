@@ -126,6 +126,7 @@ describe("RateController", () => {
     expect(busy).toEqual({
       state: "running",
       concurrency: 1,
+      effectiveConcurrency: 1,
       inFlight: 1,
       queued: 1,
       waitingForQueue: 1,

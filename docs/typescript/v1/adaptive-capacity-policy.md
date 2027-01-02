@@ -1,5 +1,6 @@
 # AdaptiveCapacityPolicy
 
+> **Not in the package yet.** This page describes the design.
 > [TypeScript v1](./README.md) follows
 > [AdaptiveCapacityPolicy](../../utilities/adaptive-capacity-policy.md).
 
@@ -11,10 +12,10 @@ limit. The controller validates and clamps every proposal.
 
 ```ts
 const controller = createRateController({
-  concurrency: 20,
+  concurrency: 30,
   maxQueued: 500,
   adaptive: createDefaultOverclockPolicy({
-    maximum: 30,
+    nominal: 20,
     enterAfter: seconds(10),
     exitAfter: seconds(5),
     cooldown: minutes(1),
@@ -22,9 +23,25 @@ const controller = createRateController({
 });
 ```
 
+Thirty is the hard ceiling. The controller normally runs 20 tasks at once and may
+go up to 30 under sustained demand. The number you give a controller is always
+its ceiling, on every controller, so you never write it twice
+([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)).
+The name `nominal` is not final.
+
 There is no adaptive behavior unless the caller supplies a policy. Merely
 creating a controller, subscribing to metrics, or supplying a probe does not
 enable it.
+
+### Warnings
+
+A setup that can run but makes no sense is built with a warning, not an error. An
+example is a nominal value at or above the ceiling, which leaves no room to
+overclock. The ceiling still holds.
+
+Every policy has a check for this. The controller calls it at creation and adds
+what it finds to its [warnings](./controller.md#warnings). The name of the check
+is not final.
 
 ## Advanced user: pure reducer
 
@@ -96,9 +113,9 @@ diagnostics may accompany raw events but never become metric labels.
   controller to nominal capacity.
 - Hysteresis, dwell, expiry, and cooldown are controller-enforced safeguards;
   one busy sample cannot overclock.
-- A rate controller never exceeds its absolute concurrency ceiling.
-- A throughput controller exceeds nominal only when the user explicitly
-  supplies an absolute maximum and a policy authorized to request it.
+- No controller ever exceeds its own number: `concurrency` on a rate controller,
+  `limit` on a throughput controller. A policy moves the effective limit only
+  below or up to it.
 - Cancellation is not a capacity signal.
 
 ## Event-loop lag is not downstream pressure

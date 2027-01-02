@@ -1,0 +1,395 @@
+import { describe, expect, it } from "vitest";
+import {
+  createAdaptivePolicy,
+  createDefaultOverclockPolicy,
+  createGroupedRateController,
+  createRateController,
+  milliseconds,
+  minutes,
+  type OutcomeClass,
+  seconds,
+} from "../src/index.js";
+import {
+  KEEP,
+  manualPolicy,
+  NOMINAL,
+  rateSetup,
+  set,
+  throughputSetup,
+} from "./support/adaptive.js";
+import { item } from "./support/tasks.js";
+import { settle } from "./support/virtual-clock.js";
+
+const as = (type: OutcomeClass["type"]) => (): OutcomeClass => ({ type });
+
+const within = (ms: number) => ({
+  startDeadline: { type: "within", duration: milliseconds(ms) } as const,
+});
+
+const createWith = (nominal: number | undefined, minimum: number) =>
+  createRateController({
+    concurrency: 10,
+    adaptive: createAdaptivePolicy({
+      nominal,
+      minimum,
+      initialState: {},
+      decide: (state) => ({ state, proposal: KEEP }),
+      check: ({ ceiling }) => [{ code: "mine", message: `${ceiling}` }],
+    }),
+  });
+
+const grouped = (top: object, group: object) => () =>
+  createGroupedRateController({
+    groupBy: () => "a" as const,
+    groups: { a: { concurrency: 2, ...group } },
+    ...top,
+  });
+
+describe("throughput", () => {
+  // AC-011, AC-017, AC-026
+  it("moves the limit within the ceiling and saves nothing up", async () => {
+    const control = manualPolicy(
+      { nominal: 10, enterAfter: seconds(1), overclockFor: minutes(5) },
+      set(30),
+    );
+    const { clock, effective, load, startsBetween } = throughputSetup(
+      control.policy,
+    );
+    load(35);
+    await clock.advance(1_999);
+    expect(startsBetween(0, 1_000)).toBe(10);
+    expect(startsBetween(1_000, 2_000)).toBe(10);
+    await clock.advance(20_001);
+    expect(effective()).toBe(30);
+    // A long time with unused capacity does not add to what may start at once.
+    load(500);
+    await clock.advance(999);
+    expect(startsBetween(22_000, 23_000)).toBe(30);
+    control.propose = () => NOMINAL;
+    await clock.advance(3_000);
+    expect(startsBetween(24_000, 25_000)).toBe(10);
+  });
+
+  // AC-026
+  it("never mints quota or passes minimum spacing", async () => {
+    const control = manualPolicy(
+      { nominal: 10, enterAfter: seconds(1) },
+      set(30),
+    );
+    const { clock, controller, effective, load, starts } = throughputSetup(
+      control.policy,
+      { quota: { type: "manual", capacity: 25, initialCredits: 25 } },
+    );
+    load(100);
+    await clock.advance(30_000);
+    expect(effective()).toBe(30);
+    expect(starts).toHaveLength(25);
+    expect(controller.snapshot().quota?.balance).toBe(0);
+    // Work waits for the quota, so more throughput would not help.
+    expect(control.samples.at(-1)).toMatchObject({
+      isSaturated: false,
+      used: 0,
+      queued: 75,
+    });
+  });
+
+  it("keeps the burst size of a token bucket", async () => {
+    const { policy } = manualPolicy({}, set(1));
+    const { clock, controller, load, starts } = throughputSetup(policy, {
+      limit: 10,
+      strategy: { type: "token-bucket", capacity: 5 },
+    });
+    load(1);
+    await clock.advance(1_000);
+    expect(controller.snapshot()).toMatchObject({
+      limit: 10,
+      effectiveLimit: 1,
+      availableCredits: 5,
+    });
+    load(7);
+    await clock.advance(3_000);
+    expect(starts).toEqual([
+      0, 1_000, 1_000, 1_000, 1_000, 1_000, 2_000, 3_000,
+    ]);
+  });
+
+  it("starts a job that costs more than a lowered limit", async () => {
+    const { policy } = manualPolicy({ nominal: 5 });
+    const { clock, load, starts } = throughputSetup(policy);
+    load(2, 30);
+    await clock.advance(1_000);
+    expect(starts).toEqual([0, 1_000]);
+  });
+
+  it("refuses a deadline only if the ceiling could not meet it either", async () => {
+    const { policy } = manualPolicy({ nominal: 1 });
+    const { controller, load, run } = throughputSetup(policy);
+    load(20);
+    expect(controller.estimateStart()).toMatchObject({ startsIn: 20_000 });
+    void run(item(0), within(500));
+    expect(controller.snapshot().queued).toBe(20);
+    load(20);
+    expect(await run(item(0), within(500))).toMatchObject({
+      error: { type: "deadline-unreachable" },
+    });
+  });
+
+  it("does not count work that waits for a stricter quota", async () => {
+    const { policy, samples } = manualPolicy({ every: milliseconds(500) });
+    const { clock, load } = throughputSetup(policy, {
+      quota: {
+        type: "refill",
+        capacity: 30,
+        initialCredits: 30,
+        credits: 30,
+        every: seconds(5),
+      },
+    });
+    load(100);
+    await clock.advance(500);
+    expect(samples[0]).toMatchObject({ isSaturated: false, used: 30 });
+  });
+
+  it("enforces a lowered limit under a new rule", async () => {
+    const control = manualPolicy({}, set(5));
+    const { clock, controller, load, startsBetween } = throughputSetup(
+      control.policy,
+    );
+    load(1);
+    await clock.advance(1_000);
+    control.propose = () => KEEP;
+    const strategy = { type: "sliding-window" } as const;
+    await controller.update({ limit: 60, per: seconds(1), strategy }).orThrow();
+    load(100);
+    await clock.advance(5_000);
+    expect(startsBetween(1_000, 2_000)).toBe(5);
+    expect(startsBetween(4_000, 5_000)).toBe(5);
+  });
+
+  it("keeps its place when the rule is replaced", async () => {
+    const control = manualPolicy({ nominal: 20 }, set(5));
+    const { adaptations, clock, controller, load, starts } = throughputSetup(
+      control.policy,
+    );
+    const strategy = { type: "sliding-window" } as const;
+    load(3);
+    await clock.advance(1_000);
+    control.propose = () => KEEP;
+    await controller.update({ limit: 60, per: seconds(1), strategy }).orThrow();
+    expect(controller.snapshot()).toMatchObject({
+      limit: 60,
+      effectiveLimit: 5,
+      availableCredits: 5,
+    });
+    await controller.update({ limit: 4, per: seconds(1), strategy }).orThrow();
+    expect(controller.snapshot()).toMatchObject({
+      effectiveLimit: 4,
+      adaptive: { nominal: 4, phase: "nominal" },
+    });
+    expect(adaptations().at(-1)).toMatchObject({ reason: "limit-updated" });
+    // Nominal follows the ceiling until it is the policy's own again.
+    await controller.update({ limit: 40, per: seconds(1), strategy }).orThrow();
+    expect(controller.snapshot().effectiveLimit).toBe(20);
+    load(50);
+    await clock.advance(0);
+    expect(starts.length).toBeLessThanOrEqual(3 + 20);
+  });
+});
+
+describe("the default overclock policy", () => {
+  // AC-013, AC-014
+  it("goes to the ceiling after lasting demand and back when it falls", async () => {
+    const { adaptations, clock, effective, load, task } = rateSetup(
+      createDefaultOverclockPolicy({ nominal: 20 }),
+    );
+    load(60);
+    expect(task.running).toBe(20);
+    await clock.advance(10_999);
+    expect(effective()).toBe(20);
+    await clock.advance(1);
+    expect(task.running).toBe(30);
+    // 16 running tasks are 80 percent of nominal, which is still not low.
+    for (let id = 1; id <= 44; id++) {
+      task.succeed(id);
+      await settle();
+    }
+    expect(task.running).toBe(16);
+    await clock.advance(10_000);
+    expect(effective()).toBe(30);
+    task.succeed(45);
+    await clock.advance(5_000);
+    expect(effective()).toBe(30);
+    await clock.advance(1_000);
+    expect(effective()).toBe(20);
+    expect(adaptations().at(-1)).toMatchObject({ reason: "demand-fell" });
+  });
+
+  it.each(["throttled", "overloaded"] as const)(
+    "gives the overclock up after a %s outcome",
+    async (type) => {
+      const { adaptations, clock, effective, load, task } = rateSetup(
+        createDefaultOverclockPolicy({
+          nominal: 20,
+          enterAfter: seconds(1),
+          classify: as(type),
+        }),
+      );
+      load(100);
+      await clock.advance(2_000);
+      expect(effective()).toBe(30);
+      task.succeed(1);
+      await clock.advance(1_000);
+      expect(effective()).toBe(20);
+      expect(adaptations().at(-1)).toMatchObject({
+        reason: `downstream-${type}`,
+      });
+    },
+  );
+
+  it("treats safety pressure as a veto", async () => {
+    let value = 0.8;
+    const { adaptations, clock, effective, load } = rateSetup(
+      createDefaultOverclockPolicy({
+        nominal: 20,
+        enterAfter: seconds(1),
+        cooldown: seconds(1),
+        safety: () => ({ type: "value", value, isFresh: true }),
+      }),
+    );
+    load(100);
+    await clock.advance(10_000);
+    expect(effective()).toBe(20);
+    value = 0.79;
+    await clock.advance(2_000);
+    expect(effective()).toBe(30);
+    value = 1;
+    await clock.advance(1_000);
+    expect(effective()).toBe(20);
+    expect(adaptations().at(-1)).toMatchObject({ reason: "safety-pressure" });
+  });
+
+  it.each([
+    { type: "sliding-window" },
+    { type: "fixed-window" },
+    { type: "token-bucket", capacity: 10 },
+  ] as const)("finds lasting demand with a $type", async (strategy) => {
+    const { clock, effective, load } = throughputSetup(
+      createDefaultOverclockPolicy({ nominal: 20 }),
+      { strategy },
+    );
+    load(5_000);
+    await clock.advance(10_000);
+    expect(effective()).toBe(20);
+    await clock.advance(1_000);
+    expect(effective()).toBe(30);
+  });
+
+  it("finds lasting demand when jobs never fill the limit exactly", async () => {
+    const { clock, effective, load } = throughputSetup(
+      createDefaultOverclockPolicy({ nominal: 10 }),
+      { strategy: { type: "fixed-window" } },
+    );
+    load(200, 6);
+    await clock.advance(12_000);
+    expect(effective()).toBe(30);
+  });
+
+  it("finds lasting demand when starts take several batches", async () => {
+    const { clock, effective, load } = throughputSetup(
+      createDefaultOverclockPolicy({ nominal: 1_000 }),
+      { limit: 1_500, strategy: { type: "fixed-window" } },
+    );
+    load(40_000);
+    await clock.advance(12_000);
+    expect(effective()).toBe(1_500);
+  });
+
+  it("stays at nominal when nominal is enough", async () => {
+    const { adaptations, clock, load } = throughputSetup(
+      createDefaultOverclockPolicy({ nominal: 20 }),
+    );
+    for (let turn = 0; turn < 60; turn++) {
+      load(20);
+      await clock.advance(1_000);
+    }
+    expect(adaptations()).toEqual([]);
+  });
+});
+
+describe("configuration", () => {
+  // D-266
+  it.each([30, 45])(
+    "warns when a nominal of %i leaves no room to overclock",
+    async (nominal) => {
+      const seen: unknown[] = [];
+      const { clock, controller, load, task } = rateSetup(
+        createDefaultOverclockPolicy({ nominal }),
+        { onWarning: (warning) => seen.push(warning.code) },
+      );
+      expect(controller.warnings.map((it) => it.code)).toEqual([
+        "no-room-to-overclock",
+      ]);
+      expect(seen).toEqual(["no-room-to-overclock"]);
+      load(100);
+      await clock.advance(60_000);
+      expect(task.peak).toBe(30);
+    },
+  );
+
+  // D-266
+  it("collects the warnings of a policy's own check", () => {
+    expect(createWith(undefined, 1).warnings).toEqual([
+      { code: "mine", message: "10" },
+    ]);
+    const codes = createWith(11, 12).warnings.map((it) => it.code);
+    expect(codes).toEqual([
+      "nominal-above-ceiling",
+      "minimum-above-nominal",
+      "mine",
+    ]);
+  });
+
+  it("has no warning for a sensible setup", () => {
+    const { controller } = throughputSetup(
+      createDefaultOverclockPolicy({ nominal: 20 }),
+    );
+    expect(controller.warnings).toEqual([]);
+  });
+
+  it.each<[string, () => unknown]>([
+    ["nominal", () => createDefaultOverclockPolicy({ nominal: 0 })],
+    ["nominal", () => createDefaultOverclockPolicy({} as never)],
+    [
+      "exitAfter",
+      () => createDefaultOverclockPolicy({ nominal: 1, exitAfter: 0 as never }),
+    ],
+    [
+      "enterAfter",
+      () =>
+        createDefaultOverclockPolicy({ nominal: 1, enterAfter: -1 as never }),
+    ],
+    [
+      "classify",
+      () => createDefaultOverclockPolicy({ nominal: 1, classify: {} as never }),
+    ],
+    [
+      "safety",
+      () => createDefaultOverclockPolicy({ nominal: 1, safety: 1 as never }),
+    ],
+    ["decide", () => createAdaptivePolicy({ initialState: {} } as never)],
+    ["minimum", () => manualPolicy({ minimum: 1.5 })],
+    ["every", () => manualPolicy({ every: 0 as never })],
+    [
+      "adaptive",
+      () => createRateController({ concurrency: 1, adaptive: {} as never }),
+    ],
+  ])("refuses an invalid %s", (name, create) => {
+    expect(create).toThrow(name);
+  });
+
+  it("is refused by grouped controllers instead of being ignored", () => {
+    const adaptive = createDefaultOverclockPolicy({ nominal: 1 });
+    expect(grouped({ adaptive }, {})).toThrow("adaptive");
+    expect(grouped({}, { adaptive })).toThrow("groups.a.adaptive");
+  });
+});

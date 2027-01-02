@@ -5,6 +5,46 @@
  */
 
 export type {
+  AdaptiveCapacityPolicy,
+  AdaptiveDecision,
+  AdaptiveEvent,
+  AdaptiveOutcome,
+  AdaptivePolicyOptions,
+  AdaptivePolicyState,
+  AdaptiveSample,
+  AdaptiveSettings,
+  AdaptiveSnapshot,
+  CapacityPhase,
+  CapacityProposal,
+  CapacityReason,
+  OverclockOptions,
+  PolicyCheck,
+  SafetyReading,
+  SafetySignal,
+} from "./adaptive-capacity.js";
+export {
+  createAdaptivePolicy,
+  createDefaultOverclockPolicy,
+} from "./adaptive-capacity.js";
+export type {
+  AccumulatorError,
+  AccumulatorEvent,
+  AccumulatorSnapshot,
+  AsyncAccumulator,
+  AsyncAccumulatorOptions,
+  BatchBounds,
+  BatchContext,
+  BatchController,
+  BatchError,
+  BatchFunction,
+  BatchTrigger,
+  CompensationContext,
+  Correlation,
+  FlushError,
+  OverMaxPolicy,
+} from "./async-accumulator.js";
+export { createAsyncAccumulator } from "./async-accumulator.js";
+export type {
   GroupAdmission,
   GroupDefinition,
   GroupDefinitions,
@@ -16,6 +56,22 @@ export type {
   UnmatchedGroup,
 } from "./grouped-rate-controller.js";
 export { createGroupedRateController } from "./grouped-rate-controller.js";
+export type {
+  DynamicGroupAdmission,
+  DynamicGroupConfiguration,
+  DynamicGroupController,
+  DynamicGroupControllerOptions,
+  DynamicGroupEvent,
+  DynamicGroupQueueOptions,
+  DynamicGroupSnapshot,
+  DynamicRateGroup,
+  DynamicThroughputGroup,
+  GroupConfigurationSource,
+  GroupLifecycleEvent,
+  MaxConcurrency,
+  UnknownGroup,
+} from "./dynamic-group-controller.js";
+export { createDynamicGroupController } from "./dynamic-group-controller.js";
 export type { RandomSource } from "./backoff.js";
 export { exponentialBackoff, exponentialBackoffPolicy } from "./backoff.js";
 export type {
@@ -76,10 +132,27 @@ export { milliseconds, minutes, seconds } from "./duration.js";
 export type {
   CancellationReason,
   CloseError,
+  GroupCapacityError,
   GroupRoutingError,
   LimitfulError,
   TaskFailed,
 } from "./errors.js";
+export type {
+  Probe,
+  ProbeAttemptContext,
+  ProbeContext,
+  ProbeCurrent,
+  ProbeError,
+  ProbeEvent,
+  ProbeOptions,
+  ProbeReadError,
+  ProbeSample,
+  ProbeScheduler,
+  ProbeSchedulerOptions,
+  ProbeSnapshot,
+  ProbeUpdateError,
+} from "./probe.js";
+export { createProbe, createProbeScheduler } from "./probe.js";
 export type {
   RateController,
   RateControllerEvent,

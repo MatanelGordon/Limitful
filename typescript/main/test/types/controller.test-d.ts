@@ -1,16 +1,22 @@
 // Compile-time checks. `npm run typecheck` runs them; nothing here is executed.
 import {
+  type AdaptiveCapacityPolicy,
   type CallOptions,
+  type CapacityProposal,
   type Controller,
+  createDefaultOverclockPolicy,
   createDeferredRetryQueue,
+  createDynamicGroupController,
   createGroupedRateController,
   createRateController,
   createThroughputController,
+  type GroupCapacityError,
   type GroupRoutingError,
   type LimitfulError,
   type LimitfulPromise,
   type LimitfulResult,
   milliseconds,
+  minutes,
   type Result,
   type RetryError,
   startWithin,
@@ -156,6 +162,63 @@ expectType<
   >
 >();
 
+// A dynamic group is a rate or a throughput group, decided by `per`.
+type TenantId = string & { readonly brand: "tenant" };
+const limits = { idleTimeToLive: minutes(1), maxActiveGroups: 10 };
+const dynamic = createDynamicGroupController({
+  ...limits,
+  groupBy: (input: { readonly tenant: TenantId }) => input.tenant,
+  configureGroup: (tenant) =>
+    tenant.length > 3
+      ? { limit: 1, per: null, maxQueued: 1 }
+      : {
+          limit: 1,
+          per: milliseconds(1),
+          strategy: { type: "fixed-window" },
+          maxQueued: 1,
+        },
+});
+const tenantCall = dynamic.wrap(async (_: { tenant: TenantId; n: 1 }) => 1);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof tenantCall>>,
+    LimitfulResult<
+      number,
+      LimitfulError | GroupRoutingError | GroupCapacityError
+    >
+  >
+>();
+// @ts-expect-error The input has no tenant.
+void dynamic.wrap(async (_: { n: 1 }) => 1);
+// @ts-expect-error A query has to name its group.
+dynamic.canStartNow();
+// @ts-expect-error A plain string is not a tenant.
+dynamic.canStartNow({ group: "a" });
+const byKey = { groupBy: (input: { readonly key: string }) => input.key };
+// @ts-expect-error The bounds on groups are required.
+createDynamicGroupController({
+  ...byKey,
+  configureGroup: () => ({ limit: 1, maxQueued: 1 }),
+});
+createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  // @ts-expect-error DGC-035: every group states its own queue bound.
+  configureGroup: () => ({ limit: 1 }),
+});
+createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  // @ts-expect-error DGC-031: a throughput group needs a strategy.
+  configureGroup: () => ({ limit: 1, per: minutes(1), maxQueued: 1 }),
+});
+createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  // @ts-expect-error DGC-033: a rate group has no throughput options.
+  configureGroup: () => ({ limit: 1, maxQueued: 1, smooth: true }),
+});
+
 // Retrying adds its own errors and keeps the input and the call options.
 const retried = withRetry(find, {
   classify: (error) =>
@@ -179,6 +242,42 @@ expectType<
     LimitfulResult<number, RetryError<TaskThrewError>>
   >
 >();
+// A function that returns a Limitful result is taken apart, also an async one.
+const viaPromise = withRetry((input: { userId: string }) => find(input));
+const viaAsync = withRetry(
+  async (input: { userId: string }) => {
+    const result = await find(input);
+    return result;
+  },
+  {
+    classify: (error) => {
+      expectType<
+        Equal<
+          typeof error,
+          TaskFailed<Missing> | LimitfulError | TaskThrewError
+        >
+      >();
+      return { type: "ignore" };
+    },
+  },
+);
+type FindRetryError = RetryError<
+  TaskFailed<Missing> | LimitfulError | TaskThrewError
+>;
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof viaPromise>>,
+    LimitfulResult<User, FindRetryError>
+  >
+>();
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof viaAsync>>,
+    LimitfulResult<User, FindRetryError>
+  >
+>();
+// @ts-expect-error It has no queue of its own.
+void viaAsync({ userId: "1" }, { priority: 1 });
 // @ts-expect-error Without a controller there is no queue.
 void plain({ url: "" }, { priority: 1 });
 // A retried function can be wrapped again, in either order.
@@ -210,3 +309,54 @@ createDeferredRetryQueue(find, {
     if (result.ok) expectType<Equal<typeof result.value, User>>();
   },
 });
+
+// A plain function is a policy, and a probe of a number is a safety source.
+const plainPolicy: AdaptiveCapacityPolicy = (previous, sample) => ({
+  state: previous,
+  proposal:
+    sample.outcome.type === "throttled"
+      ? { type: "set", capacity: sample.effective - 2, reason: "custom" }
+      : { type: "keep", reason: "steady" },
+});
+declare const pressureProbe: Readonly<{
+  current(): Readonly<
+    | { type: "empty" }
+    | {
+        type: "value";
+        value: number;
+        isFresh: boolean;
+        sampledAt: number;
+        generation: number;
+      }
+  >;
+}>;
+createRateController({ concurrency: 1, adaptive: plainPolicy });
+createRateController({
+  concurrency: 30,
+  adaptive: createDefaultOverclockPolicy({
+    nominal: 20,
+    safety: () => pressureProbe.current(),
+  }),
+});
+// The ceiling is the controller's own number, so it is not written twice.
+// @ts-expect-error
+createDefaultOverclockPolicy({ nominal: 20, maximum: 30 });
+// @ts-expect-error a reason comes from a fixed set
+export const freeReason: CapacityProposal = { type: "keep", reason: "user 42" };
+// It takes a Limitful result apart as well.
+const deferredFind = createDeferredRetryQueue(
+  async (input: { userId: string }) => {
+    const result = await find(input);
+    return result;
+  },
+  {
+    onFinished: ({ result }) => {
+      if (result.ok) expectType<Equal<typeof result.value, User>>();
+      else expectType<Equal<typeof result.error, FindRetryError>>();
+    },
+  },
+);
+const deferredJob = await deferredFind.submit({ userId: "1" }).orThrow();
+expectType<
+  Equal<Awaited<typeof deferredJob.done>, LimitfulResult<User, FindRetryError>>
+>();

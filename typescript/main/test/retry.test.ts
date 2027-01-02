@@ -53,6 +53,17 @@ const attemptsWith = async (answers: OutcomeClass["type"][]) => {
 
 const always = (): OutcomeClass => ({ type: "transient-failure" });
 const quarter = (): number => 0.25;
+const broken = (): never => {
+  throw new Error("bug");
+};
+
+/** A clock whose `now()` throws while `isBroken` is set. */
+class BreakableClock extends VirtualClock {
+  isBroken = false;
+  override now(): number {
+    return this.isBroken ? broken() : super.now();
+  }
+}
 
 describe("attempts and delays", () => {
   // RD-001, RD-004, RD-021 and D-249: three attempts, 100 ms apart
@@ -289,6 +300,14 @@ describe("what is retried", () => {
     expect(calls).toHaveLength(2);
   });
 
+  // D-250, D-258: as with `wrap`, a plain object is a value
+  it("does not take plain data for a failure", async () => {
+    const { clock } = flaky(1);
+    const answer = { ok: false, error: { type: "busy" } };
+    const call = withRetry((_: Item) => answer, { clock })(item(1));
+    expect(await call.orThrow()).toBe(answer);
+  });
+
   it.each<[string, RetryOptions<Item, TaskThrewError>]>([
     [
       "a classifier that throws",
@@ -302,13 +321,71 @@ describe("what is retried", () => {
     ["a backoff without a duration", { backoff: () => Number.NaN as never }],
   ])("reports %s instead of retrying", async (_, options) => {
     const { calls, clock, task } = flaky(99);
+    const events: unknown[] = [];
+    const onEvent = (event: unknown): unknown => events.push(event);
     expect(
-      await errorOf(withRetry(task, { ...options, clock })(item(1))),
+      await errorOf(withRetry(task, { ...options, clock, onEvent })(item(1))),
     ).toMatchObject({
       type: "retry-policy-threw",
       errors: [{ type: "task-threw" }],
     });
     expect(calls).toHaveLength(1);
+    // RD-012: the attempt failed all the same.
+    expect(events).toMatchObject([{ attempt: 1, nextDelay: undefined }]);
+  });
+
+  it("never rejects if random throws", async () => {
+    const clock = new VirtualClock(0);
+    const controller = createRateController({ concurrency: 1, clock });
+    const call = withRetry(controller.wrap(flaky(99).task), {
+      clock,
+      random: broken,
+      retryPriority: { type: "probabilistic", probability: 0.5 },
+    })(item(1));
+    await clock.advance(1_000);
+    expect(await errorOf(call)).toMatchObject({
+      type: "retry-policy-threw",
+      cause: new Error("bug"),
+      errors: [{ type: "task-threw" }],
+    });
+  });
+
+  it("never rejects if the clock throws, whenever that is", async () => {
+    const clock = new BreakableClock(0);
+    const task = new ManualTask();
+    const run = withRetry(task.run, { clock });
+    const expected = { type: "retry-policy-threw", cause: new Error("bug") };
+    clock.isBroken = true;
+    expect(await errorOf(run(item(1)))).toMatchObject({
+      ...expected,
+      errors: [],
+    });
+    clock.isBroken = false;
+    const call = run(item(2));
+    await settle();
+    clock.isBroken = true;
+    task.fail(2, new Error("boom"));
+    expect(await errorOf(call)).toMatchObject({
+      ...expected,
+      errors: [{ type: "task-threw" }],
+    });
+  });
+
+  // The signal may abort inside the policy. Then the announced retry would be a lie.
+  it("announces no retry that the classifier has cancelled", async () => {
+    const { clock, task } = flaky(99);
+    const abort = new AbortController();
+    const events: unknown[] = [];
+    const call = withRetry(task, {
+      clock,
+      classify: () => {
+        abort.abort();
+        return { type: "transient-failure" };
+      },
+      onEvent: (event) => events.push(event),
+    })(item(1), { signal: abort.signal });
+    expect(await errorOf(call)).toMatchObject({ type: "cancelled" });
+    expect(events).toMatchObject([{ attempt: 1, nextDelay: undefined }]);
   });
 });
 
@@ -342,7 +419,11 @@ describe("cancellation", () => {
     await clock.advance(50);
     expect(clock.pendingTimers).toBe(1);
     abort.abort();
-    expect(await errorOf(call)).toMatchObject({ type: "cancelled" });
+    // An attempt ran, and may have had an effect.
+    expect(await errorOf(call)).toMatchObject({
+      type: "cancelled",
+      stage: "executing",
+    });
     expect(clock.pendingTimers).toBe(0);
     await clock.advance(1_000);
     expect(calls).toHaveLength(1);
@@ -522,6 +603,9 @@ describe("options", () => {
     [/either delay or backoff/, { delay: 1, backoff: () => 1 }],
     [/backoff/, { backoff: 5 }],
     [/classify/, { classify: 5 }],
+    [/onEvent/, { onEvent: 5 }],
+    [/onListenerError/, { onListenerError: 5 }],
+    [/attempts/, { retries: 5 }],
     [/retryPriority\.type/, { retryPriority: { type: "high" } }],
     [
       /probability/,
@@ -538,6 +622,23 @@ describe("options", () => {
     expect(() => withRetry(run, { retryPriority: { type: "full" } })).toThrow(
       /shareJobBy/,
     );
+  });
+
+  it("says why there is no order behind another retry", () => {
+    const controller = createRateController({ concurrency: 1 });
+    const options = { retryPriority: { type: "full" } } as const;
+    expect(() =>
+      withRetry(
+        withRetry(() => 1),
+        options,
+      ),
+    ).toThrow(/wrapped by a controller/);
+    const ordered = withRetry(controller.wrap((_: Item) => 1));
+    expect(() => withRetry(ordered, options)).not.toThrow();
+    const shared = withRetry(
+      controller.wrap((_: Item) => 1, { shareJobBy: () => "a" }),
+    );
+    expect(() => withRetry(shared, options)).toThrow(/shareJobBy/);
   });
 });
 
@@ -566,6 +667,25 @@ describe("exponential backoff", () => {
       }),
     ).toBe(50);
   });
+
+  it.each([undefined, Number.NaN, 0, 1.5])("refuses attempt %s", (attempt) => {
+    expect(() =>
+      exponentialBackoff({ ...curve, attempt: attempt as never }),
+    ).toThrow(/attempt/);
+  });
+
+  it.each([7, -1, Number.NaN, undefined])(
+    "refuses a random source that returns %s",
+    (share) => {
+      expect(() =>
+        exponentialBackoff({
+          ...curve,
+          attempt: 1,
+          jitter: () => share as never,
+        }),
+      ).toThrow(/jitter/);
+    },
+  );
 
   it("reports a wrong curve when it is created", () => {
     expect(() =>

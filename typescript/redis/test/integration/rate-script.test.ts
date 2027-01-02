@@ -38,18 +38,20 @@ const waitOf = (decision: ClaimDecision): number => {
 describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
   const redis = useRedis();
 
+  // The time travels in an extra key, so that Redis compiles the script once.
+  const source = RATE.source.replace(
+    "redis.call('TIME')",
+    () => "{ string.match(KEYS[3], '(%d+):(%d+)$') }",
+  );
+
   /** Runs the real script, with the server clock replaced by `clock`. */
   const scriptAt = (clock: VirtualClock, prefix: string) => {
     const keys = [`{${prefix}}:rate`, `{${prefix}}:rate:log`];
     return async (operation: string, epoch: number, ...rest: string[]) => {
       const now = clock.now();
-      const source = RATE.source.replace(
-        "redis.call('TIME')",
-        `{ '${Math.floor(now / 1_000)}', '${(now % 1_000) * 1_000}' }`,
-      );
-      expect(source).not.toBe(RATE.source);
+      const time = `{${prefix}}:${Math.floor(now / 1_000)}:${(now % 1_000) * 1_000}`;
       return (await redis.client.eval(source, {
-        keys,
+        keys: [...keys, time],
         arguments: [operation, String(epoch), ...rest],
       })) as [number, number];
     };
@@ -107,6 +109,9 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     const run = scriptAt(clock, redis.prefix());
     const model = createInMemorySynchronization({ clock }).scope("model");
     const granted: GrantedClaim[] = [];
+    // Sent without waiting for each reply. Redis keeps their order.
+    const replies: Promise<unknown>[] = [];
+    const expectations: unknown[] = [];
     for (let step = 0; step < 120; step++) {
       const [rule, epoch] = pick(step);
       if (random(8) === 0 && granted.length > 0) {
@@ -115,7 +120,10 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         const spent = claim.request as ThroughputClaim;
         const id = String(spent.identity.reservation);
         const wire = [encodeRule(spent.rule), "60000"];
-        await run("refund", spent.epoch, ...wire, id, String(spent.cost));
+        replies.push(
+          run("refund", spent.epoch, ...wire, id, String(spent.cost)),
+        );
+        expectations.push(expect.anything());
         await model.release(claim, { signal });
       } else {
         const cost = 1 + random(3);
@@ -128,9 +136,11 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         };
         const expected = (await model.claim(request, { signal })).orThrow();
         const wire = [encodeRule(rule), "60000", String(step), String(cost)];
-        const actual = await run("claim", epoch, ...wire);
         const label = `seed ${seed}, step ${step}, cost ${cost}`;
-        expect([label, ...actual]).toEqual([
+        replies.push(
+          run("claim", epoch, ...wire).then((reply) => [label, ...reply]),
+        );
+        expectations.push([
           label,
           expected.type === "granted" ? 1 : 0,
           waitOf(expected),
@@ -139,6 +149,7 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
       }
       clock.skip(random(3) === 0 ? random(90) : random(12));
     }
+    expect(await Promise.all(replies)).toEqual(expectations);
   };
 
   // SP-029, RDS-022
