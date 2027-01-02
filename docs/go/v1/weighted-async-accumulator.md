@@ -112,7 +112,7 @@ func sendFrame(ctx context.Context, a *limitful.WeightedAsyncAccumulator[[]byte,
 | `maxBatchWeight` | `int` | required | Positive maximum |
 | `weight` | `func(I) int` | required | Pure insertion cost |
 | `overMax` | `OverMaxPolicy` | required, positional | `OverMaxReject` refuses an item heavier than the limit with `ErrInvalidWeight`; `OverMaxRunAlone` runs it alone as its own batch. TypeScript's `reject` and `run-alone` ([GO-013](decisions.md#go-013-is-weighted-batching-just-an-option)) |
-| `WithMaxBatchSize` | `int` | [Undecided](../../utilities/weighted-async-accumulator.md#open-items); unset means weight only | Optional count bound; whichever binds first closes the batch |
+| `WithMaxBatchSize` | `int` | none: weight only | Optional count bound; whichever binds first closes the batch |
 | `interval` | `time.Duration` | required, positional | Partial flush, as unweighted |
 | `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
 | Other batch options | [shared types](async-accumulator.md#options-and-defaults) | same as unweighted | Timers, controller, compensation, `WithClock` and `WithObserver` |
@@ -176,7 +176,7 @@ func frames(c limitful.Controller, encode func(context.Context, []string) ([]lim
 			return limitful.Call(a, c, func(work context.Context) ([]limitful.Outcome[int], error) {
 				return encode(work, rows)
 			})
-		}, 2, limitful.FixedBackoff(time.Second))
+		}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
 	}
 	return limitful.NewWeightedAsyncAccumulator(batch, 4096, func(s string) int { return len(s) }, 10*time.Millisecond, limitful.OverMaxReject,
 		limitful.WithMaxQueued(500))

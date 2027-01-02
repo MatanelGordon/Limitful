@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/MatanelGordon/Limitful/go"
@@ -61,7 +62,7 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 	}
 	key := func(tenant string) string { return tenant }
 	slots, err := limitful.NewDynamicGroupControllerFunc(key, func(tenant string) limitful.GroupConfig {
-		return limitful.ConcurrencyGroup(plans(tenant).Concurrency, 32,
+		return limitful.ConcurrencyGroup(plans(tenant).Concurrency, limitful.MaxQueued(32),
 			limitful.WithQueueWaitTimeout(time.Second),
 			limitful.WithExecutionTimeout(10*time.Second))
 	}, 10*time.Minute, 10_000,
@@ -78,7 +79,7 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 			// number large enough never to bind.
 			perMinute = 1_000_000
 		}
-		return limitful.ThroughputGroup(perMinute, time.Minute, limitful.SlidingWindow(), 32,
+		return limitful.ThroughputGroup(perMinute, time.Minute, limitful.SlidingWindow(), limitful.MaxQueued(32),
 			limitful.WithQueueWaitTimeout(time.Second))
 	}, 10*time.Minute, 10_000,
 		limitful.WithObserver(observe("pace")))
@@ -95,16 +96,32 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 // says it satisfies JobController; I found out by compiling. FRICTION: an
 // inner refusal (slots full) comes back from the outer DoWith wrapped in
 // *TaskError, so only errors.Is, never a type switch, classifies it.
+//
+// fn uses a ResponseWriter, so Do returns only when fn is no longer running:
+// both levels join (controller.md § Wait for the function when it uses
+// something you must give back).
 func (g *tenantGate) Do(ctx context.Context, tenant string, job limitful.JobOptions, fn func(context.Context) error) error {
-	return g.pace.For(tenant).DoWith(ctx, job, func(work context.Context) error {
-		return g.slots.For(tenant).Do(work, fn)
+	return joined(ctx, g.pace.For(tenant), job, func(work context.Context) error {
+		return joined(work, g.slots.For(tenant), limitful.JobOptions{}, fn)
 	})
 }
 
-// Close cancels paced starts that have not launched and joins running work.
+func joined(ctx context.Context, gate limitful.JobController, job limitful.JobOptions, fn func(context.Context) error) error {
+	finished := make(chan struct{})
+	err := gate.DoWith(ctx, job, func(work context.Context) error {
+		defer close(finished)
+		return fn(work)
+	})
+	if e, ok := err.(*limitful.Error); ok && e.Stage == limitful.Executing {
+		<-finished
+	}
+	return err
+}
+
+// Close stops what the HTTP server's own shutdown did not wait for.
 func (g *tenantGate) Close() {
 	g.pace.Close(limitful.CancelPending)
-	g.slots.Close(limitful.Drain)
+	g.slots.Close(limitful.CancelPending)
 }
 
 func (g *tenantGate) middleware(next http.Handler) http.Handler {
@@ -115,7 +132,8 @@ func (g *tenantGate) middleware(next http.Handler) http.Handler {
 			return
 		}
 		job := limitful.JobOptions{Deadline: time.Now().Add(2 * time.Second)} // latest acceptable start
-		started := false
+
+		started := false // g.Do joins the function, so this is safe to read
 		err := g.Do(r.Context(), tenant, job, func(work context.Context) error {
 			started = true
 			next.ServeHTTP(w, r.WithContext(work))
@@ -168,15 +186,27 @@ func main() {
 	})))
 	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()
 	select {
-	case <-ctx.Done():
+	case <-signals:
 	case err := <-serveErr:
 		log.Error("serve", "error", err)
 	}
+	// channels.md § Shut down on a process signal. Here the HTTP server drains,
+	// with its own time limit, so the gates have no grace period and a second
+	// Ctrl+C stops the running handlers at once.
+	go func() {
+		for s := range signals {
+			if s == os.Interrupt {
+				signal.Stop(signals) // a third press ends the process
+				gate.Close()
+				return
+			}
+		}
+	}()
 	// README § Lifecycle and shutdown: accept no new requests, then close the
 	// gates (blocks until running handlers return), then release dependencies.
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)

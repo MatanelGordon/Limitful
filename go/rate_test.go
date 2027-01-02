@@ -260,14 +260,7 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 		limitful.WithPreAdmissionTimeout(time.Second)).Close(limitful.Drain)
 }
 
-type unusedScope struct{}
-
-func (unusedScope) Name() string                        { return "unused" }
-func (unusedScope) Capabilities() limitful.Capabilities { return limitful.Capabilities{} }
-func (unusedScope) Claim(context.Context, limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
-	return limitful.ClaimDecision{}, nil
-}
-func (unusedScope) Release(context.Context, limitful.GrantedClaim) error { return nil }
+type unusedScope struct{ limitful.SynchronizationScope }
 
 // A missing function or context is an error, not a panic.
 func TestMissingArgumentsAreRefused(t *testing.T) {

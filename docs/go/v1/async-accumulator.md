@@ -208,9 +208,10 @@ func directory(fetch func(context.Context, []string) (map[string]int, error)) (*
 | `maxBatchSize` | `int` | required, positional | Finite items per batch. [How to size it](controller.md#sizing-the-bounds) |
 | `interval` | `time.Duration` | required, positional | Partial flush after the first item of an idle window |
 | `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
-| `WithMaxConcurrentBatches` | `int` | [Undecided](../../utilities/async-accumulator.md#defaults); unset uses the spec's candidate, 1 | Parallel batch invocations |
+| `WithMaxConcurrentBatches` | `int` | 1 | Parallel batch invocations |
 | `WithOverflow`, `WithMaxWaiting` | `Overflow`, `int` | `Reject`, absent | Same [bounded waiting](controller.md#common-options-and-defaults) |
 | `WithPreAdmissionTimeout`, `WithQueueWaitTimeout`, `WithItemExecutionTimeout`, `WithBatchExecutionTimeout` | `time.Duration` | absent | Independent stage signals |
+| `WithGracefulShutdownPeriod` | `time.Duration` | none | Time a running batch gets to finish after the first `Close` |
 | `BatchOptions.InputKey`, `WithLenient` | `func(I) string`, `bool` | positional, false | Reorder keyed results or tolerate a short positional prefix, never both |
 | `WithController` | `Controller` | none | Borrowed batch gate |
 | `BatchOptions.Compensate` | `func(context.Context, Compensation[I,O]) error` | none | Once per affected batch |
@@ -255,9 +256,10 @@ func receipt(err error) error {
 Before start, remove the item. After start, caller cancellation or its item
 timer settles **that caller immediately**, never the shared function. A batch
 timeout settles all pending callers, but holds capacity until physical return.
-`Close(Drain)` flushes partial work. Unlike ordinary controllers,
-`Close(CancelPending)` also signals running batches and cancels their callers.
-Both wait for compensation (D-187/188).
+A batch never inherits one caller's context, because it works for all of them.
+`Close(Drain)` flushes partial work; `Close(CancelPending)` also cancels running
+batches' contexts and tells their callers. Both follow the
+[shutdown table](controller.md#shutdown) and wait for compensation (D-187/188).
 
 Compensate by durable application identity only if a write actually occurred.
 `Compensation` supplies affected `Items []I`, available `Results []Outcome[O]`,
@@ -289,7 +291,9 @@ func reservations(save func(context.Context, []string) ([]limitful.Outcome[int],
 `WithMaxConcurrentBatches` bounds this accumulator's own batching workers.
 Use `WithController` for a shared database budget **without retry**. For
 retrying idempotent writes, omit `WithController` entirely: put the gate
-inside [Retry](retry-decorator.md) so no slot is held during backoff.
+inside [Retry](retry-decorator.md) so no slot is held during backoff. A
+cancelled `c.Do` can return before its insert does, so if you also compensate,
+[wait for the insert](controller.md#wait-for-the-function-when-it-uses-something-you-must-give-back).
 
 ```go
 package examples
@@ -305,7 +309,7 @@ func upserts(c limitful.Controller, insert func(context.Context, []string) error
 	batch := func(ctx context.Context, rows []string) ([]limitful.Outcome[struct{}], error) {
 		err := limitful.RetryDo(ctx, func(a context.Context) error {
 			return c.Do(a, func(work context.Context) error { return insert(work, rows) })
-		}, 3, limitful.FixedBackoff(time.Second))
+		}, limitful.WithDelay(time.Second))
 		if err != nil {
 			return nil, err
 		}
