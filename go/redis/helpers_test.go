@@ -30,7 +30,10 @@ type fakeRedis struct {
 	isDown   bool          // for new clients
 	hanging  chan struct{} // commands wait for it to close, if not nil
 	commands []string
+	calls    [][]string                    // script calls with their arguments
 	wrong    map[string]func(*server.Peer) // replies to calls with this text
+	late     string                        // calls with this text wait for arrive
+	arrive   chan struct{}
 }
 
 func startRedis(t *testing.T) *fakeRedis {
@@ -52,17 +55,29 @@ func startRedis(t *testing.T) *fakeRedis {
 }
 
 func (r *fakeRedis) observe(peer *server.Peer, command string, args ...string) bool {
+	isScript := strings.HasPrefix(command, "EVAL")
+	call := append([]string{command}, args...)
+	if command == "EVAL" {
+		call[1] = "script" // whose text mentions every operation
+	}
+	text := strings.Join(call, " ")
 	r.mu.Lock()
-	r.commands = append(r.commands, strings.Join(append([]string{command}, args...), " "))
+	r.commands = append(r.commands, text)
+	if command == "EVALSHA" {
+		r.calls = append(r.calls, call)
+	}
 	hanging := r.hanging
+	if r.late != "" && strings.Contains(text, r.late) {
+		hanging = r.arrive
+	}
 	var wrong func(*server.Peer)
-	for text, reply := range r.wrong {
-		if strings.HasPrefix(command, "EVAL") && strings.Contains(r.commands[len(r.commands)-1], text) {
+	for part, reply := range r.wrong {
+		if isScript && strings.Contains(text, part) {
 			wrong = reply
 		}
 	}
 	r.mu.Unlock()
-	if hanging != nil && strings.HasPrefix(command, "EVAL") {
+	if hanging != nil && isScript {
 		<-hanging
 	}
 	if wrong != nil {
@@ -161,6 +176,44 @@ func (r *fakeRedis) resume() {
 	if r.hanging != nil {
 		close(r.hanging)
 		r.hanging = nil
+	}
+}
+
+// delay holds script calls that contain text, as a lossy network would, until
+// arrive is called. Later calls with that text pass.
+func (r *fakeRedis) delay(text string) (arrive func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	arrived := make(chan struct{})
+	r.late, r.arrive = text, arrived
+	return sync.OnceFunc(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.late = ""
+		close(arrived)
+	})
+}
+
+// deliverAgain runs the latest script call that contains text once more, as
+// when a client repeats a request whose answer got lost.
+func (r *fakeRedis) deliverAgain(text string) {
+	r.t.Helper()
+	r.mu.Lock()
+	var request []any
+	for _, call := range r.calls {
+		if strings.Contains(strings.Join(call, " "), text) {
+			request = nil
+			for _, argument := range call {
+				request = append(request, argument)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if request == nil {
+		r.t.Fatalf("no call with %q", text)
+	}
+	if err := r.client().Do(context.Background(), request...).Err(); err != nil {
+		r.t.Fatal(err)
 	}
 }
 

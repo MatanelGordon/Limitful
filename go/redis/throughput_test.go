@@ -175,6 +175,31 @@ func TestNewestRateConfigurationApplies(t *testing.T) {
 	})
 }
 
+// SP-015: a newer rate is remembered for as long as anything spent counts,
+// however long its instance has been gone.
+func TestNewestRateOutlivesItsInstance(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		at := func(epoch uint64, limit int) func() limitful.SynchronizationClaim {
+			return func() limitful.SynchronizationClaim {
+				claim := rate(limit, time.Hour, limitful.SlidingWindow())
+				claim.Epoch = epoch
+				return claim
+			}
+		}
+		old, newer := r.accurate(), r.accurate()
+		take(t, newer.Scope("search"), 2, at(2, 2))
+		newer.Close()
+		pass(10 * time.Minute)
+		if got := len(take(t, old.Scope("search"), 99, at(1, 9))); got != 0 {
+			t.Errorf("an old epoch gave %d starts", got)
+		}
+		pass(time.Hour)
+		if got := len(take(t, old.Scope("search"), 99, at(1, 9))); got != 9 {
+			t.Errorf("%d starts once the newer rate was forgotten, want 9", got)
+		}
+	})
+}
+
 // A start of a rate under a ceiling takes a credit and a slot, or neither.
 func TestRateWithACeiling(t *testing.T) {
 	inBubble(t, func(t *testing.T, r *fakeRedis) {

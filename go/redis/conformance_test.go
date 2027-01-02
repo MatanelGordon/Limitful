@@ -73,7 +73,7 @@ func TestConformance(t *testing.T) {
 							pass(10 * time.Second)
 						} else {
 							r.comeBack()
-							pass(5 * time.Second)
+							pass(3500 * time.Millisecond) // less than the period of the suite
 						}
 					},
 				}

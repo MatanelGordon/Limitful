@@ -93,6 +93,12 @@ local function available()
   return state.limit - state.used
 end
 
+-- Whether anything that was spent still counts.
+local function in_debt()
+  if state.kind == 'bucket' then return state.owed > 0 end
+  return state.used > 0
+end
+
 local function configure()
   for name, value in pairs(asked) do state[name] = value end
   state.epoch, state.seen = epoch, now
@@ -115,7 +121,6 @@ end
 
 -- Takes over the asked configuration. Starts that were made keep counting.
 local function change()
-  advance()
   local open = available()
   local keeps = state.kind == asked.kind and state.per == asked.per
   local raise = epoch > state.epoch and asked.limit - state.limit or 0
@@ -135,22 +140,25 @@ local function change()
   end
 end
 
--- One configuration is in force. A newer epoch replaces it at once. Any other
--- one waits until no live instance has used it for the length of a lease, so
--- an outdated instance cannot raise the limit.
+-- One configuration is in force. A newer epoch replaces it at once. An older
+-- one waits until no live instance has used the newer one for the length of a
+-- lease and nothing it counts is left, so that an outdated instance cannot
+-- raise the limit. Different configurations of one epoch take turns: each claim
+-- is decided by its own.
 if not state then
   if operation == 'touch' then return { 0, 0 } end
   begin()
 else
   local same = state.epoch == epoch
   for name, value in pairs(asked) do same = same and state[name] == value end
-  if same then
+  advance()
+  if same or epoch < state.epoch and operation == 'hold' then
     state.seen = now
-  elseif epoch > state.epoch or now - state.seen > lease then
+  elseif epoch > state.epoch or epoch == state.epoch and operation == 'claim'
+    or epoch < state.epoch and now - state.seen > lease and not in_debt() then
     change()
   end
 end
-advance()
 
 local function entry_of(member, cost) return whole(cost) .. '|' .. member end
 
