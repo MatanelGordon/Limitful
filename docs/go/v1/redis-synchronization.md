@@ -163,7 +163,7 @@ func logHealth(log *slog.Logger, p limitful.SynchronizationProvider) {
 	case s.Reconciling:
 		log.Info("checking uncertain claims")
 	case s.Degraded:
-		log.Warn("redis unavailable", "local_share", s.LocalShare)
+		log.Warn("redis unavailable", "limit_divided_by", s.LimitDivisor)
 	default:
 		log.Info("membership available", "instances", s.LiveInstances)
 	}
