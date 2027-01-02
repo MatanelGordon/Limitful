@@ -99,18 +99,23 @@ export type AdaptiveSample = Readonly<{
   /** The capacity in force now. */
   effective: number;
   phase: CapacityPhase;
-  /** Running tasks, or credits spent during the last `per`. */
+  /**
+   * Running tasks, or credits spent during the last `per`. Until a whole `per`
+   * has passed since work arrived or capacity was raised, it is estimated from
+   * that time, unless `isWarmingUp`.
+   */
   used: number;
   /**
-   * The last `per` began before work arrived or before capacity was raised, so
-   * a low `used` does not mean low demand yet. Never true on a rate controller.
+   * Work arrived or capacity was raised so short a time ago that a low `used`
+   * does not mean low demand yet. Never true on a rate controller.
    */
   isWarmingUp: boolean;
   /** Queued calls, including callers waiting for queue room. */
   queued: number;
   /**
    * Queued work is held back by this capacity, and not by a quota or something
-   * else. Short bursts do not count if most of the capacity stays unused.
+   * else. Short bursts do not count if they leave much of the capacity unused
+   * between two samples.
    */
   isSaturated: boolean;
   /**

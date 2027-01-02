@@ -24,8 +24,11 @@ export function limitConcurrency(
       setCapacity: (capacity) => {
         gate.limit = capacity;
       },
-      used: () => gate.inFlight,
-      holdsBack: () => gate.inFlight >= gate.limit,
+      measure: () => ({
+        used: gate.inFlight,
+        isWarmingUp: false,
+        holdsBack: () => gate.inFlight >= gate.limit,
+      }),
     },
     announces: "slots",
   };

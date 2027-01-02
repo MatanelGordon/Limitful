@@ -1,3 +1,5 @@
+import type { AbortCallbacks } from "./shared-signals.js";
+
 /** The queue an item is going to, and how to hear about room in it. */
 export type RoomSource = Readonly<{
   hasRoom: () => boolean;
@@ -24,6 +26,7 @@ export function submitGradually<Item>(
     abandon: (item: Item, reason: "caller" | "shutdown") => void;
   }>,
   signal: AbortSignal | undefined,
+  aborts: AbortCallbacks,
 ): void {
   let next = 0;
   let queued = 0;
@@ -33,7 +36,7 @@ export function submitGradually<Item>(
   const finish = (): void => {
     stopWaiting?.();
     stopWaiting = undefined;
-    signal?.removeEventListener("abort", onAbort);
+    aborts.remove(signal, onAbort);
     stopWatching();
   };
   const abandonRest = (reason: "caller" | "shutdown"): void => {
@@ -83,7 +86,7 @@ export function submitGradually<Item>(
     if (next >= items.length) finish();
   }
 
-  signal?.addEventListener("abort", onAbort, { once: true });
+  if (!signal?.aborted) aborts.add(signal, onAbort);
   const stopWatching = work.onClosing(onClosing);
   advance();
 }

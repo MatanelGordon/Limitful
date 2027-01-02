@@ -28,7 +28,8 @@ The language-neutral rules are in
 back by the limit for `enterAfter`. It returns to `nominal`:
 
 - when less than 80% of `nominal` has been in use for `exitAfter`. A
-  ThroughputController first looks at a whole `per`
+  ThroughputController first waits for as long as `nominal` needs to start about 20
+  jobs, at most one `per`
 - when a task ended as [`throttled` or `overloaded`](#say-what-an-outcome-means)
 - when the [safety signal](#add-a-safety-signal) reaches 0.8, is too old or is
   invalid
@@ -175,11 +176,14 @@ The sample has `ceiling`, `nominal`, `minimum`, `effective`, `phase`, `used`,
 
 - `outcome` is the strongest class since the last sample, and `outcomes` counts all
   of them.
-- `isSaturated` means that queued work is held back by this limit. Short bursts do
-  not count if most of the limit stays unused.
+- `isSaturated` means that queued work is held back by this limit. Short bursts that
+  `smooth` or a small token bucket spreads out do not count if they leave more than
+  20% of the limit unused since the last sample.
 - `used` is the number of running tasks, or the credits spent during the last `per`.
-  While `isWarmingUp` is true, that time began before work arrived or before the
-  capacity was raised, so a low `used` does not mean low demand yet. On a
+  Until a whole `per` has passed since work arrived or the capacity was raised, it is
+  an estimate from that time.
+- `isWarmingUp` is true while that time is too short for an estimate. `used` is then
+  only what was spent so far, and a low value does not mean low demand yet. On a
   RateController it is always false.
 
 Several controllers can use one policy. They share no state.

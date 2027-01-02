@@ -25,6 +25,7 @@ import { type RoomSource, submitGradually } from "./mapper.js";
 import { cancelled } from "./outcomes.js";
 import type { CallIdentity } from "./reporter.js";
 import type { Scheduler } from "./scheduler.js";
+import { createAbortCallbacks } from "./shared-signals.js";
 import { requireFunction } from "./validate.js";
 
 /** The queue one call goes to. */
@@ -234,6 +235,7 @@ function control<
     callOptions?: Options,
   ): LimitfulPromise<Value, Failure> => start(input, callOptions);
 
+  const aborts = createAbortCallbacks();
   const mapWithIds = (
     inputs: readonly object[],
     ids: readonly string[],
@@ -270,6 +272,7 @@ function control<
       },
       // Each item reports an unusable signal itself.
       isSignal(shared.signal) ? shared.signal : undefined,
+      aborts,
     );
     for (const { context } of entries) context.leave();
     return entries.map((entry) => entry.promise);

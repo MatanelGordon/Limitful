@@ -1,3 +1,5 @@
+import { Effects } from "./effects.js";
+
 type Members<Member> = {
   readonly present: Set<Member>;
   readonly stopListening: () => void;
@@ -58,3 +60,13 @@ export class SharedSignals<Member> {
     };
   }
 }
+
+/** Functions to call when their signal aborts, with one listener per signal. */
+export type AbortCallbacks = SharedSignals<() => void>;
+
+export const createAbortCallbacks = (): AbortCallbacks =>
+  new SharedSignals<() => void>((callbacks) => {
+    const effects = new Effects();
+    for (const callback of callbacks) effects.push(callback);
+    effects.flush();
+  });

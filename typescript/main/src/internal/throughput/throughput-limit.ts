@@ -4,7 +4,7 @@ import type { Connection } from "../connection.js";
 import type { Gate } from "../gate.js";
 import type { Limit } from "../limit.js";
 import { ThroughputMeter } from "./meter.js";
-import { SpendRate } from "./spend-rate.js";
+import { SpendRate, type Spent } from "./spend-rate.js";
 
 /** The share of a limit that counts as all of it. Late timers hide the rest. */
 const NEARLY_ALL = 0.95;
@@ -75,23 +75,31 @@ function adaptiveLimit(
   return {
     policy,
     setCapacity: (capacity, now, nominal) => {
-      if (capacity > gate.meter.limit) spendRate.raised(now);
+      const isRaise = capacity > gate.meter.limit;
       gate.meter.setLimit(capacity, now, nominal);
+      spendRate.limitChanged(gate.spent(now), isRaise, now);
     },
-    onResume: (now) => spendRate.restart(gate.spentCredits, now),
-    used: (now) =>
-      spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
-    isWarmingUp: (now) => spendRate.isSettling(gate.meter.rule.per, now),
-    holdsBack: (cost, used, now) =>
-      gate.meter.isLimiting(
-        cost,
-        // Nobody knows yet how much would be used during a whole period.
-        spendRate.isSettling(gate.meter.rule.per, now) ? Infinity : used,
+    onResume: (now) =>
+      spendRate.resume(gate.spent(now), gate.meter.rule.per, now),
+    measure: (now, nominal) => {
+      const { meter } = gate;
+      const { per } = meter.rule;
+      const { counted, isEarly, returned, used } = spendRate.sample(
+        gate.spent(now),
+        per,
+        nominal,
         now,
-      ) ||
-      // A large batch of starts may still be under way.
-      (gate.meter.eligibleAt(cost, now) <= now &&
-        used >= gate.meter.limit * NEARLY_ALL),
+      );
+      return {
+        used,
+        isWarmingUp: isEarly,
+        holdsBack: (cost) =>
+          meter.isLimiting(cost, returned, now) ||
+          // A large batch of starts may still be under way.
+          (meter.eligibleAt(cost, now) <= now &&
+            counted >= meter.limit * NEARLY_ALL),
+      };
+    },
   };
 }
 
@@ -99,6 +107,7 @@ function adaptiveLimit(
 class ThroughputGate implements Gate {
   meter: ThroughputMeter;
   spentCredits = 0;
+  #startedJobs = 0;
 
   constructor(meter: ThroughputMeter) {
     this.meter = meter;
@@ -115,6 +124,16 @@ class ThroughputGate implements Gate {
   confirm(_lane: number, cost: number, reservedAt: number): void {
     this.meter.confirm(cost, reservedAt);
     this.spentCredits += cost;
+    this.#startedJobs++;
+  }
+
+  /** Everything that was ever spent. */
+  spent(now: number): Spent {
+    return {
+      credits: this.spentCredits,
+      jobs: this.#startedJobs,
+      owed: this.meter.owed(now),
+    };
   }
 
   rollback(_lane: number, cost: number, reservedAt: number): void {

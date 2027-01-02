@@ -30,6 +30,15 @@ import {
   readSafety,
 } from "./settings.js";
 
+/** How much of a limit is in use, as seen by one sample. */
+export type Usage = Readonly<{
+  used: number;
+  /** Whether it is too early to tell from `used` that demand is low. */
+  isWarmingUp: boolean;
+  /** Whether this limit is what holds back a queued job of this cost. */
+  holdsBack: (cost: number) => boolean;
+}>;
+
 /** The limit of a controller that a policy may move. */
 export type AdaptiveLimit = Readonly<{
   policy: CheckedPolicy;
@@ -37,11 +46,8 @@ export type AdaptiveLimit = Readonly<{
   setCapacity: (capacity: number, now: number, nominal: number) => void;
   /** Work arrived after a time without samples. */
   onResume?: (now: number) => void;
-  used: (now: number) => number;
-  /** Whether `used` still covers time without work or with a lower limit. */
-  isWarmingUp?: (now: number) => boolean;
-  /** Whether this limit is what holds back a queued job of this cost. */
-  holdsBack: (cost: number, used: number, now: number) => boolean;
+  /** Called once per sample. */
+  measure: (now: number, nominal: number) => Usage;
 }>;
 
 type Cause = Readonly<{ error?: unknown; proposed?: number | undefined }>;
@@ -318,7 +324,7 @@ export class Adaptation {
 
   #sample(safety: SafetySignal, now: number): AdaptiveSample {
     const { ceiling, minimum, nominal } = this.#rules;
-    const used = this.#limit.used(now);
+    const { holdsBack, isWarmingUp, used } = this.#limit.measure(now, nominal);
     const head = (this.#scheduler as Scheduler).lanes[0]?.highest();
     return Object.freeze({
       now,
@@ -329,10 +335,9 @@ export class Adaptation {
       effective: this.effective,
       phase: phaseOf(this.#capacity, this.#rules, now),
       used,
-      isWarmingUp: this.#limit.isWarmingUp?.(now) ?? false,
+      isWarmingUp,
       queued: this.#queued,
-      isSaturated:
-        head !== undefined && this.#limit.holdsBack(head.cost, used, now),
+      isSaturated: head !== undefined && holdsBack(head.cost),
       safety: Object.freeze(safety),
       ...this.#tally.take(),
     });
