@@ -90,32 +90,50 @@ pub enum TimeoutStage {
 /// `Error<E>` implements [`std::error::Error`] when `E` does, so `?` converts
 /// it into `Box<dyn Error>`. A boxed error and `anyhow::Error` do not
 /// implement that trait, so with one of them as `E`, `?` alone does not
-/// compile. Hand your own error back and turn every other outcome into its
-/// message:
+/// compile. Convert with a function of your own that hands your error back:
 ///
 /// ```
-/// use limitful::{Error, RateController};
+/// use limitful::Error;
+/// use std::sync::Arc;
 ///
 /// type BoxError = Box<dyn std::error::Error + Send + Sync>;
 ///
-/// async fn fetch(limit: &RateController) -> Result<u32, BoxError> {
-///     let work = async { Ok::<_, BoxError>(7) };
-///     let answer = limit.run(work).await.map_err(|e| match e {
+/// fn boxed(error: Error<BoxError>) -> BoxError {
+///     match error {
 ///         Error::Task(e) => e,
+///         Error::RetryExhausted { mut errors, .. } => match errors.pop() {
+///             Some(last) => boxed(last),
+///             None => "no attempt was made".into(),
+///         },
+///         // The message of a failed batch leaves your error out, so add it.
+///         Error::BatchFailed { batch_id, error } => {
+///             format!("batch {batch_id} failed: {error}").into()
+///         }
 ///         other => other.to_string().into(),
-///     })?;
-///     Ok(answer)
+///     }
 /// }
-/// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> Result<(), BoxError> {
-/// # let limit = RateController::builder(1).build()?;
-/// # assert_eq!(fetch(&limit).await?, 7);
-/// # Ok(())
-/// # }
+///
+/// // After retries, you get the last attempt's error itself.
+/// let down: BoxError = std::io::Error::other("card network down").into();
+/// let retried = boxed(Error::RetryExhausted {
+///     errors: vec![Error::Task(down)],
+///     ended_by: None,
+/// });
+/// assert!(retried.downcast_ref::<std::io::Error>().is_some());
+/// assert_eq!(retried.to_string(), "card network down");
+///
+/// // A batch's error is shared by all its callers, so it comes out as text.
+/// let shared = Arc::new(BoxError::from("connection refused"));
+/// let batched = boxed(Error::BatchFailed {
+///     batch_id: "b1".to_owned(),
+///     error: shared,
+/// });
+/// assert_eq!(batched.to_string(), "batch b1 failed: connection refused");
 /// ```
 ///
-/// For `anyhow`, the second arm is
-/// `other => anyhow::Error::msg(other.to_string())`.
+/// Use it as `.map_err(boxed)?`. The
+/// [controller guide](https://github.com/MatanelGordon/Limitful/blob/master/docs/rust/v1/controller.md#when-your-error-is-boxed-or-anyhowerror)
+/// has the same function for `anyhow`.
 ///
 /// A message never repeats what [`source`](std::error::Error::source) returns,
 /// so a report of the whole chain, as `anyhow` prints one, names each cause
