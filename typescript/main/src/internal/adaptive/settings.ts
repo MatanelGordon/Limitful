@@ -73,8 +73,17 @@ const REASONS: ReadonlySet<unknown> = new Set(
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null;
 
+/**
+ * A promise is refused like any other wrong value. Without this, one that
+ * rejects would also end a Node process.
+ */
+export function ignoreRejection(returned: unknown): void {
+  if (returned instanceof Promise) returned.catch(() => undefined);
+}
+
 /** What a policy returned, or undefined if it cannot be used. */
 export function readDecision(returned: unknown): AdaptiveDecision | undefined {
+  ignoreRejection(returned);
   if (!isObject(returned)) return undefined;
   const { proposal, state } = returned;
   return isObject(state) && isProposal(proposal)
@@ -103,6 +112,7 @@ export function readSafety(source: AdaptiveSettings["safety"]): Readonly<{
 }
 
 function signalOf(reading: unknown): SafetySignal {
+  ignoreRejection(reading);
   if (!isObject(reading)) return { type: "invalid" };
   const { isFresh, type, value: pressure } = reading;
   if (type === "empty") return { type: "stale" };

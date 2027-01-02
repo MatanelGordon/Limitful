@@ -33,7 +33,8 @@ export interface StrategyMeter {
   /** The start at `spentAt` happened. Left out by meters that do not need to know. */
   confirm?(cost: number, spentAt: number): void;
   usage(now: number): Usage;
-  setLimit(limit: number, now: number): void;
+  /** With `isTrial`, all that a raise adds can be spent at once: the best that may happen. */
+  setLimit(limit: number, now: number, isTrial?: boolean): void;
   /** A copy to try starts on, which is cheap. It is valid until this meter changes. */
   clone(): StrategyMeter;
   /**
@@ -180,10 +181,10 @@ class FixedWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number, now: number): void {
+  setLimit(limit: number, now: number, isTrial = false): void {
     const before = this.usage(now);
     this.#limit = limit;
-    holdBack(this, limit, before, now);
+    if (!isTrial) holdBack(this, limit, before, now);
   }
 
   clone(): FixedWindow {
@@ -318,10 +319,10 @@ class SlidingWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number, now: number): void {
+  setLimit(limit: number, now: number, isTrial = false): void {
     const before = this.usage(now);
     this.#limit = limit;
-    holdBack(this, limit, before, now);
+    if (!isTrial) holdBack(this, limit, before, now);
   }
 
   clone(): SlidingWindow {

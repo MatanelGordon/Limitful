@@ -4,10 +4,12 @@ import {
   createDefaultOverclockPolicy,
   createGroupedRateController,
   createRateController,
+  createThroughputController,
   milliseconds,
   minutes,
   type OutcomeClass,
   seconds,
+  type ThroughputControllerOptions,
 } from "../src/index.js";
 import {
   KEEP,
@@ -126,10 +128,10 @@ describe("throughput", () => {
     const { controller, load, run } = throughputSetup(policy);
     load(20);
     expect(controller.estimateStart()).toMatchObject({ startsIn: 20_000 });
-    void run(item(0), within(1_500));
+    void run(item(0), within(500));
     expect(controller.snapshot().queued).toBe(20);
     load(20);
-    expect(await run(item(0), within(1_500))).toMatchObject({
+    expect(await run(item(0), within(500))).toMatchObject({
       error: { type: "deadline-unreachable" },
     });
   });
@@ -197,6 +199,49 @@ describe("throughput", () => {
 });
 
 describe("the default overclock policy", () => {
+  // AC-014
+  it.each<[string, Partial<ThroughputControllerOptions>]>([
+    ["smooth", { smooth: true }],
+    ["small bucket", { strategy: { type: "token-bucket", capacity: 2 } }],
+  ])(
+    "does not take short bursts that each sample sees for demand: %s",
+    async (_, options) => {
+      const { clock, effective, load } = throughputSetup(
+        createDefaultOverclockPolicy({ nominal: 10 }),
+        options,
+      );
+      load(3);
+      await clock.advance(950);
+      for (let turn = 0; turn < 20; turn++) {
+        load(3);
+        await clock.advance(1_000);
+      }
+      expect(effective()).toBe(10);
+      load(1_000);
+      await clock.advance(12_000);
+      expect(effective()).toBe(30);
+    },
+  );
+
+  // AC-018
+  it("says nothing while it cools down", async () => {
+    const { adaptations, clock, effective, load } = rateSetup(
+      createDefaultOverclockPolicy({ nominal: 20 }),
+    );
+    load(200);
+    await clock.advance(142_000);
+    expect(effective()).toBe(30);
+    const reasons = adaptations().map((it) => it.reason);
+    const waits = Array.from({ length: 10 }, () => "not-sustained");
+    expect(reasons).toEqual([
+      ...waits,
+      "sustained-demand",
+      "overclock-expired",
+      ...waits,
+      "sustained-demand",
+    ]);
+  });
+
   // AC-013, AC-014
   it("goes to the ceiling after lasting demand and back when it falls", async () => {
     const { adaptations, clock, effective, load, task } = rateSetup(
@@ -224,6 +269,7 @@ describe("the default overclock policy", () => {
     expect(adaptations().at(-1)).toMatchObject({ reason: "demand-fell" });
   });
 
+  // AC-002, AC-003
   it.each(["throttled", "overloaded"] as const)(
     "gives the overclock up after a %s outcome",
     async (type) => {
@@ -383,6 +429,22 @@ describe("configuration", () => {
       "adaptive",
       () => createRateController({ concurrency: 1, adaptive: {} as never }),
     ],
+    ...[null, false, 0].flatMap((adaptive): [string, () => unknown][] => [
+      [
+        "adaptive",
+        () => createRateController({ concurrency: 1, adaptive } as never),
+      ],
+      [
+        "adaptive",
+        () =>
+          createThroughputController({
+            limit: 1,
+            per: seconds(1),
+            strategy: { type: "sliding-window" },
+            adaptive,
+          } as never),
+      ],
+    ]),
   ])("refuses an invalid %s", (name, create) => {
     expect(create).toThrow(name);
   });

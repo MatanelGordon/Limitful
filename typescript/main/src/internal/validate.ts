@@ -58,11 +58,16 @@ export function requireNoAdaptive(path: string, options: object): void {
   }
 }
 
-/** Processes that share a limit would each raise it on their own. */
+/**
+ * Refuses anything that is no policy, also null and false. Processes that share
+ * a limit would each raise it on their own, so that is refused as well.
+ */
 export function refuseSharedAdaptive(
   options: Readonly<{ adaptive?: unknown; synchronization?: unknown }>,
 ): void {
-  if (options.adaptive !== undefined && options.synchronization !== undefined) {
+  if (options.adaptive === undefined) return;
+  requireFunction("adaptive", options.adaptive);
+  if (options.synchronization !== undefined) {
     throw new TypeError(
       "adaptive cannot be combined with synchronization: every process would adapt the shared limit on its own.",
     );

@@ -4,6 +4,7 @@ import {
   type CallOptions,
   type CapacityProposal,
   type Controller,
+  createAdaptivePolicy,
   createDefaultOverclockPolicy,
   createDeferredRetryQueue,
   createDynamicGroupController,
@@ -336,6 +337,16 @@ createRateController({
   adaptive: createDefaultOverclockPolicy({
     nominal: 20,
     safety: () => pressureProbe.current(),
+  }),
+});
+type Mode =
+  Readonly<{ mode: "calm" }> | Readonly<{ mode: "hot"; since: number }>;
+createAdaptivePolicy<Mode>({
+  initialState: { mode: "calm" },
+  decide: (previous, sample) => ({
+    state:
+      previous.mode === "calm" ? { mode: "hot", since: sample.now } : previous,
+    proposal: { type: "keep", reason: "steady" },
   }),
 });
 // The ceiling is the controller's own number, so it is not written twice.

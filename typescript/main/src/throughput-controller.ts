@@ -218,7 +218,12 @@ export function createThroughputController(
           spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
         isWarmingUp: (now) => spendRate.isSettling(gate.meter.rule.per, now),
         holdsBack: (cost, used, now) =>
-          gate.meter.isLimiting(cost, now) ||
+          gate.meter.isLimiting(
+            cost,
+            // Nobody knows yet how much would be used during a whole period.
+            spendRate.isSettling(gate.meter.rule.per, now) ? Infinity : used,
+            now,
+          ) ||
           // A large batch of starts may still be under way.
           (gate.meter.eligibleAt(cost, now) <= now &&
             used >= gate.meter.limit * NEARLY_ALL),
@@ -399,7 +404,7 @@ export class ThroughputGate implements Gate {
   trial(now: number, atCeiling = false): ThroughputMeter {
     const copy = this.meter.clone(now);
     const { limit } = copy.rule;
-    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now);
+    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now, true);
     return copy;
   }
 }

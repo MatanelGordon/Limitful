@@ -33,7 +33,7 @@ export type SafetyReading =
 export type SafetySignal =
   | Readonly<{ type: "none" }>
   | Readonly<{ type: "fresh"; pressure: number }>
-  /** Too old, or not measured yet. The controller stays at its normal capacity. */
+  /** Too old, or not measured yet. The controller returns to its normal capacity. */
   | Readonly<{ type: "stale" }>
   /** The source threw or returned no number from 0 to 1. */
   | Readonly<{ type: "invalid" }>;
@@ -68,7 +68,11 @@ export type CapacityProposal =
   | Readonly<{ type: "keep"; reason: CapacityReason }>
   /** Returns to the normal capacity at once. */
   | Readonly<{ type: "nominal"; reason: CapacityReason }>
-  /** A lower capacity applies at once. A higher one has to be asked for during `enterAfter`. */
+  /**
+   * A lower capacity applies at once. A higher one has to be asked for during
+   * `enterAfter`. Capacities are whole numbers: a raise is rounded up, anything
+   * else down.
+   */
   | Readonly<{ type: "set"; capacity: number; reason: CapacityReason }>;
 
 /**
@@ -104,7 +108,10 @@ export type AdaptiveSample = Readonly<{
   isWarmingUp: boolean;
   /** Queued calls, including callers waiting for queue room. */
   queued: number;
-  /** Queued work is held back by this capacity, and not by a quota or something else. */
+  /**
+   * Queued work is held back by this capacity, and not by a quota or something
+   * else. Short bursts do not count if most of the capacity stays unused.
+   */
   isSaturated: boolean;
   /**
    * The strongest signal: throttled, then overloaded, transient failure and
@@ -133,18 +140,23 @@ export type AdaptiveSettings = Readonly<{
   nominal?: number | undefined;
   /** The lowest capacity the policy can set. Defaults to 1. */
   minimum?: number | undefined;
-  /** Time between samples while there is work. Defaults to 1 second. */
+  /** Time between samples while there is work or capacity is not normal. Defaults to 1 second. */
   every?: Duration | undefined;
   /** How long the policy has to keep asking for more before it gets it. Defaults to 10 seconds. */
   enterAfter?: Duration | undefined;
-  /** The longest time above the normal capacity. Defaults to 1 minute. */
+  /**
+   * The longest time above the normal capacity. Defaults to 1 minute. A limit per
+   * window needs more than its `per`, because a raise adds nothing to the
+   * window that is running.
+   */
   overclockFor?: Duration | undefined;
   /** The shortest time between two overclocks. Defaults to 1 minute. */
   cooldown?: Duration | undefined;
   /**
    * Says what the end of a task means for the dependency. Without it, a failure
    * counts as `transient-failure`, which never lowers capacity. It must be fast
-   * and never changes what the caller receives.
+   * and never changes what the caller receives. If it throws, capacity returns
+   * to normal, with one event for each task.
    */
   classify?: ((outcome: AdaptiveOutcome) => OutcomeClass) | undefined;
   /** Returns a cached reading, for example `() => probe.current()`. It must be fast. */
@@ -157,6 +169,11 @@ export type AdaptiveSettings = Readonly<{
  *
  * A plain function can only lower capacity, because its normal capacity is the
  * ceiling. {@link createAdaptivePolicy} adds the settings that allow more.
+ *
+ * If the policy, the classifier or the safety reading fails, capacity returns to
+ * normal at once, also from a lower one. So choose a normal capacity that is
+ * safe without any signal. Once `close()` was called the policy is not asked
+ * any more, and a lowered capacity stays as it is until the queue is empty.
  */
 export interface AdaptiveCapacityPolicy {
   (previous: AdaptivePolicyState, sample: AdaptiveSample): AdaptiveDecision;
@@ -191,7 +208,7 @@ export type OverclockOptions = Omit<AdaptiveSettings, "nominal" | "minimum"> &
   Readonly<{
     /** The normal capacity. The controller's own number is how far it may go. */
     nominal: number;
-    /** How long demand has to stay low before an overclock ends. Defaults to 5 seconds. */
+    /** How long use has to stay under 80 percent of `nominal` before an overclock ends. Defaults to 5 seconds. */
     exitAfter?: Duration | undefined;
   }>;
 
@@ -240,6 +257,8 @@ export type AdaptiveSnapshot = Readonly<{
 /**
  * Creates a policy from a function and the settings a controller enforces
  * around it. Nothing is shared between controllers that use the same policy.
+ *
+ * If the state is a union, name its type: `createAdaptivePolicy<Mode>(...)`.
  */
 export function createAdaptivePolicy<State extends object>(
   options: AdaptivePolicyOptions<State>,
@@ -301,7 +320,8 @@ const tooShortToHelp = (
  *
  * It returns to `nominal` when demand falls, when a task is classified as
  * throttled or overloaded, when safety pressure reaches 0.8, and after
- * `overclockFor`.
+ * `overclockFor`. Demand has fallen once less than 80 percent of `nominal` was
+ * used for `exitAfter`. A throughput controller first looks at a whole `per`.
  */
 export function createDefaultOverclockPolicy(
   options: OverclockOptions,

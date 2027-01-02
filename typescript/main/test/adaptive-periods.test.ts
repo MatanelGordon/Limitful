@@ -85,17 +85,17 @@ describe("a raise", () => {
     expect(controller.snapshot().availableCredits).toBe(22);
   });
 
-  it("refuses a deadline that the held credits make impossible", async () => {
-    const { policy } = manualPolicy({ nominal: 10 });
-    const { controller, load, run } = throughputSetup(policy, {
-      per: minutes(1),
-    });
-    load(15);
-    expect(await run({ id: 0 }, within(59))).toMatchObject({
-      error: { type: "deadline-unreachable" },
-    });
-    void run({ id: 0 }, within(61));
-    expect(controller.snapshot().queued).toBe(6);
+  // JO-018
+  it("does not refuse a deadline that a job above the limit can meet", async () => {
+    const { policy } = manualPolicy({ nominal: 5 });
+    const { clock, load, run, starts } = throughputSetup(policy);
+    load(1);
+    await clock.advance(500);
+    // It starts once nothing else counts, at 1000. A raise would hold it back.
+    const call = run({ id: 0 }, { cost: 30, ...within(0.6) });
+    await clock.advance(500);
+    expect(await call).toMatchObject({ ok: true });
+    expect(starts).toEqual([0, 1_000]);
   });
 });
 

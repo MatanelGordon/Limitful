@@ -206,10 +206,10 @@ export class Adaptation {
 
   #resume(now: number): void {
     if (this.#isSampling || this.#isClosed) return;
-    this.#isSampling = true;
     this.#sampledAt = now;
     this.#limit.onResume?.(now);
     this.#arm(now);
+    this.#isSampling = true;
   }
 
   get #nextSampleAt(): number {
@@ -231,12 +231,20 @@ export class Adaptation {
 
   #tick(): void {
     this.#timer = undefined;
+    try {
+      this.#takeTurn();
+    } finally {
+      // Also after a clock that threw: the next work starts sampling again.
+      this.#isSampling = this.#timer !== undefined;
+    }
+  }
+
+  #takeTurn(): void {
     const now = this.#clock.now();
     this.#expire(now);
     if (now >= this.#nextSampleAt) this.#evaluate(now);
     if (this.#isClosed) return;
     if (this.#isIdle()) {
-      this.#isSampling = false;
       this.#capacity = { ...this.#capacity, askingSince: undefined };
     } else {
       this.#arm(this.#clock.now());

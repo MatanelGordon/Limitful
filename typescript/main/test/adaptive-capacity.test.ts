@@ -223,6 +223,27 @@ describe("raising capacity", () => {
     expect(adaptations().map((it) => it.reason)).toContain("cooling-down");
   });
 
+  it("rounds a raise up, so that a small one is not lost", async () => {
+    const control = manualPolicy({ nominal: 20, enterAfter: seconds(1) });
+    const { clock, effective, load } = rateSetup(control.policy);
+    load(200);
+    const reach = async (capacity: number) => {
+      control.propose = () => set(capacity);
+      await clock.advance(2_000);
+      return effective();
+    };
+    expect(await reach(5)).toBe(5);
+    expect(await reach(5 * 1.1)).toBe(6);
+    expect(await reach(10)).toBe(10);
+    // 11.000000000000002
+    expect(await reach(10 * 1.1)).toBe(11);
+    expect(await reach(10.9)).toBe(10);
+    // Asking for the same again changes nothing.
+    expect(await reach(29.5)).toBe(30);
+    expect(await reach(29.5)).toBe(30);
+    expect(await reach(30.5)).toBe(30);
+  });
+
   it("recovers to nominal during a cooldown, but no further", async () => {
     const control = manualPolicy(
       { nominal: 20, enterAfter: seconds(1) },
@@ -462,6 +483,28 @@ describe("lifecycle", () => {
     await clock.advance(1_000);
     expect(effective()).toBe(30);
     expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("goes on after a clock that failed once", async () => {
+    const { policy, samples } = manualPolicy(
+      { nominal: 2, enterAfter: seconds(1), overclockFor: seconds(5) },
+      set(3),
+    );
+    const { clock, effective, load } = rateSetup(policy, { concurrency: 3 });
+    load(6);
+    await clock.advance(2_000);
+    const now = clock.now.bind(clock);
+    clock.now = () => {
+      clock.now = now;
+      throw new Error("no time");
+    };
+    await expect(clock.advance(1_000)).rejects.toThrow("no time");
+    await clock.advance(9_000);
+    expect(samples).toHaveLength(2);
+    load(1);
+    expect(effective()).toBe(2);
+    await clock.advance(1_000);
+    expect(samples).toHaveLength(3);
   });
 
   it("uses only background timers", async () => {

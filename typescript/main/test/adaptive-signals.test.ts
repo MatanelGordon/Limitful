@@ -11,6 +11,8 @@ import { settle } from "./support/virtual-clock.js";
 
 const as = (type: OutcomeClass["type"]) => (): OutcomeClass => ({ type });
 
+const later = async () => Promise.reject(new Error("down"));
+
 /** Halves capacity when the dependency pushes back. */
 const halving = (classify?: (outcome: AdaptiveOutcome) => OutcomeClass) => {
   const control = manualPolicy({ classify });
@@ -221,6 +223,55 @@ describe("failing policies and signals", () => {
       reason: "classifier-threw",
       proposedCapacity: 30,
     });
+  });
+
+  // AC-010, AC-016: nominal has to be safe without any signal
+  it("lifts a lowered capacity to nominal at once after a failure", async () => {
+    let isFresh = true;
+    const control = manualPolicy(
+      {
+        nominal: 20,
+        classify: () => {
+          throw new Error("bug");
+        },
+        safety: () => ({ type: "value", value: 0.5, isFresh }),
+      },
+      set(2),
+    );
+    const { clock, effective, load, task } = rateSetup(control.policy);
+    load(40);
+    await clock.advance(1_000);
+    expect(effective()).toBe(2);
+    task.succeed(1);
+    await settle();
+    expect(effective()).toBe(20);
+    await clock.advance(2_000);
+    expect(effective()).toBe(2);
+    isFresh = false;
+    await clock.advance(1_000);
+    expect(effective()).toBe(20);
+  });
+
+  // AC-010
+  it("refuses functions that return a promise, also one that rejects", async () => {
+    // A rejection that nobody handles makes the whole test run fail.
+    const reasons: unknown[] = [];
+    for (const policy of [
+      later as never,
+      manualPolicy({ classify: later as never }, set(5)).policy,
+      manualPolicy({ safety: later as never }, set(5)).policy,
+    ]) {
+      const { adaptations, clock, load, task } = rateSetup(policy);
+      load(1);
+      task.succeed(1);
+      await clock.advance(1_000);
+      reasons.push(adaptations()[0]?.reason);
+    }
+    expect(reasons).toEqual([
+      "invalid-proposal",
+      "classifier-threw",
+      "invalid-safety-signal",
+    ]);
   });
 
   // AC-010, AC-016
