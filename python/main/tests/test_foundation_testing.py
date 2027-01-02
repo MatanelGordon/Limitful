@@ -186,17 +186,21 @@ async def test_a_sleeper_cancelled_by_an_earlier_wake_up_does_not_fire() -> None
 async def test_cancelling_after_the_deadline_fired_still_cancels_the_sleeper() -> None:
     clock = ManualClock()
     woken: list[tuple[str, float]] = []
-    second = _sleeper(clock, 1.0, woken, "second")
 
     async def first() -> None:
         await clock.sleep_until(1.0)
         second.cancel()
 
+    # Armed first, so it wakes first and cancels a sleeper whose timer has already fired.
     task = asyncio.create_task(first())
+    await settle()
+    second = _sleeper(clock, 1.0, woken, "second")
 
     await clock.advance(1.0)
 
     await task
+    assert second.cancelled()
+    assert woken == []
     assert clock.pending_timers == 0
 
 

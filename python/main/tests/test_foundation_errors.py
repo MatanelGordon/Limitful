@@ -27,6 +27,7 @@ from limitful import (
     UnmatchedGroupError,
     WaitingRoomFullError,
 )
+from limitful._errors import describe
 
 FACTORIES: list[Callable[[], LimitfulError]] = [
     lambda: LimitfulError(source="s", job_id="j"),
@@ -310,3 +311,47 @@ def test_retry_exhausted_survives_pickling_and_copying(
     assert (other.attempts, str(other.last)) == (3, "c")
     assert (other.source, other.job_id) == ("retry", "job-9")
     assert other.__notes__ == ["seen once"]
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("repr")
+
+
+class _BrokenName(str):
+    def __repr__(self) -> str:
+        raise RuntimeError("repr")
+
+
+def test_describe_is_repr_while_that_works() -> None:
+    assert describe("a") == "'a'"
+
+
+def test_describe_falls_back_to_the_qualified_type_name() -> None:
+    assert describe(_BrokenRepr()) == "_BrokenRepr"
+
+
+def test_describe_lets_an_interrupt_through() -> None:
+    class Interrupting:
+        def __repr__(self) -> str:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        describe(Interrupting())
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: AlreadyQueuedError(_BrokenRepr()),
+        lambda: UnmatchedGroupError(_BrokenName("gold")),
+        lambda: GroupResolutionError(_BrokenName("gold")),
+        lambda: TaskFailedError(ValueError(_BrokenRepr())),
+        lambda: QueueFullError(source=_BrokenName("s"), job_id=_BrokenName("j")),
+    ],
+    ids=["key", "unmatched-group", "failed-group", "cause-argument", "provenance"],
+)
+def test_a_message_survives_a_value_whose_repr_raises(
+    build: Callable[[], LimitfulError],
+) -> None:
+    assert str(build())
