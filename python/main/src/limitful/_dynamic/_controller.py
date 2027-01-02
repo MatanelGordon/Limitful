@@ -47,9 +47,13 @@ from .._scheduler import (
     wrapped_calls,
 )
 from .._scheduler._timers import TimerHandle
-from .._snapshots import DynamicSnapshot, RateControllerSnapshot
+from .._snapshots import (
+    DynamicSnapshot,
+    RateControllerSnapshot,
+    ThroughputControllerSnapshot,
+)
 from .._time import Clock
-from ._children import Ledger, RateChild, UnsupportedGroupError, build_child
+from ._children import Child, Ledger, UnsupportedGroupError, build_child
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -110,7 +114,7 @@ class DynamicGroupController(ControllerResource):
             graceful_shutdown_period=graceful_shutdown_period,
             gates=ceiling,
         )
-        self._table: GroupTable[RateChild] = GroupTable(
+        self._table: GroupTable[Child] = GroupTable(
             configure_group=configure_group,
             create_child=self._create_child,
             idle_time_to_live=idle_time_to_live,
@@ -182,9 +186,8 @@ class DynamicGroupController(ControllerResource):
             )
             self._require_accepting(SLOT_TASK_NAME, parsed.id, key)
 
-            def put(child: RateChild) -> tuple[Scheduler, Job]:
-                if has_cost:
-                    child.require_cost_support()
+            def put(child: Child) -> tuple[Scheduler, Job]:
+                child.check_cost(parsed.cost, given=has_cost)
                 job = child.scheduler.submit(execution, parsed, task_name=SLOT_TASK_NAME)
                 return child.scheduler, job
 
@@ -254,7 +257,7 @@ class DynamicGroupController(ControllerResource):
             key = self._resolved(label, None, resolve)
             call = functools.partial(fn, *args, **kwargs)
 
-            def put(child: RateChild) -> tuple[Scheduler, Job]:
+            def put(child: Child) -> tuple[Scheduler, Job]:
                 return calls.start(
                     child.scheduler, call, (args, kwargs), controller=self.name, task_name=label
                 )
@@ -272,25 +275,22 @@ class DynamicGroupController(ControllerResource):
         has_cost: bool,
         task_name: str,
     ) -> object:
-        def put(child: RateChild) -> tuple[Scheduler, Job]:
-            if has_cost:
-                child.require_cost_support()
+        def put(child: Child) -> tuple[Scheduler, Job]:
+            child.check_cost(options.cost, given=has_cost)
             execution = TaskExecution(call, controller=self.name)
             return child.scheduler, child.scheduler.submit(execution, options, task_name=task_name)
 
         scheduler, job = self._enter(key, task_name, options.id, put)
         return await scheduler.join(job)  # no await since `submit`, as `join` requires
 
-    def _enter(
-        self, key: str, task_name: str, job_id: str | None, into: Callable[[RateChild], R]
-    ) -> R:
+    def _enter(self, key: str, task_name: str, job_id: str | None, into: Callable[[Child], R]) -> R:
         """Get or create the group of `key` and hand it to `into`, as one synchronous step.
 
         `into` must leave the group busy before it returns, or it may be evicted.
         """
-        entered: RateChild | None = None
+        entered: Child | None = None
 
-        def hold(child: RateChild) -> R:
+        def hold(child: Child) -> R:
             nonlocal entered
             entered = child
             self._ledger.touch(child)
@@ -343,7 +343,7 @@ class DynamicGroupController(ControllerResource):
 
     # -- group lifetime -----------------------------------------------------
 
-    def _create_child(self, key: str, config: GroupConfig) -> RateChild:
+    def _create_child(self, key: str, config: GroupConfig) -> Child:
         return build_child(
             config,
             key=key,
@@ -362,7 +362,7 @@ class DynamicGroupController(ControllerResource):
         self._table.observe(key, self._clock.now())
         self._arm_expiry()
 
-    def _retire(self, child: RateChild) -> None:
+    def _retire(self, child: Child) -> None:
         self._dispatcher.detach(child.scheduler)
         self._ledger.settle(child)
 
@@ -390,8 +390,8 @@ class DynamicGroupController(ControllerResource):
         parsed = self._parse(options, "can_start_now")
         key = dynamic_key(group, source=self.name)
         child = self._table.get(key)
-        if child is not None and "cost" in options:
-            child.require_cost_support()
+        if child is not None:
+            child.check_cost(parsed.cost, given="cost" in options)
         if self._state != "running":
             return False
         query = Query(parsed.cost, parsed.priority)
@@ -403,12 +403,17 @@ class DynamicGroupController(ControllerResource):
         )
 
     def estimated_start_at(self, group: str, **options: Unpack[JobOptions]) -> StartEstimate | None:
-        """Always `None`: every group is a rate group, whose slots free when user code ends."""
-        self._parse(options, "estimated_start_at")
+        """When a job of a live throughput group submitted now could start.
+
+        `None` for a rate group, whose slots free when user code ends, and for a
+        group that does not exist: asking never configures one.
+        """
+        parsed = self._parse(options, "estimated_start_at")
         child = self._table.get(dynamic_key(group, source=self.name))
-        if child is not None and "cost" in options:
-            child.require_cost_support()
-        return None
+        if child is None:
+            return None
+        child.check_cost(parsed.cost, given="cost" in options)
+        return child.estimated_start_at(parsed, self._clock.now())
 
     def snapshot(self) -> DynamicSnapshot:
         """Group counts now, and the job counts of every group there has been."""
@@ -424,7 +429,9 @@ class DynamicGroupController(ControllerResource):
             totals=self._ledger.totals(refused=self._refused),
         )
 
-    def group_snapshot(self, group: str) -> RateControllerSnapshot | None:
+    def group_snapshot(
+        self, group: str
+    ) -> RateControllerSnapshot | ThroughputControllerSnapshot | None:
         """One live group's counts and limit, or `None`. Looking does not count as a use."""
         child = self._table.get(dynamic_key(group, source=self.name))
         return None if child is None else child.snapshot(self.name, self._state)

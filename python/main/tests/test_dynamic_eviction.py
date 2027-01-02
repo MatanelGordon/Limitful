@@ -10,6 +10,7 @@ from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
 from _dynamic_helpers import TTL, Configured, LateClock, build, noop, rate
 
 from limitful import (
+    RateControllerSnapshot,
     DynamicGroupController,
     GroupCapacityReachedError,
     GroupConfig,
@@ -263,7 +264,8 @@ async def test_a_returning_group_is_configured_again(clock: ManualClock) -> None
     second = controller.group_snapshot("acme")
 
     assert configure.keys == ["acme", "acme"]
-    assert first is not None and second is not None
+    assert isinstance(first, RateControllerSnapshot)
+    assert isinstance(second, RateControllerSnapshot)
     assert (first.concurrency, second.concurrency) == (1, 3)
     assert second.totals.succeeded == 1  # a returning group starts afresh
     await controller.aclose()

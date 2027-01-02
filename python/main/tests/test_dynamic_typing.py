@@ -15,6 +15,7 @@ from limitful import (
     Ok,
     RateControllerSnapshot,
     StartEstimate,
+    ThroughputControllerSnapshot,
     capture,
 )
 
@@ -55,7 +56,9 @@ async def test_queries_and_snapshots_are_typed() -> None:
     assert_type(controller.estimated_start_at("a"), StartEstimate | None)
     assert_type(controller.snapshot(), DynamicSnapshot)
     assert_type(controller.snapshot().totals.accepted, int)
-    assert_type(controller.group_snapshot("a"), RateControllerSnapshot | None)
+    assert_type(
+        controller.group_snapshot("a"), RateControllerSnapshot | ThroughputControllerSnapshot | None
+    )
     assert_type(controller.options.max_active_groups, int)
     await controller.aclose()
 
@@ -67,6 +70,6 @@ async def _never_called(controller: DynamicGroupController) -> None:
     await controller.run(_lookup, 1)  # type: ignore[call-arg]  # no group
     await controller.run(_lookup, 1, group="a", timeout=3)  # type: ignore[call-arg]  # unknown
     controller.can_start_now()  # type: ignore[call-arg]  # no group
-    controller.wrap(_lookup)  # type: ignore[call-arg]  # no group_by
+    controller.wrap(_lookup)  # type: ignore[call-overload]  # no group_by
     wrapped = controller.wrap(_lookup, group_by=lambda user_id, verbose=False: "a")
     await wrapped("one")  # type: ignore[arg-type]  # wrong argument type

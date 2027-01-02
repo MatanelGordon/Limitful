@@ -19,7 +19,6 @@ from limitful import (
     JobInfo,
     JobRejected,
     JobStarted,
-    SlidingWindow,
     current_job,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
@@ -226,30 +225,6 @@ async def test_configure_group_returning_nonsense_is_a_resolution_error() -> Non
 
     assert isinstance(info.value.__cause__, TypeError)
     assert controller.snapshot().active_groups == 0
-    await controller.aclose()
-
-
-# The throughput gates are not wired yet: refused, never run as a concurrency limit.
-async def test_a_throughput_group_is_not_supported_yet(recorder: EventRecorder) -> None:
-    ran: list[str] = []
-
-    async def work() -> None:
-        ran.append("ran")
-
-    controller = build(
-        lambda key: GroupConfig.throughput(5, 1.0, strategy=SlidingWindow(), max_queued=5)
-    )
-    controller.subscribe(recorder)
-
-    with pytest.raises(ValueError, match="throughput groups are not supported yet") as info:
-        await controller.run(work, group=SECRET)
-
-    assert SECRET not in str(info.value) and SECRET not in repr(info.value)
-    assert ran == []
-    assert controller.snapshot().active_groups == 0
-    assert [e.reason for e in recorder.of_type(JobRejected)] == ["group-resolution-failed"]
-    assert recorder.of_type(GroupCreated) == []
-    assert controller.snapshot().totals.rejected == 1
     await controller.aclose()
 
 
