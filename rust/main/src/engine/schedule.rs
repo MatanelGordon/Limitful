@@ -361,7 +361,6 @@ impl Engine {
             .settings
             .execution_timeout
             .and_then(|d| now.checked_add(d));
-        state.set_expiry(effects, seq, expiry);
         let Some(job) = state.jobs.get_mut(&seq) else {
             return;
         };
@@ -375,8 +374,12 @@ impl Engine {
         if let Some(key) = key {
             state.keys.remove(&key);
         }
-        effects.wakers.extend(ticket.start(now));
-        self.announce(state, |controller_id, occurred_at| {
+        // Before the expiry is set: that takes the waker of a job that is
+        // asleep, to re-arm its timer, and this one is to be woken only once
+        // its start has been announced.
+        let wake = ticket.start(now);
+        state.set_expiry(effects, seq, expiry);
+        let unheard = self.announce_start(state, wake, |controller_id, occurred_at| {
             ControllerEvent::JobStarted {
                 controller_id,
                 occurred_at,
@@ -386,6 +389,7 @@ impl Engine {
                 queued_for,
             }
         });
+        effects.wakers.extend(unheard);
     }
 
     /// Puts a job in the queue and starts its queue-wait clock.

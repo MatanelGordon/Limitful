@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    task::Waker,
     time::Duration,
 };
 
@@ -424,7 +425,7 @@ impl<V> Drop for Hold<'_, V> {
         let mut state = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(lane) = state.lanes.get_mut(&mine) {
             lane.holds -= 1;
-            if lane.holds == 0 && !lane.delivering && lane.queue.is_empty() {
+            if lane.is_idle() {
                 state.lanes.remove(&mine);
             }
         }
@@ -468,7 +469,9 @@ struct HubState<V> {
 }
 
 struct Lane<V> {
-    queue: VecDeque<Queued<V>>,
+    /// Starts of jobs that are asleep, with who to wake. They go first.
+    starts: VecDeque<(u64, V, Waker)>,
+    queue: VecDeque<(u64, V)>,
     delivering: bool,
     holds: usize,
 }
@@ -476,6 +479,7 @@ struct Lane<V> {
 impl<V> Default for Lane<V> {
     fn default() -> Self {
         Self {
+            starts: VecDeque::new(),
             queue: VecDeque::new(),
             delivering: false,
             holds: 0,
@@ -485,9 +489,30 @@ impl<V> Default for Lane<V> {
 
 type Then = Box<dyn FnOnce() + Send>;
 
-enum Queued<V> {
-    Event(u64, V),
-    After(Then),
+impl<V> Lane<V> {
+    /// Nothing is queued, held or under way.
+    fn is_idle(&self) -> bool {
+        self.starts.is_empty() && self.queue.is_empty() && !self.delivering && self.holds == 0
+    }
+
+    fn next(&mut self) -> Option<(u64, V, Option<Waker>)> {
+        let start = self.starts.pop_front();
+        let start = start.map(|(number, event, wake)| (number, event, Some(wake)));
+        start.or_else(|| {
+            let next = self.queue.pop_front();
+            next.map(|(number, event)| (number, event, None))
+        })
+    }
+}
+
+impl<V> HubState<V> {
+    /// Numbers a new event and counts it as undelivered.
+    fn number(&mut self) -> u64 {
+        let number = self.next_event;
+        self.next_event += 1;
+        self.undelivered.insert(number);
+        number
+    }
 }
 
 struct Attached<V> {
@@ -584,26 +609,36 @@ impl<V: Send + 'static> Hub<V> {
             let event = event();
             let mine = this_thread();
             let mut state = self.lock();
-            let number = state.next_event;
-            state.next_event += 1;
-            state.undelivered.insert(number);
+            let number = state.number();
             let lane = state.lanes.entry(mine).or_default();
-            lane.queue.push_back(Queued::Event(number, event));
+            lane.queue.push_back((number, event));
         }
     }
 
-    /// Runs `then` once this thread has delivered what it has queued: at once
-    /// if that is nothing. A job is woken this way, so that the listeners hear
-    /// of its start first.
-    pub(crate) fn after(&self, then: impl FnOnce() + Send + 'static) {
+    /// [`push`](Self::push) for the start of a job. `wake`, if the job is
+    /// asleep, happens as soon as this thread has told the listeners. Both go
+    /// ahead of what else the thread has queued, so that a listener that is
+    /// slow with another job's end does not keep this one asleep. Returns
+    /// `wake` when nobody listens, for the caller to wake the job.
+    pub(crate) fn push_start(
+        &self,
+        event: impl FnOnce() -> V,
+        wake: Option<Waker>,
+    ) -> Option<Waker> {
+        if self.listening.load(Ordering::Acquire) == 0 {
+            return wake;
+        }
+        let Some(wake) = wake else {
+            self.push(event);
+            return None;
+        };
+        let event = event();
         let mine = this_thread();
         let mut state = self.lock();
-        if let Some(lane) = state.lanes.get_mut(&mine) {
-            lane.queue.push_back(Queued::After(Box::new(then)));
-            return;
-        }
-        drop(state);
-        then();
+        let number = state.number();
+        let lane = state.lanes.entry(mine).or_default();
+        lane.starts.push_back((number, event, wake));
+        None
     }
 
     /// Keeps this thread from calling the listeners, for a step that others
@@ -644,27 +679,22 @@ impl<V: Send + 'static> Hub<V> {
         }
         // Nothing below unwinds: whatever is the caller's code is caught.
         loop {
-            let (next, listeners) = {
+            let (number, event, wake, listeners) = {
                 let mut state = self.lock();
-                let lane = state.lanes.get_mut(&mine);
-                let Some(next) = lane.and_then(|lane| lane.queue.pop_front()) else {
+                let Some((number, event, wake)) = state.lanes.get_mut(&mine).and_then(Lane::next)
+                else {
                     state.lanes.remove(&mine);
                     return;
                 };
-                (next, state.listeners.clone())
+                (number, event, wake, state.listeners.clone())
             };
-            match next {
-                Queued::After(then) => {
-                    drop(listeners);
-                    shielded(then);
-                }
-                Queued::Event(number, event) => {
-                    self.call(&event, listeners);
-                    self.lock().undelivered.remove(&number);
-                    shielded(move || drop(event));
-                    self.run_ready();
-                }
+            self.call(&event, listeners);
+            if let Some(wake) = wake {
+                shielded(move || wake.wake());
             }
+            self.lock().undelivered.remove(&number);
+            shielded(move || drop(event));
+            self.run_ready();
         }
     }
 

@@ -58,7 +58,11 @@ they are called in the order they were added. The same holds for
   ([D-268](../../decisions.md#d-268-rust-calls-listeners-on-the-thread-that-committed-the-event)).
   On a `current_thread` runtime with no other threads (every `#[tokio::test]`)
   nothing runs concurrently.
-- **A start is announced before the job is woken.**
+- **A start is announced before the job is woken.** A job that was waiting is
+  woken as soon as its own start has been announced, before the other events of
+  the same change, so a slow listener of the job before it does not keep it
+  asleep. When one change lets several jobs start, each also waits for the
+  start announcements ahead of its own.
 - **Re-entrant calls are safe.** A listener may call back into the utility —
   `snapshot()`, `run`, `close` — without deadlock: no lock is held while it
   runs, and the events its own call produces are delivered after it returns,

@@ -143,6 +143,9 @@ impl<K: DynamicKey> Owner<K> {
                 return found;
             }
             let now = self.config.clock.now();
+            // What `begin` announces is delivered by this thread or by nobody,
+            // also when a key's code panics on the way.
+            let _delivery = self.config.hub.delivery();
             // Printing a key is the caller's code: it runs before the lock.
             let label = key.to_string();
             let outcome = match self.begin(key, &label, now) {

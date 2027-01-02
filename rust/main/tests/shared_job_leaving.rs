@@ -332,7 +332,9 @@ async fn callers_share_a_job_that_waits_for_room() {
     let succeeded = format!("{:?}", JobOutcome::Succeeded);
     let lines = story(&events);
     assert_eq!(lines[0], "b joined a");
-    assert_eq!(lines[lines.len() - 2], "a started");
+    // D-268: the start of a waiting job is told ahead of the end that freed
+    // its slot.
+    assert_eq!(lines[lines.len() - 3], "a started");
     assert_eq!(lines[lines.len() - 1], format!("a finished: {succeeded}"));
 }
 

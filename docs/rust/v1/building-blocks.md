@@ -29,7 +29,7 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | One outcome for every caller of a shared job | Asyncband `completion`, plus Limitful's map of jobs in flight | `shared.rs` |
 | `JobHandle`: one answer, and a panic raised again | tokio's `JoinHandle` | `spawn.rs` |
 | Cancellation | tokio-util's `CancellationToken` | `run.rs`, `spawn.rs`, `shared.rs` |
-| Events in commit order, one listener call at a time | A queue of pending events per utility | `events.rs` |
+| Events delivered by the thread that committed them, and `closed()` after the last | A queue of pending events per thread and utility, and a count of the undelivered | `events.rs` |
 | One limit per key, and a bound on the keys | A map of child engines behind one read-write lock; a key that is being created holds one of the `max_active_groups` places | `dynamic/registry.rs`, `dynamic/creation.rs` |
 | A group with work is never evicted | Only a group with nothing queued, running or waiting, for the whole time to live, may leave, and only when a new key needs its place | `dynamic/registry.rs` |
 | `global_concurrency` across groups | The shared ceiling, one for all child engines | `engine/ceiling.rs` |

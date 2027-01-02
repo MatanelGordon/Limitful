@@ -220,9 +220,8 @@ where
             for token in effects.tokens {
                 token.cancel();
             }
-            // Behind the events of this commit, as in the engine.
             for waker in effects.wakers {
-                self.hub.after(move || waker.wake());
+                waker.wake();
             }
             if effects.progress {
                 self.progress.notify_waiters();

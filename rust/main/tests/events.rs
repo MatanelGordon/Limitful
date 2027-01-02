@@ -640,6 +640,18 @@ fn closed_waits_for_an_earlier_event_of_another_thread() {
 // D-268: a job is woken only after the listeners were told that it started
 #[test]
 fn a_job_is_woken_after_its_start_was_announced() {
+    wake_order(None);
+}
+
+// D-268: also a job whose execution timeout re-arms its wait as it starts
+#[test]
+fn a_job_with_an_execution_timeout_is_woken_after_its_start_was_announced() {
+    let runtime = common::runtime(false);
+    let _inside = runtime.enter();
+    wake_order(Some(SECOND * 3600));
+}
+
+fn wake_order(execution_timeout: Option<Duration>) {
     struct Woken {
         announced: Arc<AtomicBool>,
         told_first: Mutex<Option<bool>>,
@@ -650,7 +662,11 @@ fn a_job_is_woken_after_its_start_was_announced() {
             this.told_first.lock().unwrap().get_or_insert(announced);
         }
     }
-    let limit = RateController::builder(1).max_queued(1).build().unwrap();
+    let mut limit = RateController::builder(1).max_queued(1);
+    if let Some(timeout) = execution_timeout {
+        limit = limit.execution_timeout(timeout);
+    }
+    let limit = limit.build().unwrap();
     let announced = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&announced);
     limit
@@ -681,4 +697,44 @@ fn a_job_is_woken_after_its_start_was_announced() {
     open.send(()).unwrap();
     assert!(first.as_mut().poll(&mut cx).is_ready());
     assert_eq!(*woken.told_first.lock().unwrap(), Some(true));
+}
+
+// D-268: a job that already holds a freed slot is woken without waiting for a
+// listener that is slow with the end of the job before it
+#[test]
+fn a_slow_listener_of_one_end_does_not_keep_the_next_job_asleep() {
+    struct Woken(AtomicBool);
+    impl futures::task::ArcWake for Woken {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let limit = RateController::builder(1).max_queued(1).build().unwrap();
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let seen_at_the_end = Arc::new(Mutex::new(None));
+    let (flag, sink) = (Arc::clone(&woken), Arc::clone(&seen_at_the_end));
+    limit
+        .subscribe(move |event| {
+            if let ControllerEvent::JobFinished { job_id, .. } = event {
+                if job_id.to_string() == "first" {
+                    *sink.lock().unwrap() = Some(flag.0.load(Ordering::SeqCst));
+                }
+            }
+        })
+        .detach();
+    let (open, gate) = oneshot::channel::<()>();
+    let options = JobOptions::new().id("first");
+    let mut first = std::pin::pin!(limit.run_with(options, async move {
+        let _ = gate.await;
+        Ok::<_, Infallible>(())
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let waker = futures::task::waker(Arc::clone(&woken));
+    let mut second = std::pin::pin!(limit.run(ok()));
+    let mut second_cx = Context::from_waker(&waker);
+    assert!(second.as_mut().poll(&mut second_cx).is_pending());
+    open.send(()).unwrap();
+    assert!(first.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(*seen_at_the_end.lock().unwrap(), Some(true));
 }

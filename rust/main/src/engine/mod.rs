@@ -555,6 +555,8 @@ impl Engine {
         &self,
         change: impl FnOnce(&Self, &mut State, &mut Effects) -> R,
     ) -> (R, bool) {
+        // This thread delivers what it commits, however it leaves from here.
+        let _delivery = self.hub.delivery();
         let now = self.clock.now();
         let parent_now = self.parent_now();
         let mut effects = Effects::default();
@@ -572,15 +574,11 @@ impl Engine {
             effects.timers = state.timers.arm(due, &self.me);
             result
         };
-        // This thread delivers what it committed, however it leaves from here.
-        let _delivery = self.hub.delivery();
         for timer in effects.timers {
             timer.go();
         }
-        // Behind this commit's events: a job hears that it may run only after
-        // the listeners heard that it started.
         for waker in effects.wakers {
-            self.hub.after(move || shielded(|| waker.wake()));
+            shielded(|| waker.wake());
         }
         if effects.closing {
             shielded(|| self.closing.notify_waiters());
@@ -603,6 +601,19 @@ impl Engine {
     fn announce(&self, state: &State, event: impl FnOnce(Arc<str>, Instant) -> ControllerEvent) {
         self.hub
             .push(|| event(Arc::clone(&self.settings.name), state.now));
+    }
+
+    /// [`announce`](Self::announce) for a job that starts: `wake`, if the job
+    /// is asleep, happens once the listeners were told. Returns `wake` if
+    /// there is no listener to wait for.
+    fn announce_start(
+        &self,
+        state: &State,
+        wake: Option<Waker>,
+        event: impl FnOnce(Arc<str>, Instant) -> ControllerEvent,
+    ) -> Option<Waker> {
+        let event = || event(Arc::clone(&self.settings.name), state.now);
+        self.hub.push_start(event, wake)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
