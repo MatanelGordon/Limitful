@@ -10,8 +10,8 @@ ready.
 
 ```toml
 [dependencies]
-limitful = "1"
-limitful-tower = "1"
+limitful = "0.1"
+limitful-tower = "0.1"
 tokio = { version = "1", features = ["macros", "rt"] }
 tower = { version = "0.5", features = ["util"] }
 ```

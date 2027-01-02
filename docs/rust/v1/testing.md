@@ -199,7 +199,8 @@ async fn a_rejection_is_announced() -> anyhow::Result<()> {
 }
 ```
 
-(`max_queued(0)` means "start or reject", a valid zero-length queue.)
+(`max_queued(0)` means "start or reject", a valid zero-length queue for a
+controller. An accumulator's `build()` refuses `0`.)
 `unwrap()` on a test-local `Mutex` is deliberate. Listeners run after the
 transition commits, so the rejection is recorded before `run` returns
 ([observability.md](./observability.md#delivery-guarantees)).
@@ -253,8 +254,9 @@ struct Flaky;
 A schedule draws its own numbers, so `random` does not reach backon's
 `with_jitter()`: test such a policy without jitter, or assert bounds.
 
-For cross-instance behavior, `limitful_redis::testing::FakeRedis` runs the same
-scripts in memory under the injected clock
+For cross-instance behavior, `limitful-redis` (v1.1, not in v1) brings
+`limitful_redis::testing::FakeRedis`, which runs the same scripts in memory
+under the injected clock
 ([synchronization-provider.md](./synchronization-provider.md#testing));
 `FakeRedis::set_available(false)` simulates an outage, `simulate_crash(instance)`
 a crashed peer.
@@ -263,8 +265,8 @@ a crashed peer.
 
 Inject the controller handle your code uses, and build it with tiny limits
 (`concurrency 1`, `max_queued 1`) so each branch of your error handling is
-reachable in one or two calls. A policy closure (`classify`, a sampler, an
-adaptive reducer) is a plain function: test it without a runtime
+reachable in one or two calls. A policy closure (`classify`, a sampler, and
+after v1 an adaptive reducer) is a plain function: test it without a runtime
 ([adaptive-capacity-policy.md](./adaptive-capacity-policy.md#testing)).
 
 ## Matrix cases Rust reads differently

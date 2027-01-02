@@ -79,5 +79,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
-      # Every Rust example on the v1 pages is compiled against the crates in rust/ and checked with rustfmt.
+      # The harness's own tests: what it extracts, and that a bad example or a failing page test fails it.
+      - run: python3 -m unittest -v test_check
+        working-directory: docs/rust/v1/_dx-harness
+      # Every Rust example on the v1 pages is compiled against the crates in rust/ and checked with rustfmt,
+      # and the tests on those pages are run.
       - run: ../docs/rust/v1/_dx-harness/check.sh --real
