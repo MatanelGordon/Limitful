@@ -213,6 +213,39 @@ describe("estimates count what is ahead", () => {
     expect(waiting.controller.estimateStart()).toEqual({ type: "unknown" });
   });
 
+  // JO-018: a start at 333.3 ms really happens at 334, when this call has expired
+  it("does not count on a start that a late timer can prevent", async () => {
+    const bucket = { type: "token-bucket", capacity: 1 } as const;
+    const { clock, controller, run, times } = setup({
+      limit: 3,
+      strategy: bucket,
+    });
+    void run(item(0));
+    void run(item(1), { startDeadline: startWithin(milliseconds(334)) });
+    expect(controller.estimateStart()).toEqual({ type: "unknown" });
+    const call = run(item(2), {
+      startDeadline: startWithin(milliseconds(400)),
+    });
+    await clock.advance(1_000);
+    expect((await call).ok).toBe(true);
+    expect(times()).toEqual([0, 334]);
+  });
+
+  it("refuses a deadline behind a call that a late timer cannot expire", async () => {
+    const { run } = setup({
+      limit: 3,
+      strategy: { type: "token-bucket", capacity: 1 },
+    });
+    void run(item(0));
+    void run(item(1), { startDeadline: startWithin(milliseconds(335)) });
+    const call = run(item(2), {
+      startDeadline: startWithin(milliseconds(600)),
+    });
+    expect(await call).toMatchObject({
+      error: { type: "deadline-unreachable" },
+    });
+  });
+
   // JO-018, D-115: only time can make a deadline provably unreachable
   it("does not refuse a deadline that a quota change could meet", async () => {
     const { clock, controller, run } = setup({

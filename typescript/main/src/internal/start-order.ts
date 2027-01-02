@@ -1,6 +1,7 @@
 import type { Gate } from "./gate.js";
 import type { Job } from "./job.js";
 import type { Lane } from "./lane.js";
+import type { RoundedRehearsal } from "./rounded-rehearsal.js";
 
 /** So many starts go by priority before one goes to the oldest job. Then no priority starves. */
 const STARTS_BY_PRIORITY = 7;
@@ -19,7 +20,7 @@ const MOST_REHEARSED = 1_024;
 export class StartOrder {
   readonly #sharesLimit: boolean;
   #startsSinceFair = 0;
-  /** Where the last rehearsal stopped because too many jobs were ahead. */
+  /** Where the last rehearsal stopped because it could not tell. */
   #horizon: Readonly<{ lane: Lane; band: number; at: number }> | undefined;
 
   constructor(sharesLimit: boolean) {
@@ -74,8 +75,8 @@ export class StartOrder {
   }
 
   /**
-   * Whether an earlier rehearsal showed that too many jobs are ahead to tell.
-   * A job that came later can only add to them.
+   * Whether an earlier rehearsal showed that the jobs ahead make it impossible
+   * to tell. A job that came later can only add to them.
    */
   isBeyondHorizon(lane: Lane, band: number, giveUpAt: number): boolean {
     const horizon = this.#horizon;
@@ -93,12 +94,15 @@ export class StartOrder {
    * When a new job with this band and cost would start in a lane, if every job
    * ahead of it keeps its place. Jobs that expire first are left out. May stop
    * early and return a time at or after `giveUpAt` once that is certain.
-   * Undefined if too many jobs are ahead to tell.
+   *
+   * Undefined if too many jobs are ahead to tell, or if one of them expires
+   * because of a timer that is a little late, which can let others start earlier.
    */
   rehearse(
     lane: Lane,
     call: Readonly<{ band: number; cost: number }>,
     trial: GateTrial,
+    rounded: RoundedRehearsal,
     now: number,
     giveUpAt: number,
   ): number | undefined {
@@ -114,17 +118,22 @@ export class StartOrder {
       );
       if (job === undefined) return startAt;
       heads[job.band] = job.next;
-      if (startAt >= job.expiresAt) {
+      const { cost, expiresAt } = job;
+      if (startAt >= expiresAt) {
         // Until then it held up everything behind it.
-        at = Math.max(at, job.expiresAt);
-      } else {
-        if (startAt === Infinity || startAt >= giveUpAt) return startAt;
-        // A job that may start later than this may also expire first.
-        if (!trial.isLowerBound || job.expiresAt === Infinity) {
-          trial.spend(job.cost, startAt);
-        }
-        at = startAt;
-        turn += stepOf(fair);
+        at = Math.max(at, expiresAt);
+        rounded.expire(expiresAt);
+        continue;
+      }
+      if (startAt === Infinity || startAt >= giveUpAt) return startAt;
+      at = startAt;
+      turn += stepOf(fair);
+      if (!trial.isLowerBound) {
+        if (!rounded.start(cost, expiresAt)) break;
+        trial.spend(cost, startAt);
+      } else if (expiresAt === Infinity) {
+        // Any other job may start later than this, and so expire first.
+        trial.spend(cost, startAt);
       }
     }
     this.#horizon = { lane, band: call.band, at };

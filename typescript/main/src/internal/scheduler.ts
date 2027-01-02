@@ -36,6 +36,7 @@ import {
   type JobEventBody,
   Reporter,
 } from "./reporter.js";
+import { RoundedRehearsal } from "./rounded-rehearsal.js";
 import { SharedSignals } from "./shared-signals.js";
 import { StartOrder } from "./start-order.js";
 import {
@@ -437,10 +438,12 @@ export class Scheduler {
     if (this.#order.isBeyondHorizon(lane, band, giveUpAt)) return undefined;
     const now = this.now;
     // Only the ceiling makes it certain that a deadline cannot be met.
-    const trial = this.#options.gate.trial?.(now, giveUpAt < Infinity);
-    return trial === undefined
-      ? undefined
-      : this.#order.rehearse(lane, { band, cost }, trial, now, giveUpAt);
+    const newTrial = () => this.#options.gate.trial?.(now, giveUpAt < Infinity);
+    const trial = newTrial();
+    if (trial === undefined) return undefined;
+    const rounded = new RoundedRehearsal(newTrial, now);
+    const call = { band, cost };
+    return this.#order.rehearse(lane, call, trial, rounded, now, giveUpAt);
   }
 
   #enqueue(job: Job, lane: Lane): void {

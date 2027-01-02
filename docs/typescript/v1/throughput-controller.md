@@ -199,7 +199,8 @@ Plus the [queue options](./controller.md#queue-and-admission) and the
 Here time decides when a call starts, so
 [`estimateStart()`](./controller.md#ask-before-you-call) can usually compute it. It
 assumes that the jobs queued now all keep their place, except those that expire
-first. With more than about 1,000 jobs ahead, the estimate is `unknown`.
+first. With more than about 1,000 jobs ahead, the estimate is `unknown`. So it is if
+the rounding of timers decides whether a job ahead meets its own deadline.
 
 For the same reason a `startDeadline` that the queued jobs make impossible is
 refused at once with `deadline-unreachable`. A later cancellation, `update()` or

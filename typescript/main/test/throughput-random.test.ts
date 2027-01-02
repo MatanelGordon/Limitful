@@ -293,6 +293,12 @@ const unevenPacing = (random: Random) => ({
   smooth: true,
 });
 
+/** Everything there is, also windows and quotas whose end a late start can miss. */
+const unevenRule = (random: Random): ThroughputRule => ({
+  ...wholeRule(random),
+  ...unevenLimit(random),
+});
+
 /** The same controller, queue and next call for the same seed. */
 async function queueOf(
   seed: number,
@@ -386,6 +392,31 @@ describe("random queues", () => {
       }
       // Every kind of answer was really put to the test.
       expect(Math.min(...Object.values(seen))).toBeGreaterThan(20);
+    },
+  );
+
+  it.each([
+    ["an uneven bucket", unevenBucket],
+    ["uneven pacing", unevenPacing],
+    ["any uneven rule", unevenRule],
+  ] as const)(
+    "refuse no deadline if a late timer can expire a queued call first: %s",
+    async (_, ruleOf) => {
+      for (let seed = 1; seed <= 150; seed++) {
+        const free = await queueOf(seed, ruleOf, true);
+        const calledAt = free.clock.now();
+        void free.run(item(1_000), free.call);
+        await free.clock.advance(120_000);
+        const wait = (free.started.get(1_000) ?? Infinity) - calledAt;
+
+        const bound = await queueOf(seed, ruleOf, true);
+        const result = bound.run(item(1_000), {
+          ...bound.call,
+          startDeadline: startWithin(milliseconds(wait + 1)),
+        });
+        await bound.clock.advance(120_000);
+        expect(await result, `seed ${seed}`).toMatchObject({ ok: true });
+      }
     },
   );
 });
