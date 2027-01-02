@@ -93,7 +93,8 @@ export class StartOrder {
   /**
    * When a new job with this band and cost would start in a lane, if every job
    * ahead of it keeps its place. Jobs that expire first are left out. May stop
-   * early and return a time at or after `giveUpAt` once that is certain.
+   * early and return a time at or after `giveUpAt` once that is certain. For a
+   * trial that is a lower bound, so is the result.
    *
    * Undefined if too many jobs are ahead to tell, or if one of them expires
    * because of a timer that is a little late, which can let others start earlier.
@@ -110,14 +111,17 @@ export class StartOrder {
     let turn = lane.startsSinceFair;
     let at = now;
     for (let looked = 0; looked < MOST_REHEARSED; looked++) {
-      const fair = isFairTurn(turn);
+      // A lower bound takes no turns: they may not come about.
+      const fair = !trial.isLowerBound && isFairTurn(turn);
       const job = fair ? oldestOf(heads) : highestOf(heads, call.band);
-      const startAt = Math.max(
-        at,
-        trial.eligibleAt(job?.cost ?? call.cost, at),
-      );
+      if (job !== undefined) heads[job.band] = job.next;
+      // Nor does it count a job that may expire and leave its capacity.
+      if (trial.isLowerBound && job && job.expiresAt !== Infinity) continue;
+      // The costs ahead may go in another order, so room for one credit is enough.
+      const needed =
+        job === undefined ? call.cost : trial.isLowerBound ? 1 : job.cost;
+      const startAt = Math.max(at, trial.eligibleAt(needed, at));
       if (job === undefined) return startAt;
-      heads[job.band] = job.next;
       const { cost, expiresAt } = job;
       if (startAt >= expiresAt) {
         // Until then it held up everything behind it.
@@ -128,13 +132,8 @@ export class StartOrder {
       if (startAt === Infinity || startAt >= giveUpAt) return startAt;
       at = startAt;
       turn += stepOf(fair);
-      if (!trial.isLowerBound) {
-        if (!rounded.start(cost, expiresAt)) break;
-        trial.spend(cost, startAt);
-      } else if (expiresAt === Infinity) {
-        // Any other job may start later than this, and so expire first.
-        trial.spend(cost, startAt);
-      }
+      if (!trial.isLowerBound && !rounded.start(cost, expiresAt)) break;
+      trial.spend(cost, startAt);
     }
     this.#horizon = { lane, band: call.band, at };
     return undefined;
@@ -158,7 +157,10 @@ const stepOf = (isFair: boolean): number => (isFair ? -STARTS_BY_PRIORITY : 1);
 
 /** A copy of a gate's state that can be spent without consequences. */
 export type GateTrial = Readonly<{
-  /** Something that is not known here may make every start later. */
+  /**
+   * Something that is not known here may make starts later, or let a job ahead
+   * expire. Only what is certain to go first counts then.
+   */
   isLowerBound?: boolean;
   eligibleAt: (cost: number, now: number) => number;
   spend: (cost: number, now: number) => void;
