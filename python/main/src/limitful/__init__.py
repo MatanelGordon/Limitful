@@ -19,6 +19,7 @@ from ._adaptive import (
     SetCapacity,
     adaptive_policy,
 )
+from ._dynamic import DynamicGroupController
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -68,6 +69,7 @@ from ._events import (
     SynchronizationDegraded,
     SynchronizationRecovered,
 )
+from ._grouped import GroupedRateController
 from ._groups import Group, GroupConfig
 from ._options import (
     FixedWindow,
@@ -96,7 +98,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import RateControllerSnapshot
+from ._snapshots import DynamicSnapshot, GroupedSnapshot, RateControllerSnapshot
 from ._synchronization import (
     Capability,
     ClaimDecision,
@@ -111,6 +113,7 @@ from ._synchronization import (
     SynchronizationScope,
     ThroughputRule,
 )
+from ._throughput import QuotaSnapshot
 from ._time import Clock
 
 try:
@@ -145,6 +148,8 @@ __all__ = [
     "DefaultOverclockPolicy",
     "DeferredRetryQueue",
     "DeniedClaim",
+    "DynamicGroupController",
+    "DynamicSnapshot",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
@@ -156,6 +161,8 @@ __all__ = [
     "GroupCreated",
     "GroupEvicted",
     "GroupResolutionError",
+    "GroupedRateController",
+    "GroupedSnapshot",
     "InMemorySynchronization",
     "InvalidJobOptionsError",
     "ItemCarriedOver",
@@ -184,6 +191,7 @@ __all__ = [
     "ProbeValue",
     "ProviderSnapshot",
     "QueueFullError",
+    "QuotaSnapshot",
     "RateController",
     "RateControllerSnapshot",
     "RateJobOptions",
