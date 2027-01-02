@@ -126,8 +126,9 @@ impl Callers {
         }
     }
 
-    /// The engine took the job out.
-    pub(super) fn end(&self) {
+    /// The engine took the job out, or refused it. Call it before that is
+    /// announced, so that a call made on hearing of it does not join.
+    pub(crate) fn end(&self) {
         self.lock().over = true;
     }
 

@@ -55,7 +55,15 @@ impl Engine {
         let accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
         let cost = match accepted {
             Ok(cost) => cost,
-            Err(refusal) => return Err(self.reject(state, job_id, task_name, refusal)),
+            Err(refusal) => {
+                // An unreachable deadline only sends the first caller of a
+                // shared job away: the job is then submitted once more.
+                let over = !matches!(refusal, Error::DeadlineUnreachable);
+                if let Some(callers) = callers.as_ref().filter(|_| over) {
+                    callers.end();
+                }
+                return Err(self.reject(state, job_id, task_name, refusal));
+            }
         };
 
         let seq = next_seq();
@@ -119,6 +127,9 @@ impl Engine {
         // It was never queued and never waited: only its runtime knows of it.
         if let Some(job) = state.jobs.remove(&seq) {
             state.timers.leave(job.runtime);
+            if let Some(callers) = job.callers {
+                callers.end();
+            }
         }
         // Only if this job is the one the engine waits with at the shared
         // ceiling. A queued head keeps its place in that line.

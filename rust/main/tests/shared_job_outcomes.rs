@@ -7,7 +7,10 @@ mod common;
 use std::{
     future::Future,
     pin::{Pin, pin},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -114,18 +117,68 @@ type Late = Arc<Mutex<Option<limitful::CoalescedCall<u32, String>>>>;
 fn call_again(load: &Coalesced<u32, Load>) -> (Late, impl Fn(&ControllerEvent) + use<>) {
     let late: Late = Arc::default();
     let (again, slot) = (load.clone(), Arc::clone(&late));
+    // Once: a late call that is refused makes an event of its own.
+    let called = AtomicBool::new(false);
     let listener = move |event: &ControllerEvent| {
-        let mut slot = slot.lock().unwrap();
-        if matches!(event, ControllerEvent::JobRejected { .. }) && slot.is_none() {
+        let rejected = matches!(event, ControllerEvent::JobRejected { .. });
+        if rejected && !called.swap(true, Ordering::Relaxed) {
             let mut call = again.call_with(1, JobOptions::new().id("late"));
             // A refused call is ready at once, and must not be polled again.
             let mut cx = Context::from_waker(Waker::noop());
             if Pin::new(&mut call).poll(&mut cx).is_pending() {
-                *slot = Some(call);
+                *slot.lock().unwrap() = Some(call);
             }
         }
     };
     (late, listener)
+}
+
+// JO-033: a job that was refused is over, so a call made when the refusal is
+// announced is a submission of its own
+#[tokio::test]
+async fn a_refused_job_is_not_joined() {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let _held = hold(&limit).await;
+    let load = share(&limit, loader());
+    let events = record(&limit);
+    let (late, listener) = call_again(&load);
+    limit.subscribe(listener).detach();
+    let first = load.call_with(1, JobOptions::new().id("first")).await;
+    assert_eq!(first, Err(Error::QueueFull));
+    assert!(late.lock().unwrap().is_none(), "the late call was refused");
+    assert_eq!(
+        story(&events),
+        ["first rejected: QueueFull", "late rejected: QueueFull"]
+    );
+    assert_eq!(limit.snapshot().totals.rejected, 2);
+}
+
+// JO-033: the same for a refusal that a dynamic controller decides itself,
+// before any group has the job
+#[tokio::test]
+async fn a_job_refused_for_its_group_is_not_joined() {
+    let groups =
+        DynamicGroupController::builder(|_: &&'static str| GroupPolicy::rate(1).max_queued(4))
+            .idle_time_to_live(SECOND * 60)
+            .max_active_groups(1)
+            .build()
+            .unwrap();
+    let _held = hold_in(&groups.group("busy")).await;
+    let load = groups
+        .group("other")
+        .wrap(loader())
+        .share_job_by(ToString::to_string);
+    let events = record(&groups);
+    let (_, listener) = call_again(&load);
+    groups.subscribe(listener).detach();
+    let first = load.call_with(1, JobOptions::new().id("first")).await;
+    assert!(first.is_err(), "no room for the group: {first:?}");
+    let story = story(&events);
+    let rejected = |id: &str| story.iter().any(|line| line.starts_with(id));
+    assert!(
+        rejected("first rejected") && rejected("late rejected") && story.len() == 2,
+        "{story:?}"
+    );
 }
 
 fn room_for_one() -> RateController {

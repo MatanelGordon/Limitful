@@ -34,6 +34,10 @@ impl<K: DynamicKey> Owner<K> {
                 Ok(engine) => engine,
                 Err(refusal) => {
                     let job_id = request.options.id.unwrap_or_else(JobId::generate);
+                    // Nobody joins a shared job once its refusal is announced.
+                    if let Some(callers) = &request.callers {
+                        callers.end();
+                    }
                     return Err(self.refuse(key, job_id, request.task_name, refusal));
                 }
             };
