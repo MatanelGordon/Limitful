@@ -1,0 +1,355 @@
+package redis_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	limitful "github.com/MatanelGordon/Limitful/go"
+	lfredis "github.com/MatanelGordon/Limitful/go/redis"
+	"github.com/alicebob/miniredis/v2/server"
+)
+
+// A caller that leaves while Redis is thinking holds nothing afterwards.
+func TestAbandonedClaimIsGivenBack(t *testing.T) {
+	for name, claim := range map[string]func() limitful.SynchronizationClaim{
+		"slot":    slots(1),
+		"credits": func() limitful.SynchronizationClaim { return rate(1, time.Hour, limitful.SlidingWindow()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				scope := r.accurate().Scope("payments")
+				synctest.Wait()
+				r.hang()
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				decision, err := scope.Claim(ctx, claim())
+				if !errors.Is(err, context.DeadlineExceeded) || decision.Granted != nil || time.Since(start) != 100*time.Millisecond {
+					t.Errorf("got %+v, %v after %v", decision, err, time.Since(start))
+				}
+				r.resume()
+				synctest.Wait()
+				if decide(t, scope, claim()).Granted == nil {
+					t.Error("the abandoned claim still counts")
+				}
+			})
+		})
+	}
+}
+
+// Redis may have granted the claim whose answer got lost. Every later step uses
+// the same identity, so the limit stays whole in the end.
+// SP-034: such a claim goes on under the local share and is reconciled once.
+func TestOutageDuringAClaim(t *testing.T) {
+	for name, breaks := range map[string]func(*fakeRedis){
+		"executed late": (*fakeRedis).hang,
+		"never arrived": (*fakeRedis).goDown,
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				p := r.accurate()
+				scope := p.Scope("payments")
+				search := p.Scope("search")
+				synctest.Wait()
+				breaks(r)
+				claim := slot(2)
+				start := time.Now()
+				decision := decide(t, scope, claim)
+				if decision.Granted == nil || decision.Granted.Claim != claim {
+					t.Fatalf("got %+v", decision)
+				}
+				if waited := time.Since(start); waited > 500*time.Millisecond {
+					t.Errorf("admission took %v", waited)
+				}
+				if !scope.Snapshot().Degraded {
+					t.Error("not degraded")
+				}
+				spent := rate(3, time.Hour, limitful.SlidingWindow())
+				if decide(t, search, spent).Granted == nil {
+					t.Fatal("credits denied")
+				}
+				r.resume()
+				r.comeBack()
+				pass(5 * time.Second)
+				if scope.Snapshot().Degraded {
+					t.Fatal("not recovered")
+				}
+				if got := len(r.members(r.key("}:claims:"))); got != 1 {
+					t.Errorf("%d members, want 1", got)
+				}
+				if got := take(t, scope, 5, slots(2)); len(got) != 1 {
+					t.Errorf("%d more granted, want 1", len(got))
+				}
+				credits := func() limitful.SynchronizationClaim { return rate(3, time.Hour, limitful.SlidingWindow()) }
+				if got := take(t, search, 5, credits); len(got) != 2 {
+					t.Errorf("%d more starts, want 2", len(got))
+				}
+				release(t, scope, *decision.Granted)
+				if got := take(t, scope, 5, slots(2)); len(got) != 1 {
+					t.Errorf("%d granted after the release, want 1", len(got))
+				}
+			})
+		})
+	}
+}
+
+// SP-018, SP-030, RDS-010, RDS-011: each instance goes on with its part, which
+// includes what it already runs, and returns to the whole limit afterwards.
+// RDS-014, SP-012: nobody gets more before every instance has reported.
+// RDS-015: the sum never exceeds the limit while membership stands still.
+func TestOutageLeavesEachInstanceItsPart(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		const limit = 8
+		a, b := r.accurate().Scope("payments"), r.accurate().Scope("payments")
+		pass(10 * time.Second)
+		before := take(t, a, 1, slots(limit))
+		r.goDown()
+		pass(10 * time.Second)
+		inA, inB := take(t, a, 99, slots(limit)), take(t, b, 99, slots(limit))
+		if len(inA) != 3 || len(inB) != 4 {
+			t.Errorf("parts of %d and %d, want 3 more and 4", len(inA), len(inB))
+		}
+		r.comeBack()
+		for range 40 { // the whole recovery, in small steps
+			inA = append(inA, take(t, a, 99, slots(limit))...)
+			inB = append(inB, take(t, b, 99, slots(limit))...)
+			if total := len(before) + len(inA) + len(inB); total > limit {
+				t.Fatalf("%d in flight, limit %d", total, limit)
+			}
+			pass(100 * time.Millisecond)
+		}
+		if a.Snapshot().Degraded || b.Snapshot().Degraded {
+			t.Fatal("not recovered")
+		}
+		release(t, b, inB...)
+		if got := take(t, a, 99, slots(limit)); len(got) != 4 {
+			t.Errorf("%d granted from the other's part, want 4", len(got))
+		}
+	})
+}
+
+// A release during an outage reaches Redis with the recovery.
+func TestReleaseDuringAnOutageIsNotLost(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		scope := r.accurate().Scope("payments")
+		grants := take(t, scope, 2, slots(2))
+		unused := rate(1, time.Hour, limitful.FixedWindow())
+		if decide(t, scope, unused).Granted == nil {
+			t.Fatal("credits denied")
+		}
+		r.goDown()
+		release(t, scope, grants[0]) // finds out about the outage
+		if !scope.Snapshot().Degraded {
+			t.Error("a failed release is an outage too")
+		}
+		release(t, scope, grants[1])
+		if err := scope.Withdraw(t.Context(), limitful.GrantedClaim{Claim: unused}); err != nil {
+			t.Error(err)
+		}
+		r.comeBack()
+		pass(5 * time.Second)
+		if got := r.members(r.key("}:claims:")); len(got) != 0 {
+			t.Errorf("members: %v", got)
+		}
+		if decide(t, scope, rate(1, time.Hour, limitful.FixedWindow())).Granted == nil {
+			t.Error("the unused credit did not come back")
+		}
+	})
+}
+
+// A Redis that lost its data learns from the instances what is running.
+func TestRestartedEmptyRedisLearnsWhatRuns(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		a, b := r.accurate().Scope("payments"), r.accurate().Scope("payments")
+		take(t, a, 2, slots(3))
+		r.goDown()
+		pass(10 * time.Second)
+		r.FlushAll()
+		r.comeBack()
+		pass(5 * time.Second)
+		if got := take(t, b, 9, slots(3)); len(got) != 1 {
+			t.Errorf("%d granted, want 1", len(got))
+		}
+	})
+}
+
+// SP-021: an instance that starts during an outage has no share to go by.
+func TestStartDuringAnOutage(t *testing.T) {
+	for name, tt := range map[string]struct {
+		options []lfredis.HealthcheckOption
+		want    int
+	}{
+		"whole limit": {nil, 9},
+		"own default": {[]lfredis.HealthcheckOption{lfredis.WithStartupLocalShare(2)}, 2},
+		"above limit": {[]lfredis.HealthcheckOption{lfredis.WithStartupLocalShare(20)}, 9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				r.goDown()
+				p := r.accurate(tt.options...)
+				if got := len(take(t, p.Scope("payments"), 99, slots(9))); got != tt.want {
+					t.Errorf("%d granted, want %d", got, tt.want)
+				}
+				if got := p.Snapshot(); !got.Degraded || got.LiveInstances != 0 {
+					t.Errorf("got %+v", got)
+				}
+			})
+		})
+	}
+}
+
+// SP-019: during an outage a rate is divided, never copied into every instance.
+func TestOutageDividesARate(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		next := func() limitful.SynchronizationClaim { return rate(6, time.Minute, limitful.SlidingWindow()) }
+		a, b := r.accurate().Scope("search"), r.accurate().Scope("search")
+		pass(10 * time.Second)
+		r.goDown()
+		pass(10 * time.Second)
+		for _, scope := range []limitful.SynchronizationScope{a, b} {
+			if got := len(take(t, scope, 99, next)); got != 3 {
+				t.Errorf("%d starts, want 3", got)
+			}
+		}
+		r.comeBack()
+		pass(5 * time.Second)
+		if got := len(take(t, a, 99, next)); got != 0 {
+			t.Errorf("%d starts after the recovery: those of the outage were forgotten", got)
+		}
+		pass(time.Minute)
+		if got := len(take(t, a, 99, next)); got != 6 {
+			t.Errorf("%d starts a minute later, want 6", got)
+		}
+	})
+}
+
+// A lost Redis makes Close report and not hang.
+func TestCloseDuringAnOutage(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		p := r.accurate()
+		take(t, p.Scope("payments"), 1, slots(5))
+		events := p.Subscribe(8)
+		r.hang()
+		start := time.Now()
+		p.Close()
+		if waited := time.Since(start); waited > 2*time.Second {
+			t.Errorf("Close took %v", waited)
+		}
+		if got := received(events); !slices.Contains(got, limitful.Failed) {
+			t.Errorf("events: %v", got)
+		}
+		r.resume()
+	})
+}
+
+// A claim that waits for the first heartbeat ends with its context and with
+// Close.
+func TestWaitingForTheFirstHeartbeatCanEnd(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		r.hang()
+		for name, p := range map[string]limitful.SynchronizationProvider{"accurate": r.accurate(), "loose": r.loose()} {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+			if _, err := p.Scope("payments").Claim(ctx, slot(1)); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s: got %v", name, err)
+			}
+			cancel()
+			failed := make(chan error, 1)
+			go func() {
+				_, err := p.Scope("payments").Claim(t.Context(), slot(1))
+				failed <- err
+			}()
+			synctest.Wait()
+			p.Close()
+			if err := <-failed; !errors.Is(err, limitful.ErrClosed) {
+				t.Errorf("%s: got %v after Close", name, err)
+			}
+		}
+		r.resume()
+	})
+}
+
+// A healthcheck closed too early weakens the limits but stops nothing.
+func TestClosedHealthcheckLeavesALocalLimit(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		h := r.healthcheck()
+		p, err := lfredis.NewRedisSynchronization(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		synctest.Wait()
+		events := p.Subscribe(4)
+		h.Close()
+		wantEvents(t, events, limitful.Degraded)
+		if got := len(take(t, p.Scope("payments"), 9, slots(2))); got != 2 {
+			t.Errorf("%d granted, want 2", got)
+		}
+	})
+}
+
+// Starts are remembered during an outage only while they matter.
+func TestLongOutageForgetsOldStarts(t *testing.T) {
+	for name, next := range map[string]func() limitful.SynchronizationClaim{
+		"window": func() limitful.SynchronizationClaim { return rate(300, time.Second, limitful.FixedWindow()) },
+		"bucket": func() limitful.SynchronizationClaim { return rate(300, time.Second, limitful.TokenBucket(300)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				r.goDown()
+				scope := r.accurate().Scope("search")
+				for range 3 {
+					if got := len(take(t, scope, 999, next)); got != 300 {
+						t.Fatalf("%d starts, want 300", got)
+					}
+					pass(time.Second + time.Millisecond)
+				}
+				r.comeBack()
+				r.heard()
+				pass(5 * time.Second)
+				if scope.Snapshot().Degraded {
+					t.Fatal("not recovered")
+				}
+				for _, command := range r.heard() {
+					if strings.HasPrefix(command, "EVAL") && strings.Contains(command, " record ") {
+						t.Error("outdated starts were sent")
+					}
+				}
+				if got := len(take(t, scope, 10, next)); got != 10 {
+					t.Errorf("%d starts after the recovery, want 10", got)
+				}
+			})
+		})
+	}
+}
+
+// A Redis that answers heartbeats but breaks the other scripts is not healthy.
+func TestUnexpectedAnswers(t *testing.T) {
+	for name, tt := range map[string]struct {
+		reply  func(*server.Peer)
+		reason string
+	}{
+		"of another type": {func(p *server.Peer) { p.WriteBulk("yes") }, "unexpected reply of type string"},
+		"refusal":         {func(p *server.Peer) { p.WriteError("NOPERM user bob cannot run this") }, "refused with NOPERM"},
+		"strange refusal": {func(p *server.Peer) { p.WriteError("sorry, bob") }, "refused with an error"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				p := r.accurate()
+				synctest.Wait()
+				events := p.Subscribe(8)
+				r.answer(" claim ", tt.reply)
+				if got := len(take(t, p.Scope("payments"), 9, slots(2))); got != 2 {
+					t.Errorf("%d granted locally, want 2", got)
+				}
+				if e := <-events.Events; e.Kind != limitful.Degraded || e.Reason != tt.reason {
+					t.Errorf("got %+v", e)
+				}
+			})
+		})
+	}
+}
