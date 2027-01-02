@@ -38,7 +38,8 @@ use crate::{
 /// # }
 /// ```
 ///
-/// Without `max_queued` a policy is not a `GroupPolicy` yet:
+/// Without `max_queued` a policy is not a `GroupPolicy` yet, and the compile
+/// error says which call is missing:
 ///
 /// ```compile_fail,E0277
 /// use limitful::GroupPolicy;
@@ -46,7 +47,7 @@ use crate::{
 /// let policy: GroupPolicy = GroupPolicy::rate(8).into();
 /// ```
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use limitful::GroupPolicy;
 ///
 /// let policy = GroupPolicy::rate(8).build();
@@ -74,6 +75,24 @@ enum Kind {
     },
     Reject,
 }
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::Set {}
+}
+
+/// Says that a [`RateGroup`] or a [`ThroughputGroup`] has its `max_queued`.
+///
+/// Only [`Set`] implements it. It exists so that a policy without a queue
+/// bound is a compile error that names the missing call.
+#[diagnostic::on_unimplemented(
+    message = "a group policy must state `max_queued`, and this one has not yet",
+    label = "call `.max_queued(n)` on this policy first",
+    note = "there is no default: the bound is multiplied by the number of groups"
+)]
+pub trait MaxQueuedIsSet: sealed::Sealed {}
+
+impl MaxQueuedIsSet for Set {}
 
 /// What both kinds of child take.
 #[derive(Clone)]
@@ -289,14 +308,18 @@ impl<Queue> RateGroup<Queue> {
     }
 }
 
-impl RateGroup<Set> {
+impl<Queue> RateGroup<Queue> {
     /// Checks the policy now, for a startup that should fail early. Return
-    /// clones of the result from `configure_group`.
+    /// clones of the result from `configure_group`. It compiles only once
+    /// `max_queued` is set.
     ///
     /// # Errors
     ///
     /// [`ConfigError::Invalid`] names the first option that cannot be used.
-    pub fn build(self) -> Result<GroupPolicy, ConfigError> {
+    pub fn build(self) -> Result<GroupPolicy, ConfigError>
+    where
+        Queue: MaxQueuedIsSet,
+    {
         let policy = GroupPolicy::from(self);
         policy.check()?;
         Ok(policy)
@@ -305,8 +328,8 @@ impl RateGroup<Set> {
 
 /// Defers the check to the creation of the group, where an invalid policy is
 /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration).
-impl From<RateGroup<Set>> for GroupPolicy {
-    fn from(group: RateGroup<Set>) -> Self {
+impl<Queue: MaxQueuedIsSet> From<RateGroup<Queue>> for GroupPolicy {
+    fn from(group: RateGroup<Queue>) -> Self {
         Self(Kind::Rate {
             concurrency: group.concurrency,
             common: Common {
@@ -400,14 +423,18 @@ impl<Queue> ThroughputGroup<Queue> {
     }
 }
 
-impl ThroughputGroup<Set> {
+impl<Queue> ThroughputGroup<Queue> {
     /// Checks the policy now, for a startup that should fail early. Return
-    /// clones of the result from `configure_group`.
+    /// clones of the result from `configure_group`. It compiles only once
+    /// `max_queued` is set.
     ///
     /// # Errors
     ///
     /// [`ConfigError::Invalid`] names the first option that cannot be used.
-    pub fn build(self) -> Result<GroupPolicy, ConfigError> {
+    pub fn build(self) -> Result<GroupPolicy, ConfigError>
+    where
+        Queue: MaxQueuedIsSet,
+    {
         let policy = GroupPolicy::from(self);
         policy.check()?;
         Ok(policy)
@@ -416,8 +443,8 @@ impl ThroughputGroup<Set> {
 
 /// Defers the check to the creation of the group, where an invalid policy is
 /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration).
-impl From<ThroughputGroup<Set>> for GroupPolicy {
-    fn from(group: ThroughputGroup<Set>) -> Self {
+impl<Queue: MaxQueuedIsSet> From<ThroughputGroup<Queue>> for GroupPolicy {
+    fn from(group: ThroughputGroup<Queue>) -> Self {
         Self(Kind::Throughput {
             credits: group.credits,
             common: Common {

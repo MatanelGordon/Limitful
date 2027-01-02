@@ -107,9 +107,14 @@ an opaque account id first, and limit on that id.
 - `idle_time_to_live` and `max_active_groups` are named and **required**:
   `build()` does not compile until both are set, in either order
   ([D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time)).
+  The compile error names the missing one: "`idle_time_to_live` is required,
+  and this builder has none yet".
 - **Every child policy states its queue bound** with `.max_queued(n)`. There is
-  no default: without it the policy does not convert into `GroupPolicy` and has
-  no `build()` ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
+  no default: without it the policy does not convert into `GroupPolicy`, and
+  neither `builder(..)` nor the policy's `build()` compiles
+  ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)).
+  The compile error says so: "a group policy must state `max_queued`, and this
+  one has not yet".
   The bound is multiplied by `max_active_groups`: 5,000 tenants × 100 queued is
   up to 500,000 queued jobs.
 - A refused or invalid key is still reported with its text: `JobRejected`

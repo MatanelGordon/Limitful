@@ -564,6 +564,78 @@ fn eviction_racing_submission_keeps_every_limit() {
     assert!(evictions > 100, "only {evictions} evictions raced");
 }
 
+// D-122, DGC-017, DGC-034: on four threads, keys that get a group, keys that
+// are refused and keys whose `configure_group` panics race for three places,
+// with every idle group evictable at once. A key that gets no group never
+// costs a place: the groups never pass the limit, no key has two children at
+// work, and afterwards the three places are still exactly three.
+#[test]
+fn refused_keys_racing_for_a_place_keep_every_limit() {
+    const KEYS: u64 = 12;
+    within(PATIENCE, || {
+        threads(4).block_on(async {
+            let clock = Ticking {
+                start: Instant::now(),
+                ticks: Arc::default(),
+            };
+            let tenants = DynamicGroupController::builder(|key: &usize| match key % 3 {
+                0 => GroupPolicy::reject(),
+                1 => panic!("configure_group panics on purpose"),
+                _ => GroupPolicy::rate(1).max_queued(50).into(),
+            })
+            .idle_time_to_live(Duration::from_nanos(1))
+            .max_active_groups(3)
+            .clock(clock)
+            .build()
+            .unwrap();
+            let meters: Arc<Vec<Meter>> = Arc::new((0..KEYS).map(|_| Meter::default()).collect());
+            let tasks = (0..16_u64).map(|task| {
+                let (tenants, meters) = (tenants.clone(), Arc::clone(&meters));
+                tokio::spawn(async move {
+                    let mut seed = task + 1;
+                    for _ in 0..400 {
+                        let key = usize::try_from(random(&mut seed) % KEYS).unwrap();
+                        let work = meters[key].measure(async {
+                            tokio::task::yield_now().await;
+                            ok().await
+                        });
+                        let run = AssertUnwindSafe(tenants.run(key, work)).catch_unwind();
+                        match (key % 3, run.await) {
+                            (2, Ok(Ok(())))
+                            | (1, Err(_))
+                            | (0, Ok(Err(Error::UnmatchedGroup { .. }))) => {}
+                            (_, Ok(Err(Error::GroupCapacityReached { .. }))) => {
+                                tokio::task::yield_now().await;
+                            }
+                            (_, other) => panic!("key {key}: {other:?}"),
+                        }
+                    }
+                })
+            });
+            for task in join_all(tasks).await {
+                task.unwrap();
+            }
+            assert!(meters.iter().all(|meter| meter.peak() <= 1));
+
+            // Nothing is still counted on: three new keys take the three places,
+            // and while they are in use a fourth is refused.
+            let mut held = Vec::new();
+            for key in [101, 104, 107] {
+                held.push(common::hold_in(&tenants.group(key)).await);
+            }
+            let full = Error::GroupCapacityReached {
+                max_active_groups: 3,
+            };
+            assert_eq!(tenants.run(110, ok()).await, Err(full));
+            let now = tenants.snapshot();
+            assert_eq!((now.active_groups, now.high_water_mark), (3, 3));
+            for job in held {
+                job.finish(()).await;
+            }
+        });
+    });
+}
+
 // QA-011, with D-121: a job whose token has already fired takes no group slot.
 // It ends as cancelled before admission, as it does in a group that exists.
 #[tokio::test]
