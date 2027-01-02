@@ -82,8 +82,12 @@ async def test_wrapper_keys_are_per_wrapper_across_groups(
         await gate.wait()
         return f"{plan}:{key}"
 
-    shared = controller.wrap(load, group_by=lambda plan, key: plan, share_job_by=lambda plan, key: key)
-    unique = controller.wrap(load, group_by=lambda plan, key: plan, deduplicate_by=lambda plan, key: key)
+    shared = controller.wrap(
+        load, group_by=lambda plan, key: plan, share_job_by=lambda plan, key: key
+    )
+    unique = controller.wrap(
+        load, group_by=lambda plan, key: plan, deduplicate_by=lambda plan, key: key
+    )
     first = asyncio.create_task(shared("a", "s"))
     await ticks(3)
     # The key is the wrapper's: a caller of another group gets the first job's result.
@@ -108,6 +112,9 @@ async def test_both_key_functions_at_once_are_refused(clock: ManualClock) -> Non
 
     with pytest.raises(ValueError, match="cannot be combined"):
         controller.wrap(  # type: ignore[call-overload]  # exclusive
-            load, group_by=lambda k: "a", share_job_by=lambda k: k, deduplicate_by=lambda k: k
+            load,
+            group_by=lambda key: "a",
+            share_job_by=lambda key: key,
+            deduplicate_by=lambda key: key,  # pyright: ignore[reportArgumentType]
         )
     await controller.aclose()

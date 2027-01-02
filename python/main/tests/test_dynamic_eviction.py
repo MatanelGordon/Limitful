@@ -10,13 +10,13 @@ from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
 from _dynamic_helpers import TTL, Configured, LateClock, build, noop, rate
 
 from limitful import (
-    RateControllerSnapshot,
     DynamicGroupController,
     GroupCapacityReachedError,
     GroupConfig,
     GroupCreated,
     GroupEvicted,
     JobFinished,
+    RateControllerSnapshot,
     TimedOutError,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
