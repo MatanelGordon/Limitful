@@ -33,9 +33,10 @@ type adaptiveLoad struct {
 // allows and emits the events.
 //
 // One timer drives it, and only while the owner has work or the limit has yet
-// to settle. The policy, the classifier and the safety function never run
-// under a lock. An owner may call begin, effective and snapshot under its own
-// lock, but not finished and stop, which run caller code.
+// to settle. A second one ends an overclock, because a function of the caller
+// may hold up the evaluations. The policy, the classifier and the safety
+// function never run under a lock. An owner may call begin, effective and
+// snapshot under its own lock, but not finished and stop, which run caller code.
 type adaptation struct {
 	policy   AdaptiveCapacityPolicy
 	classify func(error) OutcomeClass
@@ -50,11 +51,11 @@ type adaptation struct {
 	mu     sync.Mutex // guards the fields below
 	limit  adaptiveLimit
 	window adaptiveWindow
-	doubt  string // of the last evaluation
 	// active means that a timer is armed or an evaluation is running, and
 	// touched that work arrived since the last evaluation began.
 	active, touched bool
 	stopTimer       func() bool
+	stopExpiry      func() bool // set while overclocked
 	closed          bool
 }
 
@@ -195,11 +196,9 @@ func (a *adaptation) count(startedAt time.Time, class OutcomeClass, failure erro
 	a.mu.Lock()
 	if failure != nil {
 		a.window.blind = true
-		previous, moved := a.limit.effective, false
-		if !a.closed {
-			moved = a.limit.endOverclock(reasonClassifierFailed, a.clock.Now())
-		}
-		change := a.change(previous)
+		previous := a.limit.effective
+		a.limit.endOverclock(reasonClassifierFailed, a.clock.Now())
+		change, moved := a.settle(previous)
 		a.mu.Unlock()
 		a.publish(moved, Event{Kind: Failed, Reason: "classifier", Err: failure}, change)
 		return
@@ -255,7 +254,7 @@ func (a *adaptation) evaluate() {
 		window: window, busy: load.busy, safe: true, fresh: true,
 		proposal: CapacityProposal{Target: o.Nominal, Reason: reasonPolicyFailed},
 	}
-	defer func() { a.rearm(v.busy) }()
+	defer func() { a.rearm(v.busy, o.Effective) }()
 	defer func() { a.conclude(v) }()
 	if a.safety != nil {
 		v.safetyErr = errGoexit
@@ -276,9 +275,8 @@ func (a *adaptation) observe(load adaptiveLoad) (adaptiveWindow, Observation) {
 	now := a.clock.Now()
 	w := a.window
 	a.window = adaptiveWindow{since: now}
-	// Negative if the clock was set back.
-	interval := max(now.Sub(w.since), 0)
-	o := Observation{
+	interval := now.Sub(w.since)
+	return w, Observation{
 		Nominal:     a.limit.nominal,
 		Effective:   a.limit.effective,
 		Minimum:     a.limit.minimum,
@@ -287,14 +285,11 @@ func (a *adaptation) observe(load adaptiveLoad) (adaptiveWindow, Observation) {
 		Throttled:   w.throttled,
 		Overloaded:  w.overloaded,
 		Utilization: min(float64(load.used)/float64(a.limit.effective), 1),
+		Throughput:  float64(w.completed) / interval.Seconds(),
 		Interval:    interval,
 		Safe:        true,
 		Fresh:       true,
 	}
-	if interval > 0 {
-		o.Throughput = float64(w.completed) / interval.Seconds()
-	}
-	return w, o
 }
 
 // conclude applies a verdict and reports it.
@@ -324,15 +319,10 @@ func (a *adaptation) conclude(v verdict) {
 	}
 	previous := a.limit.effective
 	refusal := a.limit.follow(request, a.clock.Now())
-	// The start of a doubt is news even if the policy has already given in.
-	if refusal == "" && request.doubt != a.doubt && len(events) == 0 {
-		refusal = request.doubt
-	}
-	a.doubt = request.doubt
-	moved := a.limit.effective != previous
+	change, moved := a.settle(previous)
 	switch {
 	case moved:
-		events = append(events, a.change(previous))
+		events = append(events, change)
 	case refusal != "":
 		events = append(events, Event{Kind: CapacityRejected, Desired: request.target, Current: previous, Reason: refusal})
 	}
@@ -357,9 +347,35 @@ func (v *verdict) doubt(blind bool) string {
 	return ""
 }
 
-// change describes the limit's last move. The lock is held.
-func (a *adaptation) change(previous int) Event {
-	return Event{Kind: CapacityChanged, Previous: previous, Current: a.limit.effective, Reason: a.limit.reason}
+// settle ends a step that may have moved the limit away from previous. It sets
+// or stops the timer of an overclock and describes the move. The lock is held.
+func (a *adaptation) settle(previous int) (change Event, moved bool) {
+	switch overclocked := a.limit.overclocked(); {
+	case overclocked && a.stopExpiry == nil:
+		a.stopExpiry = a.clock.AfterFunc(overclockFor, a.expire)
+	case !overclocked && a.stopExpiry != nil:
+		a.stopExpiry()
+		a.stopExpiry = nil
+	}
+	change = Event{Kind: CapacityChanged, Previous: previous, Current: a.limit.effective, Reason: a.limit.reason}
+	return change, a.limit.effective != previous
+}
+
+// expire is the function of the overclock's timer. If the overclock ended just
+// before, the cooldown makes sure that there is no new one yet.
+func (a *adaptation) expire() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.evaluations.Add(1) // stop waits for the events below too
+	defer a.evaluations.Done()
+	previous := a.limit.effective
+	a.limit.endOverclock(reasonExpired, a.clock.Now())
+	change, moved := a.settle(previous)
+	a.mu.Unlock()
+	a.publish(moved, change)
 }
 
 // publish lets the owner enforce a limit that moved and emits the events. A
@@ -376,34 +392,33 @@ func (a *adaptation) publish(moved bool, events ...Event) {
 }
 
 // rearm schedules the next evaluation unless the owner was idle and the limit
-// has settled.
-func (a *adaptation) rearm(busy bool) {
+// has settled. It has not if it moved since the policy saw it: the limit would
+// then stay where a passing signal put it for as long as the owner is idle.
+func (a *adaptation) rearm(busy bool, seen int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return
 	}
-	if busy || a.touched || a.limit.asking > 0 || a.limit.overclocked() {
+	if busy || a.touched || a.limit.effective != seen || a.limit.asking > 0 || a.limit.overclocked() {
 		a.arm()
 		return
 	}
 	a.active = false
 }
 
-// stop ends the adaptation and any overclock, and returns once no evaluation
-// is running. Later calls of the other methods change nothing. Call it without
-// a lock and before the hub closes, never from a function of the caller.
+// stop ends the adaptation and any overclock, and returns once neither timer's
+// function is running. Later calls of the other methods change nothing. Call it
+// without a lock and before the hub closes, never from a function of the caller.
 func (a *adaptation) stop() {
 	a.mu.Lock()
-	previous, moved := a.limit.effective, false
-	if !a.closed {
-		a.closed = true
-		if a.stopTimer != nil {
-			a.stopTimer()
-		}
-		moved = a.limit.endOverclock(reasonShutdown, a.clock.Now())
+	a.closed = true
+	if a.stopTimer != nil {
+		a.stopTimer()
 	}
-	change := a.change(previous)
+	previous := a.limit.effective
+	a.limit.endOverclock(reasonShutdown, a.clock.Now())
+	change, moved := a.settle(previous)
 	a.mu.Unlock()
 	a.publish(moved, change)
 	a.evaluations.Wait()

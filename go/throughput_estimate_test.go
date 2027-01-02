@@ -81,14 +81,57 @@ func TestEstimateIsAbsentWhenUnknown(t *testing.T) {
 		if got, ok := c.EstimatedStartAt(limitful.JobOptions{}); !ok || !got.At.Equal(blocking.Deadline) {
 			t.Errorf("behind a job that times out: got %+v, %v, want %v", got, ok, blocking.Deadline)
 		}
-		submit(t.Context(), c, nothing)
-		synctest.Wait()
-		want("full queue", false, limitful.JobOptions{})
 		go c.Close(limitful.Drain)
-		synctest.Wait()
-		want("closing", false, limitful.JobOptions{})
 		wantRefusal(t, <-blocked, limitful.ErrTimedOut, limitful.QueueWait)
 		<-c.Done()
+	})
+}
+
+// Time alone would let the next job start, but it would not be taken in.
+func TestEstimateIsAbsentWithoutAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 1, time.Second, limitful.FixedWindow(), limitful.WithMaxQueued(2))
+		want := func(when string, known bool) {
+			t.Helper()
+			for _, job := range []limitful.JobOptions{{}, {Priority: 5}} {
+				if got, ok := c.EstimatedStartAt(job); ok != known {
+					t.Errorf("%s: got %+v, %v", when, got, ok)
+				}
+				if c.CanStartNow(job) {
+					t.Errorf("%s: says that the job can start", when)
+				}
+			}
+		}
+		wantNil(t, c.Do(t.Context(), nothing))
+		first := submit(t.Context(), c, nothing)
+		synctest.Wait()
+		want("room for one", true)
+		second := submit(t.Context(), c, nothing)
+		synctest.Wait()
+		want("full queue", false)
+		wantNil(t, <-first)
+		want("room again", true)
+		go c.Close(limitful.Drain)
+		synctest.Wait()
+		want("closing", false)
+		wantNil(t, <-second)
+		<-c.Done()
+		<-time.After(time.Hour)
+		want("closed", false)
+	})
+}
+
+// JO-013: a job whose own deadline has passed cannot start now.
+func TestThroughputCannotStartAfterTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 1, time.Second, limitful.FixedWindow())
+		defer c.Close(limitful.Drain)
+		if c.CanStartNow(limitful.JobOptions{Deadline: time.Now().Add(-1)}) {
+			t.Error("says yes after the deadline")
+		}
+		if !c.CanStartNow(limitful.JobOptions{Deadline: time.Now()}) {
+			t.Error("says no at the deadline, which still counts")
+		}
 	})
 }
 
@@ -110,15 +153,22 @@ func TestThroughputQueriesReserveNothing(t *testing.T) {
 // An estimate behind a very long queue is unknown rather than slow.
 func TestEstimateLooksAheadOnlySoFar(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := newThroughput(t, 1, time.Second, limitful.FixedWindow(), limitful.WithMaxQueued(10_000))
+		const far = 512
+		c := newThroughput(t, 1, time.Second, limitful.FixedWindow(), limitful.WithMaxQueued(2*far))
 		defer c.Close(limitful.CancelPending)
 		wantNil(t, c.Do(t.Context(), nothing))
-		for range 4097 {
+		for range far {
 			submit(t.Context(), c, nothing)
 		}
 		synctest.Wait()
+		want := time.Now().Add((far + 1) * time.Second)
+		if got, ok := c.EstimatedStartAt(limitful.JobOptions{}); !ok || !got.At.Equal(want) {
+			t.Errorf("got %+v, %v behind %d jobs, want %v", got, ok, far, want)
+		}
+		submit(t.Context(), c, nothing)
+		synctest.Wait()
 		if got, ok := c.EstimatedStartAt(limitful.JobOptions{}); ok {
-			t.Errorf("got %+v behind 4097 jobs", got)
+			t.Errorf("got %+v behind %d jobs", got, far+1)
 		}
 		if _, ok := c.EstimatedStartAt(limitful.JobOptions{Priority: 1}); !ok {
 			t.Error("no estimate for a job near the front")

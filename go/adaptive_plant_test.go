@@ -154,22 +154,3 @@ func follow(target *int) AdaptiveCapacityPolicy {
 		return CapacityProposal{Target: *target, Reason: "test"}
 	})
 }
-
-// steppedClock is a clock whose time can be changed, as no clock should be.
-type steppedClock struct {
-	systemClock
-	mu     sync.Mutex
-	offset time.Duration
-}
-
-func (c *steppedClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return time.Now().Round(0).Add(c.offset)
-}
-
-func (c *steppedClock) step(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.offset += d
-}

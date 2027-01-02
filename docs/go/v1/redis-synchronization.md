@@ -5,7 +5,10 @@
 Use `github.com/MatanelGordon/Limitful/go/redis` with an existing go-redis
 v9 client. Create one `RedisHealthcheck` per process membership domain.
 The second argument is the domain, not a user ID. After validation the
-healthcheck starts its first join immediately; failure is reported as degradation.
+healthcheck joins in the background: an unreachable Redis is a
+[degradation](#errors-and-outcomes), not an error. It needs Redis 5 or newer, or a
+compatible server, and works with Redis Cluster. A `redis.Ring` is refused, because
+its clients can disagree about where a key lives.
 
 ```go
 package examples
@@ -22,12 +25,20 @@ func peers(client redis.UniversalClient) (*lfredis.RedisHealthcheck, error) {
 
 ## How it behaves
 
-[Redis synchronization](../../subsystems/redis-synchronization.md) uses one
-sorted set with server-time heartbeat scores and unique process incarnation IDs.
-Stale peers and their claims are cleaned up. Counts are set cardinalities,
-never increment/decrement pairs. Accurate grouped operations must deliberately
-co-locate their keys in a cluster hash slot; exact layout is
-[Undecided](../../subsystems/redis-synchronization.md#open-items).
+Each process sends a heartbeat to Redis. That tells every process how many are
+alive, and removes the claims of one that died. All times in Redis are the
+server's own, so the clocks of your machines need not agree.
+
+| Synchronizer | Calls to Redis | Guarantee |
+| --- | --- | --- |
+| `RedisSynchronization` | One per start and one per release | The limit holds exactly across all processes while Redis is healthy |
+| `LooseRedisSynchronization` | Heartbeats only | Each process enforces the limit divided by the number of live processes. The sum can exceed the limit briefly when one joins or leaves |
+
+**An outage never stops your jobs.** Each process then enforces its own part: the
+limit divided by the last known number of processes, rounded down but at least one.
+So with more processes than the limit, the sum exceeds it. The whole limit applies
+again only after every process had the time to record in Redis what it runs. The
+[neutral specification](../../subsystems/redis-synchronization.md) owns these rules.
 
 ## Recipes
 
@@ -105,8 +116,11 @@ func analytics(h *lfredis.RedisHealthcheck, serve func(limitful.Controller) erro
 
 ### Bound startup during an outage
 
-Use a fresh incarnation ID on every process start. A conservative fallback
-limits a new process that has never observed healthy membership.
+A process that starts while Redis is down does not know how many others there
+are. Without `WithStartupLocalShare` it uses every limit in full; this one starts at
+most one job at a time until Redis answers. `WithInstanceID` names the process for
+your own diagnosis. A random part is always added, so a restarted process never
+takes over the claims of the old one.
 
 ```go
 package examples
@@ -118,9 +132,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func membership(client redis.UniversalClient, incarnation string) (*lfredis.RedisHealthcheck, error) {
+func membership(client redis.UniversalClient, host string) (*lfredis.RedisHealthcheck, error) {
 	return lfredis.NewRedisHealthcheck(client, "billing",
-		lfredis.WithInstanceID(incarnation), lfredis.WithKeyPrefix("billing:limitful"),
+		lfredis.WithInstanceID(host), lfredis.WithKeyPrefix("billing:limitful"),
 		lfredis.WithHeartbeatEvery(10*time.Second), lfredis.WithStaleAfter(time.Minute),
 		lfredis.WithBackendTimeout(500*time.Millisecond),
 		lfredis.WithOutageMembership(lfredis.Frozen), lfredis.WithStartupLocalShare(1))
@@ -133,13 +147,14 @@ func membership(client redis.UniversalClient, incarnation string) (*lfredis.Redi
 | --- | --- | --- | --- |
 | Client, membership domain | `redis.UniversalClient`, `string` | required | Borrowed client and shared peer namespace |
 | Healthcheck, accurate and loose options | `...HealthcheckOption`, `...AccurateOption`, `...LooseOption` | none | In `lfredis`; accurate currently needs only the healthcheck |
-| `WithInstanceID` | `string` | generated | Restart-safe member identity |
-| `WithKeyPrefix` | `string` | [Undecided](../../subsystems/redis-synchronization.md#defaults) | Isolation across services |
-| `WithHeartbeatEvery`, `WithStaleAfter` | `time.Duration` | [Undecided](../../subsystems/redis-synchronization.md#defaults) | Expiry must safely exceed heartbeat |
-| `WithBackendTimeout` | `time.Duration` | 500 ms | All backend calls |
-| `WithResampleEvery` | `time.Duration` | about one minute | Loose membership sample |
-| `WithOutageMembership` | `OutageMembership` | [Undecided](../../subsystems/redis-synchronization.md#open-items) | `Frozen` never increases degraded share; non-frozen behavior deferred |
-| `WithStartupLocalShare` | `int` | utility limit | Cold-start fallback |
+| `WithInstanceID` | `string` | random | Name of this process; a random part is always added |
+| `WithKeyPrefix` | `string` | `limitful` | Start of every key. Services share limits only under the same prefix. No `{`, `}` or `%` |
+| `WithHeartbeatEvery` | `time.Duration` | 10 s | How often this process says that it is alive |
+| `WithStaleAfter` | `time.Duration` | 45 s | Silence after which the others remove a process and its claims. Must exceed two heartbeats plus the backend timeout |
+| `WithBackendTimeout` | `time.Duration` | 500 ms | One call to Redis; a slower one means that Redis is down |
+| `WithResampleEvery` | `time.Duration` | 1 minute | How often a loose synchronizer takes over the number of live processes. Shorter than a heartbeat has no effect |
+| `WithOutageMembership` | `OutageMembership` | `Frozen` | The only policy so far: the part of a process may shrink during an outage, never grow |
+| `WithStartupLocalShare` | `int` | each limit in full | Cap on every limit while this process has never reached Redis |
 | `WithClock` | `limitful.Clock` | system | Local scheduling, never Redis time replacement |
 
 ## Errors and outcomes
@@ -163,7 +178,7 @@ func logHealth(log *slog.Logger, p limitful.SynchronizationProvider) {
 	case s.Reconciling:
 		log.Info("checking uncertain claims")
 	case s.Degraded:
-		log.Warn("redis unavailable", "local_share", s.LocalShare)
+		log.Warn("redis unavailable", "limit_divided_by", s.LimitDivisor)
 	default:
 		log.Info("membership available", "instances", s.LiveInstances)
 	}
@@ -213,8 +228,8 @@ func query(ctx context.Context, p *lfredis.RedisSynchronization, search func(con
 
 Healthcheck and provider expose `Snapshot()` and `Subscribe`. Record
 `Degraded`, `Reconciling`, `Recovered` and `Failed`, not per-tenant labels.
-While degraded even an accurate provider enforces only the reported share.
-Rounding and remainder distribution are [Undecided](../../subsystems/redis-synchronization.md#open-items).
+While `Degraded` is set, even an accurate provider divides every limit by
+`LimitDivisor`.
 
 ## Testing
 
@@ -240,7 +255,7 @@ import (
 func TestRedisOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := redis.NewClient(&redis.Options{
-			Addr: "unused:6379",
+			Addr: "127.0.0.1:6379", // never dialed; a host name could cause a DNS lookup
 			Dialer: func(context.Context, string, string) (net.Conn, error) {
 				return nil, errors.New("redis offline")
 			},
