@@ -777,7 +777,12 @@ delivery queue, no thread that delivers for another, and no taking of turns.
 
 - What a listener's own calls into the same utility cause is delivered after
   that listener returns, on the same thread, so there is no recursion.
-- A job is woken only after the listeners were told that it started.
+- A job that had to wait runs only after the listeners were told that it
+  started, and is woken then, also if something else polled it in between. A
+  job that its own submission admits at once never waited: its listeners are
+  called before that call returns, and it may run as soon as the call does.
+  Inside a listener the call returns first, and the events follow when the
+  listener does.
 - `closed()` resolves only once every event committed before the end has been
   delivered.
 - No event is dropped, outcome-only events such as `CompensationFailed`
@@ -786,8 +791,14 @@ delivery queue, no thread that delivers for another, and no taking of turns.
 **Consequences.** Listeners of one utility may run on several threads at once,
 and events can arrive out of order, also two events of one job. A listener must
 tolerate both. This differs from TypeScript, where listener calls never overlap
-and follow commit order. A slow listener holds only the callers whose events it
-is given, and no queue grows behind it. A listener that blocks until its own
+and follow commit order. A slow listener holds only the threads whose events it
+is given, and no queue grows behind it. A controller's timer tasks are such
+threads too: they call the listeners for what they did (a timed start, a
+timeout, a sample). While a listener runs there, that task times nothing, so
+other jobs' timed starts and timeouts on its runtime wait until the listener
+returns or another change of the controller applies them. Handing those events
+to another task would need the queue between threads that this decision
+removes. A listener that blocks until its own
 call's effect on the same utility has happened (a job it let start, `closed()`)
 can wait for ever, because that effect waits for the listener to return.
 

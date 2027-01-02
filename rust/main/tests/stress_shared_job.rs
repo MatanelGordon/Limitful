@@ -264,21 +264,12 @@ fn check(heard: &Heard, job: &str, told: &Told) {
     }
 }
 
-/// Every job ended once. One exception: the first caller's deadline can be
-/// refused while others have joined, and their job then keeps its id, so that
-/// id is rejected once for the first caller and finished once for the others.
-fn check_jobs(ledger: &Ledger, callers: &HashMap<String, Caller>) {
+/// Every job ended once: its id is never both refused and run.
+fn check_jobs(ledger: &Ledger) {
     for (id, told) in ledger.jobs() {
         assert!(told.queued <= 1 && told.started <= 1, "{id}: {told:?}");
-        let its_deadline =
-            told.rejected == [RejectReason::DeadlineUnreachable] && callers[&id].deadline.is_some();
         let ends = told.finished.len() + told.rejected.len();
-        let expected = if its_deadline && !told.finished.is_empty() {
-            2
-        } else {
-            1
-        };
-        assert_eq!(ends, expected, "{id} did not end once: {told:?}");
+        assert_eq!(ends, 1, "{id} did not end once: {told:?}");
     }
 }
 
@@ -370,13 +361,11 @@ async fn round(seed: u64) {
     };
 
     let mut producers = JoinSet::new();
-    let mut callers = HashMap::new();
     for producer in 0..4_u64 {
         let mut dice = dice.fork(10 + producer);
         let mine: Vec<Caller> = (0..16)
             .map(|n| Caller::random(&mut dice, producer * 100 + n))
             .collect();
-        callers.extend(mine.iter().map(|caller| (caller.name(), *caller)));
         let (shared, clock, ledger) = (shared.clone(), clock.clone(), ledger.clone());
         producers.spawn(async move {
             let mut calling = JoinSet::new();
@@ -410,7 +399,7 @@ async fn round(seed: u64) {
     stop.store(true, Ordering::SeqCst);
     time.await.unwrap();
 
-    check_jobs(&ledger, &callers);
+    check_jobs(&ledger);
     let events = ledger.all();
     let (joined, jobs) = (joins(&events), ledger.jobs());
     for each in &heard {

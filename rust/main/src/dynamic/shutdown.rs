@@ -13,7 +13,10 @@ use std::{
 use asyncband::completion::Completer;
 use tokio::time::Instant;
 
-use super::registry::{Creation, Group, Owner};
+use super::{
+    registry::{Creation, Group, Owner},
+    woken::EachWoken,
+};
 use crate::{ControllerState, DynamicKey, Shutdown, engine::Engine};
 
 /// What the end of a shutdown leaves to be done with no lock held.
@@ -35,7 +38,7 @@ impl<K: DynamicKey> Owner<K> {
     /// in a group that heard it.
     pub(super) fn close(&self, mode: Shutdown) {
         let now = self.config.clock.now();
-        let (engines, mode, finished) = {
+        let (engines, mode, began, finished) = {
             let mut guard = self.creation();
             let creation = &mut *guard;
             let phase = self.live().phase;
@@ -71,9 +74,9 @@ impl<K: DynamicKey> Owner<K> {
                     engine.settle();
                 }
             }
-            if target != phase {
+            let began = target != phase;
+            if began {
                 self.enter(target, now);
-                self.closing.notify_waiters();
             }
             let nothing_to_wait_for = first && engines.is_empty();
             if first && !nothing_to_wait_for {
@@ -84,14 +87,23 @@ impl<K: DynamicKey> Owner<K> {
                 creation.keep = self.me.upgrade();
             }
             let finished = nothing_to_wait_for.then(|| self.finish(creation, now));
-            (engines, mode, finished)
+            (engines, mode, began, finished)
         };
+        // Wakers are the caller's code: they run with no lock held.
+        if began {
+            self.closing.notify_waiters();
+        }
         // Each child tells `child_closed` when it is done, perhaps during this call.
         let mut panicked = None;
-        for engine in engines {
-            let told = catch_unwind(AssertUnwindSafe(|| engine.close(mode)));
-            if let Err(panic) = told {
-                panicked.get_or_insert(panic);
+        {
+            // Every group is told before any listener runs: one that waits
+            // for a group's work would keep the rest from hearing of the end.
+            let _hold = self.config.hub.hold();
+            for engine in engines {
+                let told = catch_unwind(AssertUnwindSafe(|| engine.close(mode)));
+                if let Err(panic) = told {
+                    panicked.get_or_insert(panic);
+                }
             }
         }
         self.end(finished);
@@ -143,10 +155,12 @@ impl<K: DynamicKey> Owner<K> {
         }
         // Groups are made until the close, so they are listed only after it.
         let engines = self.engines();
-        let groups = engines.iter().map(|engine| Box::pin(engine.closed()));
-        let mut groups: Vec<_> = groups.collect();
+        // Polled one by one as they ask for it: groups that close one after
+        // the other cost a poll each, not a poll of all of them each.
+        let mut groups = EachWoken::new(engines.iter().map(|engine| engine.closed()));
         poll_fn(|cx| {
-            groups.retain_mut(|group| group.as_mut().poll(cx).is_pending());
+            // The groups time their own shutdown; the controller's end counts.
+            let _ = groups.poll(cx);
             done.as_mut().poll(cx).map(|_| ())
         })
         .await;

@@ -588,22 +588,23 @@ fn the_global_ceiling_holds_and_empties_under_pressure() {
     });
 }
 
-/// A listener that stops the thread which announces the start of job "slow",
-/// until it is told to go on.
+/// A listener that stops the thread which delivers the event it picks, until it
+/// is told to go on.
 struct Busy {
     entered: mpsc::Receiver<()>,
     go: mpsc::Sender<()>,
 }
 
 impl Busy {
-    fn listen(tenants: &DynamicGroupController<Key>) -> Self {
+    fn listen(
+        tenants: &DynamicGroupController<Key>,
+        busy_with: fn(&ControllerEvent) -> bool,
+    ) -> Self {
         let (enter, entered) = mpsc::channel();
         let (go, wait) = mpsc::channel::<()>();
         let (enter, wait) = (Mutex::new(enter), Mutex::new(wait));
         let listener = move |event: &ControllerEvent| {
-            let slow = matches!(event, ControllerEvent::JobStarted { job_id, .. }
-                if job_id.to_string() == "slow");
-            if slow {
+            if busy_with(event) {
                 enter.lock().unwrap().send(()).unwrap();
                 let _ = wait.lock().unwrap().recv_timeout(PATIENCE / 4);
             }
@@ -611,6 +612,14 @@ impl Busy {
         tenants.subscribe(listener).detach();
         Self { entered, go }
     }
+}
+
+fn start_of_slow(event: &ControllerEvent) -> bool {
+    matches!(event, ControllerEvent::JobStarted { job_id, .. } if job_id.to_string() == "slow")
+}
+
+fn end_of_first(event: &ControllerEvent) -> bool {
+    matches!(event, ControllerEvent::JobFinished { job_id, .. } if job_id.to_string() == "first")
 }
 
 /// A job that has been submitted and has not ended.
@@ -621,14 +630,16 @@ fn submitted(job: impl Future<Output = Result<(), Error<Infallible>>> + Send + '
 }
 
 // DGC-018, OB-001: a listener that is busy holds back later events, never the
-// hand-on of the global slots. One free slot goes to the job that waits for it
-// while the thread that passed the slots on is still in the listener
+// hand-on of the global slots. The thread that passes a slot on tells the start
+// first; while it is busy with the end that freed the slot, the job that got it
+// runs to its end elsewhere, and the slot goes on to the next one
 #[test]
 fn a_busy_listener_does_not_stop_the_ceiling() {
     within(PATIENCE, || {
         let tenants = tenants::<Key>(8).global_concurrency(1).build().unwrap();
-        let busy = Busy::listen(&tenants);
-        let first = submitted(tenants.run("a", forever()));
+        let busy = Busy::listen(&tenants, end_of_first);
+        let options = JobOptions::new().id("first");
+        let first = submitted(tenants.run_with("a", options, forever()));
         let slow = JobOptions::new().id("slow");
         let mut slow = submitted(tenants.run_with("b", slow, ok()));
         let _next = submitted(tenants.run("c", forever()));
@@ -642,26 +653,35 @@ fn a_busy_listener_does_not_stop_the_ceiling() {
     });
 }
 
-// DGC-018: nor does it stop newcomers. With two free slots, the job that waits
-// and a new one both start while the listener is busy
+// DGC-018, D-268: nor does it stop the other slots or newcomers while it is
+// busy with the start of one job, which waits for it. The job that waits for a
+// slot and a new one both start meanwhile
 #[test]
 fn a_busy_listener_does_not_stop_newcomers() {
     within(PATIENCE, || {
-        let tenants = tenants::<Key>(8).global_concurrency(2).build().unwrap();
-        let busy = Busy::listen(&tenants);
+        let tenants = tenants::<Key>(8).global_concurrency(3).build().unwrap();
+        let busy = Busy::listen(&tenants, start_of_slow);
         let first = submitted(tenants.run("a", forever()));
         let second = submitted(tenants.run("e", forever()));
+        let third = submitted(tenants.run("f", forever()));
         let slow = JobOptions::new().id("slow");
         let mut slow = submitted(tenants.run_with("b", slow, ok()));
         let _next = submitted(tenants.run("c", forever()));
         let ending = thread::spawn(move || drop(first));
         busy.entered.recv().unwrap();
-        assert_eq!((&mut slow).now_or_never(), Some(Ok(())));
+        assert_eq!(tenants.group("b").snapshot().in_flight, 1);
+        assert_eq!(
+            (&mut slow).now_or_never(),
+            None,
+            "it ran before it was told"
+        );
         drop(second);
+        drop(third);
         let _late = submitted(tenants.run("d", forever()));
         let started = ["c", "d"].map(|key| tenants.group(key).snapshot().in_flight);
-        assert_eq!(started, [1, 1], "with both slots free");
+        assert_eq!(started, [1, 1], "with two slots free");
         busy.go.send(()).unwrap();
         ending.join().unwrap();
+        assert_eq!((&mut slow).now_or_never(), Some(Ok(())));
     });
 }

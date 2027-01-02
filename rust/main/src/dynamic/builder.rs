@@ -165,6 +165,9 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     ///
     /// Call it once per listener: each call adds one, and they are called in
     /// the order they were added.
+    ///
+    /// The controller's timer tasks call them too, for a timed start, a timeout
+    /// or a sample. While a listener runs on one, that task times nothing.
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
         self.listeners.push(Arc::new(listener));
         self

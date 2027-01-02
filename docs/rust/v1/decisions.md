@@ -2012,9 +2012,9 @@ listeners after releasing every internal lock. There is no shared delivery
 queue, so listeners of one utility may run on several threads at once, and no
 order across threads is promised. A listener may call back into the utility
 (`snapshot`, `run`, `close`): no lock is held, and the events of its own call
-are delivered after it returns, never recursively. A job is woken after its
-start was announced, and `closed()` resolves after every earlier event was
-delivered. Each listener call is wrapped in `catch_unwind`; with
+are delivered after it returns, never recursively. A job that had to wait
+runs only after its start was announced, and `closed()` resolves after every
+earlier event was delivered. Each listener call is wrapped in `catch_unwind`; with
 `panic = "unwind"` a panicking listener is counted in
 `snapshot().listener_panics` and never affects the job or other listeners
 (with `panic = "abort"` it aborts, like any panic).
@@ -2050,8 +2050,8 @@ shows the explicit bounded-channel bridge and its loss accounting. `tracing`,
 ### Consequences
 
 - Listeners must be cheap and must not block; a slow listener holds up the
-  callers whose events it is given. The docs say "hand off to a channel or a
-  task for slow work".
+  callers whose events it is given, and a controller's timers when it runs on
+  a timer task. The docs say "hand off to a channel or a task for slow work".
 - Listeners must tolerate being called on several threads at once, and events
   out of order. TypeScript promises both the opposite.
 

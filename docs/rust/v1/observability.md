@@ -47,8 +47,15 @@ they are called in the order they were added. The same holds for
 - **Each thread delivers what it did.** A state change queues its events for
   the thread that made it, and that thread calls your listeners **after**
   releasing every internal lock, before its call returns. Nobody delivers for
-  another thread, so a slow listener holds only the callers whose events it is
+  another thread, so a slow listener holds only the threads whose events it is
   given, and no queue grows behind it.
+- **Timer tasks call listeners too.** A controller calls them on its own
+  [timer tasks](./controller.md#timeouts-and-deadlines) for what a task did: a
+  timed start, a timeout, a sample. While a listener runs there, that task
+  times nothing. Other jobs' timed starts and timeouts on that runtime are then
+  late, until the listener returns or another submission, completion or
+  departure applies them. A slow listener on a timer task also occupies a
+  runtime worker.
 - **No ordering promise, and concurrent calls.** Listeners of one utility may
   run on several threads at once, and events can arrive out of order, also two
   events of one job. Write listeners that tolerate both: count, do not assume
@@ -58,11 +65,16 @@ they are called in the order they were added. The same holds for
   ([D-268](../../decisions.md#d-268-rust-calls-listeners-on-the-thread-that-committed-the-event)).
   On a `current_thread` runtime with no other threads (every `#[tokio::test]`)
   nothing runs concurrently.
-- **A start is announced before the job is woken.** A job that was waiting is
-  woken as soon as its own start has been announced, before the other events of
-  the same change, so a slow listener of the job before it does not keep it
-  asleep. When one change lets several jobs start, each also waits for the
-  start announcements ahead of its own.
+- **A start is announced before the job runs.** A job that had to wait, in the
+  queue or for room outside it, runs only after its own start has been
+  announced, also when something polls it before. It is woken as soon as that
+  has happened, before the other events of the same change, so a slow listener
+  of the job before it does not keep it asleep. When one change lets several
+  jobs start, each also waits for the start announcements ahead of its own. A
+  job that is admitted at once never waited: its `JobStarted` is delivered
+  before the submitting call returns. Only a submission made inside a listener
+  returns first, and its job may run before the events of that call are
+  delivered.
 - **Re-entrant calls are safe.** A listener may call back into the utility —
   `snapshot()`, `run`, `close` — without deadlock: no lock is held while it
   runs, and the events its own call produces are delivered after it returns,
@@ -95,7 +107,7 @@ they are called in the order they were added. The same holds for
   two are never freed. Drop the `Subscription` when you are done, or let the
   listener own a channel or a `Weak` of your own state instead of the handle.
 - Keep listeners cheap and non-blocking: a slow listener holds up the calls
-  whose events it is given. Hand slow work to a channel
+  whose events it is given, and on a timer task the controller's timers. Hand slow work to a channel
   ([below](#forward-events-to-an-async-consumer)).
 - With no listeners, no event payload is built.
 - Events never replace a caller's result.

@@ -244,7 +244,12 @@ fn a_drain_with_jobs_on_an_idle_runtime(grace: Option<Duration>, wait_first: boo
         Some(period) => pace.graceful_shutdown_period(period),
         None => pace.queue_wait_timeout(SECOND),
     };
-    let pace = pace.build().unwrap();
+    a_drain_of_an_idle_runtimes_job(&pace.build().unwrap(), wait_first);
+}
+
+/// `pace` starts one job a day: the second job of an idle runtime is queued
+/// when another runtime drains.
+fn a_drain_of_an_idle_runtimes_job(pace: &ThroughputController, wait_first: bool) {
     let (idle, main) = (runtime(false), runtime(true));
     let queued = idle.block_on(async {
         pace.run(ok()).await.unwrap();
@@ -279,6 +284,20 @@ fn a_grace_period_ends_when_only_an_idle_runtime_has_jobs() {
 fn a_grace_period_ends_for_a_caller_that_waited_before_the_shutdown() {
     within(PATIENCE, || {
         a_drain_with_jobs_on_an_idle_runtime(Some(SECOND * 5), true);
+    });
+}
+
+// QA-008, D-248 across runtimes: a grace period does not keep `closed` from
+// applying a limit that is due before the period ends
+#[test]
+fn a_limit_due_within_the_grace_period_is_applied_in_time() {
+    within(PATIENCE, || {
+        let pace = ThroughputController::builder(1, HOUR * 24, FIXED)
+            .queue_wait_timeout(SECOND)
+            .graceful_shutdown_period(HOUR * 2)
+            .build()
+            .unwrap();
+        a_drain_of_an_idle_runtimes_job(&pace, false);
     });
 }
 

@@ -383,7 +383,9 @@ impl SettingsService {
   leaves, the job is cancelled. A start that comes after a caller's deadline
   is a timeout for that caller, even when the job runs for the others. A job
   that has already started meets every joining caller's deadline, even one
-  that is already past.
+  that is already past. The shared job's id is the first caller's: when that
+  caller is refused for its deadline while others have joined, no
+  `JobRejected` is emitted, because the job goes on under that id.
 - **A token that has already fired** gives `Cancelled { stage: PreAdmission }`
   and one `JobFinished` event under the caller's id, as for a plain call. The
   caller never attaches.
@@ -541,8 +543,11 @@ for a caller that is still waiting for queue room. A `RateController` rejects
 at submission only a deadline that has already passed.
 
 **Each runtime times its jobs.** A controller keeps one timer task on each
-runtime that has a job of it, whether that job was spawned there or is awaited
-there. The task sleeps until the next moment at which something is due: a
+runtime that has a job of it which needs a timer, whether that job was spawned
+there or is awaited there. A job needs a timer when it has a deadline, or when
+its controller has a timeout, a grace period, a sampler or a throughput limit.
+A plain job of a controller without any of these gets none, so it can run on a
+runtime without a time driver. The task sleeps until the next moment at which something is due: a
 deadline or a stage timeout, the next eligible start, the end of a grace
 period, or a sample. So queued jobs share one armed wake-up on a runtime
 ([D-166](../../decisions.md#d-166-throughputcontroller-uses-one-bounded-event-driven-scheduler));
@@ -557,9 +562,14 @@ Two things follow:
   runtime. Outside one it is refused with `InvalidJobOptions`.
 - A `run` future that is not polled does not report its timeout until it is
   polled again. A queued or waiting job is still taken out and announced when
-  its time is up, as long as its runtime, or another one with a job of the
-  controller, is driven. A running job keeps its slot until its work is
+  its time is up, as long as its runtime, or another one with a timer task of
+  the controller, is driven. A running job keeps its slot until its work is
   dropped, which takes a poll.
+
+A `DynamicGroupController` keeps these timer tasks **for each group**. A job of
+one group is timed by the runtimes that have jobs of that group, not by a
+runtime that only serves other groups. Its `closed()` times every group's
+shutdown.
 
 ## Errors and outcomes
 
@@ -798,9 +808,10 @@ first `close` call. Work that finishes within the period returns its own result.
 With no period, `Drain` waits for the work without a limit.
 A dropped job's event carries `CancelCause::Shutdown`.
 
-`closed()` of a `RateController` or a `ThroughputController` times the shutdown
-too, so queued jobs on a runtime that nobody drives are cancelled when the
-period ends, whoever called `close`.
+`closed()` times the shutdown too, of every group for a
+`DynamicGroupController`, so queued jobs on a runtime that nobody drives are
+cancelled when the period ends, whoever called `close`. A stage timeout or a
+deadline that is due before the period ends is applied when it is due.
 Running work on such a runtime cannot be dropped until it is polled again, and
 `closed()` waits for it.
 

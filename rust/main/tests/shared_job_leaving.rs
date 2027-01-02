@@ -151,6 +151,106 @@ async fn a_caller_joining_a_refused_submission_still_gets_its_value() {
     assert_eq!(runs.all(), [1]);
 }
 
+/// A clock that runs `then` at the `after`-th time it is read, which the engine
+/// does with no lock held.
+#[derive(Clone, Default)]
+struct Interrupts(ManualClock, Arc<Mutex<Option<(u32, Then)>>>);
+
+type Then = Box<dyn FnOnce() + Send>;
+
+impl Interrupts {
+    fn at_read(&self, after: u32, then: impl FnOnce() + Send + 'static) {
+        *self.1.lock().unwrap() = Some((after, Box::new(then)));
+    }
+}
+
+impl Clock for Interrupts {
+    fn now(&self) -> tokio::time::Instant {
+        let due = {
+            let mut hook = self.1.lock().unwrap();
+            match hook.as_mut() {
+                Some((left, _)) if *left > 1 => {
+                    *left -= 1;
+                    None
+                }
+                _ => hook.take(),
+            }
+        };
+        if let Some((_, then)) = due {
+            then();
+        }
+        self.0.now()
+    }
+
+    fn sleep_until(&self, until: tokio::time::Instant) -> BoxFuture<'static, ()> {
+        self.0.sleep_until(until)
+    }
+}
+
+/// Calls key 1 with a deadline that has passed, and has a second caller join
+/// between the first one taking its place and the engine taking the job in.
+async fn joined_behind_a_hopeless_first(
+    limit: &RateController,
+    clock: &Interrupts,
+) -> (
+    Result<u32, Error<Arc<String>>>,
+    Result<u32, Error<Arc<String>>>,
+) {
+    let load = limit
+        .wrap(loader(&Log::default(), None))
+        .share_job_by(ToString::to_string);
+    let past = StartDeadline::at(clock.now() - SECOND);
+    let joined: Arc<Mutex<Option<CoalescedCall<u32, String>>>> = Arc::default();
+    let (again, slot) = (load.clone(), Arc::clone(&joined));
+    // Read once for the caller's deadline, then as the job is submitted.
+    clock.at_read(2, move || {
+        let options = JobOptions::new().id("second");
+        *slot.lock().unwrap() = Some(begin(again.call_with(1, options)));
+    });
+    let late = JobOptions::new().id("first").deadline(past);
+    let first = load.call_with(1, late).await;
+    let joined = joined.lock().unwrap().take().unwrap();
+    (first, joined.await)
+}
+
+// D-252: a job that others joined is not announced as rejected for the sake of
+// its first caller's deadline: its id goes on to start
+#[tokio::test]
+async fn a_joined_job_is_not_announced_rejected_for_its_first_callers_deadline() {
+    let clock = Interrupts::default();
+    let limit = RateController::builder(1).clock(clock.clone());
+    let limit = limit.build().unwrap();
+    let events = record(&limit);
+    let (first, second) = joined_behind_a_hopeless_first(&limit, &clock).await;
+    assert_eq!(first, Err(Error::DeadlineUnreachable));
+    assert_eq!(second, Ok(10));
+    let finished = format!("first finished: {:?}", JobOutcome::Succeeded);
+    assert_eq!(
+        story(&events),
+        ["second joined first", "first started", &finished]
+    );
+}
+
+// D-252: when such a job finds no place, it is rejected once, for that reason,
+// and the first caller still hears that of its own deadline
+#[tokio::test]
+async fn a_joined_job_without_a_place_is_rejected_once() {
+    let clock = Interrupts::default();
+    let limit = RateController::builder(1)
+        .clock(clock.clone())
+        .max_queued(0);
+    let limit = limit.build().unwrap();
+    let _held = hold(&limit).await;
+    let events = record(&limit);
+    let (first, second) = joined_behind_a_hopeless_first(&limit, &clock).await;
+    assert_eq!(first, Err(Error::DeadlineUnreachable));
+    assert_eq!(second, Err(Error::QueueFull));
+    assert_eq!(
+        story(&events),
+        ["second joined first", "first rejected: QueueFull"]
+    );
+}
+
 // JO-033: nothing is cached, so a call made when the job is announced finished
 // starts a new job
 #[tokio::test]

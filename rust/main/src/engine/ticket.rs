@@ -7,7 +7,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::{CancelStage, JobId, error::Refusal};
+use crate::{CancelStage, JobId, error::Refusal, events::Start};
 
 /// One submitted job, seen from its future.
 ///
@@ -24,6 +24,9 @@ pub(crate) struct Ticket {
 struct Cell {
     phase: Phase,
     started: Option<Instant>,
+    /// The listeners have still to be told of the start: until then the work of
+    /// a job that had to wait is not polled.
+    untold: bool,
     /// When the job's current stage runs out of time. The job's future waits
     /// for that moment itself, and then asks the engine.
     due: Option<Instant>,
@@ -68,6 +71,7 @@ impl Ticket {
             cell: Mutex::new(Cell {
                 phase: Phase::Pending,
                 started: None,
+                untold: false,
                 due: None,
                 waker: None,
                 taken_from: None,
@@ -85,8 +89,8 @@ impl Ticket {
         loop {
             let mut cell = self.lock();
             let step = match &cell.phase {
-                Phase::Pending => Poll::Pending,
-                Phase::Running => Poll::Ready(Step::Work),
+                Phase::Running if !cell.untold => Poll::Ready(Step::Work),
+                Phase::Pending | Phase::Running => Poll::Pending,
                 Phase::Aborted(refusal) => Poll::Ready(Step::Abort(refusal.clone())),
                 Phase::Ended(refusal) => Poll::Ready(Step::Return(refusal.clone())),
             };
@@ -117,10 +121,14 @@ impl Ticket {
         self.lock().started
     }
 
-    /// Records the start and returns who to wake once the engine is unlocked.
-    pub(super) fn start(&self, now: Instant) -> Option<Waker> {
-        self.lock().started = Some(now);
-        self.set(Phase::Running)
+    /// Records the start. With `untold`, the work waits for
+    /// [`release`](Start::release); without it the job's own submission is still
+    /// under way, and nothing waits to be woken.
+    pub(super) fn start(&self, now: Instant, untold: bool) {
+        let mut cell = self.lock();
+        cell.started = Some(now);
+        cell.phase = Phase::Running;
+        cell.untold = untold;
     }
 
     /// What the caller gets when it leaves now: the engine's verdict if there is one.
@@ -150,16 +158,30 @@ impl Ticket {
     }
 
     /// Records when the job's current stage runs out of time. Returns who to
-    /// wake once the engine is unlocked: the job's future, if the moment it
-    /// waits for comes too late now. A wait that ends too early corrects itself.
+    /// wake once the engine is unlocked: the future of running work, if the
+    /// moment it waits for comes too late now. A wait that ends too early
+    /// corrects itself, and a job that does not run yet waits for none.
     pub(super) fn set_due(&self, due: Option<Instant>) -> Option<Waker> {
         let mut cell = self.lock();
         let before = std::mem::replace(&mut cell.due, due);
         let sooner = due.is_some_and(|due| before.is_none_or(|before| due < before));
-        if sooner { cell.waker.take() } else { None }
+        let timing = matches!(cell.phase, Phase::Running) && !cell.untold;
+        if sooner && timing {
+            cell.waker.take()
+        } else {
+            None
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Cell> {
         self.cell.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Start for Ticket {
+    fn release(&self) -> Option<Waker> {
+        let mut cell = self.lock();
+        cell.untold = false;
+        cell.waker.take()
     }
 }

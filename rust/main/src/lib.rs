@@ -88,7 +88,8 @@
 //!   Under `#[tokio::test(start_paused = true)]` every timeout is virtual, and
 //!   [`ManualClock`] moves only when a test says so.
 //! - **Timeouts run where the jobs run.** A controller keeps one timer task on
-//!   each runtime that has a job of it. The task applies the deadlines and stage
+//!   each runtime that has a job of it which needs a timer; a dynamic
+//!   controller does so for each group. The task applies the deadlines and stage
 //!   timeouts that are due, also for a queued job whose future is not polled;
 //!   running work times its own execution timeout as well. So a controller
 //!   shared by several runtimes depends on none of them in particular: one that
@@ -117,7 +118,9 @@
 //! A controller reports each change as a [`ControllerEvent`] to the listeners
 //! given to `on_event` on its builder or to `subscribe`. Each thread calls the
 //! listeners for what it did, with no lock held, so calls may overlap and
-//! events may arrive out of order: write listeners that tolerate both. An
+//! events may arrive out of order: write listeners that tolerate both. A job
+//! that had to wait runs only after they were told that it started. The timer
+//! tasks call listeners for what they did, and time nothing meanwhile. An
 //! accumulator reports [`AccumulatorEvent`]s the same way. `snapshot` returns
 //! the state at one moment as a plain value, such as a [`RateSnapshot`].
 //!

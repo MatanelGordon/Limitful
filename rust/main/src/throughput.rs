@@ -549,6 +549,9 @@ impl ThroughputController {
     /// Each thread calls the listeners for what it did, with no lock held, so
     /// calls may overlap and events may arrive out of order.
     ///
+    /// The controller's timer tasks call them too, for a timed start, a timeout
+    /// or a sample. While a listener runs on one, that task times nothing.
+    ///
     /// A listener that owns a handle to this controller keeps it alive, and the
     /// controller keeps the listener, also after `close`. Drop the
     /// [`Subscription`] when you are done, or let the listener own a `Weak` or
@@ -685,6 +688,9 @@ impl ThroughputBuilder {
     /// Call it once per listener: each call adds one, and they are called in
     /// the order they were added. A listener that owns a handle to this
     /// controller keeps it alive; see [`Subscription`].
+    ///
+    /// The controller's timer tasks call them too, for a timed start, a timeout
+    /// or a sample. While a listener runs on one, that task times nothing.
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
         self.listeners.push(Arc::new(listener));
         self

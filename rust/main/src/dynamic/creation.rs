@@ -116,8 +116,8 @@ enum Step {
     /// Every group is in use. The refusal is counted and announced.
     Full,
     Closed,
-    /// The key has no child and this thread is inside `configure_group`,
-    /// which is never asked again from inside itself.
+    /// The key's child is being created and this thread is inside
+    /// `configure_group`. It does not wait: that creation may wait for it.
     Nested,
 }
 
@@ -158,7 +158,9 @@ impl<K: DynamicKey> Owner<K> {
                 Step::Full => Err(self.full()),
                 Step::Nested => Err(Error::InvalidGroupConfiguration {
                     group: label,
-                    reason: "`configure_group` submitted work for a key that has no group".into(),
+                    reason:
+                        "`configure_group` submitted work for a key whose group is being created"
+                            .into(),
                 }),
                 Step::Wait(pending) => {
                     self.config.hub.deliver();
@@ -313,7 +315,8 @@ impl<K: DynamicKey> Owner<K> {
         }
         let config = &self.config;
         let label = Arc::clone(&group.label);
-        // Announced before the child can be found, so before anything it does.
+        // Queued before the child can be found. Another thread may still
+        // deliver what the child does before this one delivers this (D-268).
         config.hub.push(|| ControllerEvent::GroupCreated {
             controller_id: Arc::clone(&config.name),
             occurred_at: now,
@@ -331,7 +334,7 @@ impl<K: DynamicKey> Owner<K> {
 
     /// Queues the event for a key that found every group in use. Call it with
     /// `creation` held, where the refusal is counted: a shutdown that follows
-    /// is then announced after it.
+    /// then waits for this event before `closed` resolves.
     fn announce_full(&self, label: &str, now: Instant, active_groups: usize) {
         let config = &self.config;
         config.hub.push(|| ControllerEvent::GroupCapacityReached {
