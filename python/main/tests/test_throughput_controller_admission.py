@@ -86,9 +86,9 @@ def test_configuration_is_validated_at_construction(
         build(**values)
 
 
-def test_synchronization_is_refused_not_ignored() -> None:
+def test_synchronization_that_is_not_a_scope_is_refused() -> None:
     build: Any = ThroughputController
-    with pytest.raises(ValueError, match="synchronization is not supported"):
+    with pytest.raises(TypeError, match="provider.scope"):
         build(1, 1.0, strategy=SlidingWindow(), synchronization=object())
 
 

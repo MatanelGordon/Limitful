@@ -1,7 +1,7 @@
 """A scope a test can script: its answers, failures, membership and change signal."""
 
 import asyncio
-from collections.abc import Coroutine
+from types import CoroutineType
 from typing import Any, Literal
 
 from limitful import (
@@ -65,9 +65,9 @@ class FakeScope:
     async def release(self, claim: GrantedClaim, /) -> None:
         self.released.append(claim.identity.claim_id)
 
-    def wait_changed(self) -> Coroutine[Any, Any, None]:
+    def wait_changed(self) -> "CoroutineType[Any, Any, None]":
         self.waits += 1
-        return self._wait(self._changed)
+        return self._wait(self._changed)  # type: ignore[return-value]  # mypy says Coroutine
 
     async def _wait(self, changed: asyncio.Event) -> None:
         await changed.wait()

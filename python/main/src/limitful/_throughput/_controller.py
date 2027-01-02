@@ -28,6 +28,12 @@ from .._options import (
 from .._resource import CloseMode
 from .._scheduler import QueueController, queue_settings, require_function, task_name_of
 from .._snapshots import SyncStatus, ThroughputControllerSnapshot
+from .._synchronization import (
+    THROUGHPUT_CAPABILITIES,
+    SynchronizationScope,
+    require_capabilities,
+)
+from .._synchronization._share import LooseShare
 from .._time import Clock, resolve_clock
 from ._meter import build_gate
 from ._metered import MeteredScheduler, require_possible
@@ -55,7 +61,7 @@ class ThroughputControllerOptions:
     quota: Quota | None
     adaptive: AdaptiveCapacityPolicy[Any] | None
     classify: Callable[[Exception], OutcomeClass] | None
-    synchronization: object | None
+    synchronization: SynchronizationScope | None
     graceful_shutdown_period: float | timedelta | None
     clock: Clock | None
     name: str | None
@@ -68,6 +74,11 @@ class ThroughputController(QueueController):
     spent when a job starts and never come back. With `adaptive=`, the policy
     moves the rate that is enforced, never above `limit`, and never touches the
     quota or a bucket's capacity; `classify` tells it what each failure meant.
+
+    With `synchronization=`, which must be a loose scope, this process holds its
+    share of `limit`: `limit` divided by the live instances, never below one. No
+    call is made per job. `quota`, `minimum_start_spacing` and `TokenBucket`
+    cannot be divided and are refused with it.
 
     Do not await `aclose` from
     inside one of its own jobs: without a grace period the drain would wait for
@@ -90,14 +101,19 @@ class ThroughputController(QueueController):
         quota: Quota | None = None,
         adaptive: AdaptiveCapacityPolicy[Any] | None = None,
         classify: Callable[[Exception], OutcomeClass] | None = None,
-        synchronization: object | None = None,
+        synchronization: SynchronizationScope | None = None,
         clock: Clock | None = None,
         name: str | None = None,
         graceful_shutdown_period: float | timedelta | None = None,
     ) -> None:
         if synchronization is not None:
-            # Accepting it would let a caller rely on a limit nothing enforces.
-            raise ValueError("synchronization is not supported for ThroughputController yet")
+            _require_loose(synchronization)
+            # Each would be held by every instance in full: refuse, never ignore.
+            if quota is not None:
+                raise ValueError("quota is not supported with synchronization")
+            if minimum_start_spacing is not None:
+                raise ValueError("minimum_start_spacing is not supported with synchronization")
+            _require_divisible(strategy)
         settings = queue_settings(
             max_queued=max_queued,
             overflow=overflow,
@@ -142,6 +158,14 @@ class ThroughputController(QueueController):
         )
         self._gate = gate
         self._generation = 0
+        # The rate `adaptive=` allows, before the share of a scope is taken.
+        self._allowed = limit if engine is None else engine.effective
+        self._share = (
+            None
+            if synchronization is None
+            else LooseShare(synchronization, dispatcher=lambda: self._dispatcher)
+        )
+        self._scope = synchronization
         super().__init__(
             kind="throughput-controller",
             name=name,
@@ -156,6 +180,11 @@ class ThroughputController(QueueController):
             self._dispatcher, self._hub, settings, source=self.name, gate=gate
         )
         self._queue = self._metered
+        if self._share is not None:
+            # First, so that the rate follows the membership before it is asked.
+            self._metered.gates = (self._share, gate)
+            self._share.apply = self._enforce
+            self._enforce()
         self._adaptive: AdaptiveDriver | None = None
         if engine is not None:
             queue = self._metered
@@ -172,6 +201,13 @@ class ThroughputController(QueueController):
             self._adaptive.follow(queue)
 
     def _set_effective_limit(self, limit: int) -> None:
+        self._allowed = limit
+        self._enforce()
+
+    def _enforce(self) -> None:
+        limit = self._allowed
+        if self._share is not None:
+            limit = min(limit, self._share.of(self._gate.limit))
         if limit != self._gate.effective_limit:
             self._gate.set_effective_limit(self._clock.now(), limit)
 
@@ -197,6 +233,11 @@ class ThroughputController(QueueController):
     def _begin_close(self, mode: CloseMode) -> None:
         with nullcontext() if self._adaptive is None else self._adaptive.closing():
             super()._begin_close(mode)
+
+    async def _wait_closed(self) -> None:
+        await super()._wait_closed()
+        if self._share is not None:
+            await self._share.aclose()
 
     @property
     def options(self) -> ThroughputControllerOptions:
@@ -259,6 +300,8 @@ class ThroughputController(QueueController):
                 )
         if limit is None and per is None and strategy is None and max_queued is None:
             return self._generation
+        if self._share is not None and strategy is not None:
+            _require_divisible(strategy)
         settings = self._queue.settings
         if max_queued is not None:
             bound = require_int(max_queued, "max_queued", minimum=1)
@@ -277,6 +320,10 @@ class ThroughputController(QueueController):
         if limit is not None and self._adaptive is not None:
             # The gate holds the old effective rate; the engine says what follows.
             self._adaptive.set_ceiling(limit)
+        if self._share is not None:
+            if self._adaptive is None:
+                self._allowed = self._gate.limit
+            self._enforce()
         self._dispatcher.pump()
         return generation
 
@@ -304,7 +351,7 @@ class ThroughputController(QueueController):
             waiting_for_queue=queue.waiting_for_queue,
             max_queued=queue.settings.max_queued,
             totals=queue.totals(),
-            synchronization=SyncStatus("local", "healthy", 1, effective),
+            synchronization=self._sync_status(effective),
             limit=reading.limit,
             per=reading.per,
             effective_limit=effective,
@@ -314,6 +361,12 @@ class ThroughputController(QueueController):
             quota=reading.quota,
             generation=self._generation,
         )
+
+    def _sync_status(self, effective: int) -> SyncStatus:
+        if self._scope is None:
+            return SyncStatus("local", "healthy", 1, effective)
+        status = self._scope.status()
+        return SyncStatus(status.mode, status.state, status.live_instances, effective)
 
     def _require_open(self) -> None:
         self._bind_loop()
@@ -328,3 +381,20 @@ class ThroughputController(QueueController):
         parsed = self._parse(options, method)
         require_possible(self._gate, parsed.cost, source=self.name)
         return parsed
+
+
+def _require_loose(scope: SynchronizationScope) -> None:
+    require_capabilities(scope, THROUGHPUT_CAPABILITIES, utility="ThroughputController")
+    if scope.status().mode != "loose":
+        raise ValueError(
+            "ThroughputController supports only a loose synchronization scope: "
+            "shared rate claims are not built yet"
+        )
+
+
+def _require_divisible(strategy: Strategy) -> None:
+    if isinstance(strategy, TokenBucket):
+        raise ValueError(
+            "TokenBucket is not supported with synchronization: every instance would burst "
+            "to the full capacity"
+        )
