@@ -64,6 +64,10 @@
 //! To find a job's events, filter by `job_id`; `task_name` and `group` are there
 //! too when the job has them. To put something in your own span, do it in your
 //! own code: the work given to `run` is polled inside the caller's span.
+//!
+//! A root event belongs to no span. A log layer shows it like any other event; a
+//! layer that keeps events only as part of a span, as a trace exporter may, does
+//! not show it.
 
 use ::tracing::{Level, event};
 use limitful::ControllerEvent;
