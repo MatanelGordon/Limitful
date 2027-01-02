@@ -1,4 +1,5 @@
 import process from "node:process";
+import { isMainThread } from "node:worker_threads";
 import {
   type Clock,
   type CloseOptions,
@@ -37,6 +38,9 @@ export type CloseOnSignalsOptions = Readonly<{
    * How long SIGTERM lets work finish before it is cancelled. Together with
    * `forceExitAfter` it must be shorter than the time your platform gives a
    * process to stop: 30 seconds in Kubernetes, 10 in Docker.
+   *
+   * Leave out `gracefulShutdownPeriod` on the controllers you pass: it also
+   * counts after SIGINT, and a longer one delays the abort signal of tasks.
    */
   gracePeriod: Duration;
   /** Receives every error of the shutdown. Nothing is logged for you. */
@@ -48,10 +52,12 @@ export type CloseOnSignalsOptions = Readonly<{
   cleanup?: (() => unknown) | undefined;
   /**
    * The process ends at most this long after the drain has ended or was
-   * cancelled, whatever still runs. Cancelled work gets half of it at most, so
-   * that `cleanup` has its share. Defaults to 10 seconds.
+   * cancelled, whatever still runs. It does not count from the signal.
+   * Cancelled work gets half of it at most, so that `cleanup` has its share.
+   * Defaults to 10 seconds.
    */
   forceExitAfter?: Duration | undefined;
+  /** The time source, for tests. Defaults to the system clock. */
   clock?: Clock | undefined;
 }>;
 
@@ -71,20 +77,31 @@ const MARK = Symbol.for("@limitful/node");
  * controllers that do not need each other in an inner list. They close at the
  * same time, so that none of them takes new calls while another one drains.
  *
+ * Call it once, in the main thread, with everything. It returns a function that
+ * removes the signal handlers. That function does nothing once a signal has
+ * arrived.
+ *
  * @example
  * closeOnSignals([emails, [controllerA, controllerB], provider], {
  *   gracePeriod: seconds(15),
  *   onError: (error) => console.error(error),
  * });
- *
- * Call it once, with everything. It returns a function that removes the signal
- * handlers. That function does nothing once a signal has arrived.
  */
 export function closeOnSignals(
   resources: CloseOnSignalsResources,
   options: CloseOnSignalsOptions,
 ): () => void {
+  if (!isMainThread) {
+    throw new Error(
+      "Call closeOnSignals in the main thread. Node gives no signals to worker threads.",
+    );
+  }
   const { work, providers } = readResources(resources);
+  if (typeof options !== "object" || options === null) {
+    throw new TypeError(
+      "closeOnSignals needs options with a gracePeriod and an onError function.",
+    );
+  }
   const {
     gracePeriod,
     onError,
@@ -96,6 +113,9 @@ export function closeOnSignals(
   requireDuration("forceExitAfter", forceExitAfter);
   requireFunction("onError", onError);
   requireFunction("cleanup", cleanup);
+  if (!hasMethod(clock, "now") || !hasMethod(clock, "setTimer")) {
+    throw new TypeError("clock must have now() and setTimer() methods.");
+  }
   if (process.listeners("SIGTERM").some((listener) => MARK in listener)) {
     throw new Error(
       "closeOnSignals is already active in this process. Pass all resources to one call, or undo the first call.",

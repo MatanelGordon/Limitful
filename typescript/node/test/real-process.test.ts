@@ -132,10 +132,12 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
     });
   });
 
-  it("does not end with status 0 when nothing could finish the drain", async () => {
-    const { ended } = runChild(`
+  it.each(["SIGINT", "SIGTERM"] as const)(
+    "does not wait or end with status 0 when nothing could finish the drain of %s",
+    async (signal) => {
+      const { ended } = runChild(`
       closeOnSignals([controller], {
-        gracePeriod: seconds(20),
+        gracePeriod: seconds(300),
         forceExitAfter: milliseconds(50),
         onError,
         cleanup: () => console.log("cleanup"),
@@ -143,15 +145,16 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       void controller.wrap(() => new Promise(() => {}))({});
       // Linux delivers the signal a moment later.
       const waiting = setTimeout(() => {}, 5_000);
-      process.once("SIGINT", () => clearTimeout(waiting));
-      raise("SIGINT");
+      process.once("${signal}", () => clearTimeout(waiting));
+      raise("${signal}");
     `);
-    expect(await ended()).toEqual({
-      ...endedBy("SIGINT"),
-      lines: ["error close-timed-out", "cleanup"],
-      stderr: "",
-    });
-  });
+      expect(await ended()).toEqual({
+        ...endedBy(signal),
+        lines: ["error close-timed-out", "cleanup"],
+        stderr: "",
+      });
+    },
+  );
 
   it("ends with the signal although other listeners are left", async () => {
     const { ended } = runChild(`
@@ -182,6 +185,20 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       lines: ["error cleanup-failed"],
       stderr: "",
     });
+  });
+
+  it("refuses to be called in a worker thread, which gets no signals", async () => {
+    const { ended } = runChild(`
+      import { Worker } from "node:worker_threads";
+      new Worker(\`
+        import("@limitful/node").then(({ closeOnSignals }) =>
+          closeOnSignals([], { gracePeriod: 1000, onError: console.error }),
+        ).catch((error) => console.log(error.message));
+      \`, { eval: true });
+    `);
+    const { status, lines } = await ended();
+    expect(status).toBe(0);
+    expect(lines).toEqual([expect.stringMatching(/main thread/)]);
   });
 
   it("does not stay alive because of the handlers", async () => {

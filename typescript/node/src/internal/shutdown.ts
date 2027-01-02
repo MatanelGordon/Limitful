@@ -1,5 +1,5 @@
 import process from "node:process";
-import { inspect } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import type { ClockTimer, CloseOptions } from "limitful";
 import type {
   Closable,
@@ -62,26 +62,28 @@ export function createShutdown(settings: Settings): Shutdown {
     stopDraining();
   };
 
-  const open = new Set<Closable>();
-  const failed = new Set<Closable>();
+  const failures: Readonly<{ resource: Closable; cause: unknown }>[] = [];
   const fail = (resource: Closable, cause: unknown): void => {
-    // A drain and the cancel after it fail with the same error.
-    if (failed.has(resource)) return;
-    failed.add(resource);
+    // A drain and the cancel after it usually fail with the same error.
+    const isKnown = failures.some(
+      (it) => it.resource === resource && isDeepStrictEqual(it.cause, cause),
+    );
+    if (isKnown) return;
+    failures.push({ resource, cause });
     report({ type: "close-failed", resource, cause });
   };
   const close = async (
     resource: Closable,
     mode: NonNullable<CloseOptions["mode"]>,
   ): Promise<void> => {
-    open.add(resource);
     try {
-      const result = await resource.close({ mode });
-      if (!result.ok) fail(resource, result.error);
+      // Something that is not from Limitful may resolve without a result.
+      const result: Readonly<{ ok?: boolean; error?: unknown }> | undefined =
+        await resource.close({ mode });
+      if (result?.ok === false) fail(resource, result.error);
     } catch (cause) {
       fail(resource, cause);
     }
-    open.delete(resource);
   };
 
   /** Resolves with false if `done` takes longer than `limit`. */
@@ -99,11 +101,13 @@ export function createShutdown(settings: Settings): Shutdown {
     resources: readonly Closable[],
   ): Promise<void> => {
     const mode = isCancelled ? "cancel-pending" : "drain";
-    const closed = Promise.all(resources.map((it) => close(it, mode)));
-    if (await isDoneWithin(limit, closed)) return;
-    for (const resource of resources) {
-      if (open.has(resource)) report({ type: "close-timed-out", resource });
-    }
+    const open = new Set(resources);
+    const closed = resources.map(async (resource) => {
+      await close(resource, mode);
+      open.delete(resource);
+    });
+    if (await isDoneWithin(limit, Promise.all(closed))) return;
+    for (const resource of open) report({ type: "close-timed-out", resource });
   };
 
   const clean = async (): Promise<void> => {
@@ -156,7 +160,10 @@ export function createShutdown(settings: Settings): Shutdown {
       }
       if (state !== "draining") return;
       if (signal === "SIGTERM") {
-        graceTimer ??= clock.setTimer(cancel, gracePeriod);
+        // In the background, so that it does not hold back `beforeExit`.
+        graceTimer ??= clock.setTimer(cancel, gracePeriod, {
+          background: true,
+        });
       } else if (presses === 2) {
         cancel();
       }

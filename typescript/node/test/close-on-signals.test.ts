@@ -10,7 +10,7 @@ import {
   type RateController,
   seconds,
 } from "limitful";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settle, VirtualClock } from "../../main/test/support/virtual-clock.js";
 import {
   type Closable,
@@ -159,6 +159,28 @@ describe("SIGINT", () => {
     finishCleanup();
     await settle();
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
+  });
+
+  it("lets Node see that nothing could finish the drain, after SIGTERM too", async () => {
+    const timers: unknown[] = [];
+    install([fakeResource("controller", log, ["cancel-pending"])], {
+      clock: {
+        now: () => clock.now(),
+        setTimer: (callback, delay, options) => {
+          timers.push([delay, options]);
+          return clock.setTimer(callback, delay);
+        },
+      },
+    });
+    host.send("SIGTERM");
+    await settle();
+    // Any other timer would keep the process waiting for the whole grace period.
+    expect(timers).toEqual([[20_000, { background: true }]]);
+    host.runOutOfWork();
+    await settle();
+    expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+    expect(clock.pendingTimers).toBe(0);
   });
 
   it("gets a grace period from a later SIGTERM, and keeps its status", async () => {
@@ -459,6 +481,50 @@ describe("ending in any case", () => {
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
   });
 
+  it("reports a cancel that hangs although the drain has ended", async () => {
+    const drain = fakeResource("drain", log);
+    const cancel = fakeResource("cancel", log);
+    const resource: Closable = {
+      close: ({ mode } = {}) => (mode === "drain" ? drain : cancel).close(),
+    };
+    install([resource]);
+    host.send("SIGINT");
+    await pressAgain();
+    drain.fail({ type: "gone" });
+    await clock.advance(5_000);
+    expect(errors).toEqual([
+      { type: "close-failed", resource, cause: { type: "gone" } },
+      { type: "close-timed-out", resource },
+    ]);
+  });
+
+  it("reports the error of the cancel too when it is another one", async () => {
+    const drain = fakeResource("drain", log);
+    const cancel = fakeResource("cancel", log);
+    const failing: Closable = {
+      close: ({ mode } = {}) => (mode === "drain" ? drain : cancel).close(),
+    };
+    const stuck = fakeResource("stuck", log, ["cancel-pending"]);
+    install([failing, stuck]);
+    drain.fail({ type: "first" });
+    cancel.fail({ type: "second" });
+    host.send("SIGINT");
+    await pressAgain();
+    expect(errors).toEqual([
+      { type: "close-failed", resource: failing, cause: { type: "first" } },
+      { type: "close-failed", resource: failing, cause: { type: "second" } },
+    ]);
+  });
+
+  it("takes a close() without a result for a success", async () => {
+    const closable = { close: async () => {} } as unknown as Closable;
+    install([closable]);
+    host.send("SIGTERM");
+    await settle();
+    expect(errors).toEqual([]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+  });
+
   it.each([
     ["throws", () => { throw new Error("pool"); }], // prettier-ignore
     ["rejects", () => Promise.reject(new Error("pool"))],
@@ -533,6 +599,20 @@ describe("installing", () => {
     expect(host.listeners()).toBe(2);
   });
 
+  it("refuses an installation by a second copy of the package", async () => {
+    install([]);
+    vi.resetModules();
+    const copy = await import("../src/index.js");
+    expect(copy.closeOnSignals).not.toBe(closeOnSignals);
+    expect(() =>
+      copy.closeOnSignals([], {
+        gracePeriod: seconds(20),
+        onError: (error) => errors.push(error),
+      }),
+    ).toThrow(/already active/);
+    expect(host.listeners()).toBe(2);
+  });
+
   it("cannot be undone once a signal has arrived", async () => {
     const controller = fakeResource("controller", log, ["cancel-pending"]);
     const undo = install([controller]);
@@ -557,11 +637,19 @@ describe("installing", () => {
     [{ forceExitAfter: Infinity }, /forceExitAfter must be a duration/],
     [{ onError: undefined }, /onError must be a function/],
     [{ cleanup: 5 }, /cleanup must be a function/],
+    [{ clock: null }, /clock must have now\(\) and setTimer\(\)/],
+    [{ clock: { now: () => 0 } }, /clock must have now\(\) and setTimer\(\)/],
   ])("refuses %o", (options, message) => {
     expect(() =>
       install([], options as unknown as CloseOnSignalsOptions),
     ).toThrow(message);
     expect(host.listeners()).toBe(0);
+  });
+
+  it.each([undefined, null])("names the options that %s lacks", (options) => {
+    expect(() =>
+      closeOnSignals([], options as unknown as CloseOnSignalsOptions),
+    ).toThrow(/needs options with a gracePeriod and an onError/);
   });
 
   it("refuses something that cannot be closed", () => {
