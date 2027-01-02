@@ -342,3 +342,24 @@ async fn a_call_joins_running_work_during_a_drain() {
     assert_eq!((first.await, joiner.await), (Ok(1), Ok(1)));
     assert_eq!(load.call(1).await, Err(Error::Closed));
 }
+
+// JO-038 as D-252 decided it: the first deadline of a group with a clock of
+// its own is read on that clock, before the group exists
+#[tokio::test]
+async fn the_first_deadline_of_a_group_is_read_on_its_clock() {
+    let own = ManualClock::new();
+    own.advance(SECOND * 3600).await;
+    let groups = DynamicGroupController::builder(move |_: &&'static str| {
+        GroupPolicy::rate(1).clock(own.clone()).max_queued(4)
+    })
+    .idle_time_to_live(SECOND * 60)
+    .max_active_groups(4)
+    .clock(ManualClock::new())
+    .build()
+    .unwrap();
+    let load = groups
+        .group("acme")
+        .wrap(loader())
+        .share_job_by(ToString::to_string);
+    assert_eq!(load.call_with(1, within(SECOND)).await, Ok(10));
+}
