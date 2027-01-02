@@ -685,3 +685,70 @@ fn a_busy_listener_does_not_stop_newcomers() {
         assert_eq!((&mut slow).now_or_never(), Some(Ok(())));
     });
 }
+
+/// Holds the only slot while `submit` queues jobs, then lets them all run and
+/// returns the ids of the named ones in the order they started.
+async fn turns(submit: impl AsyncFnOnce(&DynamicGroupController<Key>)) -> Vec<String> {
+    let tenants = tenants::<Key>(8).global_concurrency(1).build().unwrap();
+    let holder = hold_in(&tenants.group("holder")).await;
+    let events = record(&tenants);
+    submit(&tenants).await;
+    holder.finish(()).await;
+    tenants.close(Shutdown::Drain);
+    tenants.closed().await;
+    let named = |event: &ControllerEvent| match event {
+        ControllerEvent::JobStarted { job_id, .. } => Some(job_id.to_string()),
+        _ => None,
+    };
+    events.all().iter().filter_map(named).collect()
+}
+
+/// Queues one job under `id` in the group of `key`.
+fn queue(tenants: &DynamicGroupController<Key>, key: Key, id: &str, priority: i32) {
+    let options = JobOptions::new().id(id).priority(priority);
+    tenants.group(key).spawn_with(options, ok()).detach();
+}
+
+// DGC-018, D-186: priority picks which job of a group takes the group's turn.
+// The turn is that of the oldest job waiting there, so an urgent job does not
+// send its group behind the work that others submitted in the meantime
+#[tokio::test]
+async fn an_urgent_job_keeps_the_turn_of_its_group() {
+    let order = turns(async |tenants| {
+        queue(tenants, "a", "a-old", 0);
+        queue(tenants, "b", "b0", 0);
+        queue(tenants, "b", "b1", 0);
+        queue(tenants, "a", "a-urgent", 10);
+    })
+    .await;
+    assert_eq!(order, ["a-urgent", "a-old", "b0", "b1"]);
+}
+
+// DGC-018, D-186: nor does it move its group ahead of an older job of another
+#[tokio::test]
+async fn an_urgent_job_does_not_overtake_an_older_group() {
+    let order = turns(async |tenants| {
+        queue(tenants, "b", "b0", 0);
+        queue(tenants, "a", "a-low", 0);
+        queue(tenants, "a", "a-urgent", 10);
+    })
+    .await;
+    assert_eq!(order, ["b0", "a-urgent", "a-low"]);
+}
+
+// DGC-018: when the job that gave a group its turn leaves, the turn is that of
+// the next oldest job there
+#[tokio::test]
+async fn a_cancelled_job_takes_its_turn_with_it() {
+    let order = turns(async |tenants| {
+        let token = CancellationToken::new();
+        let options = JobOptions::new().id("a-old").cancellation(token.clone());
+        let old = tenants.group("a").spawn_with(options, ok());
+        queue(tenants, "b", "b0", 0);
+        queue(tenants, "a", "a-urgent", 10);
+        token.cancel();
+        assert!(old.await.is_err());
+    })
+    .await;
+    assert_eq!(order, ["b0", "a-urgent"]);
+}

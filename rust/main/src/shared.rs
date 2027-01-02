@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fmt,
     future::{Future, poll_fn},
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
@@ -113,7 +113,9 @@ where
     /// # Panics
     ///
     /// The returned future panics if the function panicked: the panic is raised
-    /// again in every caller. It also panics if it is polled after completion.
+    /// again in every caller. So is a panic in your code while the job was
+    /// submitted, such as in `configure_group`. It also panics if it is polled
+    /// after completion.
     pub fn call(&self, input: I) -> CoalescedCall<T, E> {
         self.call_with(input, JobOptions::new())
     }
@@ -295,7 +297,7 @@ impl Start {
         E: Send + Sync + 'static,
     {
         let job = Arc::clone(&publisher.seat.job);
-        let admitted = self.admission.clone().admit(Request {
+        let request = Request {
             options: JobOptions {
                 id: Some(job.id.clone()),
                 deadline,
@@ -305,7 +307,17 @@ impl Start {
             task_name: self.name.clone(),
             dedupe: None,
             callers: Some(Arc::clone(&job.callers)),
-        });
+        };
+        // Admission runs the caller's code, such as `configure_group`. If that
+        // panics, those who joined hear of it as of a panic in the work.
+        let admit = AssertUnwindSafe(|| self.admission.clone().admit(request));
+        let admitted = match catch_unwind(admit) {
+            Ok(admitted) => admitted,
+            Err(panic) => {
+                publisher.publish(Ending::Panicked(message(&*panic)));
+                resume_unwind(panic);
+            }
+        };
         // The engine refuses the first caller's deadline alone if others have
         // joined, and the whole job if not.
         let refused = matches!(admitted, Err(Error::DeadlineUnreachable));

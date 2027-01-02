@@ -348,6 +348,45 @@ fn a_waiting_submission_wakes_when_configure_group_panics() {
     });
 }
 
+// D-244, DGC-034: callers that joined a shared call hear of a panic in
+// `configure_group` as of one in the work, not of a cancellation nobody asked for
+#[test]
+fn callers_of_a_shared_call_get_a_panic_in_configure_group() {
+    within(PATIENCE, || {
+        let gate = Gate::default();
+        let inside = gate.clone();
+        let tenants = DynamicGroupController::builder(move |key: &Key| {
+            inside.pass();
+            assert_ne!(*key, "boom", "configure_group panics on purpose");
+            one_slot()
+        })
+        .idle_time_to_live(TTL)
+        .max_active_groups(2)
+        .build()
+        .unwrap();
+        let load = tenants
+            .group("boom")
+            .wrap(|n: u32| async move { Ok::<_, Infallible>(n) })
+            .share_job_by(ToString::to_string);
+        let runtime = threads(1);
+        let (first, handle) = (load.clone(), runtime.handle().clone());
+        let first = thread::spawn(move || {
+            let _inside = handle.enter();
+            catch_unwind(AssertUnwindSafe(|| first.call(1).now_or_never())).is_err()
+        });
+        gate.wait_for_calls(1);
+        let _inside = runtime.enter();
+        let mut joiner = Box::pin(load.call(1));
+        assert!((&mut joiner).now_or_never().is_none());
+        gate.open();
+        assert!(first.join().unwrap(), "the panic reaches its caller");
+        let joined = catch_unwind(AssertUnwindSafe(|| (&mut joiner).now_or_never()));
+        let panic = joined.expect_err("the caller that joined gets the panic too");
+        let text = panic.downcast_ref::<String>().unwrap();
+        assert!(text.contains("configure_group panics on purpose"), "{text}");
+    });
+}
+
 // The shared spec on the hot path: while one key's `configure_group` runs, work
 // and queries for other keys, with a group or without, do not wait for it
 #[test]

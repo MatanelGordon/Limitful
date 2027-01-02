@@ -342,9 +342,13 @@ impl Engine {
             return false;
         }
         if let Some(ceiling) = &self.ceiling {
+            // The group's turn is that of its oldest waiting job, whichever of
+            // its jobs `priority` picked to take it (D-186).
+            let oldest = state.queue.iter().next().into_iter();
+            let turn = oldest.chain(state.waiting.first()).fold(seq, u64::min);
             // Refused and noted as waiting in one step: see `acquire_or_register`.
-            let taken = ceiling.acquire_or_register(seq, &self.me);
-            self.settle_registration(state, effects, (!taken).then_some(seq));
+            let taken = ceiling.acquire_or_register(turn, &self.me);
+            self.settle_registration(state, effects, (!taken).then_some(turn));
             if !taken {
                 return false;
             }

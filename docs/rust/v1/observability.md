@@ -74,7 +74,9 @@ they are called in the order they were added. The same holds for
   job that is admitted at once never waited: its `JobStarted` is delivered
   before the submitting call returns. Only a submission made inside a listener
   returns first, and its job may run before the events of that call are
-  delivered.
+  delivered. The job counts as running from its start, so the time the
+  listeners take counts against `execution_timeout`: one that outlasts it ends
+  the job as `TimedOut { stage: Execution }` before its work was ever polled.
 - **Re-entrant calls are safe.** A listener may call back into the utility —
   `snapshot()`, `run`, `close` — without deadlock: no lock is held while it
   runs, and the events its own call produces are delivered after it returns,
