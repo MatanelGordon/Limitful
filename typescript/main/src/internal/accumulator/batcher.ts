@@ -287,14 +287,18 @@ export class Batcher {
       this.#armTimer(item, this.#settings.queue.preAdmissionTimeout);
       return;
     }
-    if (this.#queue.length === 0 && this.#hasFreeSlot) {
-      const at = this.#now + this.#settings.accumulationInterval;
-      this.#window = this.#timers.add(at, () => {
-        this.#window = undefined;
-        this.#windowElapsed = true;
-      });
-    }
+    if (this.#queue.length === 0) this.#openWindow();
     this.#enqueue(item);
+  }
+
+  /** Lets the first items after a quiet time wait for others, unless a batch has to wait anyway. */
+  #openWindow(): void {
+    if (!this.#hasFreeSlot) return;
+    const at = this.#now + this.#settings.accumulationInterval;
+    this.#window = this.#timers.add(at, () => {
+      this.#window = undefined;
+      this.#windowElapsed = true;
+    });
   }
 
   #enqueue(item: Item): void {
@@ -330,7 +334,18 @@ export class Batcher {
   #startBatches(): void {
     // A late timer must not let an expired item start.
     this.#timers.runDue();
+    const wasEmpty = this.#queue.length === 0;
     this.#admitWaiting();
+    const { first } = this.#queue;
+    // Callers that still wait are a backlog, and a flush does not wait for more items.
+    if (
+      wasEmpty &&
+      first !== undefined &&
+      !first.epoch.sealed &&
+      this.#waiting.length === 0
+    ) {
+      this.#openWindow();
+    }
     while (this.#queue.first !== undefined && this.#hasFreeSlot) {
       const { maxBatchSize, maxBatchWeight } = this.#settings;
       const isFull =

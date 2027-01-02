@@ -170,6 +170,8 @@ const result = await loadUser(
 
 Calls with the same priority start in the order they came. Every eighth start
 goes to the call that has waited longest, so a low priority still gets its turn.
+With `synchronization`, the order is not exact, because several calls wait for an
+answer at the same time.
 With static groups, that also holds within each group.
 
 A wrong option gives an `invalid-call-options` error. The job does not run.
@@ -216,6 +218,8 @@ A call starts at once if the limit allows it. Otherwise it goes into the queue.
 | `executionTimeout` | none | The longest run of a task |
 
 A full queue refuses the new call with `queue-full`. It never drops a queued one.
+With `synchronization`, calls that the scope sends back can make the queue
+[longer than `maxQueued`](./synchronization-provider.md#what-changes-for-a-controller).
 To let callers wait for room instead:
 
 ```ts
@@ -420,6 +424,8 @@ has ended. You can call it again safely.
   began with the drain keeps counting. Without one, running tasks abort at once.
   A drain after `cancel-pending` changes nothing.
 - `gracefulShutdownPeriod` belongs to the controller and has no default.
+- With `synchronization`, closing also waits until the scope has taken everything
+  back, but at most two seconds after the last task.
 - `close({ signal })` lets you stop waiting. You then get `close-cancelled`, and
   the controller goes on closing.
 

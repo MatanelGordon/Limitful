@@ -1,7 +1,9 @@
 import {
   createProbe,
+  createProbeScheduler,
   type ProbeContext,
   type ProbeOptions,
+  type ProbeSchedulerOptions,
   seconds,
 } from "../../src/index.js";
 import { recordEvents } from "./tasks.js";
@@ -65,4 +67,20 @@ export function setupProbe(options: Partial<ProbeOptions> = {}) {
     await settle();
   };
   return { clock, events, fail, probe, read, succeed, types };
+}
+
+/** A scheduler under a virtual clock that starts at 0. Its probes read every second. */
+export function setupScheduler(options: ProbeSchedulerOptions = {}) {
+  const clock = new VirtualClock(0);
+  const scheduler = createProbeScheduler({ clock, ...options });
+  const add = (probeOptions: Partial<ProbeOptions> = {}) => {
+    const read = new ManualRead();
+    const probe = createProbe(read.run, {
+      every: seconds(1),
+      scheduler,
+      ...probeOptions,
+    });
+    return { probe, read };
+  };
+  return { add, clock, scheduler };
 }

@@ -130,7 +130,11 @@ export type ConfigurationWarning = Readonly<{
 }>;
 
 export type QueueOptions = Readonly<{
-  /** The most calls that may wait in the queue. Defaults to 1024. */
+  /**
+   * The most calls that may wait in the queue. Defaults to 1024. With
+   * `synchronization`, calls that a scope sends back to the queue may exceed it,
+   * by no more than the limit of the controller.
+   */
   maxQueued?: number | undefined;
   /** Defaults to rejecting calls while the queue is full. */
   overflow?: Overflow | undefined;
@@ -156,7 +160,19 @@ export type OwnerOptions = Readonly<{
 export type CommonControllerOptions = QueueOptions &
   OwnerOptions &
   Readonly<{
-    /** Shares the limit with other processes. Omit it for one in-process limit. */
+    /**
+     * Shares the limit with other processes. Omit it for one in-process limit.
+     *
+     * Give every controller of a scope the same limit. While time limits
+     * differ, for example during a rollout, the strictest one applies to all.
+     * So a raised limit takes effect once every open controller has it.
+     *
+     * Jobs ask the scope at the same time, so one of lower priority may start
+     * first if its answer comes sooner.
+     *
+     * After an outage the snapshot is healthy again as soon as the backend is
+     * back. Work that started without it may still be running.
+     */
     synchronization?: SynchronizationScope | undefined;
   }>;
 
@@ -266,7 +282,7 @@ export type ControllerEvent =
       Readonly<{
         /** A synchronization scope broke its contract. Work continued on a local share. */
         type: "synchronization-failed";
-        operation: "claim" | "release" | "disconnect";
+        operation: "claim" | "release" | "forget-rule" | "disconnect";
         error: unknown;
       }>)
   | (EventEnvelope &

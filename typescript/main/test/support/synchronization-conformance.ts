@@ -3,6 +3,8 @@ import {
   type ClaimDecision,
   type GrantedClaim,
   minutes,
+  type Result,
+  seconds,
   type SynchronizationClaim,
   type SynchronizationProvider,
   type SynchronizationScope,
@@ -31,10 +33,11 @@ let lastReservation = 0;
 /** A claim with an identity of its own. */
 export const claimOf = (
   body: Body<SynchronizationClaim>,
+  controllerId = "conformance",
 ): SynchronizationClaim => ({
   ...body,
   identity: {
-    controllerId: "conformance",
+    controllerId,
     jobId: "same for all",
     reservation: ++lastReservation,
   },
@@ -46,10 +49,22 @@ const grouped = (group: string, limit: number, globalLimit: number) =>
 const credits = (cost: number, rule = PER_MINUTE, epoch = 1) =>
   claimOf({ type: "throughput", cost, rule, epoch });
 
-const ask = (
+/** The value of an answer, or an error that shows why there is none. */
+export function valueOf<Value>(answer: Result<Value, object>): Value {
+  if (answer.ok) return answer.value;
+  throw new Error("The operation failed.", { cause: answer.error });
+}
+
+const ask = async (
   scope: SynchronizationScope,
   request: SynchronizationClaim,
-): Promise<ClaimDecision> => scope.claim(request, { signal }).orThrow();
+): Promise<ClaimDecision> => valueOf(await scope.claim(request, { signal }));
+
+/** A controller with one rule, as a scope sees it. */
+const ruled =
+  (controllerId: string, rule: ThroughputRule, epoch: number) =>
+  (cost: number): SynchronizationClaim =>
+    claimOf({ type: "throughput", cost, rule, epoch }, controllerId);
 
 const isGranted = async (
   scope: SynchronizationScope,
@@ -65,8 +80,62 @@ async function take(
   return decision.claim;
 }
 
-const giveBack = (scope: SynchronizationScope, claim: GrantedClaim) =>
-  scope.release(claim, { signal }).orThrow();
+const giveBack = async (
+  scope: SynchronizationScope,
+  claim: GrantedClaim,
+): Promise<void> => valueOf(await scope.release(claim, { signal }));
+
+const FIVE_PER_TEN_SECONDS = { limit: 5, per: seconds(10) } as const;
+/** Every way to allow five credits per ten seconds. */
+const FIVE_CREDITS: readonly (readonly [string, ThroughputRule])[] = [
+  [
+    "fixed window",
+    { ...FIVE_PER_TEN_SECONDS, strategy: { type: "fixed-window" } },
+  ],
+  [
+    "sliding window",
+    { ...FIVE_PER_TEN_SECONDS, strategy: { type: "sliding-window" } },
+  ],
+  [
+    "token bucket",
+    {
+      ...FIVE_PER_TEN_SECONDS,
+      strategy: { type: "token-bucket", capacity: 5 },
+    },
+  ],
+  ...(["refill", "reset"] as const).map(
+    (type) =>
+      [
+        `${type} quota`,
+        {
+          limit: 1_000,
+          per: seconds(10),
+          strategy: { type: "sliding-window" },
+          quota: {
+            type,
+            capacity: 5,
+            initialCredits: 5,
+            credits: 5,
+            every: seconds(10),
+          },
+        },
+      ] as const,
+  ),
+];
+
+const LOOSE = { ...PER_MINUTE, limit: 9 };
+/** Rules that allow one credit per minute where `LOOSE` allows nine. */
+const ONE_CREDIT: readonly (readonly [string, ThroughputRule])[] = [
+  ["limit", { ...PER_MINUTE, limit: 1 }],
+  [
+    "quota",
+    {
+      ...LOOSE,
+      quota: { type: "reset", capacity: 1, credits: 1, every: minutes(1) },
+    },
+  ],
+  ["minimum spacing", { ...LOOSE, minimumStartSpacing: minutes(1) }],
+];
 
 /**
  * The part of the synchronization contract that every provider has to keep.
@@ -235,6 +304,73 @@ export function describeSynchronizationProvider(
       expect(await isGranted(scope, credits(1, obsolete, 1))).toBe(false);
     });
 
+    // SP-015
+    it.each(ONE_CREDIT)(
+      "applies the stricter %s of two controllers, whatever their epochs",
+      async (_name, strict) => {
+        const { advance, scope } = await setup();
+        const first = ruled("strict", strict, 1);
+        const second = ruled("loose", LOOSE, 7);
+        expect(await isGranted(scope, first(1))).toBe(true);
+        expect(await isGranted(scope, second(1))).toBe(false);
+        await advance(60_000);
+        expect(await isGranted(scope, second(1))).toBe(true);
+        expect(await isGranted(scope, second(1))).toBe(false);
+      },
+    );
+
+    // SP-015
+    it("forgets the rule of a controller that closed", async () => {
+      const { advance, scope } = await setup();
+      const two = { ...PER_MINUTE, limit: 2 };
+      await take(scope, ruled("closed", LOOSE, 7)(1));
+      scope.forgetRule("closed");
+      scope.forgetRule("closed");
+      await advance(60_000);
+      const next = ruled("next", two, 1);
+      expect(await isGranted(scope, next(2))).toBe(true);
+      expect(await isGranted(scope, next(1))).toBe(false);
+
+      scope.forgetRule("next");
+      await ask(scope, ruled("last", LOOSE, 1)(1));
+      await advance(60_000);
+      expect(await isGranted(scope, ruled("last", LOOSE, 1)(9))).toBe(true);
+    });
+
+    // SP-015
+    it("raises a limit once every live controller has it", async () => {
+      const { advance, scope } = await setup();
+      const one = { ...PER_MINUTE, limit: 1 };
+      await take(scope, ruled("a", one, 1)(1));
+      expect(await isGranted(scope, ruled("b", one, 1)(1))).toBe(false);
+      scope.forgetRule("a");
+      await advance(60_000);
+      expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(true);
+      expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(false);
+      // The other one has not made a claim since its update, and need not.
+      scope.forgetRule("b");
+      expect(await isGranted(scope, ruled("a", LOOSE, 2)(1))).toBe(false);
+      await advance(60_000);
+      expect(await isGranted(scope, ruled("a", LOOSE, 2)(9))).toBe(true);
+    });
+
+    it.each(FIVE_CREDITS)(
+      "adds no credits for a late release (%s)",
+      async (_name, rule) => {
+        const { advance, scope } = await setup();
+        const first = await take(scope, credits(5, rule));
+        await advance(10_000);
+        const second = await take(scope, credits(4, rule));
+        await take(scope, credits(1, rule));
+        await giveBack(scope, first);
+        expect(await isGranted(scope, credits(1, rule))).toBe(false);
+        // A release that is not late still returns its credits.
+        await giveBack(scope, second);
+        expect(await isGranted(scope, credits(4, rule))).toBe(true);
+        expect(await isGranted(scope, credits(1, rule))).toBe(false);
+      },
+    );
+
     it("makes no credit available at the moment a rule changes", async () => {
       const { advance, scope } = await setup();
       await take(scope, credits(2));
@@ -286,6 +422,20 @@ export function describeSynchronizationProvider(
       await take(scope, credits(1));
       await take(other, credits(1));
       expect(await isGranted(scope, credits(1))).toBe(false);
+    });
+
+    // SP-015, SP-029
+    it("applies the stricter rule across processes", async (context) => {
+      const { advance, peer, scope } = await setup();
+      if (peer === undefined) return context.skip();
+      const other = peer.scope("orders");
+      const one = { ...PER_MINUTE, limit: 1 };
+      await take(scope, ruled("strict", one, 1)(1));
+      const loose = ruled("loose", LOOSE, 7);
+      expect(await isGranted(other, loose(1))).toBe(false);
+      await advance(60_000);
+      await take(other, loose(1));
+      expect(await isGranted(other, loose(1))).toBe(false);
     });
   });
 }

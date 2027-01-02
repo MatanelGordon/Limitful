@@ -8,7 +8,11 @@ import type {
 } from "./controller.js";
 import type { Duration } from "./duration.js";
 import type { CloseError, LimitfulError } from "./errors.js";
-import { readCloseMode, waitUnlessAborted } from "./internal/closing.js";
+import {
+  readCloseMode,
+  requireCloseOptions,
+  waitUnlessAborted,
+} from "./internal/closing.js";
 import { ProbeCore } from "./internal/probe/core.js";
 import {
   readClock,
@@ -18,7 +22,7 @@ import {
 } from "./internal/probe/options.js";
 import { ProbeSchedule } from "./internal/probe/schedule.js";
 import { createStarter } from "./internal/retry/starter.js";
-import { requireFunction } from "./internal/validate.js";
+import { requireFunction, requireObject } from "./internal/validate.js";
 import type { LimitfulPromise } from "./result.js";
 import { succeed } from "./result.js";
 import type {
@@ -47,6 +51,10 @@ export type ProbeSample<Value> = Readonly<{
 /**
  * The value of a probe whose read function returns this, awaited. The result of
  * a controlled function stands for the value in it.
+ *
+ * For a generic helper around `createProbe` that also accepts controlled
+ * functions: it returns `Probe<ProbeValue<T>, ProbeFailure<T>>`. A helper that
+ * only accepts other functions can simply return `Probe<T>`.
  */
 export type ProbeValue<Returned> =
   Returned extends Readonly<{
@@ -85,7 +93,9 @@ export type ProbeCurrent<Value> =
         type: "value";
         /**
          * False once the value is as old as `freshFor`. With the system clock,
-         * time in which the computer slept counts too.
+         * time in which the computer slept counts too, and so does a change of
+         * the computer's time: set forward, it makes values old. Neither of the
+         * two causes a `stale` event at that moment.
          */
         isFresh: boolean;
       }>);
@@ -113,7 +123,7 @@ export type ProbeError<Failure extends object = ProbeReadError> =
       /** The errors of the attempts that ended before the time was over. */
       errors: readonly Failure[];
     }>
-  /** Other probes of the scheduler kept every place for as long as `timeout`. Nothing was read. */
+  /** Other probes of the scheduler kept every place for most of `timeout`. Nothing was read. */
   | Readonly<{ type: "timed-out"; stage: "queue-wait"; jobId: string }>
   | Readonly<{
       type: "cancelled";
@@ -134,10 +144,13 @@ export type ProbeSnapshot<
   history: readonly ProbeSample<Value>[];
   /** When the read function was last called. */
   lastAttemptAt: number | undefined;
-  /** The last failed refresh. Undefined if a later one succeeded. */
+  /**
+   * The last failed refresh. Undefined if a later one succeeded. One that only
+   * waited for a place in the scheduler does not replace an error of the source.
+   */
   lastFailure:
     Readonly<{ error: ProbeError<Failure>; failedAt: number }> | undefined;
-  /** True also between two attempts. */
+  /** True also while a refresh waits for a place in the scheduler, and between two attempts. */
   isRefreshing: boolean;
 }>;
 
@@ -161,8 +174,9 @@ export type ProbeEvent<Value, Failure extends object = ProbeReadError> =
         nextDelay: Duration | undefined;
       }>)
   /**
-   * All attempts of a refresh failed, or its time was over, also if it only
-   * waited for a place in the scheduler. The last value stays.
+   * All attempts of a refresh failed, or its time was over. The last value
+   * stays. A wait for a place in the scheduler that goes on is reported too, but
+   * at most once per `every`.
    */
   | (EventEnvelope &
       Readonly<{
@@ -253,8 +267,9 @@ export interface Probe<Value, Failure extends object = ProbeReadError> {
   /** Everything known now. Returns the same object until something in it changes. */
   snapshot(): ProbeSnapshot<Value, Failure>;
   /**
-   * Reads now instead of waiting for the interval. While a refresh is running,
-   * this asks for one more after it, which all callers share.
+   * Reads now instead of waiting for the interval. If a refresh waits for its
+   * read, this shares it. Once it has begun to read, this asks for one more
+   * after it, which all callers share.
    *
    * Waiting for it does not keep a Node process alive. If a read fails and
    * nothing else is going on, Node exits during the wait for the next attempt,
@@ -304,12 +319,18 @@ export type ProbeSchedulerOptions = Readonly<{
    * The most reads at the same time. Defaults to no limit. A probe waiting for
    * its next attempt does not count. A read that has timed out counts until it
    * has really ended, also if its probe is closed, so pass the signal on. A probe
-   * that finds no place within its `timeout` reports `refresh-failed` and stays
-   * in line.
+   * that finds no place within its `timeout` reports `refresh-failed`, at most once
+   * per `every`, and stays in line.
    */
   maxConcurrentRefreshes?: number | undefined;
   clock?: Clock | undefined;
 }>;
+
+/**
+ * Accepts anything, unless `T` is a type parameter of the calling function. The
+ * `infer` keeps the condition open until `T` is known.
+ */
+type IfKnown<T> = [T] extends [infer _Known] ? unknown : never;
 
 const schedules = new WeakMap<object, ProbeSchedule>();
 
@@ -327,8 +348,13 @@ const schedules = new WeakMap<object, ProbeSchedule>();
  */
 export function createProbe<Returned>(
   read: (context: ProbeContext) => Awaitable<Returned>,
-  options: ProbeOptions<ProbeFailure<Returned>>,
+  options: ProbeOptions<ProbeFailure<Returned>> & IfKnown<Returned>,
 ): Probe<ProbeValue<Returned>, ProbeFailure<Returned>>;
+/** For a generic helper, where `Returned` is its own type parameter. */
+export function createProbe<Returned>(
+  read: (context: ProbeContext) => Awaitable<Returned>,
+  options: ProbeOptions,
+): Probe<ProbeValue<Returned>, ProbeFailure<Returned>> & Probe<Returned>;
 export function createProbe(
   read: (context: ProbeContext) => unknown,
   options: ProbeOptions<never>,
@@ -351,8 +377,13 @@ export function createProbe(
     refresh: () => core.refresh(),
     update: (next) => core.update((next as typeof next | undefined)?.every),
     subscribe: (listener) => core.subscribe(listener),
-    close: ({ signal } = {}) =>
-      waitUnlessAborted(core.close("cancel-pending"), signal),
+    close: (closeOptions = {}) => {
+      requireCloseOptions(closeOptions);
+      return waitUnlessAborted(
+        core.close("cancel-pending"),
+        closeOptions.signal,
+      );
+    },
   };
   return Object.freeze(probe);
 }
@@ -361,6 +392,7 @@ export function createProbe(
 export function createProbeScheduler(
   options: ProbeSchedulerOptions = {},
 ): ProbeScheduler {
+  requireObject("The probe scheduler options", options);
   const schedule = new ProbeSchedule(
     readClock(options.clock),
     readMaxReads(options.maxConcurrentRefreshes),
