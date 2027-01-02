@@ -2,6 +2,7 @@
 import {
   type AccumulatorError,
   type AsyncAccumulator,
+  type BatchStoppedError,
   createAsyncAccumulator,
   createGroupedRateController,
   createRateController,
@@ -106,3 +107,8 @@ createAsyncAccumulator((inputs: readonly Lookup[]) => inputs, bounds);
 void users.submit({ id: 1 });
 // @ts-expect-error Batches have no priority.
 void users.submit({ userId: "1" }, { priority: 1 });
+
+// Why the signal of a batch aborted.
+expectType<
+  Equal<BatchStoppedError["by"], "batch-timeout" | "shutdown" | "controller">
+>();

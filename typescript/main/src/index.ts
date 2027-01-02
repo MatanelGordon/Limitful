@@ -37,6 +37,7 @@ export type {
   BatchController,
   BatchError,
   BatchFunction,
+  BatchStoppedError,
   BatchTrigger,
   CompensationContext,
   Correlation,

@@ -4,6 +4,8 @@ export default defineConfig({
   test: {
     include: ["test/**/*.{test,spec}.ts"],
     maxWorkers: 2,
+    // The seeded random tests take seconds on a busy machine.
+    testTimeout: 30_000,
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],

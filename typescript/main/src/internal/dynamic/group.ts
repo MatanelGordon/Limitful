@@ -25,8 +25,8 @@ export type GroupOptions = Readonly<{
   /** Shared by all groups, so that events and tasks keep the order of the changes. */
   effects: Effects;
   globalLimit: GlobalLimit | undefined;
-  /** Shared by all groups, because their claims have the same `controllerId`. */
-  nextReservation: () => number;
+  /** Unlike `controllerId`, no two groups have the same one, also not for one key. */
+  claimantId: string;
 }>;
 
 /** One live key: a scheduler of its own, and since when it has had nothing to do. */
@@ -63,7 +63,7 @@ export class Group {
       effects: options.effects,
       gracefulShutdownPeriod:
         policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
-      nextReservation: options.nextReservation,
+      claimantId: options.claimantId,
       behind: (gate) => (this.#member = globalLimit?.join(gate)) ?? gate,
       onIdle: () => this.touch(),
     });

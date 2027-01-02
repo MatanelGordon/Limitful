@@ -161,8 +161,6 @@ export class Coalescer {
     call: SharedCall,
     reason: unknown,
   ): void {
-    // The abort of an earlier caller may have ended this one as well.
-    if (!shared.callers.has(caller)) return;
     this.#detach(shared, caller, call.scheduler);
     caller.settle({ ok: false, error: cancelledBy(caller.id, shared.job) });
     if (shared.callers.size > 0) return;

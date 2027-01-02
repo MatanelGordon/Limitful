@@ -361,6 +361,163 @@ describe("batches the controller holds back", () => {
   });
 });
 
+const waiting = (options: Parameters<typeof holding>[0] = {}) => {
+  const clock = new VirtualClock(0);
+  const all = holding({
+    controller: createRateController({ concurrency: 1, clock }),
+    maxBatchSize: 2,
+    maxConcurrentBatches: 3,
+    overflow: { type: "wait", maxWaiting: 10 },
+    clock,
+    ...options,
+  });
+  return { ...all, clock };
+};
+
+describe("callers that waited for a batch the controller held back", () => {
+  // AA-005, D-047
+  it("wait for others when they are the first in an empty queue", async () => {
+    const { accumulator, batches, clock, submit } = waiting();
+    for (const id of ids(1, 5)) void submit(id);
+    expect(accumulator.snapshot().waitingForQueue).toBe(1);
+    await batches.finish(0);
+    void submit(6);
+    void submit(7);
+    await batches.finish(1);
+    await batches.finish(2);
+    expect(batches.calls).toEqual([
+      [1, 2],
+      [3, 4],
+      [5, 6],
+    ]);
+    await clock.advance(100);
+    expect(batches.calls[3]).toEqual([7]);
+    await batches.finishAll();
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("wait no longer than the interval", async () => {
+    const { batches, clock, submit } = waiting();
+    for (const id of ids(1, 5)) void submit(id);
+    await batches.finish(0);
+    await batches.finish(1);
+    await clock.advance(99);
+    expect(batches.calls).toHaveLength(2);
+    await clock.advance(1);
+    expect(batches.calls[2]).toEqual([5]);
+  });
+
+  // AA-006, D-046: more callers wait than the queue can hold, so there is a backlog
+  it("start at once while others still wait behind them", async () => {
+    const { batches, clock, submit } = waiting({
+      controller: createRateController({ concurrency: 5 }),
+      maxBatchSize: 3,
+      maxConcurrentBatches: 5,
+    });
+    for (const id of ids(1, 6)) void submit(id);
+    await clock.advance(100);
+    expect(batches.calls.slice(0, 2)).toEqual([
+      [1, 2],
+      [3, 4],
+    ]);
+  });
+
+  // AA-028, AA-032, D-131
+  it("are sent at once after a flush", async () => {
+    const { accumulator, batches, clock, submit } = waiting();
+    const triggers: string[] = [];
+    accumulator.subscribe((event) => {
+      if (event.type === "batch-started") triggers.push(event.trigger);
+    });
+    for (const id of ids(1, 5)) void submit(id);
+    let isFlushed = false;
+    const flushed = accumulator.flush().then((result) => {
+      isFlushed = result.ok;
+    });
+    await batches.finish(0);
+    await batches.finish(1);
+    expect(batches.calls).toEqual([[1, 2], [3, 4], [5]]);
+    expect(isFlushed).toBe(false);
+    await batches.finish(2);
+    await flushed;
+    expect(isFlushed).toBe(true);
+    expect(triggers).toEqual(["size", "size", "flush"]);
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  // AA-018, AA-019
+  it.each(["drain", "cancel-pending"] as const)(
+    "are cancelled by a close with %s",
+    async (mode) => {
+      const { accumulator, batches, clock, submit } = waiting();
+      const results = ids(1, 5).map((id) => submit(id));
+      const closed = accumulator.close({ mode });
+      await batches.finishAll();
+      await closed.orThrow();
+      const isDrained = mode === "drain";
+      expect(batches.calls).toEqual(
+        isDrained
+          ? [
+              [1, 2],
+              [3, 4],
+            ]
+          : [[1, 2]],
+      );
+      expect((await Promise.all(results)).map((it) => it.ok)).toEqual(
+        ids(1, 5).map((id) => isDrained && id < 5),
+      );
+      expect(await results[4]).toMatchObject({
+        error: {
+          type: "cancelled",
+          stage: "pre-admission",
+          reason: "shutdown",
+        },
+      });
+      expect(accumulator.snapshot()).toMatchObject({
+        state: "closed",
+        queued: 0,
+        waitingForQueue: 0,
+        inFlightBatches: 0,
+      });
+      expect(clock.pendingTimers).toBe(0);
+    },
+  );
+});
+
+describe("retries around the batch function", () => {
+  // D-261
+  it("are one job of the controller, which holds its slot during the backoff", async () => {
+    const clock = new VirtualClock(0);
+    const controller = createRateController({ concurrency: 1, clock });
+    let calls = 0;
+    const accumulator = createAsyncAccumulator(
+      withRetry(
+        (inputs: readonly Item[]): ItemResult[] => {
+          if (++calls === 1) throw new Error("first");
+          return inputs.map(done);
+        },
+        { clock },
+      ),
+      {
+        maxBatchSize: 1,
+        accumulationInterval: milliseconds(1),
+        controller,
+        clock,
+      },
+    );
+    const result = accumulator.submit(item(1));
+    await settle();
+    expect(calls).toBe(1);
+    expect(controller.snapshot().inFlight).toBe(1);
+    await clock.advance(100);
+    expect(await result.orThrow()).toBe("done 1");
+    expect(controller.snapshot()).toMatchObject({
+      inFlight: 0,
+      totals: { started: 1, succeeded: 1 },
+    });
+  });
+});
+
 describe("a controller that breaks the contract", () => {
   it("fails a batch it reports done without calling it", async () => {
     const calls: Call[] = [];
@@ -429,22 +586,60 @@ describe("a controller that breaks the contract", () => {
   });
 });
 
+const reasonOf = (batches: ManualBatches): unknown =>
+  batches.contexts[0]?.signal.reason;
+
 describe("the signal of a batch", () => {
-  it("says why it was aborted", async () => {
+  it.each(["batch-timeout", "shutdown"] as const)(
+    "says that it was aborted by a %s",
+    async (by) => {
+      const clock = new VirtualClock(0);
+      const { accumulator, batches, submit } = setupBySize({
+        controller: createRateController({ concurrency: 1, clock }),
+        batchExecutionTimeout: seconds(1),
+        maxBatchSize: 1,
+        clock,
+      });
+      void submit(1);
+      if (by === "shutdown") void accumulator.close({ mode: "cancel-pending" });
+      else await clock.advance(1_000);
+      const { batchId } = batches.contexts[0] ?? {};
+      expect(reasonOf(batches)).toBeInstanceOf(LimitfulException);
+      expect(reasonOf(batches)).toMatchObject({
+        error: { type: "batch-stopped", batchId, by },
+      });
+      await batches.finish(0);
+    },
+  );
+
+  it("says that the controller gave up, or why in its own words", async () => {
+    const early = setupBySize({
+      controller: controllerThat(async (call) => {
+        void call();
+        return { ok: true };
+      }),
+      maxBatchSize: 1,
+    });
+    void early.submit(1);
+    await settle();
+    expect(reasonOf(early.batches)).toMatchObject({
+      error: { type: "batch-stopped", by: "controller" },
+    });
+
     const clock = new VirtualClock(0);
-    const { batches, submit } = setupBySize({
-      controller: createRateController({ concurrency: 1, clock }),
-      batchExecutionTimeout: seconds(1),
+    const slow = setupBySize({
+      controller: createRateController({
+        concurrency: 1,
+        executionTimeout: seconds(1),
+        clock,
+      }),
       maxBatchSize: 1,
       clock,
     });
-    void submit(1);
+    void slow.submit(1);
     await clock.advance(1_000);
-    const { reason } = batches.contexts[0]?.signal ?? {};
-    expect(reason).toBeInstanceOf(LimitfulException);
-    expect(reason).toMatchObject({
-      error: { type: "batch-stopped", stage: "batch-timeout" },
+    expect(reasonOf(slow.batches)).toMatchObject({
+      error: { type: "timed-out", stage: "execution" },
     });
-    await batches.finish(0, [done(item(1))]);
   });
 });

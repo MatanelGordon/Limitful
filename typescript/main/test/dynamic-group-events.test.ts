@@ -88,6 +88,16 @@ describe("the order of events", () => {
         throw new Error("still busy");
       };
     };
+    const asked: string[] = [];
+    const { claim, forgetRule } = scope;
+    scope.claim = (request, options) => {
+      asked.push(`claim ${request.identity.controllerId}`);
+      return claim(request, options);
+    };
+    scope.forgetRule = (claimant) => {
+      asked.push(`forget ${claimant}`);
+      forgetRule(claimant);
+    };
     const { clock, controller, events, finishAll, run } = setup({
       configureGroup: () => ({ ...rate(), synchronization: scope }),
     });
@@ -101,10 +111,16 @@ describe("the order of events", () => {
     });
     await clock.advance(TTL);
     expect(events.slice(from, from + 4).map(named)).toEqual([
-      "synchronization-failed:a",
       "group-evicted:a",
+      "synchronization-failed:a",
       "group-created:a",
       "job-queued:a",
+    ]);
+    // SP-015: the scope hears of both in the same order.
+    expect(asked).toEqual([
+      `claim ${controller.id}/1`,
+      `forget ${controller.id}/1`,
+      `claim ${controller.id}/2`,
     ]);
   });
 

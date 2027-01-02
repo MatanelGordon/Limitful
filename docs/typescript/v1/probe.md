@@ -29,12 +29,16 @@ you get:
 | Field | Meaning |
 | --- | --- |
 | `value` | What the last successful read returned |
-| `isFresh` | False once the value is as old as `freshFor`. Time in which the computer slept counts too |
+| `isFresh` | False once the value is as old as `freshFor` |
 | `sampledAt` | When that read ended, in the milliseconds of the probe's clock |
 | `generation` | 1 for the first value, and one higher for each later one |
 
 A failed read never removes the last good value. Look at `isFresh` if an old value
 is a problem.
+
+With the system clock, time in which the computer slept counts for `isFresh` too. So
+does setting the computer's time forward: it makes values old. Neither of the two
+causes a `stale` event at that moment.
 
 `current()` and `snapshot()` return the same object until something in it changes. In
 React, you can therefore pass them on:
@@ -46,8 +50,9 @@ React, you can therefore pass them on:
   same step shares it.
 - The next one starts `every` after the last one has **ended**. One probe never
   reads twice at the same time.
-- `refresh()` does not wait for the interval. While a refresh is running, it asks
-  for one more after it. All callers share that one.
+- `refresh()` does not wait for the interval. If a refresh waits for its read, it
+  shares that one. Once the refresh has begun to read, it asks for one more after it.
+  All callers share that one.
 - Nothing is made up for. If the event loop was blocked for a minute, one read
   follows, not twelve.
 
@@ -100,7 +105,7 @@ the call, the attempt is not repeated unless `classify` says so.
 | --- | --- |
 | `retry-exhausted` | No attempt succeeded. `errors` holds the error of each |
 | `timed-out`, stage `refresh` | `timeout` passed. `errors` holds the attempts that ended before |
-| `timed-out`, stage `queue-wait` | `timeout` passed before the [scheduler](#many-probes) had a place. Nothing was read |
+| `timed-out`, stage `queue-wait` | `timeout` passed, most of it in line for a place in the [scheduler](#many-probes). Nothing was read |
 | The failure itself | The first attempt failed and may not be repeated |
 | `retry-policy-threw` | `classify` or `backoff` threw or returned something unusable |
 | `cancelled` | The probe was closed |
@@ -149,12 +154,13 @@ health.subscribe((event) => {
 | `initialized` | The first value arrived. Once per probe |
 | `updated` | A later value arrived, also if it is the same |
 | `attempt-failed` | One attempt failed. `nextDelay` is the wait before the next one |
-| `refresh-failed` | A whole refresh failed, also if it only waited for a place |
+| `refresh-failed` | A whole refresh failed. If it only waited for a place, at most once per `every` |
 | `stale` | The value is now as old as `freshFor` |
 | `closed` | The probe has closed |
 
 `snapshot()` has `state`, `current`, `history`, `lastAttemptAt`, `lastFailure` and
-`isRefreshing`. A success clears `lastFailure`.
+`isRefreshing`. A success clears `lastFailure`. `isRefreshing` is also true while a
+refresh waits for a place in a [scheduler](#many-probes) or for its next attempt.
 
 ## Many probes
 
@@ -175,10 +181,15 @@ await scheduler.close().orThrow();
 - Each probe keeps its own interval, value and events.
 - At most `maxConcurrentRefreshes` reads run at once. The default, `Infinity`, is no
   limit. A probe that waits between two attempts does not count.
+- Probes wait in line for a place, in the order in which they came due. Only a
+  repeated attempt goes ahead.
 - A read that timed out counts until your function has really ended. Pass the
   `signal` on, or one hung read can hold up the other probes.
 - A probe that finds no place within its `timeout` reports `refresh-failed` and keeps
-  its turn. That does not count as a failure of its source.
+  its turn. While it goes on waiting, it repeats that at most once per `every`, and
+  `lastFailure` keeps an earlier error of the source. A `refresh()` still ends in time.
+- A refresh that lost more than half of its `timeout` in line does not count as a
+  failure of its source.
 - `close()` closes all its probes. `drain`, the default, first finishes running
   refreshes and those a caller waits for. `cancel-pending` cancels them. Both wait
   for every read to end.
@@ -188,7 +199,9 @@ await scheduler.close().orThrow();
 
 In a browser, a hidden tab does not refresh. If a refresh came due meanwhile, the
 probe reads once when the tab is visible again. It also reads when the network is
-back. The first read and your own `refresh()` calls run in a hidden tab too.
+back. The first read and your own `refresh()` calls run in a hidden tab too. With
+`maxConcurrentRefreshes`, they are put off until the tab is visible if they find no
+place within their `timeout`.
 
 In Node.js, the timers of a probe do not keep the process alive. A server does, so
 this matters only for a script with nothing else to do. If a read fails there, Node
@@ -208,12 +221,26 @@ if (result.ok) showHealth(result.value);
 
 ## Types
 
-`createProbe` finds the types from your function. To write a helper around it, use
-these. `Returned` is what your function returns, awaited:
+`createProbe` finds the types from your function. A helper around it can return
+`Probe<T>`, and options can be shared as `ProbeOptions`:
+
+```ts
+const watch = <T>(read: (context: ProbeContext) => Promise<T>): Probe<T> =>
+  createProbe(read, { every: seconds(5), attemptTimeout: seconds(1) });
+```
+
+Such a helper is for functions that return the value itself. If it should also take
+the result of a [controlled call](./controller.md#results-and-promises), let it return
+`Probe<ProbeValue<T>, ProbeFailure<T>>`. Otherwise its type promises a result where the
+probe holds the value in it.
+
+`Returned` is what your function returns, awaited:
 
 | Type | Meaning |
 | --- | --- |
 | `Probe<Value, Failure>` | The probe |
+| `ProbeContext` | What your function receives |
+| `ProbeOptions<Failure>` | The options. Without `Failure`, for functions that are not controlled |
 | `ProbeValue<Returned>` | The type of the stored value |
 | `ProbeFailure<Returned>` | The errors of one attempt |
 | `ProbeClosedError` | The `controller-closed` error of a closed probe |

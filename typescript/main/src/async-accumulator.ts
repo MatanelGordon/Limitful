@@ -28,9 +28,18 @@ export type BatchContext = Readonly<{
   /**
    * Aborted when the batch times out, the accumulator stops running work, or the
    * controller gives up on the batch. Its `reason` is a `LimitfulException` whose
-   * `error` says which.
+   * `error` is a {@link BatchStoppedError}, or the controller's own error if the
+   * controller stopped the batch itself.
    */
   signal: AbortSignal;
+}>;
+
+/** Why the signal of a batch aborted. */
+export type BatchStoppedError = Readonly<{
+  type: "batch-stopped";
+  batchId: string;
+  /** `controller` means that the controller answered before the batch had ended. */
+  by: "batch-timeout" | "shutdown" | "controller";
 }>;
 
 /**
@@ -107,7 +116,7 @@ export type CompensationContext<
     result: Result<Value, Failure> | undefined;
   }>[];
   /** What ended the whole batch early, if anything did. */
-  interruptedBy: "batch-timeout" | "shutdown" | "controller" | undefined;
+  interruptedBy: BatchStoppedError["by"] | undefined;
   /** Why the batch failed in the end, or undefined if it succeeded. */
   error: BatchError | undefined;
 }>;
@@ -145,6 +154,10 @@ export type AsyncAccumulatorOptions<
      * A batch that fails is a failed job there, as `task-threw`. Its `cause` is a
      * `LimitfulException` with the batch's `error` and, as `cause`, what the batch
      * function threw.
+     *
+     * To retry, put `withRetry` around the batch function. All attempts are then
+     * one job, which keeps its slot between them. A controller that repeats the
+     * job does not repeat the batch: it gets the same failure again.
      */
     controller?: BatchController | undefined;
     clock?: Clock | undefined;

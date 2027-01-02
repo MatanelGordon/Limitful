@@ -32,7 +32,7 @@ export class LocalLimit {
   readonly #answers = new RecentMap<Answer>(REMEMBERED_ANSWERS);
   readonly #listeners = new Set<Readonly<{ listener: () => void }>>();
   #meter: SharedMeter | undefined;
-  /** Someone was told to wait for a signal. */
+  /** A claim was denied since listeners were last told to ask again. */
   #isAwaited = false;
 
   constructor(share: (limit: number) => number) {
@@ -84,6 +84,11 @@ export class LocalLimit {
     if (this.#isAwaited) this.signal();
   }
 
+  forgetRule(controllerId: string): void {
+    const mayAllowMore = this.#meter?.forget(controllerId) ?? false;
+    if (mayAllowMore && this.#isAwaited) this.signal();
+  }
+
   onChange(listener: () => void): () => void {
     const entry = { listener };
     this.#listeners.add(entry);
@@ -123,10 +128,7 @@ export class LocalLimit {
         limit !== undefined &&
         (this.#sets.get(name)?.size ?? 0) >= this.#slotsOf(limit),
     );
-    if (isFull) {
-      this.#isAwaited = true;
-      return this.#deny(key, { type: "when-signalled" });
-    }
+    if (isFull) return this.#deny(key, { type: "when-signalled" });
     const claim = grant(request);
     this.#hold(key, request, claim);
     return { type: "granted", claim };
@@ -152,7 +154,6 @@ export class LocalLimit {
           delay: (at - now) as Duration,
         });
       }
-      this.#isAwaited = true;
       return this.#deny(key, { type: "when-signalled" });
     }
     const spend = meter.spend(request.cost, weight, now);
@@ -167,16 +168,15 @@ export class LocalLimit {
   ): ClaimDecision {
     const decision = { type: "denied", retry } as const;
     this.#answers.set(key, { decision });
+    this.#isAwaited = true;
     return decision;
   }
 
-  #meterFor({ epoch, rule }: ThroughputClaim, now: number): SharedMeter {
-    if (this.#meter === undefined) {
-      this.#meter = new SharedMeter(rule, epoch, now);
-    } else {
-      this.#meter.follow(rule, epoch, now);
-    }
-    return this.#meter;
+  #meterFor(request: ThroughputClaim, now: number): SharedMeter {
+    const { epoch, identity, rule } = request;
+    const meter = (this.#meter ??= new SharedMeter(rule, now));
+    meter.follow(identity.controllerId, { rule, epoch }, now);
+    return meter;
   }
 
   #slotsOf(limit: number): number {

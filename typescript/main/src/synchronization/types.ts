@@ -1,6 +1,6 @@
 import type { Clock } from "../clock.js";
 import type { Duration } from "../duration.js";
-import type { LimitfulPromise } from "../result.js";
+import type { LimitfulPromise, Result } from "../result.js";
 import type { ThroughputRule } from "../throughput-rule.js";
 
 /**
@@ -46,6 +46,10 @@ export type SynchronizationHealth = "healthy" | "degraded";
  * across processes and restarts.
  */
 export type ClaimIdentity = Readonly<{
+  /**
+   * The `id` of the controller. Each group of a dynamic group controller counts
+   * as a controller of its own, so the number of the group follows the `id`.
+   */
   controllerId: string;
   /** For correlation only. Callers choose it, so two jobs may have the same one. */
   jobId: string;
@@ -76,9 +80,16 @@ export type SynchronizationClaim =
       cost: number;
       rule: ThroughputRule;
       /**
-       * Starts at 1 and rises with every `update()` of the controller. A claim
-       * with an older epoch than the scope has seen is decided by the newer
-       * rule. A changed rule never makes credit available at once.
+       * Starts at 1 and rises with every `update()` of the controller. It orders
+       * the rules of that one controller: a claim with an older epoch than the
+       * scope has seen from it is decided by the newer rule. It says nothing
+       * about other controllers.
+       *
+       * While controllers of a scope have different rules, the strictest one
+       * decides every claim: the rule that lets the fewest jobs of cost 1 start
+       * over time, and among equal ones the fewest at once. A controller takes
+       * part from its first claim until `forgetRule` or the end of its process.
+       * A changed rule never makes credit available at once.
        */
       epoch: number;
     }>;
@@ -134,7 +145,8 @@ export interface SynchronizationScope {
   readonly capabilities: ReadonlySet<SynchronizationCapability>;
 
   /**
-   * Asks for permission to start one job. Repeating a claim with the same
+   * Asks for permission to start one job. Any promise of a plain
+   * {@link Result} will do as the answer. Repeating a claim with the same
    * identity returns the original decision and takes nothing more.
    *
    * It always settles, so every backend call needs a timeout. An unreachable
@@ -144,7 +156,7 @@ export interface SynchronizationScope {
   claim(
     request: SynchronizationClaim,
     options: Readonly<{ signal: AbortSignal }>,
-  ): LimitfulPromise<ClaimDecision, SynchronizationError>;
+  ): PromiseLike<Result<ClaimDecision, SynchronizationError>>;
 
   /**
    * Gives a claim back. Repeating it, or releasing a claim that is not held, is
@@ -154,7 +166,15 @@ export interface SynchronizationScope {
   release(
     claim: GrantedClaim,
     options: Readonly<{ signal: AbortSignal }>,
-  ): LimitfulPromise<void, SynchronizationError>;
+  ): PromiseLike<Result<void, SynchronizationError>>;
+
+  /**
+   * The {@link ThroughputRule} this controller has used so far no longer
+   * applies. Called when the controller closes and when its rule is updated. The
+   * next claim brings the new rule. Repeating it is harmless, and it must not
+   * throw. A scope without throughput claims has nothing to do here.
+   */
+  forgetRule(controllerId: string): void;
 
   snapshot(): CoordinatedSnapshot;
 
@@ -232,4 +252,9 @@ export interface InMemoryScope extends SynchronizationScope {
 export interface InMemorySynchronization extends SynchronizationProvider {
   readonly mode: "in-process";
   scope(name: string): InMemoryScope;
+  /**
+   * Lets waiting jobs ask again because `share` may now return more. Without
+   * it, they only notice when something else happens.
+   */
+  shareChanged(): void;
 }
