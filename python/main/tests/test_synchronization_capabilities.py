@@ -4,7 +4,7 @@ These prove the helper. That a controller calls it before accepting work is
 proven with the controllers.
 """
 
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -159,3 +159,17 @@ def test_passing_something_that_is_not_a_scope_says_how_to_get_one() -> None:
             RATE_CAPABILITIES,
             utility="RateController",
         )
+
+
+@pytest.mark.parametrize(
+    "declared", [["membership"], "membership health-and-degradation", None], ids=type
+)
+def test_capabilities_that_are_not_a_set_name_the_scope(declared: Any) -> None:
+    with pytest.raises(TypeError, match="scope 'partner-api' must declare its capabilities"):
+        require_capabilities(DeclaringScope(declared), RATE_CAPABILITIES, utility="RateController")
+
+
+def test_a_plain_set_of_capabilities_is_accepted() -> None:
+    declared: Any = set(RATE_CAPABILITIES)
+
+    require_capabilities(DeclaringScope(declared), RATE_CAPABILITIES, utility="RateController")

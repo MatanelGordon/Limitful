@@ -351,3 +351,50 @@ def test_a_late_subscriber_gets_nothing_emitted_before_it_subscribed() -> None:
     hub.emit(_state("one"))
 
     assert late == ["emitted-after"]
+
+
+def test_a_batch_is_delivered_whole_before_anything_a_listener_emits() -> None:
+    hub = EventHub()
+    first: list[str] = []
+    second: list[str] = []
+
+    def reply(event: LimitfulEvent) -> None:
+        first.append(event.source)
+        if event.source == "one":
+            hub.emit_all([_state("reply-1"), _state("reply-2")])
+        if event.source == "reply-1":
+            hub.emit(_state("later"))
+
+    hub.subscribe(reply)
+    hub.subscribe(lambda event: second.append(event.source))
+
+    hub.emit_all([_state("one"), _state("two")])
+
+    assert first == second == ["one", "two", "reply-1", "reply-2", "later"]
+
+
+def test_a_listener_added_during_a_batch_gets_none_of_it() -> None:
+    hub = EventHub()
+    late: list[str] = []
+
+    def join(event: LimitfulEvent) -> None:
+        if event.source == "one":
+            hub.subscribe(lambda later: late.append(later.source))
+
+    hub.subscribe(join)
+
+    hub.emit_all([_state("one"), _state("two")])
+    hub.emit(_state("three"))
+
+    assert late == ["three"]
+
+
+def test_an_empty_batch_and_no_listeners_do_nothing() -> None:
+    hub = EventHub()
+    hub.emit_all([_state("unheard")])
+    seen: list[LimitfulEvent] = []
+    hub.subscribe(seen.append)
+
+    hub.emit_all([])
+
+    assert seen == []

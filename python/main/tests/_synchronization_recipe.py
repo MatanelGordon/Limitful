@@ -4,16 +4,19 @@ The two classes are copied from the page. Only `httpx` is a stand-in.
 """
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import Callable
 from types import TracebackType
 from typing import Literal, Self
+from urllib.parse import quote
 
 import _synchronization_httpx as httpx
 
 from limitful import (
     Capability,
     ClaimDecision,
+    ClaimIdentity,
     DeniedClaim,
     GrantedClaim,
     LimitfulEvent,
@@ -43,7 +46,6 @@ class CoordinationScope:
         self._service = service
         self._name = name
         self._changed = asyncio.Event()
-        self._before_denial = self._changed
 
     @property
     def name(self) -> str:
@@ -55,12 +57,10 @@ class CoordinationScope:
 
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         # PUT by claim id is idempotent: repeating an uncertain claim returns the first answer.
-        # Concurrency only: this scope declares no rate capability, so request.period is None.
-        changed = self._changed  # read before asking: a release during the request must count
-        url = f"/scopes/{self._name}/claims/{request.identity.claim_id}"
+        # Concurrency only: this scope declares no rate capability, so request.rate is None.
+        url = self._url(request.identity)
         response = await self._service.call("PUT", url, {"limit": request.limit})
         if response.status_code == 409:  # full
-            self._before_denial = changed
             retry_after = response.headers.get("Retry-After")
             if retry_after is None:
                 return DeniedClaim(retry="when-signalled")  # ask again after wait_changed()
@@ -68,13 +68,17 @@ class CoordinationScope:
         return GrantedClaim(identity=request.identity)
 
     async def release(self, claim: GrantedClaim, /) -> None:
-        url = f"/scopes/{self._name}/claims/{claim.identity.claim_id}"
+        url = self._url(claim.identity)
         await self._service.call("DELETE", url, None)  # 404 counts as released: idempotent
         self.signal()
 
     async def wait_changed(self) -> None:
-        # Not self._changed: a release since the denied request has already replaced it.
-        await self._before_denial.wait()
+        # The event is read before the first suspension, as the contract requires.
+        await self._changed.wait()
+
+    def _url(self, identity: ClaimIdentity) -> str:
+        # Job ids are free text: unquoted, "a?id=1" and "a?id=2" would be one claim.
+        return f"/scopes/{quote(self._name, safe='')}/claims/{quote(identity.claim_id, safe='')}"
 
     def signal(self) -> None:
         self._changed.set()  # wake every waiter, then start a new generation
@@ -148,7 +152,12 @@ class CoordinationService:
         else:
             return
         for listener in list(self._listeners):
-            listener(event)
+            try:
+                listener(event)
+            except Exception as error:  # a listener must not change what a claim does
+                asyncio.get_running_loop().call_exception_handler(
+                    {"message": "a coordination listener raised", "exception": error}
+                )
 
     async def _beat(self) -> None:
         while True:
@@ -165,7 +174,9 @@ class CoordinationService:
         if self._heartbeat is not None:
             self._heartbeat.cancel()
             self._heartbeat = None
-            await self.call("DELETE", f"/instances/{self._incarnation}", None)
+            # If the service is down, the instance expires by its ttl instead.
+            with contextlib.suppress(httpx.HTTPError):
+                await self.call("DELETE", f"/instances/{self._incarnation}", None)
 
     async def __aenter__(self) -> Self:
         self._heartbeat = asyncio.create_task(self._beat())

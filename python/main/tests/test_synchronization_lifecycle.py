@@ -10,6 +10,7 @@ from limitful import (
     ControllerClosedError,
     GrantedClaim,
     InMemorySynchronization,
+    ScopeStatus,
     StateChanged,
     SynchronizationClaim,
     SynchronizationScope,
@@ -98,7 +99,29 @@ async def test_closing_wakes_whoever_waits_and_later_waits_return_at_once() -> N
     await settle()
 
     assert waiter.done()
-    await asyncio.wait_for(scope.wait_changed(), timeout=1)
+    later = asyncio.create_task(scope.wait_changed())
+    await settle()
+    assert later.done()
+
+
+async def test_waiting_on_a_closed_provider_still_yields_to_the_loop() -> None:
+    provider = InMemorySynchronization()
+    scope = provider.scope("s")
+    await provider.aclose()
+    waiting = scope.wait_changed()
+
+    waiting.send(None)  # suspends once: a loop around claim and wait cannot spin
+    waiting.close()
+
+
+async def test_a_closed_provider_still_reports_healthy() -> None:
+    provider = InMemorySynchronization()
+    scope = provider.scope("s")
+
+    await provider.aclose()
+
+    assert scope.status() == ScopeStatus("local", "healthy", 1)
+    assert provider.snapshot().state == "healthy"
 
 
 async def test_leaving_the_block_closes_it(recorder: EventRecorder, clock: ManualClock) -> None:
@@ -123,7 +146,11 @@ def test_it_works_on_one_event_loop_only() -> None:
     async def use() -> None:
         await scope.claim(REQUEST)
 
+    async def give_back() -> None:
+        await scope.release(GrantedClaim(identity=IDENTITY))
+
     asyncio.run(use())
 
-    with pytest.raises(RuntimeError, match="another event loop"):
-        asyncio.run(use())
+    for operation in (use, give_back):
+        with pytest.raises(RuntimeError, match="another event loop"):
+            asyncio.run(operation())

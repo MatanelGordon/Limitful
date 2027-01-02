@@ -1,6 +1,8 @@
 """A provider written by a user, as the page shows it, against the contract."""
 
 import asyncio
+from typing import Any
+from urllib.parse import quote
 
 import _synchronization_httpx as httpx
 import pytest
@@ -10,6 +12,7 @@ from limitful import (
     ClaimIdentity,
     DeniedClaim,
     GrantedClaim,
+    LimitfulEvent,
     SynchronizationClaim,
     SynchronizationDegraded,
     SynchronizationProvider,
@@ -23,7 +26,7 @@ IDENTITY = ClaimIdentity(
     scope="exports", instance_incarnation="i", controller="c", job_id="j", reservation=0
 )
 REQUEST = SynchronizationClaim(identity=IDENTITY, limit=10)
-CLAIM_URL = f"/scopes/exports/claims/{IDENTITY.claim_id}"
+CLAIM_URL = f"/scopes/exports/claims/{quote(IDENTITY.claim_id, safe='')}"
 
 
 def test_the_recipe_has_the_shape_of_a_provider() -> None:
@@ -82,24 +85,79 @@ async def test_a_release_while_the_denied_claim_was_in_flight_is_not_lost() -> N
         return httpx.Response(409)
 
     scope: CoordinationScope = CoordinationService(httpx.AsyncClient(full_then_released)).scope("e")
-    assert await scope.claim(REQUEST) == DeniedClaim(retry="when-signalled")
-
     waiter = asyncio.create_task(scope.wait_changed())
+    await asyncio.sleep(0)  # the controller's rule: the waiter has its turn first
+
+    assert await scope.claim(REQUEST) == DeniedClaim(retry="when-signalled")
     await settle()
 
     assert waiter.done()
 
 
-async def test_a_release_between_a_denial_and_the_wait_is_not_lost() -> None:
+async def test_a_later_denial_does_not_hide_an_earlier_release() -> None:
     http = httpx.AsyncClient(lambda method, url: httpx.Response(409))
     scope: CoordinationScope = CoordinationService(http).scope("e")
+    first = asyncio.create_task(scope.wait_changed())
+    await asyncio.sleep(0)
     await scope.claim(REQUEST)
-    waiter = asyncio.create_task(scope.wait_changed())
 
-    scope.signal()  # before the waiter has run its first step
+    scope.signal()
+    await scope.claim(REQUEST)  # somebody else is denied after the release
     await settle()
 
-    assert waiter.done()
+    assert first.done()
+
+
+async def test_url_characters_in_names_cannot_merge_two_claims() -> None:
+    http = httpx.AsyncClient()
+    service = CoordinationService(http)
+    jobs = ["https://x/?id=1", "https://x/?id=2", "a/b", "a%2Fb", "a#b"]
+
+    for name in ("v?1", "v?2"):
+        for job_id in jobs:
+            identity = ClaimIdentity(
+                scope=name, instance_incarnation="i", controller="c", job_id=job_id, reservation=0
+            )
+            claim = SynchronizationClaim(identity=identity, limit=10)
+            await service.scope(name).claim(claim)
+
+    paths = [url for _, url, _ in http.requests]
+    assert len(set(paths)) == len(jobs) * 2
+    for path in paths:
+        assert "?" not in path and "#" not in path
+        assert path.count("/") == 4  # /scopes/<name>/claims/<claim id>
+
+
+async def test_closing_while_the_service_is_down_does_not_raise() -> None:
+    http = httpx.AsyncClient(lambda method, url: httpx.Response(body={"live": 1}))
+    service = CoordinationService(http)
+
+    async with service:
+        await settle()
+        http.down = True
+    await settle()
+
+    assert service.status().state == "degraded"
+
+
+async def test_a_listener_that_raises_does_not_change_what_a_claim_does(
+    loop_errors: list[dict[str, Any]],
+) -> None:
+    def broken(event: LimitfulEvent) -> None:
+        raise LookupError("listener bug")
+
+    http = httpx.AsyncClient()
+    service = CoordinationService(http)
+    service.subscribe(broken)
+    scope = service.scope("exports")
+
+    http.down = True
+    with pytest.raises(httpx.HTTPError):
+        await scope.claim(REQUEST)
+    http.down = False
+    assert await scope.claim(REQUEST) == GrantedClaim(identity=IDENTITY)
+
+    assert [type(context["exception"]) for context in loop_errors] == [LookupError, LookupError]
 
 
 # The provider half of the failure rule: it raises, and reports the change once.

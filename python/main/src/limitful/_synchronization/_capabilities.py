@@ -1,6 +1,7 @@
 """What each controller requires of a scope, and the check at construction (D-150)."""
 
-from typing import get_args
+from collections.abc import Set as AbstractSet
+from typing import cast, get_args
 
 from ._types import Capability, SynchronizationScope
 
@@ -32,6 +33,15 @@ GROUPED_CAPABILITIES: frozenset[Capability] = LOOSE_CAPABILITIES | frozenset[Cap
 )
 
 
+def _declared(capabilities: object, scope_name: str) -> AbstractSet[object]:
+    if not isinstance(capabilities, AbstractSet):
+        raise TypeError(
+            f"scope {scope_name!r} must declare its capabilities as a frozenset, "
+            f"got {type(capabilities).__name__}"
+        )
+    return cast("AbstractSet[object]", capabilities)
+
+
 def require_capabilities(
     scope: SynchronizationScope, needed: frozenset[Capability], *, utility: str
 ) -> None:
@@ -46,7 +56,8 @@ def require_capabilities(
         )
     if scope.status().mode == "loose":
         needed = LOOSE_CAPABILITIES
-    missing = (needed | LOOSE_CAPABILITIES) - scope.capabilities
+    declared = _declared(scope.capabilities, scope.name)
+    missing = {name for name in needed | LOOSE_CAPABILITIES if name not in declared}
     if missing:
         # In the order of the Literal, so the message is stable.
         names = ", ".join(repr(name) for name in get_args(Capability) if name in missing)
