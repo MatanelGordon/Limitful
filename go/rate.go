@@ -1,0 +1,211 @@
+package limitful
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"time"
+)
+
+// RateController runs at most a fixed number of jobs at once and keeps the
+// others in a bounded queue. It limits concurrency, not starts per second, and
+// never retries. Create one with [NewRateController] and share it: it is safe
+// for concurrent use.
+type RateController struct {
+	engine  *engine
+	slots   *slots   // the engine's gate, guarded by its lock
+	sampler *sampler // nil without WithSample
+	hub     *eventHub
+	closing atomic.Bool
+	done    chan struct{}
+}
+
+var _ JobController = (*RateController)(nil)
+
+// NewRateController returns a controller that runs at most concurrency jobs at
+// once. Nothing runs in the background before the first submission.
+//
+// The error matches [ErrInvalidConfig] when concurrency is not positive, an
+// option has an invalid value, or options contradict each other.
+func NewRateController(concurrency int, options ...RateOption) (*RateController, error) {
+	if concurrency <= 0 {
+		return nil, invalid("concurrency", "must be positive, got %d", concurrency)
+	}
+	c, err := resolve(options, RateOption.rateOption)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"WithSynchronization", "WithAdaptive", "WithClassify", "WithSafety"} {
+		if c.has(name) {
+			return nil, invalid(name, "is not supported yet")
+		}
+	}
+	if err := errors.Join(c.checkOverflow(), c.checkSampling()); err != nil {
+		return nil, err
+	}
+	hub := newEventHub(nextID("rate"), c.clock, c.observer)
+	gate := &slots{limit: concurrency}
+	controller := &RateController{
+		engine: newEngine(new(domain), gate, c, hub, ""),
+		slots:  gate,
+		hub:    hub,
+		done:   make(chan struct{}),
+	}
+	if c.sample != nil {
+		controller.sampler = newSampler(controller.engine, gate)
+	}
+	return controller, nil
+}
+
+// checkOverflow refuses waiting-room options that contradict the policy.
+func (c *config) checkOverflow() error {
+	switch {
+	case c.overflow == Wait && !c.has("WithMaxWaiting"):
+		return invalid("WithOverflow", "Wait needs WithMaxWaiting; UnboundedWait goes without a bound")
+	case c.overflow != Wait && c.has("WithMaxWaiting"):
+		return invalid("WithMaxWaiting", "needs WithOverflow(Wait), got %v", c.overflow)
+	case c.overflow == Reject && c.has("WithPreAdmissionTimeout"):
+		return invalid("WithPreAdmissionTimeout", "needs WithOverflow(Wait) or WithOverflow(UnboundedWait)")
+	}
+	return nil
+}
+
+// checkSampling refuses sampling settings that no sampler would use.
+func (c *config) checkSampling() error {
+	for _, name := range []string{"WithSampleInterval", "WithMaxScalingDelta"} {
+		if c.has(name) && c.sample == nil {
+			return invalid(name, "needs WithSample")
+		}
+	}
+	return nil
+}
+
+// Do runs fn on its own goroutine once one of the controller's slots is free,
+// and blocks until it has an outcome. The context passed to fn ends with ctx,
+// with [WithExecutionTimeout], or when a shutdown stops running work.
+//
+// Do returns nil when fn does, and a [*TaskError] when fn fails or panics.
+// Otherwise it returns an [*Error] of one of these categories:
+//
+//   - [ErrQueueFull] or [ErrWaitingRoomFull]: there is no room.
+//   - [ErrTimedOut]: a configured timeout expired at the error's Stage.
+//   - [ErrCancelled]: ctx ended, or a shutdown cancelled the job.
+//   - [ErrClosed]: the controller is shutting down.
+//   - [ErrInvalidConfig]: ctx or fn is nil.
+//
+// The stage of a timeout or cancellation says whether fn is used. At
+// [PreAdmission], [QueueWait] and [Queued] it is never called. At [Execution]
+// and [Executing] it is called exactly once. Do does not wait for it after a
+// cancellation, so at Executing fn may still be running, or may not have been
+// entered yet and then finds its context ended. Its slot stays taken until it
+// returns.
+func (c *RateController) Do(ctx context.Context, fn func(context.Context) error) error {
+	return c.submit(ctx, submission{fn: fn})
+}
+
+// DoWith is [RateController.Do] with options for this one job. It can also
+// return an [*Error] of category [ErrInvalidJobOptions], for any Cost, or
+// [ErrDeadlineUnreachable], for a Deadline that has passed. A Deadline that
+// passes later, while the job waits, is an [ErrTimedOut].
+func (c *RateController) DoWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error {
+	return c.submit(ctx, submission{options: job, fn: fn})
+}
+
+func (c *RateController) submit(ctx context.Context, s submission) error {
+	if c.sampler != nil {
+		c.sampler.begin()
+	}
+	return c.engine.do(ctx, s)
+}
+
+// CanStartNow reports whether a job with these options would start at once. It
+// reserves nothing: the answer may be stale when it arrives, and two callers
+// may both hear yes.
+func (c *RateController) CanStartNow(job JobOptions) bool {
+	_, ok := c.engine.canStart(job)
+	return ok
+}
+
+// EstimatedStartAt returns the current time, as a computed estimate, when the
+// job would start at once. Otherwise it reports false: a slot frees when
+// running work finishes, which the controller cannot know.
+func (c *RateController) EstimatedStartAt(job JobOptions) (StartEstimate, bool) {
+	now, ok := c.engine.canStart(job)
+	if !ok {
+		return StartEstimate{}, false
+	}
+	return StartEstimate{At: now, Kind: EstimateComputed}, true
+}
+
+// Snapshot returns the controller's state now.
+func (c *RateController) Snapshot() RateSnapshot {
+	c.engine.Lock()
+	defer c.engine.Unlock()
+	snapshot := RateSnapshot{QueueSnapshot: c.engine.snapshot()}
+	if c.sampler != nil {
+		snapshot.WorkerSnapshot = c.sampler.snapshot()
+	} else {
+		snapshot.WorkerSnapshot = c.slots.snapshot()
+	}
+	return snapshot
+}
+
+// Subscribe returns a stream of the controller's events that holds up to
+// buffer undelivered ones. Further events are dropped and counted, so a slow
+// receiver never delays a job. Stop the subscription when done.
+func (c *RateController) Subscribe(buffer int) *Subscription { return c.hub.subscribe(buffer) }
+
+// Close refuses new jobs and returns once every running function has returned.
+// Callers waiting outside a full queue get [ErrClosed]. [Drain] first runs the
+// queued jobs. [CancelPending] cancels them, and cancels the contexts of
+// running jobs at once unless [WithGracefulShutdownPeriod] gives them time.
+//
+// Close may be called again: CancelPending cuts a drain in progress short, and
+// every call returns when the one shutdown is over. Do not call it from a job
+// of the same controller or from its observer, which it waits for.
+func (c *RateController) Close(mode ShutdownMode) {
+	c.engine.shut(mode)
+	if c.closing.CompareAndSwap(false, true) {
+		if c.sampler != nil {
+			c.sampler.stop()
+		}
+		c.engine.wait()
+		c.hub.close()
+		close(c.done)
+	}
+	<-c.done
+}
+
+// Done returns a channel that is closed when [RateController.Close] has
+// finished.
+func (c *RateController) Done() <-chan struct{} { return c.done }
+
+// slots is the gate of a concurrency limit: a job holds one slot while its
+// function runs.
+type slots struct {
+	limit int // in force now
+	taken int
+}
+
+func (s *slots) price(requested *int) (int, error) {
+	if requested != nil {
+		return 0, errors.New("a concurrency limit accepts no Cost: every job takes one slot")
+	}
+	return 1, nil
+}
+
+func (s *slots) check(time.Time, int) eligibility {
+	return eligibility{ready: s.taken < s.limit}
+}
+
+func (s *slots) take(time.Time, int)    { s.taken++ }
+func (s *slots) release(time.Time, int) { s.taken-- }
+
+// snapshot describes a limit that nothing adjusts.
+func (s *slots) snapshot() WorkerSnapshot {
+	return WorkerSnapshot{
+		CapacitySnapshot: CapacitySnapshot{Nominal: s.limit, Effective: s.limit, Minimum: 1, Maximum: s.limit},
+		Workers:          s.limit,
+		DesiredWorkers:   s.limit,
+	}
+}
