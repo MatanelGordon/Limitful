@@ -25,7 +25,7 @@ use std::{
 };
 
 use asyncband::completion::{Completer, Completion};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{runtime::Handle, sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use ceiling::Ceiling;
@@ -155,6 +155,8 @@ struct Job {
     expiry: Option<Instant>,
     cancellation: Option<CancellationToken>,
     dedupe: Option<DedupeKey>,
+    /// The runtime the job was submitted from, which can take the timer task.
+    runtime: Option<Handle>,
 }
 
 enum Place {
@@ -455,6 +457,7 @@ impl Engine {
     }
 
     /// Changes the state under the lock, then runs the effects without it.
+    /// The timer task is started or moved as the change requires.
     fn commit<R>(&self, change: impl FnOnce(&Self, &mut State, &mut Effects) -> R) -> R {
         let now = self.clock.now();
         let mut effects = Effects::default();
@@ -463,8 +466,7 @@ impl Engine {
             state.now = state.now.max(now);
             let result = change(self, &mut state, &mut effects);
             self.close_if_done(&mut state, &mut effects);
-            let due = state.next_due();
-            state.timer.arm(due, &self.me, &self.wake);
+            state.arm_timer(&self.me, &self.wake);
             result
         };
         for waker in effects.wakers {
@@ -519,6 +521,21 @@ impl State {
             return Readiness::Blocked;
         }
         self.gate.readiness(cost, self.in_flight, now)
+    }
+
+    /// Makes sure the timer task wakes by the next due moment. When the runtime
+    /// seen last has shut down, the runtime of a job that is left takes the task.
+    fn arm_timer(&mut self, engine: &Weak<Engine>, wake: &Arc<Notify>) {
+        let due = self.next_due();
+        if !self.timer.arm(due, engine, wake) {
+            return;
+        }
+        for runtime in self.jobs.values().filter_map(|job| job.runtime.as_ref()) {
+            self.timer.offer(runtime.clone());
+            if !self.timer.arm(due, engine, wake) {
+                return;
+            }
+        }
     }
 
     /// The next moment at which time alone changes something.

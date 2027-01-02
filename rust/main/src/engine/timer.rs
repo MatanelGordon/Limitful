@@ -34,9 +34,20 @@ impl Timer {
         self.runtime.is_some()
     }
 
-    /// Makes sure the task wakes no later than `due`.
-    pub(super) fn arm(&mut self, due: Option<Instant>, engine: &Weak<Engine>, wake: &Arc<Notify>) {
-        let Some(due) = due else { return };
+    /// Starts the task on this runtime when the one seen last has shut down.
+    pub(super) fn offer(&mut self, runtime: Handle) {
+        self.runtime = Some(runtime);
+    }
+
+    /// Makes sure the task wakes no later than `due`. Returns `true` when the
+    /// task is needed and the runtime for it turned out to have shut down.
+    pub(super) fn arm(
+        &mut self,
+        due: Option<Instant>,
+        engine: &Weak<Engine>,
+        wake: &Arc<Notify>,
+    ) -> bool {
+        let Some(due) = due else { return false };
         match self.armed {
             Some(armed) if armed <= due => {}
             Some(_) => {
@@ -44,7 +55,9 @@ impl Timer {
                 wake.notify_one();
             }
             None => {
-                let Some(runtime) = &self.runtime else { return };
+                let Some(runtime) = &self.runtime else {
+                    return false;
+                };
                 self.armed = Some(due);
                 self.generation += 1;
                 let watch = Arc::new(AtomicU8::new(STARTING));
@@ -55,15 +68,17 @@ impl Timer {
                 };
                 runtime.spawn(drive(lifeline, Arc::clone(wake)));
                 // A runtime that has shut down drops the task inside `spawn`.
-                // Forget that runtime: the next submission brings a live one.
+                // Forget that runtime: the caller offers another one.
                 let started =
                     watch.compare_exchange(STARTING, WATCHED, Ordering::AcqRel, Ordering::Acquire);
                 if started.is_err() {
                     self.armed = None;
                     self.runtime = None;
+                    return true;
                 }
             }
         }
+        false
     }
 
     /// Records what the running task will do next.
@@ -114,8 +129,7 @@ const GONE: u8 = 2;
 ///
 /// It is an argument of the task, so it is dropped with a task that never ran,
 /// as when the task's runtime shuts down first. The engine then starts a task
-/// on the runtime it saw last, so jobs waiting on another runtime keep their
-/// timeouts.
+/// on a runtime that is left, so jobs waiting there keep their timeouts.
 struct Lifeline {
     engine: Weak<Engine>,
     generation: u64,

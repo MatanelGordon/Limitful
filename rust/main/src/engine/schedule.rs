@@ -64,6 +64,7 @@ impl Engine {
             expiry: None,
             cancellation: options.cancellation,
             dedupe,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         if job.is_cancelled() {
             self.announce_finished(state, &job, cancelled(CancelStage::PreAdmission));

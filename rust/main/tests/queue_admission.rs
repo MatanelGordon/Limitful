@@ -394,6 +394,29 @@ fn a_timeout_moves_to_a_runtime_that_is_alive() {
     }
 }
 
+// QA-014 across runtimes: the runtime seen last may be the one that goes away;
+// the timer then moves to the runtime of a job that is left
+#[test]
+fn a_timeout_moves_to_the_runtime_of_a_job_that_is_left() {
+    let limit = RateController::builder(64)
+        .execution_timeout(SECOND)
+        .build()
+        .unwrap();
+    let (first, second) = (runtime(false), runtime(true));
+    let submit_and_leave = || async {
+        let mut job = pin!(limit.run(forever()));
+        assert!(poll!(job.as_mut()).is_pending());
+    };
+    first.block_on(submit_and_leave()); // the timer belongs to `first`
+    let mut job = Box::pin(limit.run(forever()));
+    second.block_on(async { assert!(poll!(job.as_mut()).is_pending()) });
+    first.block_on(submit_and_leave()); // and `first` is the runtime seen last
+    drop(first);
+    assert_eq!(limit.snapshot().in_flight, 1);
+    let outcome = second.block_on(async { tokio::time::timeout(SECOND * 3600, job).await });
+    assert_eq!(outcome, Ok(timed_out(TimeoutStage::Execution)));
+}
+
 #[test]
 fn a_timeout_without_a_runtime_is_refused_not_ignored() {
     let limit = one_slot().queue_wait_timeout(SECOND).build().unwrap();
