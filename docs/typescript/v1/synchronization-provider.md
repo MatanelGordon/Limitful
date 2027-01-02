@@ -76,7 +76,7 @@ in the process that received the call. There is no common order between processe
   not answer, it waits at most two seconds after the last task. It does not close the
   provider.
 - `startWithin(milliseconds(0))` allows one question to the scope: the call starts if
-  the answer is yes, and times out if it is no.
+  the answer is yes, and times out if it is no or if there is none within two seconds.
 - `adaptive` is refused, because every process would move the limit on its own.
 - On a throughput controller, a `manual` quota is refused. `adjustQuota()` fails
   with `quota-is-shared`.
@@ -255,7 +255,8 @@ The rules for a scope:
   false. That is not an error.
 - **A denial is not an error either.** With `after`, the controller asks again after
   `delay`. With `when-signalled`, it waits until you call the `onChange` listeners.
-  Use that only if you will call them.
+  Use that only if you will call them. A signal may get lost on its way, so the
+  controller asks again after five seconds all the same.
 - **Repeating is harmless.** `controllerId` and `reservation` identify a claim.
   `jobId` is only for logs, because two jobs may have the same one. The same claim
   again gets the first answer and takes nothing more. Releasing twice, or releasing

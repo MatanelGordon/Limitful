@@ -209,6 +209,43 @@ describe("a controller with a scope", () => {
     expect(scope.claims.length).toBeLessThanOrEqual(12);
   });
 
+  // SP-018: a message of a real backend can get lost
+  it("asks again after five seconds if the signal never comes", async () => {
+    const { clock, controller, run, scope, task } = setupRate();
+    scope.onClaim = () =>
+      answerOf({ type: "denied", retry: { type: "when-signalled" } });
+    void run(item(1));
+    await clock.advance(4_999);
+    expect(scope.claims).toHaveLength(1);
+    await clock.advance(1);
+    expect(scope.claims).toHaveLength(2);
+    scope.onClaim = undefined;
+    const closing = controller.close();
+    await clock.advance(5_000);
+    expect(task.started).toEqual([1]);
+    task.succeed(1);
+    await closing.orThrow();
+    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("does not spin when the scope signals soon after every denial", async () => {
+    const { clock, run, scope, task } = setupRate();
+    scope.onClaim = () => {
+      // A limit, so that a loop without end fails instead of hanging.
+      if (scope.claims.length < 500) {
+        void settle().then(() => scope.signal());
+      }
+      return answerOf({ type: "denied", retry: { type: "when-signalled" } });
+    };
+    void run(item(1));
+    for (let round = 0; round < 1_000; round++) await settle();
+    expect(scope.claims.length).toBeLessThan(100);
+    scope.onClaim = undefined;
+    await clock.advance(1);
+    await settle();
+    expect(task.started).toEqual([1]);
+  });
+
   it("does not spin when the scope signals with every denial", async () => {
     const { clock, run, scope, task } = setupRate();
     scope.onClaim = () => {
@@ -424,6 +461,27 @@ describe("claims", () => {
     expect(await run(item(4), atOnce)).toMatchObject({
       error: { type: "deadline-unreachable" },
     });
+  });
+
+  // QA-011, LC-007
+  it("do not keep a job waiting that may only start at once", async () => {
+    const { clock, run, scope, task } = setupRate({ concurrency: 2 });
+    scope.isPaused = true;
+    let outcome: unknown;
+    void run(item(1), { startDeadline: startWithin(seconds(0)) }).then(
+      (result) => (outcome = result),
+    );
+    await clock.advance(1_999);
+    expect(outcome).toBeUndefined();
+    await clock.advance(1);
+    expect(outcome).toMatchObject({
+      error: { type: "timed-out", stage: "queue-wait" },
+    });
+    scope.answer();
+    await settle();
+    expect(task.started).toEqual([]);
+    expect(scope.held).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
   });
 
   it("do not start a job whose time ran out before a late timer", async () => {

@@ -42,6 +42,7 @@ import { StartOrder } from "./start-order.js";
 import {
   ClaimDesk,
   type ClaimSource,
+  LONGEST_WAIT,
   type Permission,
 } from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
@@ -229,7 +230,7 @@ export class Scheduler {
       this.#enqueue(job, lane);
       if (canStart && (job.timer?.at ?? Infinity) <= this.now) {
         // Without a scope it would start now, so the answer may take its time.
-        this.timers.remove(job.timer);
+        this.#expireAt(job, this.now + LONGEST_WAIT);
         job.isLastChance = true;
       }
       this.#pump();
@@ -633,9 +634,13 @@ export class Scheduler {
 
   /** Ends the current waiting stage at its own timeout or the start deadline. */
   #armPendingTimer(job: Job, stageTimeout: Duration | undefined): void {
+    const timeoutAt = this.now + (stageTimeout ?? Infinity);
+    this.#expireAt(job, Math.min(timeoutAt, job.deadlineAt));
+  }
+
+  #expireAt(job: Job, at: number): void {
     this.timers.remove(job.timer);
     job.timer = undefined;
-    const at = Math.min(this.now + (stageTimeout ?? Infinity), job.deadlineAt);
     if (!Number.isFinite(at)) return;
     job.timer = this.timers.add(at, () => this.expire(job));
   }
@@ -661,14 +666,8 @@ export class Scheduler {
     this.timers.runDue();
     if (!job.settled && job.isAborted) this.#cancel(job, "caller");
     if (permission.type === "denied") {
-      const { retry } = permission;
-      const { now } = this;
       this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
-      lane.block(
-        job.cost,
-        retry.type === "after" ? now + retry.delay : Infinity,
-        now,
-      );
+      lane.block(job.cost, permission, this.now);
       if (job.isLastChance) this.expire(job);
       if (job.settled) return;
       job.stage = "queued";
@@ -677,6 +676,7 @@ export class Scheduler {
       this.#order.returnTurn(job, lane);
       return;
     }
+    lane.countGrant();
     job.grant = permission.grant;
     if (job.settled) {
       this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
@@ -696,7 +696,7 @@ export class Scheduler {
   }
 
   #unblockLanes(): void {
-    for (const lane of this.lanes) lane.unblock();
+    for (const lane of this.lanes) lane.unblock(this.now);
   }
 
   #beginClose(mode: "drain" | "cancel-pending"): void {

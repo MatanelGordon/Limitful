@@ -107,8 +107,9 @@ export type ClaimDecision =
       type: "denied";
       /**
        * When to ask again. Use `when-signalled` only if the scope will call its
-       * `onChange` listeners once a claim could succeed. `after` needs no
-       * signal, but one still ends the wait early.
+       * `onChange` listeners once a claim could succeed. The controller asks
+       * again after five seconds all the same, in case a signal was lost.
+       * `after` needs no signal, but one still ends the wait early.
        */
       retry:
         | Readonly<{ type: "when-signalled" }>

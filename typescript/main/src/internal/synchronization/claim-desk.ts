@@ -68,8 +68,8 @@ const ASK_AGAIN = askAgainAfter(0);
  */
 const MOST_FAILED_RELEASES = 1_024;
 
-/** How long closing waits for answers, once no job is left. */
-const LONGEST_WAIT = 2_000;
+/** How long closing, and a job that may only start at once, wait for an answer. */
+export const LONGEST_WAIT = 2_000;
 
 /**
  * Asks a scope for permission and gives it back, whatever the scope does.
