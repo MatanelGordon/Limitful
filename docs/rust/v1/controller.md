@@ -711,6 +711,11 @@ built the controller (usually `main` or the service's startup) owns shutdown,
 and code that receives a handle only submits work. Keep `close` out of request
 handlers and libraries.
 
+`closed()` resolves once shutdown has finished **and** every listener has been
+called for every event up to the `Closed` state change, so code that returns
+after it has seen every outcome
+([observability.md](./observability.md#delivery-guarantees)).
+
 `close` is synchronous. From the first call every new submission fails with
 `Error::Closed` — the terminal shutdown refusal of INV-10, not a task failure
 and not worth retrying on this controller. Callers waiting for queue room when

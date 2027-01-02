@@ -47,7 +47,7 @@ impl RateController {
             max_scaling_delta: None,
             clock: Arc::new(TokioClock),
             name: None,
-            listener: None,
+            listeners: Vec::new(),
         }
     }
 
@@ -56,6 +56,11 @@ impl RateController {
     /// Attaches a listener until the returned [`Subscription`] is dropped.
     ///
     /// Listeners run one at a time, in commit order, with no lock held.
+    ///
+    /// A listener that owns a handle to this controller keeps it alive, and the
+    /// controller keeps the listener, also after `close`. Drop the
+    /// [`Subscription`] when you are done, or let the listener own a `Weak` or
+    /// a channel instead of the handle.
     pub fn subscribe(
         &self,
         listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,
@@ -94,7 +99,12 @@ impl RateController {
         self.engine.close(mode);
     }
 
-    /// Resolves once shutdown has finished. It does not start one.
+    /// Resolves once shutdown has finished and every listener has been called
+    /// for every event up to the `Closed` state change. It does not start a
+    /// shutdown.
+    ///
+    /// A listener must not wait for it: the listener is one of the calls it
+    /// waits for.
     ///
     /// # Cancel safety
     ///
@@ -136,7 +146,7 @@ pub struct RateBuilder {
     max_scaling_delta: Option<usize>,
     clock: Arc<dyn Clock>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<ControllerEvent>>,
+    listeners: Vec<Listener<ControllerEvent>>,
 }
 
 impl RateBuilder {
@@ -191,8 +201,12 @@ impl RateBuilder {
     }
 
     /// Attaches a listener that sees every event from the first one.
+    ///
+    /// Call it once per listener: each call adds one, and they are called in
+    /// the order they were added. A listener that owns a handle to this
+    /// controller keeps it alive; see [`Subscription`].
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
-        self.listener = Some(Arc::new(listener));
+        self.listeners.push(Arc::new(listener));
         self
     }
 
@@ -237,7 +251,7 @@ impl RateBuilder {
         let settings = self
             .queue
             .settings(name_or_generated(self.name, "rate"), None);
-        let hub = Hub::new(self.listener);
+        let hub = Hub::new(self.listeners);
         Ok(RateController {
             engine: Engine::new(settings, gate, self.clock, hub, None, sampler),
         })

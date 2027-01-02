@@ -145,6 +145,23 @@ async fn samples_move_the_value_in_bounded_steps() {
     assert_eq!(limit.snapshot().sampler_panics, 1);
 }
 
+// RC-004, OB-003: a sampler may panic with a value that panics when it is
+// dropped; the job that caused the sample is unharmed
+#[tokio::test]
+async fn a_sampler_panic_whose_payload_panics_is_isolated() {
+    fn explode(_: &limitful::SampleContext) -> Option<usize> {
+        std::panic::panic_any(common::Bomb)
+    }
+    let limit = RateController::builder(2)
+        .concurrency_sampler(explode)
+        .build()
+        .unwrap();
+    limit.run(ok()).await.unwrap();
+    let snapshot = limit.snapshot();
+    assert_eq!((snapshot.sampler_panics, snapshot.in_flight), (1, 0));
+    assert_eq!(snapshot.effective_concurrency, 2);
+}
+
 // RC-004: jobs submitted while the first sample is being taken wait for its
 // value instead of starting at the full ceiling
 #[test]

@@ -190,7 +190,7 @@ pub struct Retry<E> {
     priority: Option<RetryPriority>,
     random: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     clock: Arc<dyn Clock>,
-    hook: Option<HookFn<E>>,
+    hooks: Vec<HookFn<E>>,
 }
 
 impl<E> Retry<E> {
@@ -234,7 +234,7 @@ impl<E> Retry<E> {
             priority: None,
             random: None,
             clock: Arc::new(TokioClock),
-            hook: None,
+            hooks: Vec::new(),
         }
     }
 
@@ -298,9 +298,12 @@ impl<E> Retry<E> {
     }
 
     /// Calls `hook` for every [`RetryEvent`], before the next attempt.
+    ///
+    /// Call it once per hook: each call adds one, and they run in the order
+    /// they were added.
     #[must_use]
     pub fn on_event(mut self, hook: impl Fn(&RetryEvent<'_, E>) + Send + Sync + 'static) -> Self {
-        self.hook = Some(Arc::new(hook));
+        self.hooks.push(Arc::new(hook));
         self
     }
 
@@ -475,7 +478,7 @@ impl<E> Retry<E> {
     }
 
     fn emit(&self, event: RetryEvent<'_, E>) {
-        if let Some(hook) = &self.hook {
+        for hook in &self.hooks {
             hook(&event);
         }
     }
@@ -504,7 +507,7 @@ impl<E> Clone for Retry<E> {
             priority: self.priority,
             random: self.random.clone(),
             clock: Arc::clone(&self.clock),
-            hook: self.hook.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 }

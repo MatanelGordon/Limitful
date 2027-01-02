@@ -38,6 +38,10 @@ pub fn later(limit: &RateController) {
 }
 ```
 
+`on_event` may be called several times: every listener stays attached, and
+they are called in the order they were added. The same holds for
+`Retry::on_event`.
+
 ## Delivery guarantees
 
 - **Commit order, one listener call at a time, per utility.** Each state
@@ -65,9 +69,22 @@ pub fn later(limit: &RateController) {
   ([retry-decorator.md](./retry-decorator.md#observability)).
 - **Panics.** Each listener call runs under `catch_unwind`: with the default
   `panic = "unwind"`, a panicking listener never affects the job, the utility,
-  or other listeners, and is counted in `snapshot().listener_panics`. With
-  `panic = "abort"` in your profile, a listener panic aborts the process, as
-  any panic does.
+  or other listeners, and is counted in `snapshot().listener_panics`. That
+  also holds when the value it panicked with panics again while it is dropped.
+  With `panic = "abort"` in your profile, a listener panic aborts the process,
+  as any panic does.
+- **Detaching.** Once its `Subscription` is dropped a listener is not called
+  again, also not for events committed earlier that are still waiting for
+  delivery. Only a call that another thread has already begun, or is just
+  beginning, still completes.
+- **Shutdown.** `closed()` resolves after every listener has been called for
+  every event up to the `Closed` state change, whichever thread delivers
+  them, so a `main` that returns after `closed().await` has lost nothing. A
+  listener must therefore never block on `closed()` itself.
+- **Ownership.** A listener that owns a handle to its own utility keeps that
+  utility alive, and the utility keeps the listener, also after `close`: the
+  two are never freed. Drop the `Subscription` when you are done, or let the
+  listener own a channel or a `Weak` of your own state instead of the handle.
 - Keep listeners cheap and non-blocking: a slow listener delays every later
   event of that utility. Hand slow work to a channel
   ([below](#forward-events-to-an-async-consumer)).
@@ -78,7 +95,9 @@ pub fn later(limit: &RateController) {
 
 All three controllers, and a dynamic group's children, emit `ControllerEvent` (`#[non_exhaustive]`). Every
 `ControllerEvent` variant carries `controller_id` (the builder `name`) and
-`occurred_at` (the controller clock's `tokio::time::Instant`); `ProbeEvent`
+`occurred_at` (the controller clock's `tokio::time::Instant`), and the methods
+`event.controller_id()` and `event.occurred_at()` read them from any variant,
+also from one a later version adds; `ProbeEvent`
 carries `probe_id` and `occurred_at` too, while accumulator and
 synchronization events carry only their own fields. `occurred_at` is
 monotonic and follows paused test time; an exporter that needs wall-clock time
@@ -267,7 +286,8 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 | `ControllerMetrics::listener()` | `(&self) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Records counters and histograms; captures the meter, attributes, and allow-list |
 | `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Registers observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` unregisters them |
 
-Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`.
+Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`;
+both adapters can be attached to one controller.
 
 ## OpenTelemetry
 

@@ -69,6 +69,20 @@ async fn a_first_success_waits_for_nothing_and_reports_no_failure() {
     assert_eq!(events.all(), ["Succeeded { attempts: 1, elapsed: 0ns }"]);
 }
 
+// RD-012: every hook given to `on_event` is called for every event, in the
+// order the hooks were added
+#[tokio::test(start_paused = true)]
+async fn every_on_event_hook_is_called() {
+    let calls = Log::default();
+    let (first, second) = (calls.clone(), calls.clone());
+    let policy = Retry::new()
+        .on_event(move |_| first.push("metrics"))
+        .on_event(move |_| second.push("tracing"));
+    let outcomes = vec![Err(Error::Task("down")), Ok(1)];
+    assert_eq!(replay(&policy.clone(), outcomes).await.0, Ok(1));
+    assert_eq!(calls.all(), ["metrics", "tracing", "metrics", "tracing"]);
+}
+
 // RD-005, RD-011: every way to wait
 #[tokio::test(start_paused = true)]
 async fn waits_are_fixed_computed_or_scheduled() {

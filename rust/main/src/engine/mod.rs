@@ -281,7 +281,8 @@ impl Engine {
     }
 
     pub(crate) async fn closed(&self) {
-        // The completer lives in `self`, so it cannot be abandoned while we wait.
+        // The completer lives in `self` or in its hub, so it cannot be abandoned
+        // while we wait.
         let _ = self.closed.wait().await;
     }
 
@@ -450,7 +451,8 @@ impl Engine {
     /// A panicking sampler holds the current value and is counted.
     fn call_sampler(&self, sampler: &Sampler, context: SampleContext) -> Option<usize> {
         let sampled = catch_unwind(AssertUnwindSafe(|| (sampler.sample)(&context)));
-        sampled.unwrap_or_else(|_| {
+        sampled.unwrap_or_else(|payload| {
+            crate::events::drop_quietly(payload);
             self.lock().sampling.panics += 1;
             None
         })
@@ -473,7 +475,11 @@ impl Engine {
             waker.wake();
         }
         if let Some(closer) = effects.closed {
-            let _ = closer.complete(());
+            // Behind the last event, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers.
+            self.hub.push_then(move || {
+                let _ = closer.complete(());
+            });
         }
         if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
             ceiling.wake();
