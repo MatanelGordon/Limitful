@@ -9,6 +9,21 @@ from .._time import duration_seconds, optional_seconds
 from ._config import GroupConfig
 
 
+def starts_full(config: GroupConfig) -> bool:
+    """Whether a new group has all it can hold, so an unused one has nothing to recover.
+
+    A token bucket or a refill quota may be told to start below its capacity.
+    """
+    strategy, quota = config.strategy, config.quota
+    if (
+        isinstance(strategy, TokenBucket)
+        and strategy.initial_tokens is not None
+        and strategy.initial_tokens < strategy.capacity
+    ):
+        return False
+    return not (isinstance(quota, RefillQuota) and quota.initial_credits < quota.capacity)
+
+
 def recovery_seconds(config: GroupConfig) -> float:
     """Seconds until a group spent to nothing is as good as a new one; 0 for a rate group.
 

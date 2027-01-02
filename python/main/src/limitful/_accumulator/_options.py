@@ -68,16 +68,34 @@ def _require_async(value: object, name: str) -> None:
         raise TypeError(f"{name} must be an async function, got {_task_name(value)}")
 
 
+def _signature(run: Callable[..., object]) -> inspect.Signature:
+    """The parameters of `run` itself, without evaluating its annotations."""
+    # Not followed: a caller's `functools.wraps` wrapper may supply what it wraps needs.
+    if sys.version_info >= (3, 14):
+        # A name imported only for the type checker must not fail the read.
+        import annotationlib
+
+        return inspect.signature(
+            run, follow_wrapped=False, annotation_format=annotationlib.Format.FORWARDREF
+        )
+    return inspect.signature(run, follow_wrapped=False)
+
+
 def _require_borrowable(controller: object) -> None:
     """Refuse a controller whose `run` a batch cannot call as `run(fn)`."""
     kind = type(controller).__name__
-    run = getattr(controller, "run", None)
+    try:
+        run = getattr(controller, "run", None)
+    except Exception as error:
+        raise TypeError(
+            f"controller {kind}.run cannot be read ({error!r}): pass a controller whose run "
+            "is a method"
+        ) from error
     if not callable(run):
         raise TypeError(f"controller must have a run method, got {kind}")
     try:
-        # Not followed: a caller's `functools.wraps` wrapper may supply what it wraps needs.
-        signature = inspect.signature(run, follow_wrapped=False)
-    except (TypeError, ValueError):
+        signature = _signature(run)
+    except Exception:  # reading it can run the caller's code, annotations included
         return  # nothing to read, so nothing to refuse
     try:
         signature.bind(run)  # any one argument stands for `fn`

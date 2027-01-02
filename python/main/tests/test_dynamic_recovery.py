@@ -7,6 +7,7 @@ import pytest
 from _core_helpers import clean_loop  # noqa: F401
 
 from limitful import (
+    DeadlineUnreachableError,
     DynamicGroupController,
     FixedWindow,
     GroupCapacityReachedError,
@@ -163,6 +164,64 @@ async def test_a_group_that_never_started_a_job_is_kept_for_the_time_to_live_onl
 
         assert [event.group for event in recorder.of_type(GroupEvicted)] == ["a"]
         await controller.run(_noop, group="b")
+
+
+# Below full, so a new group has to earn its first credit (60 s in all).
+STARTS_BELOW_FULL: dict[str, dict[str, Any]] = {
+    "empty-bucket": {"per": 60.0, "strategy": TokenBucket(capacity=1, initial_tokens=0)},
+    "part-full-bucket": {
+        "per": 60.0,
+        "strategy": TokenBucket(capacity=2, initial_tokens=1),
+        "cost": 2,
+    },
+    "empty-refill-quota": {
+        "per": 1.0,
+        "quota": RefillQuota(capacity=1, initial_credits=0, credits=1, every=60.0),
+    },
+    "part-full-refill-quota": {
+        "per": 1.0,
+        "limit": 2,
+        "quota": RefillQuota(capacity=2, initial_credits=1, credits=1, every=60.0),
+        "cost": 2,
+    },
+}
+
+
+@pytest.mark.parametrize("name", STARTS_BELOW_FULL)
+async def test_a_group_that_starts_below_full_is_kept_until_it_can_be_served(
+    name: str, clock: ManualClock, recorder: EventRecorder
+) -> None:
+    options = dict(STARTS_BELOW_FULL[name])
+    cost = options.pop("cost", 1)
+    async with _controller(clock, _config(**options)) as controller:
+        controller.subscribe(recorder)
+        for _ in range(2):  # calls further apart than the TTL, none willing to wait
+            with pytest.raises(DeadlineUnreachableError):
+                await controller.run(_noop, group="a", cost=cost, deadline=0.0)
+            await clock.advance(30.0)
+        await controller.run(_noop, group="a", cost=cost, deadline=0.0)
+
+        assert recorder.of_type(GroupEvicted) == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"per": 3600.0, "strategy": TokenBucket(capacity=1, initial_tokens=1)},
+        {"per": 1.0, "quota": RefillQuota(capacity=1, initial_credits=1, credits=1, every=3600.0)},
+        {"per": 1.0, "quota": ResetQuota(capacity=5, credits=1, every=3600.0)},
+    ],
+    ids=["full-bucket", "full-refill-quota", "reset-quota"],
+)
+async def test_a_group_that_starts_full_and_never_starts_a_job_is_kept_for_the_time_to_live(
+    options: dict[str, Any], clock: ManualClock, recorder: EventRecorder
+) -> None:
+    async with _controller(clock, _config(**options)) as controller:
+        controller.subscribe(recorder)
+        with pytest.raises(InvalidJobOptionsError):
+            await controller.run(_noop, group="a", cost=6)
+        await clock.advance(TTL)
+        assert len(recorder.of_type(GroupEvicted)) == 1
 
 
 async def test_a_refused_call_does_not_shorten_the_time_of_a_group_that_started(
