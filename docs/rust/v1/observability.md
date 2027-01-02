@@ -133,7 +133,8 @@ pub fn readiness(limit: &RateController) -> bool {
 | --- | --- |
 | `RateSnapshot` | `state`, `concurrency`, `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`, `totals`, `synchronization`, `listener_panics` |
 | `ThroughputSnapshot` | `limit`, `per`, `strategy`, `effective_limit`, `credits_available`, `quota_balance`, `next_eligible_in`, `queued`, `generation` |
-| `DynamicSnapshot` | `active_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure` — never a list of keys |
+| `DynamicSnapshot` | `state`, `active_groups`, `rate_groups`, `throughput_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure` — never a list of keys |
+| `GroupSnapshot` | `concurrency: Option<usize>` (`None` for a throughput group or a key with no group), `in_flight`, `queued`, `waiting_for_queue` |
 | `AccumulatorSnapshot` | `queued`, `current_batch_size`, `current_batch_weight: Option<u32>`, `in_flight_batches` |
 | `ProbeSnapshot<T>` (after v1) | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
 

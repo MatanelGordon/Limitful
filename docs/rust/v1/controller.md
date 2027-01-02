@@ -336,18 +336,29 @@ impl SettingsService {
   `Send + 'static`, `T: Clone + Sync`, and `E: Sync`.
 - **Leaving detaches one caller.** Cancelling or dropping a `CoalescedCall` gives
   that caller its cancelled outcome. When the last caller leaves, the job is
-  cancelled: removed if queued, its work future dropped if running
+  cancelled: removed from the queue at once if it has not started, its work
+  future dropped if running
   ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
-- **Nothing is cached.** Once the outcome is delivered, the next call with the
-  key starts a new job. A panic in the job is raised again in every attached
-  caller.
+- **A job nobody wants never starts.** The controller looks at the callers
+  before it starts the job: when every caller has left, has a fired token, or
+  has a deadline that passed, the job is removed and never runs, even if no
+  caller was polled since (INV-7). With deadlines only, it leaves the queue
+  when the latest of them passes.
+- **Nothing is cached.** Once the job has ended, the next call with the key
+  starts a new job, even a call made by a listener that hears `JobFinished`. A
+  panic in the job is raised again in every attached caller.
 - **Each caller keeps its own `deadline`, `id` and `cancellation`**, the first
   caller included ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
   A caller whose deadline passes before the job starts leaves with
   `TimedOut { stage: QueueWait }`, or `DeadlineUnreachable` when that is
   provable at submission. The job stays for the others; when the last caller
-  leaves, the job is cancelled. A job that has already started meets every
-  joining caller's deadline.
+  leaves, the job is cancelled. A start that comes after a caller's deadline
+  is a timeout for that caller, even when the job runs for the others. A job
+  that has already started meets every joining caller's deadline, even one
+  that is already past.
+- **A token that has already fired** gives `Cancelled { stage: PreAdmission }`
+  and one `JobFinished` event under the caller's id, as for a plain call. The
+  caller never attaches.
 - **`priority` and `cost` are rejected** with `Error::InvalidJobOptions`: one
   job cannot have two of either.
 - **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper
@@ -399,7 +410,8 @@ handle. It needs a running tokio runtime (it panics outside one, like
 `tokio::spawn`). Dropping a `JobHandle` detaches it — the
 job is not cancelled. That is how to let work finish when its caller leaves:
 `spawn` it, then `detach()` or drop the handle. `JobHandle::cancel()` removes a
-queued job; for a running job it drops the work future and the handle resolves
+queued job before it returns, so its place is free for the next one; for a
+running job it drops the work future and the handle resolves
 to `Err(Cancelled { stage: Executing })` at once
 ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
 A panic inside spawned work is resumed in the task that awaits the handle.
@@ -414,6 +426,7 @@ work has ended. An `execution_timeout` stops work the same way
 
 | Stage | `JobOptions::cancellation(token)` with `run` | Same token with `spawn`, or `JobHandle::cancel()` | Dropping the `run` future |
 | --- | --- | --- | --- |
+| Not submitted yet (the token fired before the first poll of `run`, or before `spawn` was called) | `Cancelled { stage: PreAdmission }`, never enters | Same | Nothing was submitted |
 | Waiting for queue room | `Cancelled { stage: PreAdmission }`, never enters | Same | Removed, never enters |
 | Queued | Removed, never runs; `Cancelled { stage: Queued }` | Same | Removed, never runs |
 | Executing | Work future dropped; `Cancelled { stage: Executing }` at once; slot released | Same | Work future dropped; slot released |
@@ -424,6 +437,10 @@ work has ended. An `execution_timeout` stops work the same way
   idempotency key and reconcile.
 - **A drop takes effect between polls.** A poll already running finishes first,
   and blocking code inside a future is never interrupted.
+- **A fired token needs no poll to count.** A job whose token has fired never
+  starts, even if the task that awaits it is busy, and it holds no place
+  against a newcomer: the controller removes it before it answers `QueueFull`
+  or `WaitingRoomFull`.
 - **To let work finish when the caller leaves**, `spawn` it without the
   caller's token, then `detach()` or drop the `JobHandle`. Dropping a handle
   never cancels.
@@ -533,11 +550,11 @@ impl Crm {
 | `TimedOut { stage: PreAdmission }` | Waited for queue room too long | No | `false` | Yes, after backoff |
 | `TimedOut { stage: QueueWait }` | Queued too long, or the deadline passed before launch | No | `false` | Yes, after backoff |
 | `TimedOut { stage: Execution }` | Ran past `execution_timeout`; no longer polled | **Yes** — outcome unknown | `false` | Only if the work is idempotent |
-| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch, or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
+| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch: `PreAdmission` if the job had not entered the queue (the token had already fired at submission, or the caller was waiting for room), `Queued` if it had. Or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
-| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): every attempt failed | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
+| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, or a failure that `Retry` declined to repeat followed earlier failures | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
 | `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
 
 `is_rejection()` is `true` exactly for the variants the controller refused at
@@ -914,7 +931,7 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | `Run<F>` | waiting for room or queued | Removed; never runs (INV-7); `JobFinished { outcome: Cancelled { .. } }` event |
 | `Run<F>` | executing | Your future is dropped at its current `.await` and never polled again; slot released. Effects it already started elsewhere are not undone |
 | `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
-| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed if queued, its work future dropped if running |
+| `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed at once if it has not started, its work future dropped if running |
 | `closed()` | — | Nothing; shutdown continues |
 
 ## Differences from TypeScript and C#

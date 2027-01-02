@@ -24,14 +24,34 @@ pub(crate) fn request(options: JobOptions) -> Request {
         options,
         task_name: None,
         dedupe: None,
-        deadline_only_checked: false,
+        callers: None,
     }
 }
 
 /// Anything that admits jobs, for code that accepts any controller.
 ///
 /// Every controller has the same methods of its own, so ordinary calls do not
-/// need this trait in scope. It is sealed: only Limitful implements it.
+/// need this trait in scope. It is sealed: only Limitful implements it. Its
+/// methods are generic, so it cannot be used as `dyn Controller`; store the
+/// concrete handle, or be generic over `C: Controller`.
+///
+/// # Examples
+///
+/// ```
+/// use limitful::{Controller, Error, RateController};
+///
+/// /// Works with any controller.
+/// async fn double<C: Controller>(limit: &C, n: u32) -> Result<u32, Error<std::io::Error>> {
+///     limit.run(async move { Ok(n * 2) }).await
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let limit = RateController::builder(4).build()?;
+/// assert_eq!(double(&limit, 21).await?, 42);
+/// # Ok(())
+/// # }
+/// ```
 pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
     /// Runs one job inline. See [`RateController::run`](crate::RateController::run).
     fn run<F, T, E>(&self, work: F) -> Run<F>
@@ -41,7 +61,8 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
         self.run_with(JobOptions::new(), work)
     }
 
-    /// Runs one job inline, with options.
+    /// Runs one job inline, with options. See
+    /// [`RateController::run_with`](crate::RateController::run_with).
     fn run_with<F, T, E>(&self, options: JobOptions, work: F) -> Run<F>
     where
         F: Future<Output = Result<T, E>>,
@@ -49,7 +70,12 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
         Run::new(self.admission(), request(options), work)
     }
 
-    /// Runs one job as a task of its own.
+    /// Runs one job as a task of its own. See
+    /// [`RateController::spawn`](crate::RateController::spawn).
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime, like `tokio::spawn`.
     fn spawn<F, T, E>(&self, work: F) -> JobHandle<T, E>
     where
         F: Future<Output = Result<T, E>> + Send + 'static,
@@ -60,6 +86,10 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
     }
 
     /// Runs one job as a task of its own, with options.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime, like `tokio::spawn`.
     fn spawn_with<F, T, E>(&self, options: JobOptions, work: F) -> JobHandle<T, E>
     where
         F: Future<Output = Result<T, E>> + Send + 'static,
@@ -69,7 +99,8 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
         spawn(self.admission(), request(options), work)
     }
 
-    /// Binds a function to this controller's budget.
+    /// Binds a function to this controller's budget. See
+    /// [`RateController::wrap`](crate::RateController::wrap).
     fn wrap<I, F, Fut, T, E>(&self, f: F) -> Controlled<I, F>
     where
         F: Fn(I) -> Fut,
@@ -114,6 +145,39 @@ macro_rules! admission_methods {
         /// begins, use [`spawn`](Self::spawn), or poll from a task of its own.
         ///
         /// Dropping the returned future cancels the job.
+        ///
+        /// # Errors
+        ///
+        /// The future resolves to [`Error::Task`](crate::Error::Task) with the
+        /// error `work` returned, or to what kept `work` from finishing: a
+        /// refusal at admission (see
+        /// [`Error::is_rejection`](crate::Error::is_rejection)),
+        /// [`Error::TimedOut`](crate::Error::TimedOut) or
+        /// [`Error::Cancelled`](crate::Error::Cancelled).
+        ///
+        /// # Panics
+        ///
+        /// A panic in `work` unwinds through the returned future into the task
+        /// that awaits it. The job's place is released all the same.
+        ///
+        /// # Examples
+        ///
+        /// Every controller runs a job the same way. With a
+        /// [`RateController`](crate::RateController):
+        ///
+        /// ```
+        /// use limitful::RateController;
+        ///
+        /// # #[tokio::main(flavor = "current_thread")]
+        /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        /// let limit = RateController::builder(8).build()?;
+        /// let greeting = String::from("hello");
+        /// // The work borrows `greeting`, and starts once it is admitted.
+        /// let length = limit.run(async { Ok::<_, std::io::Error>(greeting.len()) }).await?;
+        /// assert_eq!(length, 5);
+        /// # Ok(())
+        /// # }
+        /// ```
         pub fn run<F, T, E>(&self, work: F) -> $crate::Run<F>
         where
             F: ::std::future::Future<Output = Result<T, E>>,
@@ -123,6 +187,34 @@ macro_rules! admission_methods {
 
         /// [`run`](Self::run) with an id, a priority, a cost, a start deadline or
         /// a cancellation token.
+        ///
+        /// # Errors
+        ///
+        /// Like [`run`](Self::run). Options this controller cannot honor resolve
+        /// to [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions), and
+        /// a deadline that cannot be met to
+        /// [`Error::DeadlineUnreachable`](crate::Error::DeadlineUnreachable).
+        ///
+        /// # Examples
+        ///
+        /// With a [`RateController`](crate::RateController):
+        ///
+        /// ```
+        /// use limitful::{JobOptions, RateController, StartDeadline};
+        /// use std::time::Duration;
+        ///
+        /// # #[tokio::main(flavor = "current_thread")]
+        /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        /// let limit = RateController::builder(8).build()?;
+        /// let options = JobOptions::new()
+        ///     .id("invoice-42")
+        ///     .priority(5)
+        ///     .deadline(StartDeadline::within(Duration::from_millis(500)));
+        /// let total = limit.run_with(options, async { Ok::<_, std::io::Error>(1_250) }).await?;
+        /// assert_eq!(total, 1_250);
+        /// # Ok(())
+        /// # }
+        /// ```
         pub fn run_with<F, T, E>(&self, options: $crate::JobOptions, work: F) -> $crate::Run<F>
         where
             F: ::std::future::Future<Output = Result<T, E>>,
@@ -133,9 +225,32 @@ macro_rules! admission_methods {
         /// Runs `work` as a tokio task, so it finishes even if nobody waits for it.
         /// The job is submitted before this returns.
         ///
+        /// Await the [`JobHandle`](crate::JobHandle) for the outcome, which is
+        /// the one [`run`](Self::run) gives. Dropping the handle detaches the
+        /// job; it does not cancel it.
+        ///
         /// # Panics
         ///
         /// Outside a tokio runtime, like `tokio::spawn`.
+        ///
+        /// # Examples
+        ///
+        /// With a [`RateController`](crate::RateController):
+        ///
+        /// ```
+        /// use limitful::RateController;
+        ///
+        /// # #[tokio::main(flavor = "current_thread")]
+        /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        /// let limit = RateController::builder(8).build()?;
+        /// let receipt = limit.spawn(async { Ok::<_, std::io::Error>("sent") });
+        /// assert_eq!(receipt.await?, "sent");
+        ///
+        /// // Fire and forget: the job still runs, and events still report it.
+        /// limit.spawn(async { Ok::<_, std::io::Error>(()) }).detach();
+        /// # Ok(())
+        /// # }
+        /// ```
         pub fn spawn<F, T, E>(&self, work: F) -> $crate::JobHandle<T, E>
         where
             F: ::std::future::Future<Output = Result<T, E>> + Send + 'static,
@@ -165,6 +280,26 @@ macro_rules! admission_methods {
 
         /// Binds `f` to this controller's budget, so it can be named, stored and
         /// called from many places. Wrapping never creates a budget of its own.
+        ///
+        /// `f` takes one input. Use a tuple or a struct for several.
+        ///
+        /// # Examples
+        ///
+        /// With a [`RateController`](crate::RateController):
+        ///
+        /// ```
+        /// use limitful::RateController;
+        ///
+        /// # #[tokio::main(flavor = "current_thread")]
+        /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        /// let limit = RateController::builder(8).build()?;
+        /// let square = limit
+        ///     .wrap(|n: u32| async move { Ok::<_, std::io::Error>(n * n) })
+        ///     .name("square"); // the name appears in events as `task_name`
+        /// assert_eq!(square.call(7).await?, 49);
+        /// # Ok(())
+        /// # }
+        /// ```
         pub fn wrap<I, F, Fut, T, E>(&self, f: F) -> $crate::Controlled<I, F>
         where
             F: Fn(I) -> Fut,
@@ -177,6 +312,28 @@ macro_rules! admission_methods {
         /// deadline has passed or whose token has fired would not.
         ///
         /// It reserves nothing, so the answer may be out of date when you act on it.
+        ///
+        /// # Examples
+        ///
+        /// Shedding load before submitting, with a
+        /// [`RateController`](crate::RateController):
+        ///
+        /// ```
+        /// use limitful::{JobOptions, RateController};
+        ///
+        /// # #[tokio::main(flavor = "current_thread")]
+        /// # async fn main() -> Result<(), limitful::ConfigError> {
+        /// let limit = RateController::builder(1).build()?;
+        /// let options = JobOptions::new();
+        /// assert!(limit.can_start_now(&options));
+        ///
+        /// let _busy = limit.spawn(std::future::pending::<Result<(), std::io::Error>>());
+        /// assert!(!limit.can_start_now(&options));
+        /// // A slot frees when the work ends, which nobody can compute.
+        /// assert!(limit.estimated_start_at(&options).is_none());
+        /// # Ok(())
+        /// # }
+        /// ```
         #[must_use]
         pub fn can_start_now(&self, options: &$crate::JobOptions) -> bool {
             $crate::Controller::can_start_now(self, options)

@@ -296,6 +296,7 @@ pub async fn get_json(
 > **Not in Rust v1.** `limitful-reqwest` ships after v1 ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). Until then,
 > run the request directly, as above. The design below stands for when it ships.
 
+<!-- dx: after-v1 -->
 ```rust
 use limitful::{Error, RateController};
 use limitful_reqwest::{ControllerMiddleware, Rejected};

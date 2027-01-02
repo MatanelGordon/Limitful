@@ -4,10 +4,12 @@
 //! wakers) never runs while it is held: a commit collects its effects and runs
 //! them after unlocking.
 
+mod callers;
 mod ceiling;
 mod credits;
 mod forecast;
 mod gate;
+mod parent;
 mod queue;
 mod schedule;
 mod ticket;
@@ -29,9 +31,11 @@ use asyncband::completion::{Completer, Completion};
 use tokio::{runtime::Handle, sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use callers::Callers;
 pub(crate) use ceiling::Ceiling;
 pub(crate) use credits::{Balance, Change, Credits, Rate, Spacing};
 pub(crate) use gate::{Gate, GateReading, Readiness};
+pub(crate) use parent::{Entry, Parent};
 pub(crate) use ticket::{Step, Ticket};
 pub(crate) use window::Rule;
 
@@ -52,6 +56,8 @@ pub(crate) struct Settings {
     pub(crate) queue_wait_timeout: Option<Duration>,
     pub(crate) execution_timeout: Option<Duration>,
     pub(crate) graceful_shutdown_period: Option<Duration>,
+    /// Set when the engine is one group's child of a dynamic controller.
+    pub(crate) parent: Option<Parent>,
 }
 
 /// One submission.
@@ -60,9 +66,9 @@ pub(crate) struct Request {
     pub(crate) task_name: Option<Arc<str>>,
     /// A queued job with the same name and key makes this one a duplicate.
     pub(crate) dedupe: Option<String>,
-    /// The deadline may refuse the job, but does not expire it: it belongs to one of
-    /// several callers.
-    pub(crate) deadline_only_checked: bool,
+    /// The callers of a job that several share. The deadline in `options` may then
+    /// refuse the job, but the deadlines and tokens that stop it are theirs.
+    pub(crate) callers: Option<Arc<Callers>>,
 }
 
 /// A caller-supplied function that lowers the effective concurrency.
@@ -130,6 +136,10 @@ struct State {
     timer: Timer,
     rejected: u64,
     closer: Option<Completer<()>>,
+    /// Since when the engine holds no job, by the parent's clock if there is one.
+    idle_since: Option<Instant>,
+    /// Set when the parent evicted the engine: it accepts nothing any more.
+    retired: bool,
 }
 
 type DedupeKey = (Option<Arc<str>>, String);
@@ -150,11 +160,15 @@ struct Job {
     priority: i32,
     cost: u32,
     submitted: Instant,
-    /// The start deadline.
+    /// The start deadline. For a shared job, the latest among its callers.
     start_by: Option<Instant>,
+    /// When the controller's own limit on the current wait ends.
+    timeout: Option<Instant>,
     /// When the current stage times out, mirrored in `State::expiries`.
     expiry: Option<Instant>,
     cancellation: Option<CancellationToken>,
+    /// Who shares the job, if it is shared.
+    callers: Option<Arc<Callers>>,
     dedupe: Option<DedupeKey>,
     /// The runtime the job was submitted from, which can take the timer task.
     runtime: Option<Handle>,
@@ -254,6 +268,8 @@ impl Engine {
                 timer: Timer::default(),
                 rejected: 0,
                 closer: Some(closer),
+                idle_since: None,
+                retired: false,
             }),
         })
     }
@@ -478,12 +494,15 @@ impl Engine {
         change: impl FnOnce(&Self, &mut State, &mut Effects) -> R,
     ) -> (R, bool) {
         let now = self.clock.now();
+        let parent_now = self.parent_now();
         let mut effects = Effects::default();
         let result = {
             let mut state = self.lock();
             state.now = state.now.max(now);
             let result = change(self, &mut state, &mut effects);
             self.close_if_done(&mut state, &mut effects);
+            let idle_from = parent_now.unwrap_or(state.now);
+            state.track_idleness(idle_from);
             state.arm_timer(&self.me, &self.wake);
             result
         };
@@ -492,6 +511,7 @@ impl Engine {
         }
         if let Some(closer) = effects.closed {
             let _ = closer.complete(());
+            self.tell_parent_closed();
         }
         if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
             ceiling.wake();
@@ -627,7 +647,8 @@ impl Drop for Admitted {
 pub(crate) trait Admission: Send + Sync {
     fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal>;
 
-    fn clock(&self) -> &Arc<dyn Clock>;
+    /// The clock that times jobs admitted here.
+    fn clock(&self) -> Arc<dyn Clock>;
 
     /// Counts and announces a refusal decided before submission, and returns it.
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal;
@@ -652,6 +673,14 @@ impl Watch {
     pub(crate) fn starts_now(&self) -> bool {
         self.engine.resume();
         self.started().is_some()
+    }
+
+    /// The job's callers changed, or its token fired. A job that nobody wants any
+    /// more leaves the queue now, not only when it reaches the head.
+    pub(crate) fn review(&self) {
+        let seq = self.ticket.seq;
+        self.engine
+            .commit(|engine, state, effects| engine.review(state, effects, seq));
     }
 
     /// The stage that a caller leaving now is in.
@@ -688,8 +717,8 @@ impl Admission for Engine {
         })
     }
 
-    fn clock(&self) -> &Arc<dyn Clock> {
-        &self.clock
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal {

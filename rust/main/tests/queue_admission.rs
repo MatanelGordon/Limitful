@@ -11,7 +11,7 @@ use common::{
 use futures::{future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, Error, JobOptions, ManualClock, Overflow, RateBuilder,
-    RateController, Shutdown, TimeoutStage,
+    RateController, Shutdown, StartDeadline, TimeoutStage,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -217,6 +217,79 @@ async fn a_cancelled_queued_job_never_runs() {
     assert_eq!(removed.await, cancelled(CancelStage::Queued));
     held.finish(()).await;
     kept.await.unwrap();
+}
+
+// QA-009: a handle that cancels a queued job takes it out of the queue before
+// `cancel` returns, so its place is free for the next job
+#[tokio::test]
+async fn a_cancelled_handle_gives_its_place_back() {
+    let limit = one_slot().max_queued(1).build().unwrap();
+    let held = hold(&limit).await;
+    let removed = limit.spawn(must_not_run());
+    assert_eq!(limit.snapshot().queued, 1);
+    removed.cancel();
+    assert_eq!(limit.snapshot().queued, 0);
+    let next = limit.spawn(ok());
+    held.finish(()).await;
+    assert_eq!(next.await, Ok(()));
+    assert_eq!(removed.await, cancelled(CancelStage::Queued));
+}
+
+// QA-009, QA-007: a job whose token has fired holds no place against a newcomer,
+// in the queue or outside it, even before its own task has noticed
+#[tokio::test]
+async fn a_cancelled_job_does_not_fill_the_queue() {
+    for overflow in [Overflow::Reject, Overflow::Wait { max_waiting: 1 }] {
+        let waits = overflow != Overflow::Reject;
+        let limit = one_slot().max_queued(2).overflow(overflow).build().unwrap();
+        let held = hold(&limit).await;
+        let mut ahead = vec![limit.spawn(ok())];
+        if waits {
+            ahead.push(limit.spawn(ok()));
+        }
+        // Behind another job, so not at the head, and not polled after its token fires.
+        let token = CancellationToken::new();
+        let leaving = JobOptions::new().cancellation(token.clone());
+        let mut stale = pin!(limit.run_with(leaving, must_not_run()));
+        assert!(poll!(stale.as_mut()).is_pending());
+        let full = limit.snapshot();
+        assert_eq!(full.queued + full.waiting_for_queue, 2 + usize::from(waits));
+        token.cancel();
+
+        let next = limit.spawn(ok());
+        let stage = if waits {
+            CancelStage::PreAdmission
+        } else {
+            CancelStage::Queued
+        };
+        assert_eq!(stale.await, cancelled(stage));
+        held.finish(()).await;
+        assert!(join_all(ahead).await.iter().all(Result::is_ok));
+        assert_eq!(next.await, Ok(()));
+    }
+}
+
+// QA-008, JO-020: nor does a job whose deadline has passed, when the timer is late
+#[tokio::test]
+async fn an_expired_job_does_not_fill_the_queue() {
+    let clock = LateClock::new();
+    let limit = one_slot()
+        .max_queued(2)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let ahead = limit.spawn(ok());
+    let hurried = JobOptions::new().deadline(StartDeadline::within(SECOND));
+    let mut stale = pin!(limit.run_with(hurried, must_not_run()));
+    assert!(poll!(stale.as_mut()).is_pending());
+    settle().await; // the timer has looked, and sleeps
+    clock.jump(SECOND * 10); // and nothing wakes it
+
+    let next = limit.spawn(ok());
+    assert_eq!(stale.await, timed_out(TimeoutStage::QueueWait));
+    held.finish(()).await;
+    assert_eq!((ahead.await, next.await), (Ok(()), Ok(())));
 }
 
 // QA-013, QA-015: waiting for room has its own timeout

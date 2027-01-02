@@ -12,22 +12,85 @@ use std::{
 
 use tokio::time::Instant;
 
-/// A boxed, sendable future.
+/// A boxed, sendable future: what [`Clock::sleep_until`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Where a utility reads the time and waits for it.
 ///
 /// The default, [`TokioClock`], follows tokio's clock, so
-/// `#[tokio::test(start_paused = true)]` needs no injected clock.
+/// `#[tokio::test(start_paused = true)]` needs no injected clock. Pass another
+/// one to a builder's `clock` to step time by hand ([`ManualClock`]) or to
+/// observe it.
+///
+/// Both methods are called from any thread, also while other calls are in
+/// progress, and must not block.
+///
+/// # Examples
+///
+/// A clock that counts how often a utility waits:
+///
+/// ```
+/// use limitful::{BoxFuture, Clock, TokioClock};
+/// use std::sync::{
+///     Arc,
+///     atomic::{AtomicU32, Ordering},
+/// };
+/// use tokio::time::Instant;
+///
+/// #[derive(Clone, Default)]
+/// struct CountingClock(Arc<AtomicU32>);
+///
+/// impl Clock for CountingClock {
+///     fn now(&self) -> Instant {
+///         TokioClock.now()
+///     }
+///
+///     fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+///         self.0.fetch_add(1, Ordering::Relaxed);
+///         TokioClock.sleep_until(until)
+///     }
+/// }
+///
+/// let clock = CountingClock::default();
+/// let limit = limitful::RateController::builder(8).clock(clock.clone()).build()?;
+/// # let _ = limit;
+/// assert_eq!(clock.0.load(Ordering::Relaxed), 0); // nothing waits before the first job
+/// # Ok::<(), limitful::ConfigError>(())
+/// ```
 pub trait Clock: Send + Sync + 'static {
     /// The current instant. It must never go backwards.
     fn now(&self) -> Instant;
 
-    /// Resolves once [`now`](Clock::now) has reached `until`.
+    /// Resolves once [`now`](Clock::now) has reached `until`, and at once when
+    /// it already has.
+    ///
+    /// The future may be dropped before it resolves: a utility drops a wait it
+    /// no longer needs.
     fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()>;
 }
 
-/// Tokio's clock. Waiting needs a tokio runtime with time enabled.
+/// Tokio's clock, which every utility uses unless it is given another.
+///
+/// It follows paused tokio time, so `#[tokio::test(start_paused = true)]`
+/// makes every timeout virtual.
+///
+/// # Panics
+///
+/// [`sleep_until`](Clock::sleep_until) panics outside a tokio runtime with
+/// time enabled, like `tokio::time::sleep_until`.
+///
+/// ```
+/// use limitful::{Clock, TokioClock};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() {
+/// let clock = TokioClock;
+/// let start = clock.now();
+/// clock.sleep_until(start + Duration::from_secs(60)).await; // virtual under paused time
+/// assert_eq!(clock.now() - start, Duration::from_secs(60));
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioClock;
 
@@ -43,7 +106,9 @@ impl Clock for TokioClock {
 
 /// A clock that moves only when a test calls [`advance`](ManualClock::advance).
 ///
-/// Clones share one time line.
+/// Clones share one time line. Give one clone to a builder's `clock` and keep
+/// another to move the time. It needs no paused runtime and no `test-util`
+/// feature of tokio.
 ///
 /// ```
 /// use limitful::{Clock, ManualClock};
@@ -70,7 +135,7 @@ struct Timeline {
 const SETTLE_YIELDS: usize = 32;
 
 impl ManualClock {
-    /// A clock standing at the current instant.
+    /// A clock standing at the current instant. It does not move by itself.
     #[must_use]
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Timeline {
@@ -87,7 +152,33 @@ impl ManualClock {
     /// a timer have run before this returns. On a multi-threaded runtime other
     /// workers may still be busy.
     ///
+    /// A `duration` too long to represent leaves the clock where it is.
+    ///
+    /// # Cancel safety
+    ///
     /// Dropping the returned future leaves the clock at the last timer it reached.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{Error, ManualClock, RateController, TimeoutStage};
+    /// use std::{convert::Infallible, future::pending, time::Duration};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let clock = ManualClock::new();
+    /// let limit = RateController::builder(1)
+    ///     .execution_timeout(Duration::from_secs(5))
+    ///     .clock(clock.clone())
+    ///     .build()?;
+    /// let stuck = limit.spawn(pending::<Result<(), Infallible>>());
+    ///
+    /// clock.advance(Duration::from_secs(5)).await;
+    /// let stage = TimeoutStage::Execution;
+    /// assert_eq!(stuck.await, Err(Error::TimedOut { stage }));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn advance(&self, duration: Duration) {
         settle().await;
         let target = {

@@ -94,9 +94,10 @@ pub struct ThroughputSnapshot {
     pub listener_panics: u64,
 }
 pub struct GroupSnapshot {
-    pub concurrency: usize,
+    pub concurrency: Option<usize>,
     pub in_flight: usize,
     pub queued: usize,
+    pub waiting_for_queue: usize,
     pub listener_panics: u64,
 }
 #[non_exhaustive]
@@ -106,7 +107,10 @@ pub enum AggregateExposure {
     Unbounded,
 }
 pub struct DynamicSnapshot {
+    pub state: ControllerState,
     pub active_groups: usize,
+    pub rate_groups: usize,
+    pub throughput_groups: usize,
     pub high_water_mark: usize,
     pub evictions: u64,
     pub refusals: u64,

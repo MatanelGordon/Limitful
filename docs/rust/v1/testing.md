@@ -206,111 +206,42 @@ transition commits, so the rejection is recorded before `run` returns
 
 ## Make randomness and coordination deterministic
 
-Inject `random` so a probabilistic choice is fixed, then assert the **order**
-it produces against an ordinary queued job — once for a draw below the
-threshold and once above it. Latches (a oneshot, and `JobQueued` events
-filtered by job id) replace sleeps, so every step happens at a known point.
-`JobQueued` fires only for a job that has to wait; one admitted at once emits
-only `JobStarted`.
+Inject `random` so that jitter is fixed, then assert the exact instants. A
+backoff function draws its jitter from `ctx.random()`; with a fixed source and
+paused time, each attempt starts at a known millisecond.
 
 ```rust
-use limitful::{ControllerEvent, JobOptions, RateController, Retry, RetryEvent, RetryPriority};
+use limitful::{Error, Retry};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
-/// Which runs first when the only slot frees: the retry's second attempt,
-/// or an ordinary job that queued before it?
-async fn first_after_backoff(draw: f64) -> anyhow::Result<Vec<&'static str>> {
-    let limit = RateController::builder(1).max_queued(10).build()?;
-    let (queued_tx, mut queued) = mpsc::unbounded_channel::<String>(); // ids of jobs that queued
-    let _queued_events = limit.subscribe(move |event| {
-        if let ControllerEvent::JobQueued { job_id, .. } = event {
-            let _ = queued_tx.send(job_id.to_string());
-        }
-    });
-    let order = Arc::new(Mutex::new(Vec::new()));
-
-    // 1. A retrying job: attempt 1 runs at once and fails.
-    let (failed_tx, failed_rx) = oneshot::channel();
-    let failed_tx = Mutex::new(Some(failed_tx));
-    let policy = Retry::<Flaky>::with_delay(Duration::from_millis(10))
-        .attempts(2)
-        .retry_priority(RetryPriority::Probabilistic(0.5))
-        .random(move || draw) // the injected draw decides, so the outcome is fixed
-        .on_event(move |event| {
-            if let RetryEvent::AttemptFailed { .. } = event {
-                if let Some(tx) = failed_tx.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-            }
-        });
-    let retrying = tokio::spawn({
-        let (limit, order) = (limit.clone(), order.clone());
-        async move {
-            policy
-                .run_with(JobOptions::new().id("retry"), |attempt| {
-                    let (order, first) = (order.clone(), attempt.attempt == 1);
-                    limit.run_with(attempt.job_options(), async move {
-                        if first {
-                            return Err(Flaky);
-                        }
-                        order.lock().unwrap().push("retry");
-                        Ok(())
-                    })
-                })
-                .await
-        }
-    });
-    failed_rx.await?; // the retry is now in its 10 ms backoff, holding no slot
-
-    // 2. A blocker takes the only slot.
-    let (started_tx, started_rx) = oneshot::channel();
-    let (release, held) = oneshot::channel::<()>();
-    let blocker = limit.spawn(async move {
-        let _ = started_tx.send(());
-        let _ = held.await;
-        Ok::<_, Flaky>(())
-    });
-    started_rx.await?;
-
-    // 3. An ordinary job queues first; then the backoff ends and attempt 2 queues behind it.
-    let ordinary = limit.spawn_with(JobOptions::new().id("ordinary"), {
-        let order = order.clone();
-        async move {
-            order.lock().unwrap().push("ordinary");
-            Ok::<_, Flaky>(())
-        }
-    });
-    wait_for(&mut queued, "ordinary").await?; // the ordinary job is queued
-    wait_for(&mut queued, "retry").await?; // paused time jumped 10 ms; attempt 2 is queued
-
-    // 4. Free the slot and let the queue decide.
-    let _ = release.send(());
-    blocker.await?;
-    ordinary.await?;
-    retrying.await??;
-    let ran = order.lock().unwrap().clone();
-    Ok(ran)
-}
-
-/// Waits until the job with this id has queued; fails instead of spinning if the
-/// controller (and with it the event sender) went away first.
-async fn wait_for(queued: &mut mpsc::UnboundedReceiver<String>, id: &str) -> anyhow::Result<()> {
-    while let Some(queued_id) = queued.recv().await {
-        if queued_id == id {
-            return Ok(());
-        }
-    }
-    anyhow::bail!("{id} never queued")
+/// The policy under test: 100 ms, then 200 ms, each shortened by up to half.
+fn jittered() -> Retry<Flaky> {
+    Retry::with_backoff(|ctx| {
+        let full = Duration::from_millis(100) * ctx.attempt;
+        full.mul_f64(1.0 - ctx.random() / 2.0)
+    })
 }
 
 #[tokio::test(start_paused = true)]
-async fn probabilistic_retry_priority_follows_the_injected_draw() -> anyhow::Result<()> {
-    assert_eq!(first_after_backoff(0.25).await?, ["retry", "ordinary"]); // 0.25 < 0.5: the retry jumps the queue
-    assert_eq!(first_after_backoff(0.75).await?, ["ordinary", "retry"]); // 0.75 >= 0.5: queued work goes first
+async fn jitter_follows_the_injected_draw() -> anyhow::Result<()> {
+    let policy = jittered().random(|| 0.5); // every draw is 0.5: each wait is three quarters of its full length
+    let start = Instant::now();
+    let began = Arc::new(Mutex::new(Vec::new()));
+
+    let result = policy
+        .run(|| {
+            began.lock().unwrap().push(start.elapsed());
+            async { Err::<(), _>(Error::Task(Flaky)) }
+        })
+        .await;
+
+    assert!(matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
+    let millis = Duration::from_millis;
+    assert_eq!(*began.lock().unwrap(), [millis(0), millis(75), millis(225)]); // waits of 75 ms and 150 ms
     Ok(())
 }
 
@@ -318,6 +249,9 @@ async fn probabilistic_retry_priority_follows_the_injected_draw() -> anyhow::Res
 #[error("flaky")]
 struct Flaky;
 ```
+
+A schedule draws its own numbers, so `random` does not reach backon's
+`with_jitter()`: test such a policy without jitter, or assert bounds.
 
 For cross-instance behavior, `limitful_redis::testing::FakeRedis` runs the same
 scripts in memory under the injected clock
@@ -348,7 +282,16 @@ same case ID and asserts the Rust column.
 | JO-034 | The last caller to leave a shared job removes it if queued and drops its work if running | D-248 |
 | JO-037, JO-038 | Each caller of a shared job keeps its own `deadline`, `id` and `cancellation`; `priority` and `cost` are `InvalidJobOptions` | [D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation) |
 | RD-004, RD-023 | With no `classify`, only `Error::Task` is retried | [D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure) |
-| RD-008 | Terminal failures never reach `classify` | D-250 |
+| RD-008 | Terminal failures never reach `classify` and are returned as they are, also after earlier failures: `Cancelled` from any source, `Closed`, `DeadlineUnreachable`, `InvalidJobOptions`, `InvalidGroupConfiguration`, `ContractViolation`, and the end of the caller's deadline | D-250 |
+| RD-009 | A single declined failure is returned as it is. After earlier failures the result is `RetryExhausted` with every error, the declined one last | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller); D-017 leaves it open |
+| RD-011 | The backoff function receives the attempt number, its error, the time since the first attempt and a random source. There is no item, because the closure owns its input, and there are no metrics | RS-006 |
+| RD-015, RD-016 | Not in Rust v1: there is no deferred retry | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
+| RD-017 to RD-020 | Not in Rust v1: the rows are blocked, so there is no `retry_priority`. A caller sets `JobOptions::priority` from `attempt.attempt` | RS-006 |
 | RD-021 | `Retry::new()` is 3 attempts, a fixed 100 ms, no jitter | [D-249](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay) |
-| RD-022 | A full queue is not retried unless `classify` opts in | D-250 |
+| RD-022 | A full queue is not retried unless `classify` opts in; the same holds for the other admission refusals, `AlreadyQueued` and `UnmatchedGroup` included | D-250 |
 | DGC-007, DGC-035, and required accumulator options (a batch bound and `accumulation_interval`) | A `compile_fail` doctest: `build()` does not compile, and a child policy without `max_queued` does not convert into `GroupPolicy` | [D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time), [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound) |
+| DGC-005, DGC-006 | Rust has no group selector: the caller passes the key. The key given to `run` or `group` routes the work (DGC-005), and nothing exists that could throw while selecting (DGC-006 has no Rust test) | [RS-017](./decisions.md#rs-017-how-does-work-choose-a-group) |
+| DGC-026 | The `QA` cases run through a group handle against a child with a stated queue bound. QA-022 has no counterpart: a child has no default bound | D-246 |
+| DGC-028, DGC-029 | Still open in the matrix, so no Rust test carries these IDs. Until they are decided, Rust measures idle time from the moment a group became empty, and evicts the group that has been idle longest, one per new key and only when a new key needs the slot. Two tests pin that and say so | — |
+| DGC-032 | The options a group policy has in v1: the queue bound, `overflow`, the stage timeouts, `graceful_shutdown_period` and `clock` (which is also the scheduler), and for a throughput group `pacing`, `minimum_start_spacing` and `quota`. Priority is set per job. Synchronization and adaptive capacity come after v1 | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
+| DGC-033 | A `compile_fail` doctest: a rate group has no throughput option. A job with a `cost` is `InvalidJobOptions` in a rate group | [D-230](../../decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy) |

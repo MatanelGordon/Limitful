@@ -286,6 +286,7 @@ burst-capable bucket or a rolling minute
 | `weigh_by` `over_max` | `OverMaxPolicy` (`Debug + Clone + Copy + PartialEq + Eq`) | `Undecided` ([open item](../../utilities/weighted-async-accumulator.md#open-items)), so **required** with `weigh_by` | `Reject` (strict: a hard bound) or `RunAlone` (flexible: one over-max item may exceed it alone) |
 | `max_batch_size` | `usize` | none; unset means weight only | Optional count bound |
 | Zero weight | — | `Undecided`; this proposal rejects with `InvalidJobOptions` at submit, as the TypeScript draft does | — |
+| Panicking weight function | — | `Undecided`; this proposal lets the panic reach the submitter, whose item is not queued | — |
 | Carried-over item priority | — | `Undecided`; this proposal keeps it first | — |
 | `on_event` | `Fn(&AccumulatorEvent) + Send + Sync + 'static` | none | Runs synchronously on the submitting or batching task: keep it cheap and hand slow work to a channel |
 | Everything else | — | As [AsyncAccumulator](./async-accumulator.md#options-and-defaults) | `build()` does not compile without `accumulation_interval`; `max_queued` defaults to 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
@@ -406,6 +407,12 @@ pub fn watch(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> limitful::
 
 pub fn current_weight(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> Option<u32> {
     acc.snapshot().current_batch_weight
+}
+
+/// Queued items and their summed weight. The weight is `None` without `weigh_by`.
+pub fn backlog(acc: &AsyncAccumulator<String, Vec<f32>, EmbedError>) -> (usize, Option<u64>) {
+    let now = acc.snapshot();
+    (now.queued, now.queued_weight)
 }
 
 // --- application types assumed by this example ---
