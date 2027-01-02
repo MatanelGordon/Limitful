@@ -66,11 +66,13 @@ async fn main() -> anyhow::Result<()> {
 - Queue order is preserved: a cheap job does not overtake an expensive head.
 - Eligibility that depends only on time is computable, so `estimated_start_at`
   returns a `Computed` estimate and deadline rejection at submission is sound.
-  The exception is a quota that only a person or another system can refill: a
+  One exception is a quota that only a person or another system can refill: a
   `Quota::Manual` balance too small for the work ahead changes only through
   `adjust_quota`, so the estimate is `None` (unknown), never an invented
   instant, and a deadline is not rejected up front — it expires in the queue
-  instead.
+  instead. The estimate is also `None` when the queue is full under
+  `Overflow::Reject` and when the controller is closing
+  ([every case](./controller.md#shed-load-early)).
 - `update` changes the configuration atomically, staged so that no job ever
   becomes eligible earlier than both the old and the new rules allow;
   `adjust_quota` changes only the quota balance, at once
@@ -137,7 +139,9 @@ impl Llm {
             .and_then(|total| u32::try_from(total).ok())
             .filter(|&total| total > 0)
             .ok_or(CompletionError::PromptTooLarge)?;
-        // A cost above 90,000 can never start: run_with rejects it with InvalidJobOptions.
+        // A cost above what the strategy can hold never starts: 90,000 for the window, `burst`
+        // for the bucket. run_with rejects it with InvalidJobOptions, so size `burst` for the
+        // largest single request.
         let completion = self
             .tokens
             .run_with(
@@ -368,7 +372,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
 };
-use limitful::{EstimateBasis, JobOptions, StartDeadline, ThroughputController};
+use limitful::{Error, EstimateBasis, JobOptions, StartDeadline, ThroughputController};
 use std::time::Duration;
 
 pub async fn search(
@@ -400,7 +404,11 @@ pub async fn search(
             Ok::<_, std::convert::Infallible>("results")
         })
         .await;
-    result.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new()))
+    result.map_err(|error| match error {
+        // A full queue has no estimate, so no `Retry-After`: it is still "slow down".
+        Error::QueueFull => (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new()),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new()),
+    })
 }
 ```
 
@@ -413,7 +421,7 @@ pub async fn search(
 | `strategy` | `ThroughputStrategy` (`builder` argument) | **required** — no default strategy | `FixedWindow`, `SlidingWindow`, `TokenBucket { capacity, start }`, built with `token_bucket(capacity, start)` |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `overflow` | `Overflow` | `Reject` | Queue-full behavior |
-| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts |
+| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts. `pre_admission_timeout` is a `ConfigError` with `Overflow::Reject`, under which nobody waits |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops running work |
 | `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
 | `pacing` | `Pacing` | `Pacing::Burst` (smoothing disabled) | `Smooth` spaces starts at `per / limit`, counted from the real start and rounded up to the timer: a whole millisecond with tokio, so at most one start per millisecond (600 per second runs at 500) |
@@ -634,4 +642,4 @@ async fn third_start_waits_for_the_next_window() -> anyhow::Result<()> {
 | Update | `update(next)` → `Outcome` | — | `update(ThroughputUpdate).await` → `Result<u64 /* generation */, UpdateError>` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Quota | Tagged object with `initialCredits` | — | `Quota::{Manual, Refill, Reset}` with named fields, including `initial_credits` | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Quota adjustment | `adjustQuota(adjustment)` → `Outcome` | — | `adjust_quota(QuotaAdjustment).await` → `Result<u32 /* balance */, QuotaAdjustmentError>` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Estimate | `estimateStart` → `now \| at \| unknown` | `EstimatedStartAt` | `estimated_start_at` → `Option<StartEstimate>`; `None` when a manual quota gates the start | — |
+| Estimate | `estimateStart` → `now \| at \| unknown` | `EstimatedStartAt` | `estimated_start_at` → `Option<StartEstimate>`; `None` when no honest estimate exists ([cases](./controller.md#shed-load-early)) | — |

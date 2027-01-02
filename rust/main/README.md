@@ -17,6 +17,8 @@ features.
 
 ## Quick start
 
+This example also uses `join_all` from the `futures` crate: `cargo add futures`.
+
 ```rust
 use limitful::{Error, RateController};
 
@@ -46,8 +48,7 @@ async fn find_user(id: u32) -> Result<String, std::io::Error> {
 until it is polled, and Limitful polls it only once the job is admitted. The
 ninth lookup waits for a slot. Once 8 run and 100 wait, the next one gets
 `Error::QueueFull` at once, because a full queue rejects by default. Without
-`max_queued` the queue holds 1,024 jobs. (`join_all` is from the `futures`
-crate.)
+`max_queued` the queue holds 1,024 jobs.
 
 ## Which utility do I need?
 
@@ -149,7 +150,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static QUERIES: AtomicU32 = AtomicU32::new(0);
 
-#[tokio::main]
+// One thread, so the second call is certain to arrive while the first job runs.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), limitful::ConfigError> {
     let limit = RateController::builder(4).build()?;
     // Build it once and keep it: calls meet only through the same wrapper.

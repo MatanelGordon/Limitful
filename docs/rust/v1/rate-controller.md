@@ -220,7 +220,7 @@ One ceiling shared by every instance of a service arrives in v1.1, with
 | `concurrency` | `usize` (`builder` argument) | **required** | The absolute in-flight **ceiling** `N`; `0` is a `ConfigError`. A sampler can only lower the effective value, never exceed `N` |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or overflow. With a `concurrency_sampler`, a job that arrives while the first sample is being taken cannot start now, so with `0` it overflows |
 | `overflow` | `Overflow` | `Overflow::Reject` | `Reject`, `Wait { max_waiting }`, or `UnboundedWait` |
-| `pre_admission_timeout` | `Duration` | not configured | Limit on waiting for queue room |
+| `pre_admission_timeout` | `Duration` | not configured | Limit on waiting for queue room. A `ConfigError` with `Overflow::Reject`, under which nobody waits |
 | `queue_wait_timeout` | `Duration` | not configured | Limit on time queued; expired jobs are removed |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops the running work and reports `TimedOut { stage: Execution }` |
 | `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
@@ -315,11 +315,10 @@ impl Exporter {
 }
 ```
 
-- A `RateController` cannot know when a slot will free, so it rejects a
-  deadline at submission (`DeadlineUnreachable`) only when the queue is
-  provably too deep — for example when `max_queued` jobs are ahead and none
-  can finish in time. Otherwise the job queues and an expired deadline
-  removes it (`TimedOut { stage: QueueWait }`).
+- A `RateController` cannot know when a slot will free, so it rejects at
+  submission (`DeadlineUnreachable`) only a deadline that has already passed.
+  Any other deadline lets the job queue, and an expired deadline removes it
+  (`TimedOut { stage: QueueWait }`).
 - The token removes queued work. Running work is dropped: it is never polled
   again, the caller gets `Cancelled { stage: Executing }` at once, and the slot
   is released. Dropping the `run` future drops the work the same way. Effects

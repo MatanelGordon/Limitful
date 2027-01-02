@@ -227,10 +227,10 @@ async fn every_attached_caller_sees_the_one_outcome() {
 }
 ```
 
-The map of jobs in flight is Limitful's own `Mutex<HashMap<String, Entry>>`.
-Each entry holds the job (its `Completion` and its cancellation token) and the
-number of attached callers. Every step takes the lock briefly and never across
-an `.await`:
+The map of jobs in flight is Limitful's own
+`Mutex<HashMap<String, Arc<Shared>>>`. Each entry holds the job (its
+`Completion` and its cancellation token) and its attached callers. Every step
+takes the lock briefly and never across an `.await`:
 
 1. **Call.** If an entry exists for the key, add one caller. Otherwise insert
    an entry, submit the job, and run it as a tokio task.
@@ -247,7 +247,8 @@ A panic in the shared work is caught in its task and published like an
 outcome, and every attached caller panics in turn
 ([RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)). A
 completion that is abandoned without a value means the runtime shut down
-before the job ended; its callers get `Cancelled { stage: Executing }`.
+before the job ended; its callers get `Cancelled` with the stage the job was
+in.
 
 ## Deterministic tests
 
