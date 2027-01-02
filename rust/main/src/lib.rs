@@ -111,6 +111,7 @@
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
+pub mod accumulator;
 mod builder;
 mod clock;
 mod controller;
@@ -128,6 +129,10 @@ pub mod throughput;
 mod typestate;
 mod wrap;
 
+pub use accumulator::{
+    AccumulatorBuilder, AccumulatorEvent, AccumulatorSnapshot, AsyncAccumulator, Batch,
+    BatchReason, Correlation, OverMaxPolicy,
+};
 pub use clock::{BoxFuture, Clock, ManualClock, TokioClock};
 pub use controller::Controller;
 pub use dynamic::{
