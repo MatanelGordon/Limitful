@@ -89,7 +89,7 @@ where
         let (&head_seq, head) = self.queue.first_key_value()?;
         let whole = self.open.planned();
         let covers = |upto: Option<u64>| upto.is_some_and(|upto| head_seq <= upto);
-        let window_ends = head.enqueued_at.checked_add(limits.interval);
+        let window_ends = head.handed_over_at.checked_add(limits.interval);
         if let Some(full) = whole.full {
             Some((full, whole))
         } else if covers(self.flush_upto) {
