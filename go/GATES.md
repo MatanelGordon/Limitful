@@ -18,8 +18,8 @@ Run from `go/` on a machine with a C compiler (the race detector needs one). Eac
       CHECK: ../docs/go/v1/_dx-harness/check.sh
 - [ ] Every Ready case of the shared matrix that applies to Go is named in a test, or listed as left out
       CHECK: ./scripts/case-ids.sh
-- [ ] No test sleeps on real time or is skipped
-      CHECK: ! grep -rnE 'time\.Sleep|t\.Skip' --include='*_test.go' .
+- [ ] No test is skipped, and only tests in virtual time (testing/synctest) sleep
+      CHECK: ! grep -rn 't\.Skip' --include='*_test.go' . && test -z "$(grep -rl 'time\.Sleep' --include='*_test.go' . | xargs -r grep -L 'testing/synctest')"
 - [ ] No placeholder is left in library sources
       CHECK: ! grep -rnEi 'todo|fixme|unimplemented|not supported yet' --include='*.go' .
 - [ ] The README describes the library, not a scaffold
