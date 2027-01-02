@@ -17,7 +17,7 @@ emit the events, then pump, so the `JobStarted` of a raise never comes before
 its `EffectiveLimitChanged`. Nothing here awaits.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
@@ -108,7 +108,7 @@ class AdaptiveDriver:
         self._apply(self.engine.set_ceiling(ceiling))
 
     @contextmanager
-    def closing(self) -> Iterator[None]:
+    def closing(self) -> Generator[None, None, None]:
         """Shutdown has begun: end any overclock; the limit only goes down from here.
 
         The limit is written before the block, so the shutdown's pump starts
