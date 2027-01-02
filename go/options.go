@@ -90,6 +90,12 @@ func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 // WithAdaptive lets policy move the effective limit below the number given to
 // the constructor, which stays the hard ceiling.
 //
+// On a grouping controller it is an option of each group, given to [NewGroup],
+// [ConcurrencyGroup] or [ThroughputGroup]. Every group then adapts on its own,
+// below its own limit, and its events name it. [WithGlobalConcurrency] does not
+// move. The groups of one [GroupConfig] share its policy, classifier and safety
+// function, which may be called for several of them at once.
+//
 // A shutdown stops the adaptation, so a drain runs at the limit in force when it
 // began, or at the nominal one if that is lower. See [AdaptiveCapacityPolicy].
 //

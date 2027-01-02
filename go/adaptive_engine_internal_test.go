@@ -38,7 +38,9 @@ func TestEvaluationJustBeforeAnAdmission(t *testing.T) {
 		if err := c.Do(t.Context(), func(context.Context) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
+		c.engine.Lock() // an evaluation reads the gate
 		c.engine.gate = slowGate{c.engine.gate, evaluateEvery}
+		c.engine.Unlock()
 		time.Sleep(evaluateEvery / 2)
 		_ = c.Do(t.Context(), func(context.Context) error { // the evaluation comes while this is priced
 			time.Sleep(evaluateEvery * 5 / 4)

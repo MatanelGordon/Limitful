@@ -12,8 +12,8 @@ import (
 // keys that are known only at run time, such as tenants, API keys or addresses.
 // A key gets its group with its first job. A group that has been without work
 // for the idle time to live is removed when the controller is next used, or
-// instead of its next sample if it has a [WithSample] function. One with queued
-// or running work never is.
+// instead of its next sample or evaluation if it has a [WithSample] function or
+// a [WithAdaptive] policy. One with queued or running work never is.
 //
 // The limits of the groups add up. [WithGlobalConcurrency] bounds the jobs
 // running in all groups together, as it does for a [GroupedRateController].
@@ -204,7 +204,8 @@ func (c *DynamicGroupController[I, K]) Snapshot() DynamicSnapshot {
 
 // Warnings returns what the configuration says that cannot work as written, such
 // as a limit above [WithGlobalConcurrency], and what the check of the
-// [WithAdaptive] policy found. The controller runs all the same. The policies of [NewDynamicGroupControllerFunc] are not known here.
+// [WithAdaptive] policy found. The controller runs all the same. The policies of
+// [NewDynamicGroupControllerFunc] are not known here.
 func (c *DynamicGroupController[I, K]) Warnings() []ConfigWarning {
 	return slices.Clone(c.owner.warnings)
 }
