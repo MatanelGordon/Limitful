@@ -1,0 +1,189 @@
+//! Who still wants a job that several callers share.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{Effects, Engine, Job, Place, State, schedule::earliest};
+use crate::{CancelCause, Error, JobOutcome, TimeoutStage};
+
+/// The callers attached to one shared job, each with a deadline and a token of
+/// its own.
+///
+/// The engine reads it under its own lock, so nothing here calls out, and no
+/// lock of the engine is ever taken while this one is held.
+#[derive(Default)]
+pub(crate) struct Callers(Mutex<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    next: u64,
+    attached: Vec<(u64, Caller)>,
+    /// Callers with neither a deadline nor a token: they want the job whenever
+    /// it starts, so with one of them nobody else needs a look.
+    patient: usize,
+    /// The engine took the job out. Nobody joins it any more.
+    over: bool,
+}
+
+struct Caller {
+    start_by: Option<Instant>,
+    cancellation: Option<CancellationToken>,
+}
+
+/// What the callers of a job make of a start.
+pub(super) enum Wanted {
+    /// Somebody wants it, if it starts by then. `None` is at any time.
+    Until(Option<Instant>),
+    /// Somebody is left, but it is too late for each of them.
+    TooLate,
+    /// Everybody cancelled or left.
+    ByNobody,
+}
+
+impl Callers {
+    /// Adds a caller and returns its number, or `None` if the job is over.
+    pub(crate) fn attach(
+        &self,
+        start_by: Option<Instant>,
+        cancellation: Option<CancellationToken>,
+    ) -> Option<u64> {
+        let mut inner = self.lock();
+        if inner.over {
+            return None;
+        }
+        let number = inner.next;
+        inner.next += 1;
+        let caller = Caller {
+            start_by,
+            cancellation,
+        };
+        inner.patient += usize::from(caller.is_patient());
+        inner.attached.push((number, caller));
+        Some(number)
+    }
+
+    /// Takes a caller off. Returns whether it was the last one, or `None` if the
+    /// job is over and nobody needs to hear of it.
+    pub(crate) fn detach(&self, number: u64) -> Option<bool> {
+        let mut inner = self.lock();
+        if let Some(at) = inner.attached.iter().position(|(each, _)| *each == number) {
+            let (_, caller) = inner.attached.swap_remove(at);
+            inner.patient -= usize::from(caller.is_patient());
+        }
+        (!inner.over).then(|| inner.attached.is_empty())
+    }
+
+    /// What the callers make of a start at `now`, or of one later than `now` if
+    /// `passed` says that this moment is used up. A job that nobody wants is over
+    /// from this call on, so that nobody can join it in between.
+    pub(super) fn settle(&self, now: Instant, passed: bool) -> Wanted {
+        let mut inner = self.lock();
+        if inner.patient > 0 {
+            return Wanted::Until(None);
+        }
+        let in_time = |at: Instant| if passed { at > now } else { at >= now };
+        let (mut anybody, mut latest) = (false, None);
+        for (_, caller) in &inner.attached {
+            let cancelled = caller.cancellation.as_ref();
+            if cancelled.is_some_and(CancellationToken::is_cancelled) {
+                continue;
+            }
+            anybody = true;
+            match caller.start_by {
+                None => return Wanted::Until(None),
+                Some(at) if in_time(at) => latest = latest.max(Some(at)),
+                Some(_) => {}
+            }
+        }
+        if latest.is_some() {
+            return Wanted::Until(latest);
+        }
+        inner.over = true;
+        if anybody {
+            Wanted::TooLate
+        } else {
+            Wanted::ByNobody
+        }
+    }
+
+    /// The engine took the job out.
+    pub(super) fn end(&self) {
+        self.lock().over = true;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Caller {
+    fn is_patient(&self) -> bool {
+        self.start_by.is_none() && self.cancellation.is_none()
+    }
+}
+
+impl Engine {
+    /// Something changed for a job that may not have started: its callers, or
+    /// its token. Acts on it now, not only when the job reaches the head of the
+    /// queue.
+    pub(super) fn review(&self, state: &mut State, effects: &mut Effects, seq: u64) {
+        let waits = |job: &Job| !matches!(job.place, Place::Running { .. });
+        if state.jobs.get(&seq).is_some_and(waits) && self.drop_if_stale(state, effects, seq) {
+            self.pump(state, effects);
+        }
+    }
+
+    /// Removes every job that must not start any more but still holds a place,
+    /// in the queue or outside it. Returns whether there was one.
+    pub(super) fn drop_stale(&self, state: &mut State, effects: &mut Effects) -> bool {
+        let outside = state.waiting.iter().copied();
+        let places: Vec<u64> = state.queue.iter().chain(outside).collect();
+        let mut any = false;
+        for seq in places {
+            any |= self.drop_if_stale(state, effects, seq);
+        }
+        any
+    }
+
+    /// Asks the callers of a shared job that has not started whether any of them
+    /// still wants it. If so, its deadline becomes the latest among them, and
+    /// this returns `false`. If not, the job is removed.
+    pub(super) fn settle_callers(
+        &self,
+        state: &mut State,
+        effects: &mut Effects,
+        seq: u64,
+        passed: bool,
+    ) -> bool {
+        let now = state.now;
+        let Some(job) = state.jobs.get_mut(&seq) else {
+            return false;
+        };
+        let (Some(callers), false) = (&job.callers, matches!(job.place, Place::Running { .. }))
+        else {
+            return false;
+        };
+        let (refusal, outcome) = match callers.settle(now, passed) {
+            Wanted::Until(latest) => {
+                job.start_by = latest;
+                let expiry = earliest(job.timeout, latest);
+                state.set_expiry(seq, expiry);
+                return false;
+            }
+            // A caller's deadline is a queue-wait limit wherever the job waits.
+            Wanted::TooLate => {
+                let stage = TimeoutStage::QueueWait;
+                (Error::TimedOut { stage }, JobOutcome::TimedOut { stage })
+            }
+            Wanted::ByNobody => {
+                let (stage, cause) = (job.place.cancel_stage(), CancelCause::Caller);
+                let outcome = JobOutcome::Cancelled { stage, cause };
+                (Error::Cancelled { stage }, outcome)
+            }
+        };
+        self.remove_unstarted(state, effects, seq, refusal, outcome);
+        true
+    }
+}

@@ -56,6 +56,14 @@
 //! - `task_name` is present only for names given to
 //!   [`allow_task_names`](ControllerMetrics::allow_task_names).
 //!
+//! Both histograms record seconds, and ask the SDK for these bucket boundaries,
+//! in seconds, from a millisecond to ten minutes:
+//!
+//! `0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30,
+//! 60, 120, 300, 600`
+//!
+//! A view of yours on the SDK's meter provider replaces them.
+//!
 //! A value of `outcome` or `reason` newer than this crate is reported as `other`.
 //! A job that was cancelled or timed out before it started is counted in
 //! `limitful.jobs.finished` and adds nothing to `limitful.job`.
@@ -87,6 +95,14 @@ const REASON: &str = "reason";
 /// The unit of every count of jobs.
 const JOBS: &str = "{job}";
 const SECONDS: &str = "s";
+
+/// The bucket boundaries of both histograms, in seconds: a millisecond to ten
+/// minutes. The SDK's default boundaries, 0 to 10 000, suit milliseconds and
+/// would put every wait under five seconds in one bucket.
+const SECONDS_BOUNDARIES: [f64; 18] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+    120.0, 300.0, 600.0,
+];
 
 /// The instruments of one or more controllers, with the attributes they record.
 ///
@@ -124,6 +140,7 @@ impl ControllerMetrics {
                 .f64_histogram(name)
                 .with_unit(SECONDS)
                 .with_description(description)
+                .with_boundaries(SECONDS_BOUNDARIES.to_vec())
                 .build()
         };
         Self {

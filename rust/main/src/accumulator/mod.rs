@@ -61,6 +61,37 @@ pub use self::{
 use crate::{JobOptions, Shutdown, Subscription};
 
 /// What happens to an item whose weight alone is above `max_batch_weight`.
+///
+/// It has no default: [`AccumulatorBuilder::weigh_by`] takes it with the
+/// budget, because only you know whether the budget is a hard limit.
+///
+/// ```
+/// use limitful::{AsyncAccumulator, Batch, OverMaxPolicy};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // At most 1,000 bytes per call. A larger document travels alone.
+/// let batch_sizes = AsyncAccumulator::builder(|documents: Batch<String>| async move {
+///     let size = documents.len();
+///     Ok::<_, std::io::Error>(documents.iter().map(|_| Ok(size)).collect())
+/// })
+/// .weigh_by(
+///     |document: &String| u32::try_from(document.len()).unwrap_or(u32::MAX),
+///     1_000,
+///     OverMaxPolicy::RunAlone,
+/// )
+/// .accumulation_interval(Duration::from_millis(10))
+/// .build()?;
+///
+/// let (large, small) = tokio::join!(
+///     batch_sizes.submit("x".repeat(5_000)),
+///     batch_sizes.submit(String::from("y")),
+/// );
+/// assert_eq!((large?, small?), (1, 1)); // two batches of one
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum OverMaxPolicy {
@@ -75,6 +106,27 @@ pub enum OverMaxPolicy {
 /// The inputs of one batch call, in the order they were submitted.
 ///
 /// It dereferences to a slice; [`into_vec`](Self::into_vec) takes the inputs.
+///
+/// ```
+/// use limitful::{AsyncAccumulator, Batch};
+/// use std::time::Duration;
+///
+/// async fn store(rows: Batch<String>) -> Result<Vec<Result<usize, std::io::Error>>, std::io::Error> {
+///     assert!(!rows.is_empty()); // it reads like a slice: a batch is never empty
+///     let owned: Vec<String> = rows.into_vec(); // or gives up its inputs
+///     Ok(owned.into_iter().map(|row| Ok(row.len())).collect())
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let writer = AsyncAccumulator::builder(store)
+///     .max_batch_size(500)
+///     .accumulation_interval(Duration::from_millis(10))
+///     .build()?;
+/// assert_eq!(writer.submit(String::from("row")).await?, 3);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct Batch<I> {
     items: Vec<I>,
@@ -101,6 +153,23 @@ impl<I> Batch<I> {
     /// [`Shutdown::CancelPending`]. Nothing else fires it: no single caller
     /// can cancel a batch. The batch function is never dropped by the
     /// accumulator, so it should watch this token if it can stop early.
+    ///
+    /// ```
+    /// use limitful::Batch;
+    ///
+    /// async fn fetch(ids: Batch<u32>) -> Result<Vec<Result<String, std::io::Error>>, std::io::Error> {
+    ///     tokio::select! {
+    ///         () = ids.cancellation().cancelled() => Err(std::io::Error::other("shutting down")),
+    ///         pages = download(&ids) => pages,
+    ///     }
+    /// }
+    ///
+    /// /// Stands for your bulk request.
+    /// async fn download(ids: &[u32]) -> Result<Vec<Result<String, std::io::Error>>, std::io::Error> {
+    ///     Ok(ids.iter().map(|id| Ok(format!("page {id}"))).collect())
+    /// }
+    /// # let _ = fetch;
+    /// ```
     #[must_use]
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
@@ -148,6 +217,38 @@ where
     /// [`Error::BatchFailed`](crate::Error::BatchFailed); an `Err` at one
     /// position fails that caller alone with
     /// [`Error::Task`](crate::Error::Task).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, Error};
+    /// use std::time::Duration;
+    ///
+    /// async fn halve(numbers: Batch<u32>) -> Result<Vec<Result<u32, &'static str>>, &'static str> {
+    ///     if numbers.contains(&0) {
+    ///         return Err("the service is down"); // fails every caller of this batch
+    ///     }
+    ///     let one = |n: &u32| if n % 2 == 0 { Ok(n / 2) } else { Err("odd") }; // fails one caller
+    ///     Ok(numbers.iter().map(one).collect())
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let halves = AsyncAccumulator::builder(halve)
+    ///     .max_batch_size(2)
+    ///     .accumulation_interval(Duration::from_millis(10))
+    ///     .build()?;
+    ///
+    /// let (even, odd) = tokio::join!(halves.submit(8), halves.submit(3));
+    /// assert_eq!(even, Ok(4));
+    /// assert_eq!(odd, Err(Error::Task("odd")));
+    ///
+    /// let (zero, other) = tokio::join!(halves.submit(0), halves.submit(8));
+    /// assert!(matches!(zero, Err(Error::BatchFailed { .. })));
+    /// assert!(matches!(other, Err(Error::BatchFailed { .. })));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn builder<Fut>(
         batch: impl Fn(Batch<I>) -> Fut + Send + Sync + 'static,
     ) -> AccumulatorBuilder<I, T, E>
@@ -165,6 +266,33 @@ where
     ///
     /// The item is handed over on the first poll of the returned future. See
     /// [`Submit`] for what dropping it does.
+    ///
+    /// # Errors
+    ///
+    /// The future resolves to the result the batch function returned for this
+    /// item, with its error in [`Error::Task`](crate::Error::Task), or to:
+    ///
+    /// - [`Error::BatchFailed`](crate::Error::BatchFailed): the batch function
+    ///   failed as a whole.
+    /// - [`Error::ContractViolation`](crate::Error::ContractViolation): its
+    ///   results did not match its inputs.
+    /// - [`Error::QueueFull`](crate::Error::QueueFull),
+    ///   [`Error::WaitingRoomFull`](crate::Error::WaitingRoomFull) or
+    ///   [`Error::Closed`](crate::Error::Closed): the item was refused and
+    ///   joined no batch.
+    /// - [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions): the
+    ///   item weighs zero, or more than the budget under
+    ///   [`OverMaxPolicy::Reject`], or it was submitted outside a tokio
+    ///   runtime.
+    /// - [`Error::TimedOut`](crate::Error::TimedOut) or
+    ///   [`Error::Cancelled`](crate::Error::Cancelled), with the stage the
+    ///   item was in.
+    ///
+    /// # Panics
+    ///
+    /// A panic of the batch function is raised again in every caller of that
+    /// batch. A panic of the weight function reaches the submitter, whose
+    /// item is not queued.
     pub fn submit(&self, input: I) -> Submit<T, E> {
         self.submit_with(input, JobOptions::new())
     }
@@ -177,6 +305,30 @@ where
     /// caller and leave the batch alone. An accumulator has no priorities and
     /// no job cost, so options that set one are refused with
     /// [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, Error, JobOptions};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let echo = AsyncAccumulator::builder(|numbers: Batch<u32>| async move {
+    ///     Ok::<_, std::io::Error>(numbers.iter().map(|n| Ok(*n)).collect())
+    /// })
+    /// .max_batch_size(100)
+    /// .accumulation_interval(Duration::from_millis(10))
+    /// .build()?;
+    ///
+    /// let named = echo.submit_with(7, JobOptions::new().id("order-7")).await?;
+    /// assert_eq!(named, 7);
+    ///
+    /// let prioritized = echo.submit_with(8, JobOptions::new().priority(5)).await;
+    /// assert!(matches!(prioritized, Err(Error::InvalidJobOptions { .. })));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn submit_with(&self, input: I, options: JobOptions) -> Submit<T, E> {
         let inner = Arc::clone(&self.0);
         Submit::new(move || inner.enter(input, options))
@@ -193,6 +345,28 @@ where
     ///
     /// Dropping the future stops the wait and nothing else: the batches it
     /// closed still run.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let echo = AsyncAccumulator::builder(|numbers: Batch<u32>| async move {
+    ///     Ok::<_, std::io::Error>(numbers.iter().map(|n| Ok(*n)).collect())
+    /// })
+    /// .max_batch_size(100)
+    /// .accumulation_interval(Duration::from_secs(60))
+    /// .build()?;
+    ///
+    /// // `join!` polls the submission first, so the item is queued when `flush` looks.
+    /// let (last, ()) = tokio::join!(echo.submit(7), echo.flush());
+    /// assert_eq!(last?, 7); // the end of the input did not wait a minute
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn flush(&self) {
         self.0.flush().await;
     }
@@ -204,6 +378,37 @@ where
     /// fires the cancellation token of every running batch and answers their
     /// callers with `Cancelled`; the batch functions are not dropped. A drain
     /// may be followed by `CancelPending`.
+    ///
+    /// It returns at once; [`closed`](Self::closed) waits. From now on every
+    /// submission gets [`Error::Closed`](crate::Error::Closed).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, Error, Shutdown};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let echo = AsyncAccumulator::builder(|numbers: Batch<u32>| async move {
+    ///     Ok::<_, std::io::Error>(numbers.iter().map(|n| Ok(*n)).collect())
+    /// })
+    /// .max_batch_size(100)
+    /// .accumulation_interval(Duration::from_secs(60))
+    /// .build()?;
+    ///
+    /// let shutdown = async {
+    ///     echo.close(Shutdown::Drain);
+    ///     echo.closed().await;
+    /// };
+    /// let (queued, ()) = tokio::join!(echo.submit(7), shutdown);
+    /// assert_eq!(queued?, 7); // a drain runs what was queued
+    ///
+    /// let late = echo.submit(8).await;
+    /// assert!(matches!(late, Err(Error::Closed)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn close(&self, mode: Shutdown) {
         self.0.close(mode);
     }
@@ -231,6 +436,25 @@ impl<I, T, E> AsyncAccumulator<I, T, E> {
     }
 
     /// The accumulator's state now, as a value that never changes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch};
+    /// use std::time::Duration;
+    ///
+    /// let echo = AsyncAccumulator::builder(|numbers: Batch<u32>| async move {
+    ///     Ok::<_, std::io::Error>(numbers.iter().map(|n| Ok(*n)).collect())
+    /// })
+    /// .max_batch_size(100)
+    /// .accumulation_interval(Duration::from_millis(10))
+    /// .build()?;
+    ///
+    /// let now = echo.snapshot();
+    /// assert_eq!((now.queued, now.current_batch_size, now.in_flight_batches), (0, 0, 0));
+    /// assert_eq!(now.queued_weight, None); // no `weigh_by`
+    /// # Ok::<(), limitful::ConfigError>(())
+    /// ```
     #[must_use]
     pub fn snapshot(&self) -> AccumulatorSnapshot {
         self.0.snapshot()

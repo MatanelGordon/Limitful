@@ -218,6 +218,107 @@ By default only your own failure, `Error::Task`, is repeated. A cancellation
 is never retried. When no attempt is left, the result is
 `Error::RetryExhausted` with the error of every attempt, oldest first.
 
+### `DynamicGroupController`: a limit per tenant
+
+```rust
+use limitful::{DynamicGroupController, GroupPolicy};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Each tenant gets 8 jobs in flight and a queue of 100.
+    let tenants =
+        DynamicGroupController::builder(|_tenant: &u64| GroupPolicy::rate(8).max_queued(100))
+            .idle_time_to_live(Duration::from_secs(600)) // an unused group is removed
+            .max_active_groups(5_000) // a new tenant beyond this is refused
+            .global_concurrency(200) // all tenants together
+            .build()?;
+
+    let (first, second) = tokio::join!(
+        tenants.run(42, async { Ok::<_, std::io::Error>("tenant 42") }),
+        tenants.run(7, async { Ok::<_, std::io::Error>("tenant 7") }),
+    );
+    assert_eq!((first?, second?), ("tenant 42", "tenant 7"));
+    assert_eq!(tenants.snapshot().active_groups, 2);
+    Ok(())
+}
+```
+
+The key is any value that is `Clone + Eq + Hash + Display`. A group with queued
+or running work is never removed.
+
+### `AsyncAccumulator`: many callers, one batch call
+
+```rust
+use limitful::{AsyncAccumulator, Batch};
+use std::{
+    convert::Infallible,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+static BATCHES: AtomicU32 = AtomicU32::new(0);
+
+/// One call for a whole batch: one result per input, in the same order.
+async fn lengths(words: Batch<String>) -> Result<Vec<Result<usize, Infallible>>, Infallible> {
+    BATCHES.fetch_add(1, Ordering::Relaxed);
+    Ok(words.iter().map(|word| Ok(word.len())).collect())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let length_of = AsyncAccumulator::builder(lengths)
+        .max_batch_size(100)
+        .accumulation_interval(Duration::from_millis(5))
+        .build()?;
+
+    // Each caller submits one item and gets its own result.
+    let (one, three) = tokio::join!(
+        length_of.submit(String::from("one")),
+        length_of.submit(String::from("three")),
+    );
+    assert_eq!((one?, three?), (3, 5));
+    assert_eq!(BATCHES.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+```
+
+### `weigh_by`: batches under a weight budget
+
+```rust
+use limitful::{AsyncAccumulator, Batch, Error, OverMaxPolicy};
+use std::{convert::Infallible, time::Duration};
+
+/// Stands for an API that takes at most 16 bytes of text per request.
+async fn upload(texts: Batch<String>) -> Result<Vec<Result<u32, Infallible>>, Infallible> {
+    let batch_weight = texts.total_weight().unwrap_or(0);
+    Ok(texts.iter().map(|_| Ok(batch_weight)).collect())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let uploader = AsyncAccumulator::builder(upload)
+        .weigh_by(
+            |text: &String| u32::try_from(text.len()).unwrap_or(u32::MAX),
+            16,                    // the most one batch may weigh
+            OverMaxPolicy::Reject, // a text heavier than that is refused
+        )
+        .accumulation_interval(Duration::from_millis(5))
+        .build()?;
+
+    // 12 + 12 bytes do not fit in one batch of 16, so each text gets its own.
+    let (first, second) = tokio::join!(
+        uploader.submit(String::from("twelve bytes")),
+        uploader.submit(String::from("twelve more.")),
+    );
+    assert_eq!((first?, second?), (12, 12));
+
+    let too_heavy = uploader.submit("x".repeat(17)).await;
+    assert!(matches!(too_heavy, Err(Error::InvalidJobOptions { .. })));
+    Ok(())
+}
+```
+
 ### Names, duplicates and detached jobs
 
 ```rust
