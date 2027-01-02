@@ -16,7 +16,6 @@ from datetime import timedelta
 from typing import Any, TypeVar, overload
 
 from .._errors import ControllerClosedError
-from .._options import require_int
 from .._synchronization import (
     GROUPED_CAPABILITIES,
     RATE_CAPABILITIES,
@@ -30,7 +29,7 @@ from .._time import Clock, duration_seconds
 from ._adapter import RedisAdapter
 from ._backend import Backend
 from ._healthcheck import RedisHealthcheck
-from ._provider import Mode, RedisProvider, RedisScope, refuse_rate_claim
+from ._provider import Mode, RedisProvider, RedisScope, refuse_wrong_claim
 from ._scripts import CLAIM, EXTEND, RELEASE, claim_keys, claim_member
 from ._shares import Held, Outage, degraded_share
 
@@ -62,13 +61,11 @@ def _by_keys(
             yield keys, chunk
 
 
-def _check(request: SynchronizationClaim) -> None:
-    refuse_rate_claim(request, "RedisSynchronization")
+def _check(request: SynchronizationClaim, scope: str) -> None:
+    refuse_wrong_claim(request, scope, "RedisSynchronization")
+    # The claim script counts members, so a claim cannot weigh more than one.
     if request.cost != 1:
         raise ValueError(f"cost must be 1 for a concurrency claim, got {request.cost!r} (D-116)")
-    require_int(request.limit, "limit", minimum=0)
-    if request.global_limit is not None:
-        require_int(request.global_limit, "global_limit", minimum=0)
 
 
 class _AccurateScope(RedisScope):
@@ -91,7 +88,7 @@ class _AccurateScope(RedisScope):
         """Take a slot in Redis, or from the local share while Redis is away."""
         provider = self._provider
         provider.require_open()
-        _check(request)
+        _check(request, self.name)
         membership = provider.membership
         await membership.ready()
         provider.require_open()

@@ -14,7 +14,7 @@ from .._synchronization import (
 )
 from .._time import Clock, duration_seconds
 from ._healthcheck import RedisHealthcheck
-from ._provider import Mode, RedisProvider, RedisScope, refuse_rate_claim
+from ._provider import Mode, RedisProvider, RedisScope, refuse_wrong_claim
 from ._shares import Held, Outage, degraded_share, split
 
 
@@ -31,7 +31,7 @@ class _LooseScope(RedisScope):
         """Answer in memory against this instance's share."""
         provider = self._provider
         provider.require_open()
-        refuse_rate_claim(request, "LooseRedisSynchronization")
+        refuse_wrong_claim(request, self.name, "LooseRedisSynchronization")
         await provider.first_sample()
         provider.require_open()
         claim_id = request.identity.claim_id

@@ -6,13 +6,20 @@ its own `Link`, so one instance can lose Redis while its peers keep it.
 
 import asyncio
 from collections.abc import Sequence
-from types import SimpleNamespace
-from typing import cast
+from dataclasses import replace
 
-from limitful import ClaimIdentity, SynchronizationClaim
+from _synchronization_borrower import Borrower
+
+from limitful import (
+    ClaimIdentity,
+    SlidingWindow,
+    SynchronizationClaim,
+    SynchronizationScope,
+    ThroughputRule,
+)
 from limitful._redis._scripts import SCRIPTS
 from limitful.redis import RedisHealthcheck, RedisValue
-from limitful.testing import FakeRedisAdapter, ManualClock
+from limitful.testing import FakeRedisAdapter, ManualClock, settle
 
 PREFIX = "test:limitful"
 HEARTBEAT_EVERY = 5.0
@@ -122,15 +129,28 @@ def request(
 
 
 def rate_claim() -> SynchronizationClaim:
-    """A claim that names a rate, whichever way the contract spells it."""
-    plain = request(1, 5)
-    claim = SimpleNamespace(
-        identity=plain.identity,
-        limit=5,
-        cost=1,
-        group=None,
-        global_limit=None,
-        rate="a rule",
-        period=60.0,
-    )
-    return cast(SynchronizationClaim, claim)
+    """A claim that names a rate."""
+    rule = ThroughputRule(period=60.0, strategy=SlidingWindow())
+    return replace(request(1, 5), rate=rule)
+
+
+async def run_two_borrowers(scope: SynchronizationScope) -> None:
+    """Two users of one limit of 1, both following "How a controller uses this"."""
+    running: list[str] = []
+    peak = 0
+
+    async def job() -> None:
+        nonlocal peak
+        running.append("job")
+        peak = max(peak, len(running))
+        await asyncio.sleep(0)
+        running.pop()
+
+    async with Borrower(scope, name="a") as left, Borrower(scope, name="b") as right:
+        for number in range(3):
+            left.submit(f"a{number}", job)
+            right.submit(f"b{number}", job)
+        for _ in range(20):
+            await settle()
+
+    assert (len(left.ran), len(right.ran), peak) == (3, 3, 1)

@@ -35,13 +35,16 @@ Mode = Literal["accurate", "loose"]
 _REMEMBERED_DENIALS = 1024
 
 
-def refuse_rate_claim(request: SynchronizationClaim, provider: str) -> None:
-    """A rate claim here is a wiring mistake: never an outage, and never a grant."""
-    # The contract names a rate with `rate`; its first draft used `period`.
-    if getattr(request, "rate", None) is not None or getattr(request, "period", None) is not None:
+def refuse_wrong_claim(request: SynchronizationClaim, scope: str, provider: str) -> None:
+    """A claim this scope cannot decide is a wiring mistake: no outage, and no grant."""
+    if request.rate is not None:
         raise ValueError(
-            f"scope {request.identity.scope!r} cannot grant a rate claim: {provider} "
+            f"scope {scope!r} cannot grant a rate claim: {provider} "
             "does not yet declare 'atomic-throughput-reservation'"
+        )
+    if request.identity.scope != scope:
+        raise ValueError(
+            f"the claim's identity names scope {request.identity.scope!r}, not {scope!r}"
         )
 
 

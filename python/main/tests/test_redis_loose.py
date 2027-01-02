@@ -7,7 +7,14 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from _redis_helpers import HEARTBEAT_EVERY, Link, healthcheck, rate_claim, request
+from _redis_helpers import (
+    HEARTBEAT_EVERY,
+    Link,
+    healthcheck,
+    rate_claim,
+    request,
+    run_two_borrowers,
+)
 
 from limitful import (
     ClaimDecision,
@@ -453,3 +460,16 @@ async def test_a_scope_is_forgotten_once_unheld_and_idle(cluster: Cluster) -> No
     await a.sync.scope("held").release(held)
     gc.collect()
     assert "held" not in a.sync.snapshot().scopes
+
+
+async def test_the_documented_controller_sequence_runs_on_this_scope(cluster: Cluster) -> None:
+    a = await cluster.join("a")
+
+    await run_two_borrowers(a.sync.scope("s"))
+
+
+async def test_a_claim_for_another_scope_is_a_wiring_mistake(cluster: Cluster) -> None:
+    a = await cluster.join("a")
+
+    with pytest.raises(ValueError, match="names scope 'other', not 's'"):
+        await a.scope.claim(request(1, 1, scope="other"))

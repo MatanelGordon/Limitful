@@ -19,6 +19,7 @@ from _redis_helpers import (
     healthcheck,
     rate_claim,
     request,
+    run_two_borrowers,
 )
 
 from limitful import (
@@ -289,11 +290,11 @@ async def test_keys_carry_the_prefix_and_only_multi_key_calls_are_tagged(
     first: Instance, server: FakeRedisAdapter
 ) -> None:
     scope = first.sync.scope("a{b}")
-    plain = granted(await scope.claim(request(1, 9)))
-    grouped = granted(await scope.claim(request(2, 9, group="g{1}", global_limit=9)))
+    plain = granted(await scope.claim(request(1, 9, scope="a{b}")))
+    grouped = granted(await scope.claim(request(2, 9, scope="a{b}", group="g{1}", global_limit=9)))
     await scope.release(plain)
     await scope.release(grouped)
-    granted(await scope.claim(request(3, 9, group="g{1}", global_limit=9)))
+    granted(await scope.claim(request(3, 9, scope="a{b}", group="g{1}", global_limit=9)))
 
     assert all(key.startswith(PREFIX) for key in server.stored_keys())
     assert len(server.stored_keys()) == 3
@@ -644,3 +645,18 @@ async def test_a_scope_is_forgotten_once_unheld_and_idle(
     gc.collect()
     assert first.sync.snapshot().scopes == ()
     assert holders(server, CLAIMS.removesuffix("s") + "a") == []
+
+
+async def test_a_claim_for_another_scope_is_a_wiring_mistake(first: Instance) -> None:
+    with pytest.raises(ValueError, match="names scope 'other', not 's'"):
+        await first.sync.scope("s").claim(request(1, 1, scope="other"))
+
+    assert first.link.count("claim") == 0
+
+
+async def test_the_documented_controller_sequence_runs_on_this_scope(
+    first: Instance, server: FakeRedisAdapter
+) -> None:
+    await run_two_borrowers(first.sync.scope("s"))
+
+    assert holders(server) == []
