@@ -125,7 +125,7 @@ func TestAHandlersOwnErrorPassesThroughUnchanged(t *testing.T) {
 // An error that has a status is the handler's answer, whatever it wraps. The
 // error of a gated client call made by the handler is one.
 func TestAStatusThatWrapsAPanicPassesThrough(t *testing.T) {
-	own := statusWithCause{status.New(codes.Aborted, "try again"), &limitful.PanicError{Value: "secret"}}
+	own := causedStatusError{status.New(codes.Aborted, "try again"), &limitful.PanicError{Value: "secret"}}
 	for kind, call := range calls {
 		t.Run(kind, func(t *testing.T) {
 			got := status.Convert(call(t, gate(open), func() error { return own }))
@@ -141,14 +141,14 @@ func TestAStatusThatWrapsAPanicPassesThrough(t *testing.T) {
 	}
 }
 
-type statusWithCause struct {
+type causedStatusError struct {
 	status *status.Status
 	cause  error
 }
 
-func (e statusWithCause) Error() string              { return e.status.Message() }
-func (e statusWithCause) GRPCStatus() *status.Status { return e.status }
-func (e statusWithCause) Unwrap() error              { return e.cause }
+func (e causedStatusError) Error() string              { return e.status.Message() }
+func (e causedStatusError) GRPCStatus() *status.Status { return e.status }
+func (e causedStatusError) Unwrap() error              { return e.cause }
 
 func TestAHandlerPanicStaysOnTheServer(t *testing.T) {
 	handlers := map[string]func() error{

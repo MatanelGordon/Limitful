@@ -45,7 +45,7 @@ var sharedControllers = map[string]sharedController{
 		return c.For(4), c.Close
 	}},
 	"dynamic group": {"GroupGate", func(t *testing.T, observe func(limitful.Event)) (limitful.JobController, func(limitful.ShutdownMode)) {
-		tenant := func(n int) string { return strconv.Itoa(n) }
+		tenant := strconv.Itoa
 		c, err := limitful.NewDynamicGroupController(tenant, limitful.ConcurrencyGroup(2, limitful.MaxQueued(5)),
 			time.Minute, 10, limitful.WithObserver(observe))
 		if err != nil {

@@ -147,14 +147,14 @@ func TestABodyNeverStartsAfterTheCallHasReturned(t *testing.T) {
 				launch = fn
 				return &limitful.Error{Kind: limitful.ErrCancelled, Stage: limitful.Executing, Cause: context.Canceled}
 			})
-			err := run(t.Context(), late, func(context.Context) error { t.Error("the body ran"); return nil })
+			err := run(t.Context(), late, func(context.Context) error { t.Error("the body ran"); return nil }) //nolint:contextcheck // ended is for the late call only
 			if status.Code(err) != codes.Canceled {
 				t.Errorf("got %v, want Canceled", err)
 			}
 			if err := launch(ended); !errors.Is(err, gone) {
 				t.Errorf("the late function returned %v, want the cause", err)
 			}
-			if err := launch(t.Context()); err == nil {
+			if err := launch(t.Context()); err == nil { //nolint:contextcheck // a context that still lives
 				t.Error("the late function reported success")
 			}
 		})
