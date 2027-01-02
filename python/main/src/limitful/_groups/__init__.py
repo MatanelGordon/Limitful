@@ -37,18 +37,29 @@ Dynamic groups (`DynamicGroupController`):
    `observe` and `expire`.
 6. When it fires: `table.expire(clock.now())`.
 
-A group whose `observe` was missed is not kept for ever: each refusal at the
-limit and each `expire` looks again at a few unlisted groups, in rotation.
+Report every end. A group whose `observe` was missed is found only by looking
+again, which each refusal at the limit and each `expire` do for 8 unlisted
+groups, in rotation. Below the limit, with no other group waiting to expire,
+`next_expiry()` is `None`, no timer runs and nothing looks: the group stays, and
+only `max_active_groups` bounds how many do. At the limit, one stuck group among
+N busy ones takes up to about N/8 refusals to be found, and can be evicted one
+time to live after that.
 
 The table emits `GroupCreated`, `GroupEvicted` and `GroupCapacityReached`. The
 controller emits `JobRejected` for `GroupCapacityReachedError`
 ("group-capacity-reached") and `GroupResolutionError`
 ("group-resolution-failed"). A child that raises from `close` is reported to the
-loop's exception handler by the table.
+loop's exception handler by the table, except from `dispose`.
 
 Shutdown: check the controller's own state before step 2. In `_begin_close`
 call `table.close()` and close the schedulers of `table.children()`; cancel the
-timer. Once all work has ended, call `table.dispose()`.
+timer. Once all work has ended, call `table.dispose()`. It closes every child and
+then raises the first failure to close, so do it last or in a `finally`. It may
+be called while a group is being configured: that submission then fails with
+`ControllerClosedError`. Let `_wait_closed` yield once (`await
+asyncio.sleep(0)`) before it looks at the work: with an eager task factory a
+`GroupCreated` listener that starts `aclose` runs it inside the submission,
+where `dispose` still sees live work.
 
 Advisory queries must not create a group: use `table.can_admit(key, now)` and
 `table.get(key)`.

@@ -9,15 +9,16 @@ jobs run. Nothing is ever submitted to a scheduler outside `_enter`.
 import asyncio
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Hashable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast, overload
+from typing import Any, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast
 
 from .._errors import (
     ControllerClosedError,
     GroupCapacityReachedError,
     GroupResolutionError,
+    describe,
 )
 from .._events import JobRejected, RejectionReason
 from .._groups import GroupConfig, GroupTable, dynamic_key, require_group_by, resolve_dynamic_key
@@ -150,7 +151,6 @@ class DynamicGroupController(ControllerResource):
         call = functools.partial(fn, *args)
         return cast("T", await self._submit(call, key, parsed, "cost" in options, task_name))
 
-    @overload
     def wrap(
         self,
         fn: Callable[P, Awaitable[T]],
@@ -158,51 +158,16 @@ class DynamicGroupController(ControllerResource):
         *,
         group_by: Callable[P, str],
         name: str | None = None,
-        deduplicate_by: Callable[P, Hashable] | None = None,
-        share_job_by: None = None,
-    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
-
-    @overload
-    def wrap(
-        self,
-        fn: Callable[P, Awaitable[T]],
-        /,
-        *,
-        group_by: Callable[P, str],
-        name: str | None = None,
-        deduplicate_by: None = None,
-        share_job_by: Callable[P, Hashable],
-    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
-
-    def wrap(
-        self,
-        fn: Callable[..., Awaitable[object]],
-        /,
-        *,
-        group_by: Callable[..., str],
-        name: str | None = None,
-        deduplicate_by: Callable[..., Hashable] | None = None,
-        share_job_by: Callable[..., Hashable] | None = None,
-    ) -> object:
+    ) -> Callable[P, Coroutine[Any, Any, T]]:
         """An async function with `fn`'s signature that runs it in the group `group_by` names."""
         require_function(fn, "wrap")
         require_group_by(group_by)
         if name is not None and not (isinstance(cast("object", name), str) and name):
-            raise ValueError(f"wrap() name must be a non-empty string, got {name!r}")
-        if deduplicate_by is not None and share_job_by is not None:
-            raise ValueError(
-                "wrap() takes deduplicate_by or share_job_by, not both: "
-                "a wrapper has one duplicate policy"
-            )
-        # Refused on every call: running without the policy would run duplicates.
-        missing = "deduplicate_by" if deduplicate_by is not None else None
-        missing = "share_job_by" if share_job_by is not None else missing
+            raise ValueError(f"wrap() name must be a non-empty string, got {describe(name)}")
         label = name or task_name_of(fn)
 
         @functools.wraps(fn)
-        async def wrapper(*args: object, **kwargs: object) -> object:
-            if missing is not None:
-                raise ValueError(f"{missing} is not supported yet by a dynamic group controller")
+        async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
             self._bind_loop()
             self._require_accepting(label, None, None)
             resolve = functools.partial(
@@ -210,7 +175,7 @@ class DynamicGroupController(ControllerResource):
             )
             key = self._resolved(label, None, resolve)
             call = functools.partial(fn, *args, **kwargs)
-            return await self._submit(call, key, ParsedJobOptions(), False, label)
+            return cast("T", await self._submit(call, key, ParsedJobOptions(), False, label))
 
         return wrapper
 

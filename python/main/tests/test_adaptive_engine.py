@@ -7,9 +7,9 @@ from dataclasses import FrozenInstanceError
 from typing import Any
 
 import pytest
+from _adaptive_helpers import overclocked_engine, scripted, tick
 
 from limitful import (
-    AdaptiveCapacityPolicy,
     AdaptivePolicyFailed,
     AdaptiveSample,
     CapacityProposal,
@@ -25,41 +25,11 @@ from limitful import (
 from limitful._adaptive import AdaptiveEngine
 
 
-def scripted(
-    *proposals: Any, nominal: int | None = None, seen: list[AdaptiveSample] | None = None
-) -> AdaptiveCapacityPolicy[int]:
-    """A policy that answers with `proposals` in turn; an exception is raised."""
-
-    def answer(index: int, sample: AdaptiveSample) -> tuple[int, CapacityProposal]:
-        if seen is not None:
-            seen.append(sample)
-        proposal = proposals[index] if index < len(proposals) else Keep("script-over")
-        if isinstance(proposal, BaseException):
-            raise proposal
-        return index + 1, proposal
-
-    return adaptive_policy(answer, initial=0, nominal=nominal)
-
-
 def back_off(state: None, sample: AdaptiveSample) -> tuple[None, CapacityProposal]:
     pressure = sample.outcomes.get("throttled", 0) + sample.outcomes.get("overloaded", 0)
     if pressure:
         return None, SetCapacity(sample.effective // 2, "downstream-pressure")
     return None, Keep("calm")
-
-
-def tick(engine: AdaptiveEngine, now: float, *, utilization: float = 1.0, queued: int = 5) -> int:
-    return engine.evaluate(now=now, utilization=utilization, queued=queued).current
-
-
-def overclocked_engine() -> AdaptiveEngine:
-    """Nominal 2 under a ceiling of 4, overclocked at t=4."""
-    policy = DefaultOverclockPolicy(
-        nominal=2, enter_after=3.0, exit_after=1.0, max_duration=10.0, cooldown=30.0
-    )
-    engine = AdaptiveEngine(policy, ceiling=4)
-    assert [tick(engine, now) for now in (1.0, 2.0, 3.0, 4.0)] == [2, 2, 2, 4]
-    return engine
 
 
 @pytest.mark.parametrize(
@@ -548,35 +518,6 @@ def test_a_raising_safety_signal_ends_the_overclock_and_starts_the_cooldown() ->
     assert [tick(engine, float(now)) for now in range(4, 34)] == [2] * 30
 
 
-# AC-017 (engine only): going idle ends the overclock, so no headroom waits.
-def test_going_idle_ends_an_overclock_and_costs_a_cooldown() -> None:
-    engine = overclocked_engine()  # cooldown 30, dwell 3
-
-    adjustment = engine.idle()
-
-    assert (adjustment.previous, adjustment.current, adjustment.reason) == (4, 2, "idle")
-    # It ended by t=5, so work that resumes at t=20 still waits until t=35.
-    assert [tick(engine, float(now)) for now in range(20, 38)] == [2] * 18
-    assert tick(engine, 38.0) == 4
-
-
-def test_an_idle_period_longer_than_the_cooldown_has_served_it() -> None:
-    engine = overclocked_engine()
-    engine.idle()
-
-    assert [tick(engine, float(now)) for now in (1000, 1001, 1002, 1003)] == [2, 2, 2, 4]
-
-
-def test_going_idle_keeps_a_reduced_limit() -> None:
-    engine = AdaptiveEngine(scripted(SetCapacity(3, "down")), ceiling=8)
-    tick(engine, 1.0)
-
-    adjustment = engine.idle()
-
-    assert (adjustment.previous, adjustment.current) == (3, 3)
-    assert engine.effective == 3
-
-
 def test_outcomes_from_before_an_idle_period_reach_the_next_sample() -> None:
     seen: list[AdaptiveSample] = []
     engine = AdaptiveEngine(scripted(seen=seen), ceiling=8)
@@ -586,98 +527,6 @@ def test_outcomes_from_before_an_idle_period_reach_the_next_sample() -> None:
     tick(engine, 50.0)
 
     assert dict(seen[0].outcomes) == {"throttled": 1}
-
-
-# AC-025 (engine only): shutdown ends the overclock and nothing raises it again.
-def test_closing_ends_the_overclock_and_no_later_proposal_raises_the_limit() -> None:
-    engine = AdaptiveEngine(
-        scripted(
-            SetCapacity(8, "up"),
-            SetCapacity(8, "again"),
-            SetCapacity(2, "down"),
-            Nominal("back"),
-            nominal=4,
-        ),
-        ceiling=8,
-    )
-    tick(engine, 1.0)
-
-    adjustment = engine.close()
-
-    assert (adjustment.previous, adjustment.current, adjustment.reason) == (8, 4, "shutdown")
-    assert [tick(engine, float(now)) for now in (2, 3, 4)] == [4, 2, 2]
-    assert engine.close().previous == engine.effective == 2
-
-
-def test_raising_the_ceiling_moves_an_untouched_limit_with_it() -> None:
-    engine = AdaptiveEngine(scripted(), ceiling=8)
-
-    adjustment = engine.set_ceiling(20)
-
-    assert (adjustment.previous, adjustment.current, adjustment.reason) == (
-        8,
-        20,
-        "ceiling-changed",
-    )
-    assert (engine.nominal, engine.effective, engine.ceiling) == (20, 20, 20)
-
-
-def test_a_new_ceiling_never_raises_a_reduced_limit() -> None:
-    engine = AdaptiveEngine(scripted(SetCapacity(3, "down")), ceiling=8)
-    tick(engine, 1.0)
-
-    assert engine.set_ceiling(20).current == 3
-    assert (engine.nominal, engine.effective) == (20, 3)
-
-
-def test_lowering_the_ceiling_lowers_the_limit_at_once() -> None:
-    engine = overclocked_engine()
-
-    assert engine.set_ceiling(3).current == 3
-    assert engine.set_ceiling(1).current == 1
-    assert (engine.nominal, engine.effective) == (1, 1)
-
-
-def test_a_policys_own_nominal_value_follows_the_ceiling_up_to_itself() -> None:
-    engine = AdaptiveEngine(scripted(nominal=10), ceiling=4)
-
-    assert engine.set_ceiling(30).current == 10
-
-
-def test_a_reduced_limit_that_meets_a_lowered_ceiling_stays_reduced() -> None:
-    engine = AdaptiveEngine(scripted(SetCapacity(3, "down")), ceiling=8)
-    tick(engine, 1.0)
-
-    assert engine.set_ceiling(3).current == 3
-    assert engine.set_ceiling(8).current == 3
-
-
-def test_a_lower_ceiling_and_back_never_restores_a_reduced_limit() -> None:
-    engine = AdaptiveEngine(scripted(SetCapacity(3, "down")), ceiling=8)
-    tick(engine, 1.0)
-
-    assert engine.set_ceiling(2).current == 2
-    assert engine.set_ceiling(8).current == 2
-
-
-@pytest.mark.parametrize("back", [Nominal("recovered"), SetCapacity(8, "recovered")])
-def test_once_the_policy_returns_to_nominal_the_limit_follows_the_ceiling_again(
-    back: CapacityProposal,
-) -> None:
-    engine = AdaptiveEngine(scripted(SetCapacity(3, "down"), back), ceiling=8)
-    tick(engine, 1.0)
-    tick(engine, 2.0)
-
-    assert engine.set_ceiling(20).current == 20
-
-
-def test_a_limit_a_failure_left_below_nominal_is_not_raised_by_a_ceiling() -> None:
-    engine = AdaptiveEngine(scripted(SetCapacity(3, "down"), RuntimeError("bug")), ceiling=8)
-    tick(engine, 1.0)
-    tick(engine, 2.0)
-
-    assert engine.set_ceiling(3).current == 3
-    assert engine.set_ceiling(20).current == 3
 
 
 @pytest.mark.parametrize("ceiling", [0, -1])

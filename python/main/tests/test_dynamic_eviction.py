@@ -5,11 +5,13 @@ import gc
 import weakref
 from typing import Any
 
+import pytest
 from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
 from _dynamic_helpers import TTL, Configured, LateClock, build, noop, rate
 
 from limitful import (
     DynamicGroupController,
+    GroupCapacityReachedError,
     GroupConfig,
     GroupCreated,
     GroupEvicted,
@@ -161,8 +163,12 @@ async def test_a_timed_out_job_lets_its_group_expire_and_frees_the_place(
     await settle()
     await clock.advance(1.0)
     assert isinstance(task.exception(), TimedOutError)
+    assert bench.running == 0  # the work ended with its cancellation, at t = 1
 
-    await clock.advance(TTL)
+    await clock.advance(TTL - 0.001)
+    with pytest.raises(GroupCapacityReachedError):
+        await controller.run(noop, group="second")
+    await clock.advance(0.001)
     assert controller.snapshot().active_groups == 0
     assert await controller.run(noop, group="second") == "done"
     await controller.aclose()

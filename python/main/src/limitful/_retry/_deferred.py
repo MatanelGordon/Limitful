@@ -17,7 +17,7 @@ from .._errors import (
     TimedOutError,
 )
 from .._events import RetryFinished
-from .._options import DEFAULT_MAX_QUEUED, clear_current_job, require_int
+from .._options import DEFAULT_MAX_QUEUED, context_without_job, require_int
 from .._outcomes import Err, Ok, capture, mark_job_failure
 from .._resource import CloseMode, Resource
 from .._time import Clock
@@ -147,9 +147,12 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
         job = _Job(uuid.uuid4().hex)
         self._jobs[job.id] = job
         self._counts.accepted += 1
-        task = asyncio.get_running_loop().create_task(self._run(job, args))
+        # The job outlives whoever submitted it, so it is not part of their job. That
+        # holds for its callback too, which reports a job cancelled before it started.
+        context = context_without_job()
+        task = asyncio.get_running_loop().create_task(self._run(job, args), context=context)
         self._tasks.add(task)
-        task.add_done_callback(partial(self._task_done, job))
+        task.add_done_callback(partial(self._task_done, job), context=context)
         return job.id
 
     def snapshot(self) -> DeferredSnapshot:
@@ -162,8 +165,6 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
         )
 
     async def _run(self, job: _Job, args: tuple[*Ts]) -> None:
-        # The job outlives whoever submitted it, so it is not part of their job.
-        clear_current_job()
         # Even an eager task factory must not run an attempt before `submit` returned.
         await asyncio.sleep(0)
         if self._abandoning():
@@ -179,6 +180,7 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
                     name=f"limitful retry of {self.name} job {job.id}",
                     job_id=job.id,
                     wait=partial(self._wait, job),
+                    failed=partial(self._attempt_failed, job),
                     hub=self._hub,
                     stopping=partial(self._stopping, job),
                     mark=partial(self._mark, job),
@@ -199,19 +201,23 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
         self._finish(job, outcome)
 
     async def _attempt(self, job: _Job, args: tuple[*Ts]) -> object:
+        # `cancel-pending` may have begun after this attempt's task was made.
+        if self._abandoning():
+            raise self._cancelled(job) from job.last_error
         if not job.attempts:
             self._counts.started += 1
         job.attempts += 1
-        # Stays set when a BaseException ends the attempt: that job was executing.
         job.attempting = True
         try:
-            result = await awaitable(self._fn(*args))
+            return await awaitable(self._fn(*args))
         except Exception as error:
-            job.attempting = False
             job.last_error = error
             raise
+
+    def _attempt_failed(self, job: _Job) -> None:
+        # Said by the job's own task. One torn down mid-attempt never gets here, even
+        # when the function turned that cancellation into an error of its own.
         job.attempting = False
-        return result
 
     def _mark(self, job: _Job, error: Exception) -> None:
         # The queue is a submission, so it replaces an earlier mark with its job's id.

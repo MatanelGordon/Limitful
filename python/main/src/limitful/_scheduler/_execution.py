@@ -49,7 +49,7 @@ class TaskExecution:
             result = cast("object", self._call())
             if not inspect.isawaitable(result):
                 error = TypeError(
-                    f"{job.task_name}() returned {type(result).__name__}, not an awaitable; "
+                    f"{str.__str__(job.task_name)}() returned {type(result).__name__}, not an awaitable; "
                     "pass an async function, or wrap blocking code in asyncio.to_thread"
                 )
                 self._raised = (error, False)

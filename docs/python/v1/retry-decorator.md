@@ -81,7 +81,9 @@ Limitful's refusals, timeouts, and cancellations
 - Backoff happens outside any controller the wrapped function uses, holding no
   slot (INV-6). Each attempt re-enters normal admission (D-015).
 - When attempts run out, `RetryExhaustedError` (an `ExceptionGroup`) carries
-  every attempt's exception (D-017).
+  every attempt's exception (D-017). Retry labels exceptions with notes such as
+  `attempt 2 of 3`; one exception object that is shared or cached carries only
+  the latest retry's notes, beside your own.
 - A first-attempt success incurs no delay and no hook.
 - The function must be async (return an awaitable). A plain `def` function is
   called once and raises `TypeError`, with no retry and no hook, so its side
@@ -446,6 +448,10 @@ asyncio.run(main())
 - Cancelling the caller during an attempt cancels the attempt's task and waits
   until it has ended. The caller then gets `CancelledError`, also when the
   function swallowed the cancellation and returned or raised something else.
+- When the event loop shuts down (`asyncio.run` cancelling everything), an
+  attempt can be cancelled twice, by the loop and again by its cancelled
+  caller. Cleanup inside a retried function must tolerate a second
+  cancellation, as under a `TaskGroup`.
 - Cancelling while an attempt runs inside a controller follows that
   controller's rule: the caller is cancelled at once and the attempt's job
   task is cancelled ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)). The policy never retries it.
@@ -802,8 +808,11 @@ asyncio.run(main())
   events that drain produces. The outer `async with` then closes it again,
   which is a no-op.
 - `aclose()` (and leaving `async with`) drains: pending and delayed retries
-  still run. `aclose(mode="cancel-pending")` ends each pending job with
-  `RetryFinished(outcome=Err(JobCancelledError(...)))`.
+  still run. `aclose(mode="cancel-pending")` ends each job that is waiting out a
+  delay, or has not started, with
+  `RetryFinished(outcome=Err(JobCancelledError(...)))`. An attempt already
+  running finishes and is not cancelled: its job reports success, or its own
+  failure if no retry would have followed, and `JobCancelledError` otherwise.
 - Cancellation is terminal here too: an attempt that fails with
   `JobCancelledError`, `ControllerClosedError`, or `InvalidJobOptionsError` ends
   its job at once.

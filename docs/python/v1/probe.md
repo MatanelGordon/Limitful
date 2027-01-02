@@ -229,6 +229,8 @@ A failed background refresh is recorded in `snapshot()` and emitted as
 - Cancelling a caller awaiting `refresh()` stops that caller's wait; the shared
   refresh continues for the probe's sake.
 - `refresh_timeout` bounds each read.
+- Do not call `aclose()` from inside `read`: closing cancels the running read,
+  which is the code that asked for it.
 
 ```python
 import asyncio

@@ -395,20 +395,18 @@ async def test_wrap_validates_its_arguments() -> None:
         wrap("not callable", group_by=lambda: "a")
     with pytest.raises(ValueError, match="name"):
         wrap(noop, group_by=lambda: "a", name="")
-    with pytest.raises(ValueError, match="deduplicate_by.*share_job_by"):
-        wrap(noop, group_by=lambda: "a", deduplicate_by=lambda: 1, share_job_by=lambda: 1)
     await controller.aclose()
 
 
+# A later ticket adds these; until then the call is refused, never run without the policy.
 @pytest.mark.parametrize("option", ["deduplicate_by", "share_job_by"])
-async def test_duplicate_policies_are_refused_until_they_are_wired(option: str) -> None:
+async def test_wrap_has_no_duplicate_policy_yet(option: str) -> None:
     configure = Configured()
     controller = build(configure)
     wrap: Any = controller.wrap
-    handle = wrap(noop, group_by=lambda: "acme", **{option: lambda: "key"})
 
-    with pytest.raises(ValueError, match=f"{option} is not supported yet"):
-        await handle()
+    with pytest.raises(TypeError, match=option):
+        wrap(noop, group_by=lambda: "acme", **{option: lambda: "key"})
 
     assert configure.keys == []
     await controller.aclose()

@@ -410,6 +410,18 @@ class ClaimIdentity:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ThroughputRule:
+    """How a rate limit refills, for a rate claim."""
+
+    period: float
+    strategy: FixedWindow | SlidingWindow | TokenBucket
+    minimum_start_spacing: float | None = None
+    smooth: bool = False
+    quota: ManualQuota | RefillQuota | ResetQuota | None = None
+    epoch: int = 1
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SynchronizationClaim:
     """The permission request; never the job's function or arguments."""
 
@@ -418,6 +430,7 @@ class SynchronizationClaim:
     cost: int = 1
     group: str | None = None
     global_limit: int | None = None
+    rate: ThroughputRule | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1123,7 +1136,7 @@ _Classifier = Callable[[Exception, RetryContext], OutcomeClass]
 
 @dataclass(frozen=True, slots=True, init=False)
 class RetryPolicy:
-    """Built only by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
+    """Built by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
 
     Each attempt runs in its own task with a copy of the caller's context.
 
@@ -1139,6 +1152,15 @@ class RetryPolicy:
     on_event: Callable[[RetryEvent], object] | None
     random: Random | None
     clock: Clock | None
+
+    def __init__(
+        self, *, attempts: int = 3, delay: _Duration | None = None,
+        backoff: _Backoff | None = None, on: _Eligible = Exception,
+        classify: _Classifier | None = None,
+        on_event: Callable[[RetryEvent], object] | None = None, random: Random | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        raise NotImplementedError
 
     def __call__(self, fn: Callable[P, Awaitable[T]], /) -> Callable[P, Coroutine[Any, Any, T]]:
         raise NotImplementedError

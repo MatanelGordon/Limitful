@@ -293,7 +293,10 @@ class Model:
         for group in self.groups.values():
             policy = group.policy
             for job in list(group.waiting):
-                if policy.pre_admission is not None and job.since + policy.pre_admission <= self.now:
+                if (
+                    policy.pre_admission is not None
+                    and job.since + policy.pre_admission <= self.now
+                ):
                     self.time_out(group, group.waiting, job, "pre-admission")
             for job in list(group.queued):
                 if policy.queue_wait is not None and job.since + policy.queue_wait <= self.now:
@@ -340,7 +343,7 @@ class Model:
         return self.setup.ceiling is None or self.running_total() < self.setup.ceiling
 
 
-class Boom(Exception):
+class BoomError(Exception):
     pass
 
 
@@ -355,7 +358,7 @@ def outcome_of(task: "asyncio.Task[int]") -> Outcome:
     if isinstance(error, JobCancelledError):
         return ("library-cancelled", error.stage)
     kinds: dict[type[BaseException], str] = {
-        Boom: "boom",
+        BoomError: "boom",
         ControllerClosedError: "closed",
         QueueFullError: "queue-full",
         WaitingRoomFullError: "room-full",
@@ -420,7 +423,9 @@ class Run:
         )
 
     def close(self, mode: CloseMode) -> None:
-        self.closers.append(asyncio.get_running_loop().create_task(self.controller.aclose(mode=mode)))
+        self.closers.append(
+            asyncio.get_running_loop().create_task(self.controller.aclose(mode=mode))
+        )
 
     def listen(self, event: LimitfulEvent) -> None:
         if isinstance(event, GroupEvicted):
@@ -438,7 +443,7 @@ class Run:
                 await gate.wait()  # unwinds only when the run lets it
                 raise
             if number in self.fail:
-                raise Boom
+                raise BoomError
             return number
         finally:
             del self.working[number]
