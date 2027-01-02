@@ -61,7 +61,7 @@ impl Engine {
     /// Accepts the job or refuses it, unless the engine was retired: then the
     /// request comes back, for the child that replaces this one.
     pub(crate) fn admit_live(self: &Arc<Self>, request: Request) -> Entry {
-        let timer_here = self.timer_here(&request);
+        let can_time = self.can_time(&request);
         let outcome = self.commit(|engine, state, effects| {
             if state.retired {
                 return Err(Box::new(request));
@@ -76,14 +76,12 @@ impl Engine {
                     Error::Closed,
                 )));
             }
-            Ok(engine.admit(state, effects, request, timer_here))
+            Ok(engine.admit(state, effects, request, can_time))
         });
         match outcome {
-            Ok(decided) => Entry::Decided(decided.map(|ticket| Admitted {
-                engine: Arc::clone(self),
-                ticket: Some(ticket),
-                polling: false,
-            })),
+            Ok(decided) => {
+                Entry::Decided(decided.map(|ticket| Admitted::new(Arc::clone(self), ticket)))
+            }
             Err(request) => Entry::Retired(request),
         }
     }
@@ -108,13 +106,13 @@ impl Engine {
             state.retired = true;
             state.phase = ControllerState::Closed;
             state.abort_at = None;
+            // Nothing is due any more: let the timer tasks end.
+            state.timers.wake_all();
             (idle_for, state.closer.take())
         };
         if let Some(closer) = closer {
             let _ = closer.complete(());
         }
-        // Nothing is due any more: let the timer task end.
-        self.wake.notify_one();
         Some(idle_for)
     }
 }

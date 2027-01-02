@@ -104,6 +104,12 @@ a barrier — tokio does not promise which task runs next.
 `impl Clock for Arc<C>` lets a service that picks its clock at run time hand
 one `Arc<dyn Clock>` to every builder.
 
+A job's timeout is timed by the job's own future. A `spawn`ed job reacts to
+the clock by itself, because its task is woken. A pinned `Run` that the test
+polls by hand reacts when the test polls or awaits it again, as `second.await`
+does above; until then the snapshot still counts the job, though it can no
+longer start.
+
 ## Which clock to use
 
 | Situation | Use | Why |

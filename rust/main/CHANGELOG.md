@@ -51,4 +51,4 @@ The first release: Limitful for Rust, v1.
   `snapshot()` for a utility's state at one moment.
 - `Clock`, with `TokioClock` as the default and `ManualClock` for tests.
 
-The crate needs Rust 1.86 and tokio 1.28 or newer.
+The crate needs Rust 1.86 and tokio 1.49 or newer.

@@ -1,0 +1,228 @@
+//! A job the engine accepted, as the code outside the engine holds it.
+
+use std::{
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use tokio::time::Instant;
+
+use super::{Engine, Request, State, Step, Ticket, alarm::Alarm};
+use crate::{CancelStage, Clock, ControllerEvent, JobId, JobOutcome, RejectReason, error::Refusal};
+
+/// A job the engine accepted, held by the future that runs it.
+///
+/// Dropping it reports the job, so declare it after the work: the work is then
+/// gone before its slot is released.
+pub(crate) struct Admitted {
+    engine: Arc<Engine>,
+    ticket: Option<Arc<Ticket>>,
+    /// The job's own timer: the wait for the end of its current stage.
+    alarm: Alarm,
+    /// Set while the work is polled, and while it is dropped after it finished, so
+    /// that an unwinding drop is a panic.
+    pub(crate) polling: bool,
+}
+
+impl Admitted {
+    pub(super) fn new(engine: Arc<Engine>, ticket: Arc<Ticket>) -> Self {
+        Self {
+            engine,
+            ticket: Some(ticket),
+            alarm: Alarm::default(),
+            polling: false,
+        }
+    }
+
+    /// Whether the job is still the caller's to report.
+    pub(crate) fn is_open(&self) -> bool {
+        self.ticket.is_some()
+    }
+
+    /// What the job's future does next: `Pending` while the job waits for its
+    /// start.
+    ///
+    /// The job's deadline and timeouts are timed here, by the task that polls
+    /// the job, so on that task's runtime. When the time of the current stage
+    /// is up, the engine decides under its lock what that means: a start at
+    /// that very moment wins.
+    pub(crate) fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        let Some(ticket) = &self.ticket else {
+            return Poll::Pending;
+        };
+        let mut step = Poll::Pending;
+        for _ in 0..2 {
+            let look = ticket.look(cx);
+            step = look.step;
+            if matches!(step, Poll::Ready(Step::Abort(_) | Step::Return(_))) {
+                self.alarm.clear();
+                return step;
+            }
+            if !self.alarm.poll(look.due, &**self.engine.clock(), cx) {
+                return step;
+            }
+            self.engine.catch_up();
+        }
+        // A clock whose wait ended twice before its `now` got there: ask again
+        // later instead of spinning here.
+        cx.waker().wake_by_ref();
+        step
+    }
+
+    pub(crate) fn watch(&self) -> Option<Watch> {
+        self.ticket.as_ref().map(|ticket| Watch {
+            engine: Arc::clone(&self.engine),
+            ticket: Arc::clone(ticket),
+        })
+    }
+
+    pub(crate) fn finish(&mut self, outcome: JobOutcome) {
+        if let Some(ticket) = self.ticket.take() {
+            self.engine.finish(&ticket, outcome);
+        }
+    }
+
+    pub(crate) fn leave(&mut self) -> Option<Refusal> {
+        self.ticket.take().map(|ticket| self.engine.leave(&ticket))
+    }
+
+    /// The engine already removed the job.
+    pub(crate) fn release(&mut self) {
+        self.ticket = None;
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if self.polling {
+            self.finish(JobOutcome::Panicked);
+        } else {
+            self.leave();
+        }
+    }
+}
+
+/// Something that accepts jobs: an engine, or a group that picks one.
+pub(crate) trait Admission: Send + Sync {
+    fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal>;
+
+    /// The clock that times jobs admitted here.
+    fn clock(&self) -> Arc<dyn Clock>;
+
+    /// Counts and announces a refusal decided before submission, and returns it.
+    fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal;
+
+    /// Announces that a call joined a job in flight.
+    fn announce_coalesced(&self, task_name: Option<Arc<str>>, job_id: JobId, caller_id: JobId);
+}
+
+/// A look at an accepted job from outside the future that runs it.
+pub(crate) struct Watch {
+    engine: Arc<Engine>,
+    ticket: Arc<Ticket>,
+}
+
+impl Watch {
+    /// When the job started, if it did.
+    pub(crate) fn started(&self) -> Option<Instant> {
+        self.ticket.started()
+    }
+
+    /// Whether the job has started once everything due by now is done.
+    pub(crate) fn starts_now(&self) -> bool {
+        self.engine.resume();
+        self.started().is_some()
+    }
+
+    /// The job's callers changed, or its token fired. A job that nobody wants any
+    /// more leaves the queue now, not only when it reaches the head.
+    pub(crate) fn review(&self) {
+        let seq = self.ticket.seq;
+        self.engine
+            .commit(|engine, state, effects| engine.review(state, effects, seq));
+    }
+
+    /// What the caller gets once the job's future is gone: the engine's verdict,
+    /// with the stage the job was in when it was taken out.
+    pub(crate) fn left(&self) -> Refusal {
+        self.ticket.refusal()
+    }
+
+    /// The stage that a caller leaving now is in.
+    pub(crate) fn stage(&self) -> CancelStage {
+        let state = self.engine.lock();
+        match state.jobs.get(&self.ticket.seq) {
+            Some(job) => job.place.cancel_stage(),
+            None if self.started().is_some() => CancelStage::Executing,
+            None => CancelStage::Queued,
+        }
+    }
+
+    /// False only when the job provably starts later than that.
+    pub(crate) fn may_start_by(&self, start_by: Instant) -> bool {
+        if self.started().is_some() {
+            return true;
+        }
+        let now = self.engine.clock.now();
+        let state = self.engine.lock();
+        let now = now.max(state.now);
+        let start = state.start_of(self.ticket.seq, 1, 0, now);
+        start_by >= now && start.is_none_or(|start| start <= start_by)
+    }
+}
+
+impl Admission for Engine {
+    fn admit(self: Arc<Self>, request: Request) -> Result<Admitted, Refusal> {
+        let ticket = self.submit(request)?;
+        Ok(Admitted::new(self, ticket))
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
+    fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal {
+        self.commit(|engine, state, _| engine.reject(state, job_id, task_name, refusal))
+    }
+
+    fn announce_coalesced(&self, task_name: Option<Arc<str>>, job_id: JobId, caller_id: JobId) {
+        self.commit(|engine, state, _| {
+            engine.announce(state, |controller_id, occurred_at| {
+                ControllerEvent::CallCoalesced {
+                    controller_id,
+                    occurred_at,
+                    task_name,
+                    group: engine.settings.group.clone(),
+                    job_id,
+                    caller_id,
+                }
+            });
+        });
+    }
+}
+
+impl Engine {
+    /// Announces a refusal and returns it.
+    pub(super) fn reject(
+        &self,
+        state: &mut State,
+        job_id: JobId,
+        task_name: Option<Arc<str>>,
+        refusal: Refusal,
+    ) -> Refusal {
+        if let Some(reason) = RejectReason::of(&refusal) {
+            state.rejected += 1;
+            self.announce(state, |controller_id, occurred_at| {
+                ControllerEvent::JobRejected {
+                    controller_id,
+                    occurred_at,
+                    task_name,
+                    group: self.settings.group.clone(),
+                    job_id,
+                    reason,
+                }
+            });
+        }
+        refusal
+    }
+}

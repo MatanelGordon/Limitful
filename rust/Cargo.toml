@@ -18,7 +18,7 @@ limitful = { version = "0.0.0", path = "main" }
 metrics = "0.25"
 opentelemetry = { version = "0.33", default-features = false }
 pin-project-lite = "0.2.11"
-tokio = "1.28"
+tokio = "1.49"
 tokio-util = "0.7.12"
 tower = { version = "0.5.2", default-features = false }
 tracing = { version = "0.1.40", default-features = false }

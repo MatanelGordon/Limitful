@@ -526,6 +526,20 @@ just before launch, where an expired deadline is a `QueueWait` timeout, also
 for a caller that is still waiting for queue room. A `RateController` rejects
 at submission only a deadline that has already passed.
 
+**A job times itself.** Its deadline and its timeouts are timed by the task
+that awaits the job (`run`), or by the job's own task (`spawn`), on that
+task's runtime. No other runtime is involved, so a controller shared by
+several runtimes keeps every timeout when one of them is idle, blocked or
+shut down. Two things follow:
+
+- A job with a deadline, or on a controller with a timeout, a grace period, a
+  sampler or a throughput limit, must be submitted from inside a tokio
+  runtime. Outside one it is refused with `InvalidJobOptions`.
+- A `run` future that is not polled does not report its timeout until it is
+  polled again. Its job still never starts late, and it holds no place
+  against a newcomer: the controller takes out what is overdue at its next
+  change and announces it then.
+
 ## Errors and outcomes
 
 ```rust
@@ -984,6 +998,46 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
 | `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed at once if it has not started, its work future dropped if running |
 | `closed()` | — | Nothing; shutdown continues |
+
+**A `run` future that exists holds its place, polled or not.** Running work
+keeps its slot until its future is dropped, and no timeout frees it earlier:
+an `execution_timeout` stops work by dropping it at the future's next poll. So
+a future you stopped polling, such as the losing branch of a `select!` over a
+pinned future, must be dropped before you ask the same controller again. On a
+controller with one slot the second call below would otherwise wait for ever.
+When the first job should finish on its own, `spawn` it instead.
+
+```rust
+use limitful::{Error, RateController};
+use std::time::Duration;
+
+pub async fn report(limit: &RateController, source: &Source) -> Result<Report, Error<SourceError>> {
+    let mut full = Box::pin(limit.run(source.full_report()));
+    tokio::select! {
+        report = &mut full => report,
+        () = tokio::time::sleep(Duration::from_secs(2)) => {
+            // `full` is no longer polled, but it exists: its job keeps the slot.
+            drop(full);
+            limit.run(source.summary()).await
+        }
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Source;
+pub struct Report;
+#[derive(Debug, thiserror::Error)]
+#[error("source error")]
+pub struct SourceError;
+impl Source {
+    async fn full_report(&self) -> Result<Report, SourceError> {
+        todo!()
+    }
+    async fn summary(&self) -> Result<Report, SourceError> {
+        todo!()
+    }
+}
+```
 
 ## Differences from TypeScript and C#
 

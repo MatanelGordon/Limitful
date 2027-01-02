@@ -87,6 +87,10 @@
 //!   read a [`Clock`], which is tokio's clock unless you pass another one.
 //!   Under `#[tokio::test(start_paused = true)]` every timeout is virtual, and
 //!   [`ManualClock`] moves only when a test says so.
+//! - **A job's timeouts run where the job runs.** A deadline and the stage
+//!   timeouts are timed by the task that awaits the job, on that task's
+//!   runtime. A controller shared by several runtimes depends on none of them
+//!   in particular: one that is idle, blocked or gone delays nothing.
 //! - **Nothing runs before first use.** A builder spawns nothing and needs no
 //!   runtime. Jobs with a deadline or a timeout, every job of a
 //!   [`ThroughputController`] and every item of an [`AsyncAccumulator`] must
@@ -113,7 +117,7 @@
 //!
 //! # Cargo features and Rust version
 //!
-//! The crate has no optional features. It needs tokio 1.28 or newer and Rust
+//! The crate has no optional features. It needs tokio 1.49 or newer and Rust
 //! 1.86 or newer.
 
 // Compiles and runs every example of the README with `cargo test --doc`.

@@ -4,6 +4,7 @@
 mod common;
 
 use std::{
+    convert::Infallible,
     panic::AssertUnwindSafe,
     pin::pin,
     sync::{
@@ -11,18 +12,21 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
+    task::Poll,
     time::Duration,
 };
 
 use common::{Log, Meter, forever, hold, ok, record, runtime};
 use futures::{FutureExt, future::join_all, poll};
 use limitful::{
-    CapacityReason, ConfigError, ControllerEvent, Error, JobOutcome, ManualClock, RateController,
-    Shutdown,
+    CapacityReason, ConfigError, ControllerEvent, Error, JobOutcome, ManualClock, Overflow,
+    RateController, Shutdown,
 };
 use tokio::sync::Barrier;
 
 const SECOND: Duration = Duration::from_secs(1);
+/// How long a test waits, in real time, for something that must happen.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 // RC-001: with more than N jobs submitted at once, at most N run
 #[tokio::test(start_paused = true)]
@@ -173,7 +177,7 @@ fn nothing_starts_before_the_first_sample() {
     let limit = RateController::builder(8)
         .concurrency_sampler(move |_| {
             entered.send(()).ok();
-            held.lock().unwrap().recv().ok(); // returns once `release` is dropped
+            held.lock().unwrap().recv_timeout(PATIENCE).ok(); // until `release` is dropped
             Some(1)
         })
         .clock(ManualClock::new())
@@ -188,7 +192,7 @@ fn nothing_starts_before_the_first_sample() {
             });
         }
     });
-    has_entered.recv().unwrap(); // the first submitter is inside the sampler
+    has_entered.recv_timeout(PATIENCE).unwrap(); // the first submitter is inside the sampler
     runtime(false).block_on(async {
         let mut jobs: Vec<_> = (0..5).map(|_| Box::pin(limit.run(forever()))).collect();
         for job in &mut jobs {
@@ -203,6 +207,123 @@ fn nothing_starts_before_the_first_sample() {
         assert_eq!((after.in_flight, after.queued), (1, 4));
         assert_eq!(after.effective_concurrency, 1);
     });
+}
+
+/// A controller whose sampler does not return from its first call until the
+/// returned sender is dropped, and a channel that says when that call began.
+fn slow_first_sample(
+    max_queued: usize,
+    overflow: Overflow,
+) -> (RateController, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, has_entered) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let limit = RateController::builder(8)
+        .max_queued(max_queued)
+        .overflow(overflow)
+        .concurrency_sampler(move |_| {
+            entered.send(()).ok();
+            held.lock().unwrap().recv_timeout(PATIENCE).ok(); // until `release` is dropped
+            Some(8)
+        })
+        .clock(ManualClock::new())
+        .build()
+        .unwrap();
+    (limit, has_entered, release)
+}
+
+/// Submits one job from a thread of its own, which then waits in the sampler.
+/// The job's outcome arrives on the returned channel.
+fn submit_first(limit: &RateController) -> mpsc::Receiver<Result<(), Error<Infallible>>> {
+    let (limit, (tell, told)) = (limit.clone(), mpsc::channel());
+    std::thread::spawn(move || tell.send(runtime(false).block_on(limit.run(ok()))));
+    told
+}
+
+// RC-004 with QA-003 and QA-004: a job that arrives while the first sample is
+// being taken cannot start yet, so it follows the overflow policy like any job
+// that has to wait. With no queue at all that is a refusal, or a wait outside
+#[test]
+fn a_job_during_the_first_sample_follows_the_overflow_policy() {
+    let (limit, has_entered, release) = slow_first_sample(0, Overflow::Reject);
+    let first = submit_first(&limit);
+    has_entered.recv_timeout(PATIENCE).unwrap();
+    runtime(false).block_on(async {
+        assert_eq!(limit.run(ok()).await, Err(Error::QueueFull));
+        assert_eq!(limit.snapshot().totals.rejected, 1);
+        drop(release);
+        assert_eq!(first.recv_timeout(PATIENCE), Ok(Ok(())));
+        assert_eq!(limit.run(ok()).await, Ok(()), "the value is known now");
+    });
+
+    let waits = Overflow::Wait { max_waiting: 1 };
+    let (limit, has_entered, release) = slow_first_sample(0, waits);
+    let first = submit_first(&limit);
+    has_entered.recv_timeout(PATIENCE).unwrap();
+    runtime(false).block_on(async {
+        let mut waiting = pin!(limit.run(ok()));
+        assert!(poll!(waiting.as_mut()).is_pending());
+        assert_eq!(limit.snapshot().waiting_for_queue, 1);
+        assert_eq!(limit.run(ok()).await, Err(Error::WaitingRoomFull));
+        drop(release);
+        assert_eq!(first.recv_timeout(PATIENCE), Ok(Ok(())));
+        assert_eq!(poll!(waiting.as_mut()), Poll::Ready(Ok(())));
+    });
+}
+
+// LC-001 and LC-002 during the first sample: a shutdown that comes while the
+// sampler runs is not held up by it. Queued jobs are cancelled or drained as
+// the mode says, the submitter that sampled is refused, and the controller closes
+#[test]
+fn closing_during_the_first_sample_holds_nothing() {
+    for mode in [Shutdown::Drain, Shutdown::CancelPending] {
+        let (limit, has_entered, release) = slow_first_sample(4, Overflow::Reject);
+        let first = submit_first(&limit);
+        has_entered.recv_timeout(PATIENCE).unwrap();
+        runtime(false).block_on(async {
+            let mut queued = pin!(limit.run(ok()));
+            assert!(poll!(queued.as_mut()).is_pending());
+            limit.close(mode);
+            let drains = matches!(mode, Shutdown::Drain);
+            let stage = limitful::CancelStage::Queued;
+            if drains {
+                assert!(
+                    poll!(queued.as_mut()).is_pending(),
+                    "the value is not known"
+                );
+            } else {
+                let cancelled = Poll::Ready(Err(Error::Cancelled { stage }));
+                assert_eq!(poll!(queued.as_mut()), cancelled);
+            }
+            drop(release);
+            assert_eq!(first.recv_timeout(PATIENCE), Ok(Err(Error::Closed)));
+            if drains {
+                assert_eq!(poll!(queued.as_mut()), Poll::Ready(Ok(())));
+            }
+            let closed = tokio::time::timeout(PATIENCE, limit.closed()).await;
+            assert_eq!(closed, Ok(()), "{mode:?}");
+            let now = limit.snapshot();
+            assert_eq!((now.in_flight, now.queued), (0, 0));
+        });
+    }
+}
+
+// RC-004 when the sampler fails at once: a sampler that panics on its first
+// call leaves the ceiling in force, is counted, and holds nobody up
+#[tokio::test]
+async fn a_sampler_that_panics_on_its_first_call_holds_nothing() {
+    let limit = RateController::builder(2)
+        .concurrency_sampler(|_| panic!("no reading"))
+        .clock(ManualClock::new())
+        .build()
+        .unwrap();
+    let meter = Meter::default();
+    let jobs = (0..6).map(|_| limit.run(meter.measure(yield_ok())));
+    assert!(join_all(jobs).await.iter().all(Result::is_ok));
+    assert_eq!(meter.peak(), 2);
+    let now = limit.snapshot();
+    assert_eq!((now.sampler_panics, now.effective_concurrency), (1, 2));
+    assert_eq!((now.in_flight, now.queued), (0, 0));
 }
 
 // OB-007 after shutdown: a closed controller takes no sample and announces none
@@ -419,6 +540,12 @@ async fn a_snapshot_matches_the_state() {
     let held_snapshot = limit.snapshot();
     assert_eq!(held_snapshot.in_flight, 1);
     assert_eq!(held_snapshot.queued, 1);
+    // Rust has no workers: the count is the concurrency in force, here the ceiling.
+    let in_force = (
+        held_snapshot.concurrency,
+        held_snapshot.effective_concurrency,
+    );
+    assert_eq!(in_force, (1, 1));
     held.finish(()).await;
     queued.await.unwrap();
     assert_eq!(held_snapshot.queued, 1, "a snapshot is a value"); // OB-005

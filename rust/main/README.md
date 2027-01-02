@@ -12,8 +12,8 @@ cargo add limitful
 cargo add tokio --features macros,rt-multi-thread,time
 ```
 
-Limitful runs on tokio 1.28 or newer and needs Rust 1.86 or newer. It has no
-optional features.
+Limitful runs on tokio 1.49 or newer and needs Rust 1.86 or newer. It has no optional
+features.
 
 ## Quick start
 
