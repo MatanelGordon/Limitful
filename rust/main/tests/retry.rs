@@ -20,7 +20,7 @@ use limitful::{
     CancelStage, ConfigError, Error, ManualClock, OutcomeClass, RateController, Retry, Shutdown,
     TimeoutStage,
 };
-use retry_kit::{SECOND, exhausted, failed, noting, replay, verbatim};
+use retry_kit::{SECOND, ends, exhausted, failed, noting, replay, verbatim};
 
 const QUEUE_WAIT: TimeoutStage = TimeoutStage::QueueWait;
 
@@ -190,7 +190,7 @@ async fn admission_refusals_can_be_opted_in() {
         held.finish(()).await;
         twin.await.unwrap();
     };
-    let (retried, ()) = tokio::join!(retried, release);
+    let (retried, ()) = tokio::join!(ends(retried), release);
     assert_eq!((retried, attempts), (Ok(1), 2));
 }
 
@@ -269,7 +269,8 @@ async fn a_wait_holds_no_slot() {
     held.finish(()).await;
     assert!(poll!(retrying.as_mut()).is_pending());
     clock.advance(SECOND).await;
-    assert!(matches!(retrying.await, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
+    let result = ends(retrying).await;
+    assert!(matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
     assert_eq!(attempts.peak(), 1, "attempts run one after the other");
 }
 
@@ -286,7 +287,7 @@ async fn a_retry_inside_a_controller_holds_one_slot() {
     assert!(poll!(job.as_mut()).is_pending());
     assert_eq!(limit.snapshot().in_flight, 1);
     clock.advance(SECOND).await;
-    let error = job.await.map_err(Error::flatten).unwrap_err();
+    let error = ends(job).await.map_err(Error::flatten).unwrap_err();
     assert!(matches!(error, Error::RetryExhausted { .. }));
     limit.run(ok()).await.unwrap();
 }

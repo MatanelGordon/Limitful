@@ -439,10 +439,8 @@ async fn dropping_at_every_await_point_leaves_nothing() {
         }
         assert_eq!(occupied(), (1, 0));
         held.finish(()).await;
-        assert_eq!(
-            retried(&policy, &limit, with_options, || async { Ok(()) }).await,
-            Ok(())
-        );
+        let free_again = retried(&policy, &limit, with_options, || async { Ok(()) });
+        assert_eq!(ends(free_again).await, Ok(()));
     }
 }
 

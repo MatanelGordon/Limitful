@@ -1207,7 +1207,7 @@ a request that was sent could be reported as not sent.
 
 **Differences from the TypeScript binding.** For the same program the two
 bindings can return different results. No record settles these; they are for
-the owner. [retry-decorator.md](./retry-decorator.md#the-same-program-a-different-result)
+the owner. The TypeScript side was read in its retry engine, not run. [retry-decorator.md](./retry-decorator.md#the-same-program-a-different-result)
 has the whole table.
 
 1. Scope of the deadline. TypeScript: until the first attempt has started.
