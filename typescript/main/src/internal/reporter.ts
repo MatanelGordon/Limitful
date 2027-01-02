@@ -3,6 +3,7 @@ import type { ControllerEvent, JobTotals } from "../controller.js";
 import type { GroupLifecycleEvent } from "../dynamic-group-controller.js";
 import type { SlotEvent } from "../rate-controller.js";
 import type { ThroughputOnlyEvent } from "../throughput-controller.js";
+import type { Counts } from "./counts.js";
 import type { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
 import type { JobOutcome } from "./job.js";
@@ -39,26 +40,20 @@ export class Reporter {
   readonly #now: () => number;
   readonly #events: EventHub<Readonly<{ type: string }>>;
   readonly #effects: Effects;
-  readonly #totals: { -readonly [Name in keyof JobTotals]: number } = {
-    accepted: 0,
-    started: 0,
-    succeeded: 0,
-    failed: 0,
-    rejected: 0,
-    cancelled: 0,
-    timedOut: 0,
-  };
+  readonly #totals: Counts["totals"];
 
   constructor(
     controllerId: string,
     now: () => number,
     events: EventHub<Readonly<{ type: string }>>,
     effects: Effects,
+    { totals }: Counts,
   ) {
     this.#controllerId = controllerId;
     this.#now = now;
     this.#events = events;
     this.#effects = effects;
+    this.#totals = totals;
   }
 
   totals(): JobTotals {

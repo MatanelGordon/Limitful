@@ -19,6 +19,7 @@ import {
   succeed,
 } from "../result.js";
 import { readCloseMode, waitUnlessAborted } from "./closing.js";
+import { Counts } from "./counts.js";
 import { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
 import type { Gate } from "./gate.js";
@@ -55,8 +56,8 @@ export type SchedulerOptions = Readonly<{
   gate: Gate;
   lanes: readonly LaneOptions[];
   events: EventHub<Readonly<{ type: string }>>;
-  /** Given to schedulers whose events and tasks must keep one common order. */
-  effects?: Effects | undefined;
+  /** What the schedulers of one controller have in common: the order of events and tasks, and the sums. */
+  shared?: Readonly<{ effects: Effects; counts: Counts }> | undefined;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
   /** What each start and end is announced as, next to the common events. */
@@ -83,6 +84,7 @@ export class Scheduler {
   readonly timers: TimeQueue;
   readonly #options: SchedulerOptions;
   readonly #effects: Effects;
+  readonly #counts: Counts;
   readonly #order = new StartOrder();
   readonly #running = new Set<Job>();
   readonly #reporter: Reporter;
@@ -111,14 +113,18 @@ export class Scheduler {
 
   constructor(options: SchedulerOptions) {
     this.#options = options;
-    this.#effects = options.effects ?? new Effects();
+    this.#effects = options.shared?.effects ?? new Effects();
+    this.#counts = options.shared?.counts ?? new Counts();
     this.#reporter = new Reporter(
       options.controllerId,
       () => options.clock.now(),
       options.events,
       this.#effects,
+      this.#counts,
     );
-    this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
+    this.lanes = options.lanes.map(
+      (lane, index) => new Lane(lane, index, this.#counts),
+    );
     this.timers = new TimeQueue(options.clock, () => this.wake());
     this.#claims =
       options.claims &&
@@ -132,6 +138,10 @@ export class Scheduler {
 
   get accepting(): boolean {
     return this.#state === "running";
+  }
+
+  get isClosed(): boolean {
+    return this.#state === "closed";
   }
 
   get inFlight(): number {
@@ -319,16 +329,12 @@ export class Scheduler {
         };
   }
 
+  /** With `shared`, the numbers are those of all schedulers together. */
   snapshot(): ControllerSnapshot {
-    let queued = 0;
-    let waitingForQueue = 0;
-    for (const lane of this.lanes) {
-      queued += lane.queued;
-      waitingForQueue += lane.waiting.length;
-    }
+    const { inFlight, queued, waiting: waitingForQueue } = this.#counts;
     return {
       state: this.#state,
-      inFlight: this.#running.size,
+      inFlight,
       queued,
       waitingForQueue,
       totals: this.#reporter.totals(),

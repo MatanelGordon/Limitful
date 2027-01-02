@@ -1,4 +1,5 @@
 import type { Duration } from "../duration.js";
+import type { Counts } from "./counts.js";
 import { type LimitfulError, libraryError } from "../errors.js";
 import { BANDS, type Job } from "./job.js";
 import { JobList } from "./job-list.js";
@@ -16,10 +17,32 @@ export type LaneOptions = Readonly<{
   executionTimeout?: Duration | undefined;
 }>;
 
+/** Callers that wait for room, counted in the sums of the controller as well. */
+class WaitingRoom extends JobList {
+  readonly #counts: Counts;
+
+  constructor(counts: Counts) {
+    super();
+    this.#counts = counts;
+  }
+
+  override append(job: Job): void {
+    super.append(job);
+    this.#counts.waiting++;
+  }
+
+  override remove(job: Job): void {
+    if (job.list !== this) return;
+    super.remove(job);
+    this.#counts.waiting--;
+  }
+}
+
 export class Lane {
   options: LaneOptions;
   readonly index: number;
-  readonly waiting = new JobList();
+  readonly waiting: JobList;
+  readonly #counts: Counts;
   readonly keys = new Set<string>();
   /** Lets gradual submitters follow the room in this queue. */
   readonly room: RoomSource = {
@@ -33,18 +56,39 @@ export class Lane {
   /** When a synchronization scope may be asked again for a job of `#deniedCost` or more. */
   #askAgainAt = -Infinity;
   #deniedCost = 0;
-  /** Queued jobs, including the ones a scope is deciding on. */
-  queued = 0;
+  #queued = 0;
   /** The ones a scope is deciding on. They have a slot already, so the limit bounds them. */
   claiming = 0;
-  inFlight = 0;
+  #inFlight = 0;
   /** Starts of this lane since its oldest job last had its turn. */
   startsSinceFair = 0;
   readonly #bands: (JobList | undefined)[] = Array.from({ length: BANDS });
 
-  constructor(options: LaneOptions, index: number) {
+  /** `counts` gets every change of `queued`, `inFlight` and `waiting`. */
+  constructor(options: LaneOptions, index: number, counts: Counts) {
     this.options = options;
     this.index = index;
+    this.waiting = new WaitingRoom(counts);
+    this.#counts = counts;
+  }
+
+  /** Queued jobs, including the ones a scope is deciding on. */
+  get queued(): number {
+    return this.#queued;
+  }
+
+  set queued(queued: number) {
+    this.#counts.queued += queued - this.#queued;
+    this.#queued = queued;
+  }
+
+  get inFlight(): number {
+    return this.#inFlight;
+  }
+
+  set inFlight(inFlight: number) {
+    this.#counts.inFlight += inFlight - this.#inFlight;
+    this.#inFlight = inFlight;
   }
 
   get hasRoom(): boolean {

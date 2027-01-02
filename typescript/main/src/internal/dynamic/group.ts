@@ -2,6 +2,7 @@ import type { Clock } from "../../clock.js";
 import type { ControllerEvent } from "../../controller.js";
 import type { DynamicGroupEvent } from "../../dynamic-group-controller.js";
 import { limitConcurrency } from "../concurrency-limit.js";
+import type { Counts } from "../counts.js";
 import type { Effects } from "../effects.js";
 import { EventHub } from "../event-hub.js";
 import { enforce } from "../limit.js";
@@ -22,8 +23,8 @@ export type GroupOptions = Readonly<{
   /** The owner's clock, as {@link shareClock} gives it to every group. */
   clock: Clock;
   events: EventHub<DynamicGroupEvent>;
-  /** Shared by all groups, so that events and tasks keep the order of the changes. */
-  effects: Effects;
+  /** The same for all groups: the order of events and tasks, and the sums of their work. */
+  shared: Readonly<{ effects: Effects; counts: Counts }>;
   globalLimit: GlobalLimit | undefined;
   /** Unlike `controllerId`, no two groups have the same one, also not for one key. */
   claimantId: string;
@@ -60,7 +61,7 @@ export class Group {
       clock,
       lanes: [{ ...policy.lane, group: key }],
       events: new GroupEvents(options.events, key),
-      effects: options.effects,
+      shared: options.shared,
       gracefulShutdownPeriod:
         policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
       claimantId: options.claimantId,
@@ -110,7 +111,7 @@ export class Group {
   }
 
   get isClosed(): boolean {
-    return this.scheduler.snapshot().state === "closed";
+    return this.scheduler.isClosed;
   }
 }
 
