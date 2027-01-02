@@ -17,6 +17,7 @@ from limitful import (
     ThroughputController,
     TimedOutError,
     TokenBucket,
+    Wait,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
 
@@ -137,6 +138,24 @@ async def test_an_unknown_start_is_not_invented(clock: ManualClock) -> None:
         assert info.value.stage == "queue-wait"
         assert starts.log == []
         assert_nothing_left(controller, clock)
+
+
+# D-114: callers waiting outside a full queue go first, and no limit counts them.
+async def test_there_is_no_estimate_while_callers_wait_for_the_queue(clock: ManualClock) -> None:
+    starts = Starts(clock)
+    async with ThroughputController(
+        1, 1.0, strategy=SlidingWindow(), max_queued=1, overflow=Wait(max_waiting=2), clock=clock
+    ) as controller:
+        tasks = [spawn(controller.run(starts.job, str(n))) for n in range(2)]
+        await settle()
+        estimate = controller.estimated_start_at()
+        assert estimate is not None and estimate.at == 2.0
+        tasks.append(spawn(controller.run(starts.job, "waiting")))
+        await settle()
+        assert controller.estimated_start_at() is None
+        await clock.advance(1)
+        await clock.advance(1)
+        await asyncio.gather(*tasks)
 
 
 # JO-018: a deadline that provably cannot be met is rejected at submission.

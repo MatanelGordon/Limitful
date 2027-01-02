@@ -83,6 +83,11 @@ class MeteredScheduler(Scheduler):
         pending: Sequence[Job] = (*self._ready, *self._waiting, *self._reserved)
         return max((job.cost for job in pending), default=0)
 
+    def head_cost(self) -> int | None:
+        """The cost of the job to start next, or `None` with nothing queued."""
+        head = self._ready.peek()
+        return None if head is None else head.cost
+
     def _spent(self, job: Job) -> None:
         if self._events.has_listeners:
             # Read after the commit: what is left for the next job.

@@ -86,11 +86,10 @@ def test_configuration_is_validated_at_construction(
         build(**values)
 
 
-@pytest.mark.parametrize("option", ["adaptive", "classify", "synchronization"])
-def test_options_that_are_not_wired_yet_are_refused_not_ignored(option: str) -> None:
+def test_synchronization_is_refused_not_ignored() -> None:
     build: Any = ThroughputController
-    with pytest.raises(ValueError, match=f"{option} is not supported for ThroughputController yet"):
-        build(1, 1.0, strategy=SlidingWindow(), **{option: object()})
+    with pytest.raises(ValueError, match="synchronization is not supported"):
+        build(1, 1.0, strategy=SlidingWindow(), synchronization=object())
 
 
 def test_options_report_what_the_controller_was_built_with(clock: ManualClock) -> None:

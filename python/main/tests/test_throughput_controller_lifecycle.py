@@ -11,6 +11,7 @@ from limitful import (
     CreditsSpent,
     FixedWindow,
     JobCancelledError,
+    JobFinished,
     JobRejected,
     ManualQuota,
     SlidingWindow,
@@ -72,6 +73,8 @@ async def test_cancel_pending_spends_nothing_for_queued_jobs(
     assert [await _stage_of(task) for task in queued] == ["queued", "queued"]
     assert not running.done() and not closing.done()
     assert len(recorder.of_type(CreditsSpent)) == 1
+    kinds = [type(event) for event in recorder.events]
+    assert kinds.index(StateChanged) < kinds.index(JobFinished)
     bench.release("committed")
     await closing
     assert await running == "committed"

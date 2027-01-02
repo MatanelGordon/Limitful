@@ -1,13 +1,16 @@
 """`ThroughputController`: at most `limit` credits of work may start per `per`."""
 
 import functools
+import warnings
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, TypeVar, TypeVarTuple, Unpack
 
 from .._adaptive import AdaptiveCapacityPolicy
-from .._errors import ControllerClosedError
+from .._adaptive._driver import AdaptiveDriver, build_engine
+from .._errors import ControllerClosedError, LimitfulWarning
 from .._events import OutcomeClass
 from .._options import (
     DEFAULT_MAX_QUEUED,
@@ -18,9 +21,11 @@ from .._options import (
     Reject,
     StartEstimate,
     Strategy,
+    TokenBucket,
     parse_job_options,
     require_int,
 )
+from .._resource import CloseMode
 from .._scheduler import QueueController, queue_settings, require_function, task_name_of
 from .._snapshots import SyncStatus, ThroughputControllerSnapshot
 from .._time import Clock, resolve_clock
@@ -60,7 +65,11 @@ class ThroughputController(QueueController):
     """Start at most `limit` credits of work per `per`, by the `strategy` you choose.
 
     It limits starts, not how many started jobs are still running. Credits are
-    spent when a job starts and never come back. Do not await `aclose` from
+    spent when a job starts and never come back. With `adaptive=`, the policy
+    moves the rate that is enforced, never above `limit`, and never touches the
+    quota or a bucket's capacity; `classify` tells it what each failure meant.
+
+    Do not await `aclose` from
     inside one of its own jobs: without a grace period the drain would wait for
     that job, which is waiting for the drain.
     """
@@ -86,14 +95,9 @@ class ThroughputController(QueueController):
         name: str | None = None,
         graceful_shutdown_period: float | timedelta | None = None,
     ) -> None:
-        for option, value in (
-            ("adaptive", adaptive),
-            ("classify", classify),
-            ("synchronization", synchronization),
-        ):
-            if value is not None:
-                # Accepting it would let a caller rely on a limit nothing enforces.
-                raise ValueError(f"{option} is not supported for ThroughputController yet")
+        if synchronization is not None:
+            # Accepting it would let a caller rely on a limit nothing enforces.
+            raise ValueError("synchronization is not supported for ThroughputController yet")
         settings = queue_settings(
             max_queued=max_queued,
             overflow=overflow,
@@ -112,6 +116,11 @@ class ThroughputController(QueueController):
             smooth=smooth,
             quota=quota,
         )
+        engine = build_engine(adaptive, ceiling=limit, classify=classify)
+        if engine is not None:
+            for message in engine.check():
+                warnings.warn(message, LimitfulWarning, stacklevel=2)
+            gate.set_effective_limit(time.now(), engine.effective)
         self._options = ThroughputControllerOptions(
             limit=limit,
             per=per,
@@ -147,6 +156,47 @@ class ThroughputController(QueueController):
             self._dispatcher, self._hub, settings, source=self.name, gate=gate
         )
         self._queue = self._metered
+        self._adaptive: AdaptiveDriver | None = None
+        if engine is not None:
+            queue = self._metered
+            self._adaptive = AdaptiveDriver(
+                engine,
+                dispatcher=self._dispatcher,
+                hub=self._hub,
+                source=self.name,
+                set_limit=self._set_effective_limit,
+                utilization=self._utilization,
+                queued=lambda: queue.queued,
+                busy=lambda: not queue.idle,
+            )
+            self._adaptive.follow(queue)
+
+    def _set_effective_limit(self, limit: int) -> None:
+        if limit != self._gate.effective_limit:
+            self._gate.set_effective_limit(self._clock.now(), limit)
+
+    def _utilization(self) -> float:
+        """The share of the enforced rate in use: 1.0 when only the rate holds the head."""
+        now = self._clock.now()
+        gate = self._gate
+        effective = gate.effective_limit
+        available = gate.available_credits(now)
+        bucket = gate.strategy if isinstance(gate.strategy, TokenBucket) else None
+        cost = self._metered.head_cost()
+        if cost is not None:
+            quota = gate.quota_snapshot(now)
+            if quota is None or quota.balance >= cost:
+                # A window starts a job above the effective rate only when it is empty.
+                needed = cost if bucket is not None else min(cost, effective)
+                if self._options.smooth or available < needed:
+                    return 1.0
+        # A bucket stores up to its capacity whatever the rate is.
+        full = effective if bucket is None else bucket.capacity
+        return min(1.0, max(0.0, 1.0 - available / full))
+
+    def _begin_close(self, mode: CloseMode) -> None:
+        with nullcontext() if self._adaptive is None else self._adaptive.closing():
+            super()._begin_close(mode)
 
     @property
     def options(self) -> ThroughputControllerOptions:
@@ -176,9 +226,13 @@ class ThroughputController(QueueController):
     def estimated_start_at(self, **options: Unpack[JobOptions]) -> StartEstimate | None:
         """When a job submitted now could start, computed from the limits and the queue.
 
-        `None` when nothing can say, as with a quota only you can replenish.
+        `None` when nothing can say, as with a quota only you can replenish, or
+        with callers waiting outside a full queue, which the limits do not count.
         """
-        return self._estimated_start_at(self._possible(options, "estimated_start_at"))
+        parsed = self._possible(options, "estimated_start_at")
+        if self._metered.waiting_for_queue:
+            return None
+        return self._estimated_start_at(parsed)
 
     async def update(
         self,
@@ -220,6 +274,9 @@ class ThroughputController(QueueController):
         self._queue.settings = settings
         self._generation += 1
         generation = self._generation
+        if limit is not None and self._adaptive is not None:
+            # The gate holds the old effective rate; the engine says what follows.
+            self._adaptive.set_ceiling(limit)
         self._dispatcher.pump()
         return generation
 
@@ -238,7 +295,7 @@ class ThroughputController(QueueController):
         queue = self._queue
         reading = self._gate.reading(self._clock.now())
         # A change to a fixed window waits for its boundary; until then the old limit holds.
-        effective = reading.limit_in_force
+        effective = min(reading.effective_limit, reading.limit_in_force)
         return ThroughputControllerSnapshot(
             name=self.name,
             state=self._state,
