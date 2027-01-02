@@ -139,6 +139,14 @@ func built[T any](t *testing.T, value *T, err error) bool {
 	return false
 }
 
+// cancelledOrDone judges the outcome of work whose context has been cancelled.
+func cancelledOrDone(t *testing.T, err error) {
+	t.Helper()
+	if err != nil && !errors.Is(err, limitful.ErrCancelled) {
+		t.Errorf("got %v, want a success or a cancellation", err)
+	}
+}
+
 // use gives a controller some work, takes it back and closes the controller.
 func use(t *testing.T, c interface {
 	limitful.Controller
@@ -183,7 +191,7 @@ func buildGrouped(t *testing.T, s *tape) {
 		done := submit(ctx, c.For("a"), nothing)
 		synctest.Wait()
 		cancel()
-		_ = <-done
+		cancelledOrDone(t, <-done)
 		c.Close(limitful.CancelPending)
 	}
 }
@@ -202,7 +210,7 @@ func buildDynamic(t *testing.T, s *tape) {
 		done := submit(ctx, c.For("a"), nothing)
 		synctest.Wait()
 		cancel()
-		_ = <-done
+		cancelledOrDone(t, <-done)
 		c.Close(limitful.CancelPending)
 	}
 }
@@ -283,7 +291,10 @@ func buildRetries(t *testing.T, s *tape) {
 	go func() { returned <- limitful.RetryDo(ctx, failOnce(), awaited...) }()
 	synctest.Wait()
 	cancel()
-	_ = <-returned
+	// One attempt only, or a refused option, ends in its own error.
+	if err := <-returned; !errors.Is(err, errRetryOffline) && !errors.Is(err, limitful.ErrInvalidConfig) {
+		cancelledOrDone(t, err)
+	}
 
 	q, err := limitful.NewDeferredRetryQueue(func(limitful.Event) {}, choose(s, deferredOptions)...)
 	if built(t, q, err) {
