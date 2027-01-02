@@ -597,7 +597,7 @@ def _grouped() -> GroupedRateController:
 
 def _dynamic() -> DynamicGroupController:
     return DynamicGroupController(
-        configure_group=lambda _key: GroupConfig(concurrency=1),
+        configure_group=lambda _key: GroupConfig.rate(1, max_queued=1),
         idle_time_to_live=1.0,
         max_active_groups=2,
     )
