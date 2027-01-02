@@ -43,6 +43,7 @@ class CoordinationScope:
         self._service = service
         self._name = name
         self._changed = asyncio.Event()
+        self._before_denial = self._changed
 
     @property
     def name(self) -> str:
@@ -54,9 +55,12 @@ class CoordinationScope:
 
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         # PUT by claim id is idempotent: repeating an uncertain claim returns the first answer.
+        # Concurrency only: this scope declares no rate capability, so request.period is None.
+        changed = self._changed  # read before asking: a release during the request must count
         url = f"/scopes/{self._name}/claims/{request.identity.claim_id}"
         response = await self._service.call("PUT", url, {"limit": request.limit})
         if response.status_code == 409:  # full
+            self._before_denial = changed
             retry_after = response.headers.get("Retry-After")
             if retry_after is None:
                 return DeniedClaim(retry="when-signalled")  # ask again after wait_changed()
@@ -69,7 +73,8 @@ class CoordinationScope:
         self.signal()
 
     async def wait_changed(self) -> None:
-        await self._changed.wait()
+        # Not self._changed: a release since the denied request has already replaced it.
+        await self._before_denial.wait()
 
     def signal(self) -> None:
         self._changed.set()  # wake every waiter, then start a new generation

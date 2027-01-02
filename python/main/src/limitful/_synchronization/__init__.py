@@ -8,11 +8,9 @@ At construction, before any work is accepted:
 
 For each job:
 
-1. Build one `ClaimIdentity`. `instance_incarnation` is a fresh random value per
-   controller object, and `reservation` is a number the controller never reuses:
-   names and job ids can repeat, and a repeated identity is answered with the
-   earlier grant without being counted. A grouped controller sends the group in
-   `group`, its limit in `limit` and the ceiling in `global_limit`.
+1. Build one `ClaimIdentity` (see the second warning below). A grouped
+   controller sends the group in `group`, its limit in `limit` and the ceiling in
+   `global_limit`.
 2. Take `changed = scope.wait_changed()` as a task *before* claiming, so that a
    release between the denial and the wait is not lost. Cancel it on a grant.
 3. `await scope.claim(...)` before launching the reserved job.
@@ -29,12 +27,26 @@ have committed it. Release the identity anyway; releasing an unknown claim does
 nothing. The same holds when a claim raises or times out.
 
 A backend error from `claim` or `release` never reaches a job's caller: continue
-on the local share and release the identity after recovery (D-199, D-208).
-`ControllerClosedError` is different: the application closed the provider before
-the controller, so fail the job with it instead of running unlimited.
+on the local share and release the identity after recovery (D-199, D-208). The
+first warning below is the exception.
 
-A scope does not queue its waiters: a release wakes all of them and the first to
-claim wins, so a controller that claims again at once can keep a busy scope.
+A rate claim also sets `period`, `strategy` and `epoch` (the controller's count
+of `update()` calls, starting at 1). `InMemorySynchronization` does not grant
+rate claims yet.
+
+Three things that are easy to get wrong
+---------------------------------------
+- **A closed provider is not an outage.** `claim` then raises
+  `ControllerClosedError`: the application closed the provider before the
+  controller. Fail the job with it; continuing on a local share would let every
+  controller run the full limit. A `ValueError` from `claim` is the same kind of
+  wiring mistake.
+- **Identities must never repeat.** Use a random `instance_incarnation` per
+  controller and a `reservation` that is never reused. Names and job ids can
+  repeat, and a repeated identity is granted without being counted.
+- **There is no fairness between controllers.** A release wakes every waiter and
+  the first to claim wins, so a controller that claims again at once can keep a
+  busy scope while another's jobs time out.
 
 On `aclose`, release every claim still held, cancel pending `wait_changed`
 tasks, and never close the provider: it is borrowed.

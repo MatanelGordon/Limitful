@@ -76,6 +76,32 @@ async def test_a_release_deletes_the_claim_and_wakes_the_waiters() -> None:
     assert http.requests == [("DELETE", CLAIM_URL, None)]
 
 
+async def test_a_release_while_the_denied_claim_was_in_flight_is_not_lost() -> None:
+    def full_then_released(method: str, url: str) -> httpx.Response:
+        scope.signal()  # another claim is released before this answer arrives
+        return httpx.Response(409)
+
+    scope: CoordinationScope = CoordinationService(httpx.AsyncClient(full_then_released)).scope("e")
+    assert await scope.claim(REQUEST) == DeniedClaim(retry="when-signalled")
+
+    waiter = asyncio.create_task(scope.wait_changed())
+    await settle()
+
+    assert waiter.done()
+
+
+async def test_a_release_between_a_denial_and_the_wait_is_not_lost() -> None:
+    http = httpx.AsyncClient(lambda method, url: httpx.Response(409))
+    scope: CoordinationScope = CoordinationService(http).scope("e")
+    await scope.claim(REQUEST)
+    waiter = asyncio.create_task(scope.wait_changed())
+
+    scope.signal()  # before the waiter has run its first step
+    await settle()
+
+    assert waiter.done()
+
+
 # The provider half of the failure rule: it raises, and reports the change once.
 async def test_an_unreachable_service_raises_and_reports_degraded_then_recovered(
     recorder: EventRecorder,

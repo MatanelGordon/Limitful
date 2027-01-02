@@ -13,6 +13,7 @@ from limitful import (
     InMemorySynchronization,
     ProviderSnapshot,
     ScopeStatus,
+    SlidingWindow,
     SynchronizationClaim,
     SynchronizationProvider,
     SynchronizationScope,
@@ -385,6 +386,25 @@ def test_it_refuses_a_rate_because_a_claim_carries_no_period() -> None:
         "ThroughputController requires 'atomic-throughput-reservation', "
         "'authoritative-time', 'configuration-epoch' from scope 'partner-api'"
     )
+
+
+async def test_a_rate_claim_is_an_error_not_a_grant_or_an_endless_denial() -> None:
+    scope = a_scope("partner-api")
+    rate = SynchronizationClaim(
+        identity=identity("a", scope="partner-api"),
+        limit=1,
+        period=1.0,
+        strategy=SlidingWindow(),
+    )
+
+    with pytest.raises(ValueError) as refused:
+        await scope.claim(rate)
+
+    assert str(refused.value) == (
+        "scope 'partner-api' cannot grant a rate claim: InMemorySynchronization does not yet "
+        "declare 'atomic-throughput-reservation'"
+    )
+    assert await granted(scope, "b")  # the refused claim counted nothing
 
 
 @pytest.mark.parametrize(("name", "error"), [("", ValueError), (7, TypeError), (None, TypeError)])

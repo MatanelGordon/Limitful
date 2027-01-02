@@ -1,7 +1,8 @@
 """The provider contract: the values that cross it and the two protocols.
 
-Only names and numbers cross the boundary. No function, argument or result of a
-job does, and no instant: clocks on two machines are not comparable.
+Only names, numbers and strategy options cross the boundary. No function,
+argument or result of a job does, and no instant: clocks on two machines are not
+comparable.
 """
 
 from collections.abc import Callable, Sequence
@@ -10,7 +11,9 @@ from types import TracebackType
 from typing import Literal, Protocol, Self
 
 from .._events import LimitfulEvent, Subscription
+from .._options import FixedWindow, SlidingWindow, TokenBucket, require_int
 from .._resource import CloseMode
+from .._time import duration_seconds
 
 Capability = Literal[
     "membership",
@@ -49,13 +52,36 @@ class ClaimIdentity:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SynchronizationClaim:
-    """A request for permission; never the job's function or arguments."""
+    """A request for permission; never the job's function or arguments.
+
+    Without `period` it is a concurrency claim: `limit` is how many may be held
+    at once. With `period` (seconds) and `strategy` it is a rate claim: `limit`
+    credits per period, spent by `cost`.
+
+    `epoch` is the configuration epoch, which rises with every `update()` of the
+    controller. A provider decides a claim with an older epoch by the newer rule,
+    and a changed rule never makes credit available at once.
+    """
 
     identity: ClaimIdentity
     limit: int
     cost: int = 1
     group: str | None = None
     global_limit: int | None = None
+    period: float | None = None
+    strategy: FixedWindow | SlidingWindow | TokenBucket | None = None
+    epoch: int = 1
+
+    def __post_init__(self) -> None:
+        if (self.period is None) != (self.strategy is None):
+            missing = "period" if self.period is None else "strategy"
+            raise ValueError(
+                f"period and strategy go together (a rate claim has both, a concurrency "
+                f"claim neither): {missing} is missing"
+            )
+        if self.period is not None:
+            object.__setattr__(self, "period", duration_seconds(self.period, "period"))
+        require_int(self.epoch, "epoch", minimum=1)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

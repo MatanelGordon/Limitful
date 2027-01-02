@@ -1,6 +1,7 @@
 """The value types that cross the synchronization boundary."""
 
 import dataclasses
+import math
 from typing import Any, get_args, get_type_hints
 
 import pytest
@@ -10,10 +11,13 @@ from limitful import (
     ClaimDecision,
     ClaimIdentity,
     DeniedClaim,
+    FixedWindow,
     GrantedClaim,
     ProviderSnapshot,
     ScopeStatus,
+    SlidingWindow,
     SynchronizationClaim,
+    TokenBucket,
 )
 
 
@@ -71,6 +75,52 @@ def test_a_claim_defaults_to_one_ungrouped_unit_without_a_global_limit() -> None
     assert (claim.cost, claim.group, claim.global_limit) == (1, None, None)
 
 
+def test_a_claim_is_a_concurrency_claim_of_the_first_epoch_by_default() -> None:
+    claim = SynchronizationClaim(identity=identity(), limit=5)
+
+    assert (claim.period, claim.strategy, claim.epoch) == (None, None, 1)
+
+
+@pytest.mark.parametrize("strategy", [FixedWindow(), SlidingWindow(), TokenBucket(capacity=10)])
+def test_a_rate_claim_says_its_period_and_strategy(
+    strategy: FixedWindow | SlidingWindow | TokenBucket,
+) -> None:
+    claim = SynchronizationClaim(
+        identity=identity(), limit=100, period=60, strategy=strategy, epoch=3
+    )
+
+    assert (claim.period, claim.strategy, claim.epoch) == (60.0, strategy, 3)
+    assert isinstance(claim.period, float)
+
+
+@pytest.mark.parametrize("period", [0, -1.0, math.inf, math.nan])
+def test_a_period_must_be_positive_and_finite(period: float) -> None:
+    with pytest.raises(ValueError, match="period"):
+        SynchronizationClaim(identity=identity(), limit=1, period=period, strategy=SlidingWindow())
+
+
+@pytest.mark.parametrize("period", [True, "1"])
+def test_a_period_must_be_a_number(period: Any) -> None:
+    with pytest.raises(TypeError, match="period"):
+        SynchronizationClaim(identity=identity(), limit=1, period=period, strategy=SlidingWindow())
+
+
+def test_a_period_needs_a_strategy() -> None:
+    with pytest.raises(ValueError, match="period and strategy go together.*strategy is missing"):
+        SynchronizationClaim(identity=identity(), limit=1, period=1.0)
+
+
+def test_a_strategy_needs_a_period() -> None:
+    with pytest.raises(ValueError, match="period and strategy go together.*period is missing"):
+        SynchronizationClaim(identity=identity(), limit=1, strategy=SlidingWindow())
+
+
+@pytest.mark.parametrize(("epoch", "error"), [(0, ValueError), (-1, ValueError), (1.5, TypeError)])
+def test_an_epoch_is_a_whole_number_from_one(epoch: Any, error: type[Exception]) -> None:
+    with pytest.raises(error, match="epoch"):
+        SynchronizationClaim(identity=identity(), limit=1, epoch=epoch)
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -125,7 +175,8 @@ def test_a_provider_snapshot_is_a_scope_status_with_scope_names() -> None:
     assert snapshot.scopes == ("a", "b")
 
 
-# SP-016: only names and numbers cross the boundary; nothing can carry a function or its arguments.
+# SP-016: only names, numbers and strategy options cross the boundary; nothing can carry a
+# function or its arguments.
 def test_a_claim_can_carry_only_names_and_numbers() -> None:
     assert get_type_hints(ClaimIdentity) == {
         "scope": str,
@@ -140,4 +191,7 @@ def test_a_claim_can_carry_only_names_and_numbers() -> None:
         "cost": int,
         "group": str | None,
         "global_limit": int | None,
+        "period": float | None,
+        "strategy": FixedWindow | SlidingWindow | TokenBucket | None,
+        "epoch": int,
     }

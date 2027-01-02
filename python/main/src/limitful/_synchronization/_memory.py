@@ -25,8 +25,8 @@ from ._types import (
     SynchronizationScope,
 )
 
-# No throughput capability: a claim carries no period, so a rate cannot be
-# enforced here, and declaring it would let two controllers each run the full one.
+# No throughput capability yet: rate reservations are not built here, and declaring
+# them would let two controllers each run the full rate.
 _CAPABILITIES: frozenset[Capability] = RATE_CAPABILITIES | GROUPED_CAPABILITIES
 
 
@@ -63,6 +63,13 @@ class _MemoryScope:
         closed_by = self._enter()
         if closed_by is not None:
             raise ControllerClosedError(source=closed_by)
+        if request.period is not None:
+            # Neither a grant nor a denial would be true: one ignores the rate, the
+            # other would keep the job queued for ever.
+            raise ValueError(
+                f"scope {self._name!r} cannot grant a rate claim: InMemorySynchronization "
+                "does not yet declare 'atomic-throughput-reservation'"
+            )
         claim_id = request.identity.claim_id
         if claim_id not in self._held:
             cost = require_int(request.cost, "cost", minimum=1)
@@ -125,8 +132,8 @@ class _MemoryScope:
 class InMemorySynchronization(Resource):
     """Shares limits between the controllers of one process, through named scopes.
 
-    It enforces concurrency and grouped limits; a `ThroughputController` rejects
-    its scopes, because a claim does not say what period a rate is for.
+    It enforces concurrency and grouped limits. It does not yet grant rate
+    claims, so a `ThroughputController` rejects its scopes.
     """
 
     def __init__(self, *, clock: Clock | None = None) -> None:

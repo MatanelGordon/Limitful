@@ -270,6 +270,7 @@ class CoordinationScope:
         self._service = service
         self._name = name
         self._changed = asyncio.Event()
+        self._before_denial = self._changed
 
     @property
     def name(self) -> str:
@@ -281,9 +282,12 @@ class CoordinationScope:
 
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         # PUT by claim id is idempotent: repeating an uncertain claim returns the first answer.
+        # Concurrency only: this scope declares no rate capability, so request.period is None.
+        changed = self._changed  # read before asking: a release during the request must count
         url = f"/scopes/{self._name}/claims/{request.identity.claim_id}"
         response = await self._service.call("PUT", url, {"limit": request.limit})
         if response.status_code == 409:  # full
+            self._before_denial = changed
             retry_after = response.headers.get("Retry-After")
             if retry_after is None:
                 return DeniedClaim(retry="when-signalled")  # ask again after wait_changed()
@@ -296,7 +300,8 @@ class CoordinationScope:
         self.signal()
 
     async def wait_changed(self) -> None:
-        await self._changed.wait()
+        # Not self._changed: a release since the denied request has already replaced it.
+        await self._before_denial.wait()
 
     def signal(self) -> None:
         self._changed.set()  # wake every waiter, then start a new generation
@@ -458,6 +463,9 @@ class SynchronizationClaim:  # permission only: never the function or its argume
     cost: int = 1
     group: str | None = None  # grouped controllers
     global_limit: int | None = None  # grouped: checked in the same atomic claim
+    period: float | None = None  # seconds; None means a concurrency claim
+    strategy: FixedWindow | SlidingWindow | TokenBucket | None = None  # with period, or neither
+    epoch: int = 1  # configuration epoch: rises with every update() of the controller
 
 @dataclass(frozen=True, kw_only=True)
 class GrantedClaim:
@@ -484,11 +492,19 @@ What a provider must guarantee, and what the controller does with it:
 | Rule | Provider | Controller |
 | --- | --- | --- |
 | Claim | Atomic check-and-commit; idempotent by `identity.claim_id` | Asks once per job before it starts (per reservation for throughput) |
+| Rate claim (`period` and `strategy` set) | Spends `cost` of `limit` credits per `period` seconds under `strategy` | Sends `period` and `strategy` together; a concurrency claim sends neither |
+| Epoch | Decides a claim with an older `epoch` by the newer rule; a changed rule never makes credit available at once | Raises `epoch` with every `update()` |
 | Release | Idempotent; releasing an unknown id is a no-op | Releases exactly once per grant, even when the caller was cancelled |
-| Denial `"when-signalled"` | `wait_changed()` returns when a release or membership change may make room | Keeps the job queued, awaits `wait_changed()`, asks again |
+| Denial `"when-signalled"` | `wait_changed()` returns when a release or membership change may make room, including one made while the denied request was in flight | Keeps the job queued, awaits `wait_changed()`, asks again |
 | Denial `"at"` | `retry_in` seconds; coordination time stays inside the backend | Waits `retry_in` on **its own** `clock`, asks again |
 | Failure | Raises (or exceeds `backend_timeout`); reports `"degraded"` in `status()`, `snapshot()`, and `SynchronizationDegraded` | Never raises the backend error to a job's caller; continues on a finite local share from `status().live_instances` |
 | Capabilities | Declares per scope only what always holds | Checks at construction; a missing one raises `ValueError` naming it |
+
+A period with no strategy, a strategy with no period, a period that is not
+positive and finite, or an `epoch` below 1 raises `ValueError` when the claim is
+built. v1's `InMemorySynchronization` does not yet grant throughput claims: it
+does not declare `"atomic-throughput-reservation"`, so a `ThroughputController`
+rejects its scopes, and a claim with `period` set raises `ValueError`.
 
 Time is never shared as an instant: monotonic clocks on two machines are not
 comparable ([authoritative coordination time](../../utilities/synchronization-provider.md#core-concepts)).
