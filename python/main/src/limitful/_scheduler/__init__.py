@@ -73,7 +73,7 @@ call coalescing.
 
 Surfaces over a scheduler
 -------------------------
-Each takes the `Scheduler` to use, so it serves one queue or many: `CallerSlot`
+Each is handed the `Scheduler` to use, so it serves one queue or many: `CallerSlot`
 (`slot()`), `MapScope` (`map`) and `wrapped_calls` (what one `wrap` does with its
 `deduplicate_by` or `share_job_by`).
 """
@@ -87,12 +87,14 @@ from ._map import MapScope, require_max_pending
 from ._scheduler import Query, Scheduler
 from ._settings import QueueSettings, queue_settings
 from ._sharing import WrappedCalls, wrapped_calls
-from ._slot import CallerSlot
+from ._slot import SLOT_TASK_NAME, CallerExecution, CallerSlot
 from ._surface import Decorator, QueueController, require_function, task_name_of
 
 __all__ = [
+    "SLOT_TASK_NAME",
     "TIME_SLACK",
     "Blocked",
+    "CallerExecution",
     "CallerSlot",
     "CancelReason",
     "ConcurrencyGate",

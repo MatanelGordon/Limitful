@@ -64,6 +64,21 @@ def _submit(
 class WrappedCalls:
     """One job per call: what a wrapper without a duplicate policy does."""
 
+    def start(
+        self,
+        scheduler: Scheduler,
+        call: Callable[[], Awaitable[object]],
+        arguments: Arguments,
+        *,
+        controller: str,
+        task_name: str,
+    ) -> tuple[Scheduler, Job]:
+        """Submit `call` to `scheduler`, or attach to a job that already does its work.
+
+        The caller must `await owner.join(job)` next, with no `await` in between.
+        """
+        return scheduler, _submit(scheduler, call, controller=controller, task_name=task_name)
+
     async def run(
         self,
         scheduler: Scheduler,
@@ -73,9 +88,11 @@ class WrappedCalls:
         controller: str,
         task_name: str,
     ) -> object:
-        """Submit `call` to `scheduler` and return its outcome."""
-        job = _submit(scheduler, call, controller=controller, task_name=task_name)
-        return await scheduler.join(job)
+        """`start` for a queue that needs no preparation, and return the outcome."""
+        owner, job = self.start(
+            scheduler, call, arguments, controller=controller, task_name=task_name
+        )
+        return await owner.join(job)
 
 
 class _DeduplicatedCalls(WrappedCalls):
@@ -83,7 +100,7 @@ class _DeduplicatedCalls(WrappedCalls):
         self._key_of = key_of
         self._queued: set[Hashable] = set()
 
-    async def run(
+    def start(
         self,
         scheduler: Scheduler,
         call: Callable[[], Awaitable[object]],
@@ -91,7 +108,7 @@ class _DeduplicatedCalls(WrappedCalls):
         *,
         controller: str,
         task_name: str,
-    ) -> object:
+    ) -> tuple[Scheduler, Job]:
         key = _key(self._key_of, arguments)
         # A closed queue says it is closed, which matters more than the duplicate.
         if key in self._queued and scheduler.accepting:
@@ -112,7 +129,7 @@ class _DeduplicatedCalls(WrappedCalls):
             if owner:
                 free()
             raise
-        return await scheduler.join(job)
+        return scheduler, job
 
 
 class _SharedCalls(WrappedCalls):
@@ -123,7 +140,7 @@ class _SharedCalls(WrappedCalls):
         # The job of each key, with the queue that owns it: the caller's may differ.
         self._jobs: dict[Hashable, tuple[Scheduler, Job]] = {}
 
-    async def run(
+    def start(
         self,
         scheduler: Scheduler,
         call: Callable[[], Awaitable[object]],
@@ -131,7 +148,7 @@ class _SharedCalls(WrappedCalls):
         *,
         controller: str,
         task_name: str,
-    ) -> object:
+    ) -> tuple[Scheduler, Job]:
         key = _key(self._key_of, arguments)
         shared = self._jobs.get(key)
         if shared is not None and scheduler.accepting and _open(shared[1]):
@@ -140,12 +157,11 @@ class _SharedCalls(WrappedCalls):
                 self._hub.emit(
                     CallCoalesced(owner.source, self._clock.now(), job.id, job.task_name, job.group)
                 )
-            return await owner.join(job)
+            return owner, job
         job = _submit(scheduler, call, controller=controller, task_name=task_name)
         self._jobs[key] = (scheduler, job)
         job.done.add_done_callback(lambda _: self._forget(key, job))
-        # No await between `submit` and here, as `join` requires.
-        return await scheduler.join(job)
+        return scheduler, job
 
     def _forget(self, key: Hashable, job: Job) -> None:
         shared = self._jobs.get(key)

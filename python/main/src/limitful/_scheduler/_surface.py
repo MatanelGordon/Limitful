@@ -24,12 +24,13 @@ from .._options import ParsedJobOptions, StartEstimate
 from .._time import Clock
 from ._execution import TaskExecution
 from ._gates import Gate
+from ._jobs import Job
 from ._lifecycle import ControllerResource
 from ._map import MapScope, require_max_pending
 from ._scheduler import Query, Scheduler
 from ._settings import QueueSettings
 from ._sharing import WrappedCalls, wrapped_calls
-from ._slot import CallerSlot
+from ._slot import SLOT_TASK_NAME, CallerExecution, CallerSlot
 
 T = TypeVar("T")
 I = TypeVar("I")  # noqa: E741  # the stub's name for the item type of `map`
@@ -107,7 +108,11 @@ class QueueController(ControllerResource):
         return self._queue
 
     def _slot(self, options: ParsedJobOptions) -> CallerSlot:
-        return CallerSlot(self._route, options, controller=self.name)
+        def submit(execution: CallerExecution) -> tuple[Scheduler, Job]:
+            queue = self._route()
+            return queue, queue.submit(execution, options, task_name=SLOT_TASK_NAME)
+
+        return CallerSlot(submit, controller=self.name)
 
     def _map(
         self,

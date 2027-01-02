@@ -13,12 +13,15 @@ from collections.abc import Callable
 from contextvars import Token
 from types import TracebackType
 
-from .._options import JobInfo, ParsedJobOptions, reset_current_job, set_current_job
+from .._options import JobInfo, reset_current_job, set_current_job
 from .._outcomes import mark_job_failure
 from ._jobs import CancelReason, Finished, Job
 from ._scheduler import Scheduler
 
 SLOT_TASK_NAME = "slot"
+
+# Submits the execution it is given and says which queue took it.
+SubmitSlot = Callable[["CallerExecution"], tuple[Scheduler, Job]]
 
 
 class CallerExecution:
@@ -62,17 +65,16 @@ def _caller_left(raised: BaseException | None) -> bool:
 class CallerSlot:
     """The value `slot()` returns. Entering it waits for capacity; leaving gives it back.
 
-    `route` runs on entry and returns the queue to submit to, so a controller with
-    several queues picks one when the block is entered, not when `slot()` is called.
+    `submit` runs on entry. It picks the queue and submits in one synchronous step,
+    with `task_name=SLOT_TASK_NAME`, so a controller with several queues chooses one
+    when the block is entered, and a queue made on demand cannot be dropped between
+    the choice and the submission.
     Do not await the controller's `aclose` inside the block: the drain would wait
     for the block, which is waiting for the drain.
     """
 
-    def __init__(
-        self, route: Callable[[], Scheduler], options: ParsedJobOptions, *, controller: str
-    ) -> None:
-        self._route = route
-        self._options = options
+    def __init__(self, submit: SubmitSlot, *, controller: str) -> None:
+        self._submit = submit
         self._controller = controller
         self._entered = False
         self._scheduler: Scheduler | None = None
@@ -84,9 +86,8 @@ class CallerSlot:
         if self._entered:
             raise RuntimeError("a slot can be entered only once; call slot() again")
         self._entered = True
-        scheduler = self._route()
         execution = CallerExecution()
-        job = scheduler.submit(execution, self._options, task_name=SLOT_TASK_NAME)
+        scheduler, job = self._submit(execution)
         if not execution.granted.done():
             try:
                 await asyncio.wait(

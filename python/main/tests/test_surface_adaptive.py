@@ -40,3 +40,20 @@ async def test_a_slot_blocks_failure_lowers_the_limit_for_blocks_and_maps(
 
     await controller.aclose()
     await assert_nothing_left(controller, clock)
+
+
+async def test_a_mapped_jobs_failure_reaches_the_policy(clock: ManualClock) -> None:
+    controller = RateController(8, adaptive=backing_off(), classify=classify, clock=clock)
+
+    async def throttled(item: int) -> str:
+        return await refuse("throttled")
+
+    async with controller.slot():  # the policy is only evaluated while there is work
+        async with controller.map(throttled, range(1), capture=True) as results:
+            async for _ in results:
+                pass
+        await clock.advance(1.0)
+        assert controller.snapshot().effective_concurrency == 4
+
+    await controller.aclose()
+    await assert_nothing_left(controller, clock)
