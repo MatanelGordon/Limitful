@@ -10,6 +10,9 @@ type Carried = Readonly<{
   lastCost: number;
 }>;
 
+/** Timers fire at whole milliseconds, so a start can be late by nearly one. */
+const TIMER_STEP = 1;
+
 /**
  * Everything that decides when a job may start under a {@link ThroughputRule}:
  * the strategy, smooth pacing, minimum spacing and the quota. The strictest wins.
@@ -77,12 +80,31 @@ export class ThroughputMeter {
     this.#quota?.spend(cost, now);
     this.#lastStart = now;
     this.#lastCost = cost;
-    // Counting from the real start means a late timer is never caught up.
-    if (this.rule.smooth) this.#pacedUntil = this.#nextPaceAfter(now);
+    if (this.rule.smooth) {
+      this.#pacedUntil = this.#nextPaceAfter(this.#paceFrom(now));
+    }
+  }
+
+  /**
+   * The time a start at `now` counts as. A start that is late by less than a
+   * timer step counts as on time, so the steps do not add up. One that is later
+   * is not caught up. But if several starts fit in a step, those of one step
+   * may follow at once, or there could never be more than one per timer.
+   */
+  #paceFrom(now: number): number {
+    const late = now - this.#pacedUntil;
+    if (late >= 0 && late < TIMER_STEP) return this.#pacedUntil;
+    return late > 0 && this.#paceOf(this.#lastCost) < TIMER_STEP
+      ? now - TIMER_STEP
+      : now;
   }
 
   #nextPaceAfter(at: number): number {
-    return at + (this.#lastCost * this.rule.per) / this.#limit;
+    return at + this.#paceOf(this.#lastCost);
+  }
+
+  #paceOf(cost: number): number {
+    return (cost * this.rule.per) / this.#limit;
   }
 
   /** Whether a job of this cost waits for the limit, and not for the quota or minimum spacing. */
@@ -113,10 +135,12 @@ export class ThroughputMeter {
     const quota = this.rule.quota;
     const initial =
       quota?.type === "reset" ? quota.credits : (quota?.initialCredits ?? 0);
+    // A new meter may let the starts of one timer step follow at once.
+    const headStart = this.#paceOf(1) < TIMER_STEP ? TIMER_STEP : 0;
     return Math.max(
       this.#strategy.eligibleAt(this.#strategy.maxCost, now),
       this.#quota?.eligibleAt(initial, now) ?? -Infinity,
-      this.#pacedUntil,
+      this.#pacedUntil + headStart,
       this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
     );
   }

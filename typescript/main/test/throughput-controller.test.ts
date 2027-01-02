@@ -232,6 +232,66 @@ describe("pacing and spacing", () => {
   });
 });
 
+const fast = (limit: number) => ({
+  limit,
+  smooth: true,
+  strategy: { type: "token-bucket", capacity: 10_000 } as const,
+  maxQueued: 30_000,
+});
+/** No start may come earlier than one timer step before its ideal time. */
+const expectEven = (times: readonly number[], limit: number): void => {
+  const perStart = 1_000 / limit;
+  let earliest = -Infinity;
+  for (const at of times) {
+    expect(at).toBeGreaterThan(earliest - 0.001);
+    earliest = Math.max(earliest, at - 1) + perStart;
+  }
+};
+
+// TC-009, TC-010: timers fire at whole milliseconds, ideal times lie in between
+describe("smooth pacing faster than timers", () => {
+  it.each([300, 500, 700, 1_000, 1_500, 10_000])(
+    "starts %d per second",
+    async (limit) => {
+      const { clock, submit, times } = setup(fast(limit));
+      submit(2 * limit + 100);
+      await clock.advance(1_999);
+      expect(times().length).toBeGreaterThanOrEqual(2 * limit - 1);
+      // One more at the very start, and what one timer step allows.
+      expect(times().length).toBeLessThanOrEqual(2 * limit + limit / 1_000 + 1);
+      expectEven(times(), limit);
+    },
+  );
+
+  it("keeps up if every timer is late by more than that", async () => {
+    const { clock, submit, times } = setup(fast(10_000));
+    submit(3_000);
+    for (let turn = 0; turn < 100; turn++) {
+      await settle();
+      clock.skip(2.5);
+      await clock.advance(0);
+    }
+    // Each time the ten of one timer step, and mostly one that is due at once.
+    expect(times().length).toBeGreaterThanOrEqual(101 * 10);
+    expect(times().length).toBeLessThanOrEqual(101 * 11);
+    expectEven(times(), 10_000);
+  });
+
+  it("does not catch up after a blocked event loop", async () => {
+    const { clock, submit, times } = setup(fast(10_000));
+    submit(3_000);
+    await settle();
+    clock.skip(200);
+    await clock.advance(0);
+    const inBurst = times().filter((at) => at === 200).length;
+    expect(inBurst).toBeGreaterThanOrEqual(10);
+    expect(inBurst).toBeLessThanOrEqual(11);
+    await clock.advance(10);
+    const later = times().filter((at) => at > 200).length;
+    expect(Math.abs(later - 100)).toBeLessThanOrEqual(1);
+  });
+});
+
 describe("quota", () => {
   const wide = { limit: 1_000 } as const;
 

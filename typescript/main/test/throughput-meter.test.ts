@@ -244,6 +244,40 @@ describe("refunding when the allowance was full in between", () => {
   });
 });
 
+const smooth = (limit: number) =>
+  new ThroughputMeter(
+    {
+      limit,
+      per: milliseconds(1_000),
+      strategy: { type: "token-bucket", capacity: 100 },
+      smooth: true,
+    },
+    0,
+  );
+
+describe("smooth pacing of a meter", () => {
+  it("goes into no debt for starts that were decided elsewhere", () => {
+    const meter = smooth(10);
+    for (let turn = 0; turn < 5; turn++) meter.spend(1, 20);
+    expect(meter.eligibleAt(1, 20)).toBe(120);
+  });
+
+  it.each([10, 700, 10_000])(
+    "is fresh once a new meter of %d per second allows no more",
+    (limit) => {
+      const meter = smooth(limit);
+      meter.spend(1, 0);
+      const freshAt = meter.freshAt(0);
+      const fresh = smooth(limit);
+      meter.spend(1, freshAt);
+      fresh.spend(1, freshAt);
+      expect(fresh.eligibleAt(1, freshAt)).toBeGreaterThanOrEqual(
+        meter.eligibleAt(1, freshAt),
+      );
+    },
+  );
+});
+
 it("spends a whole bucket at one instant, whatever the clock reads", () => {
   const meter = new ThroughputMeter(
     {

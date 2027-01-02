@@ -77,6 +77,11 @@ const controller = createThroughputController({
 Both count from the actual start. After a delay, missed starts are not made up in
 a burst.
 
+Timers fire at whole milliseconds, so `smooth` does make up for a delay of less than
+1 ms. Above 1,000 credits per second, several starts share a millisecond: with
+10,000 per second, up to 11 can start at once. In a busy process timers fire later
+than that, and `smooth` then stays below `limit`.
+
 ## Add a quota
 
 A quota is a second allowance, checked next to the strategy. The stricter one
