@@ -260,7 +260,7 @@ pub fn export(limit: RateController) -> tokio::task::JoinHandle<()> {
         tokio::pin!(closed);
         loop {
             tokio::select! {
-                () = &mut closed => break, // the loop never keeps a closed controller alive
+                () = &mut closed => break, // the loop ends once the controller has closed
                 _ = every.tick() => limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot()),
             }
         }
@@ -290,7 +290,19 @@ controllers (events) and `RateSnapshot` (gauges) only. A `metrics` gauge keeps
 the value it was last set to, which is why the loop above records once more
 after the controller has closed: `limitful_in_flight` and `limitful_queued` end
 at 0, and `limitful_effective_concurrency` keeps the capacity the controller
-had. Hand-written listeners
+had.
+
+The loop owns a handle, and a handle keeps a controller alive. It ends when the
+controller has closed, not when you drop your own handles: a controller that
+is dropped and never closed lives on in the loop, which goes on recording it.
+Close the controller, or abort the returned `JoinHandle`.
+
+A gauge holds one value for each `component`, so the last snapshot recorded
+under a `component` wins. Two controllers that share one would overwrite each
+other's gauges, while their counters and histograms, which come from events,
+add up. Give each controller a `component` of its own.
+
+Hand-written listeners
 on these pages use your application's own names (`payments.queue_wait_seconds`);
 the `metrics` Prometheus exporter renders the dots as underscores. Portable
 naming conventions are an [open item](../../subsystems/observability.md#open-items).
@@ -326,13 +338,22 @@ pub fn instrument(limit: &RateController) {
         .allow_task_names(["charge", "refund"]); // only these wrapper names become attribute values
 
     limit.subscribe(metrics.listener()).detach(); // counters and histograms
-    // Observable gauges read snapshot() on collection. Detached, they hold `limit` until it has closed.
+    // Observable gauges read snapshot() on collection. Detached, they keep `limit` alive at least until it
+    // has closed.
     metrics.observe_rate(limit).detach();
 }
 ```
 
 You configure the OpenTelemetry SDK and exporter; the adapter only records.
-Removing it changes no queue, timer, cancellation, or retry behavior.
+Removing it changes no queue, timer, cancellation, or retry behavior, with one
+exception: an observation holds its controller, so a controller that you drop
+without closing it lives on while it is observed, and a concurrency sampler
+that it has keeps being called.
+
+In Rust v1 the crate records metrics only. The targeted library spans of
+[D-092](../../decisions.md#d-092-user-traces-pass-through-cleanly-library-spans-are-targeted)
+(admission wait, batch, backoff wait) are not shipped: to see the admission
+wait in a trace, create the span yourself, as under [tracing](#tracing).
 
 - **One set, several controllers.** Counters and histograms add up, and each
   gauge reports the sum over the controllers the set observes. Each gauge is
@@ -340,12 +361,29 @@ Removing it changes no queue, timer, cancellation, or retry behavior.
   To tell controllers apart, give each its own set with its own
   `attributes`. Sets made by separate `ControllerMetrics::new` calls with equal
   attributes are not added up: clone one set instead.
+- **Observe each controller once through a set.** A set cannot tell two handles
+  of one controller apart: a controller observed twice through one set or its
+  clones is in every gauge twice, for as long as both observations last.
 - **An observation holds its controller.** `observe_rate` keeps a handle, and a
   handle keeps a controller alive, so dropping your own handles does not end a
   controller that is observed. Dropping the `Subscription` ends the
   observation. A detached observation ends at the first collection after the
   controller has closed; for a controller that you end by dropping it instead
   of closing it, keep the `Subscription` and drop it too.
+- **A collection never drops a controller.** The SDK collects under a lock of
+  its own, and a controller's last handle drops what your listeners and
+  sampler captured. So the collection that finds a controller closed only
+  takes it out of the gauges. Its handle is dropped by the next of these calls
+  of yours, on your thread: `observe_rate` on that set or a clone of it, the
+  drop of a `Subscription` of that set, or the drop of the set or a clone. A
+  panic in a `Drop` of yours is caught there. Nothing runs in the background:
+  if no such call comes, as for a set that was dropped before its controller
+  closed (`instrument` above makes such a set), the handle stays until the SDK
+  drops the gauges' callbacks, which is not before the meter provider is gone.
+  To choose the moment, keep the `Subscription` and drop it after the close.
+- **Several readers.** With more than one reader on the meter provider, the
+  SDK hands a gauge's value to every reader whenever one collects, so a reader
+  can export, once, the last values of a controller that has closed since.
 - **Histograms** record seconds, with bucket boundaries from a millisecond to
   ten minutes; a view on your meter provider replaces them.
 

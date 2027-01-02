@@ -28,7 +28,15 @@
 //!
 //! You configure the OpenTelemetry SDK and its exporter; this crate only
 //! records. Without an SDK the meter is a no-op and so is everything here.
-//! Removing the listener and the gauges changes telemetry and nothing else.
+//! Removing the listener and the gauges changes telemetry and nothing else,
+//! with one exception: an observation holds its controller. A controller that
+//! you drop without closing it lives on while it is observed, and a concurrency
+//! sampler that it has keeps being called. See
+//! [`observe_rate`](ControllerMetrics::observe_rate).
+//!
+//! This crate records metrics only. The library spans of Limitful's design (the
+//! admission wait, the batch, the backoff wait) are not in Rust v1: in a trace,
+//! the time a job waits for admission shows only in spans of your own.
 //!
 //! # Instruments
 //!
@@ -64,10 +72,11 @@
 //!
 //! A view of yours on the SDK's meter provider replaces them.
 //!
-//! The gauges of one set report the sum over the controllers that it observes.
-//! Each gauge is read on its own, so the three values of one collection are a
-//! moment apart, not one instant. An observation holds its controller until it
-//! is dropped or the controller has closed: see
+//! The gauges of one set report the sum over the controllers that it observes,
+//! so observe each controller once: one observed twice through a set is counted
+//! twice. Each gauge is read on its own, so the three values of one collection
+//! are a moment apart, not one instant. An observation holds its controller
+//! until it is dropped or the controller has closed: see
 //! [`observe_rate`](ControllerMetrics::observe_rate).
 //!
 //! A value of `outcome` or `reason` newer than this crate is reported as `other`.
@@ -121,6 +130,10 @@ const SECONDS_BOUNDARIES: [f64; 18] = [
 /// and each gauge reports the sum over the controllers that the set
 /// [observes](Self::observe_rate). Give each controller its own set, with its own
 /// [`attributes`](Self::attributes), to tell them apart.
+///
+/// Dropping a set, or a clone of one, lets go of the closed controllers that a
+/// collection took out of its gauges: see
+/// [`observe_rate`](Self::observe_rate).
 ///
 /// Sets made by separate calls to [`new`](Self::new) with equal attributes are
 /// not added up: the SDK keeps one value for each gauge and attributes, so it
@@ -234,26 +247,81 @@ impl ControllerMetrics {
     /// gauge and as in flight by the next. OpenTelemetry for Rust has no callback
     /// over several instruments.
     ///
+    /// Observe each controller once through a set. A set cannot tell two
+    /// handles of one controller apart, so a controller that is observed twice
+    /// through one set or its clones is in every sum twice, for as long as both
+    /// observations last. Limitful has no public way yet to compare two
+    /// handles.
+    ///
     /// # How long a controller is observed
     ///
     /// The returned [`Subscription`] owns the observation: dropping it takes the
-    /// controller out of the gauges.
+    /// controller out of the gauges and drops the observation's handle.
     ///
     /// The observation holds a handle to the controller, and a handle keeps a
     /// controller alive. So dropping your own handles does not end a controller
-    /// that is observed. [`detach`](Subscription::detach) keeps the observation
-    /// until the controller has closed: the first collection after that takes it
-    /// out of the gauges and lets go of it. A detached observation of a
-    /// controller that is never closed is never released, so for a controller
-    /// that you end by dropping it, keep the `Subscription` and drop it too.
+    /// that is observed: it lives on, and a concurrency sampler that it has is
+    /// still called. [`detach`](Subscription::detach) keeps the observation
+    /// until the controller has closed: the first collection after that takes
+    /// it out of the gauges. A detached observation of a controller that is
+    /// never closed is never released, so for a controller that you end by
+    /// dropping it, keep the `Subscription` and drop it too.
+    ///
+    /// # When a closed controller is let go
+    ///
+    /// A collection never drops a controller's handle. The SDK collects under a
+    /// lock of its own, and the handle may be the controller's last: dropping
+    /// it there would run code of yours under that lock, namely the `Drop` of
+    /// whatever the controller's listeners and sampler captured.
+    ///
+    /// So the collection that finds a controller closed only takes it out of
+    /// the gauges and sets its handle aside. The handle is dropped by the next
+    /// of these calls of yours, on the thread that makes it:
+    ///
+    /// - a call to `observe_rate` on this set or on a clone of it;
+    /// - the drop of a `Subscription` that this set or a clone of it returned;
+    /// - the drop of this set or of a clone of it.
+    ///
+    /// Nothing runs in the background to do it. If none of these calls comes,
+    /// as for a set that was dropped before its controller closed, the handle
+    /// stays until the SDK drops the callbacks of the gauges, which is not
+    /// before the meter provider is gone. A closed controller holds no job, so
+    /// what stays until then is its memory and what its listeners and sampler
+    /// captured. To have a controller dropped at a moment that you choose, keep
+    /// its `Subscription` and drop that once the controller has closed.
+    ///
+    /// When a handle that was set aside is dropped and a `Drop` of yours
+    /// panics, the panic is caught: the panic hook has reported it, the other
+    /// handles are still dropped, and your call goes on.
+    ///
+    /// A `Subscription` that is dropped while a collection is reading its
+    /// controller ends the observation without waiting. If the handle that the
+    /// collection holds is then the controller's last, it is set aside in the
+    /// same way.
+    ///
+    /// # What the SDK keeps
     ///
     /// OpenTelemetry cannot remove a callback. The three gauges are registered
     /// once for the set, at its first observation, and stay registered for as
     /// long as the SDK lives; while the set observes no controller they report
     /// nothing. Without an SDK nothing collects, and an observation holds
     /// nothing.
+    ///
+    /// With more than one reader on the meter provider, the SDK hands a gauge's
+    /// value to every reader whenever one of them collects. A reader can
+    /// therefore export, once, a value that another reader's collection left
+    /// behind: for example the last values of a controller that has closed
+    /// since.
     pub fn observe_rate(&self, limit: &RateController) -> Subscription {
         self.observed.observe(&self.meter, limit.clone())
+    }
+}
+
+impl Drop for ControllerMetrics {
+    /// Lets go of the closed controllers that a collection took out of this
+    /// set's gauges: see [`observe_rate`](Self::observe_rate).
+    fn drop(&mut self) {
+        self.observed.release();
     }
 }
 
