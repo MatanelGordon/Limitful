@@ -219,6 +219,16 @@ fn keyed_by_input() -> Correlation<u32, u32, Boom> {
     )
 }
 
+/// An input that cannot be copied for compensation.
+#[derive(Debug)]
+struct Unique;
+
+impl Clone for Unique {
+    fn clone(&self) -> Self {
+        panic!("there is only one")
+    }
+}
+
 // R08-17: a panic is raised again in the caller with the name of the function that panicked
 #[tokio::test(start_paused = true)]
 async fn a_panic_names_the_function_that_panicked() {
@@ -247,14 +257,6 @@ async fn a_panic_names_the_function_that_panicked() {
         "{text}"
     );
 
-    /// An input that cannot be copied for compensation.
-    #[derive(Debug)]
-    struct Unique;
-    impl Clone for Unique {
-        fn clone(&self) -> Self {
-            panic!("there is only one")
-        }
-    }
     let copied: AsyncAccumulator<Unique, u32, Boom> =
         AsyncAccumulator::builder(|batch: Batch<Unique>| async move {
             Ok(batch.iter().map(|_| Ok(1)).collect())

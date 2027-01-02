@@ -59,6 +59,11 @@ pub(super) struct Leftover<T, E> {
     pub(super) _orphans: Vec<Raw<T, E>>,
 }
 
+/// Asked for each result that goes to a caller who still waits, with the
+/// item's position in its batch, its id and the batch's id: what it returns
+/// stays with the result until the caller has read it.
+pub(super) type Keep<'a, T, E> = &'a mut dyn FnMut(usize, &JobId, &Arc<str>) -> Option<Late<T, E>>;
+
 impl<I, T, E> State<I, T, E> {
     /// What the next batch would take from the queue now.
     pub(super) fn open_batch(&self) -> Planned {
@@ -178,16 +183,13 @@ where
         if self.admitting.as_ref().is_none_or(|(id, _)| *id != task) {
             return None;
         }
-        match self.form(limits, effects) {
-            Some((claim, _)) => {
-                // The slot stays with the batch.
-                self.admitting = None;
-                Some(claim)
-            }
-            None => {
-                self.release(limits, task);
-                None
-            }
+        if let Some((claim, _)) = self.form(limits, effects) {
+            // The slot stays with the batch.
+            self.admitting = None;
+            Some(claim)
+        } else {
+            self.release(limits, task);
+            None
         }
     }
 
@@ -338,7 +340,7 @@ where
         batch: u64,
         results: Vec<Raw<T, E>>,
         ok: bool,
-        keep: &mut dyn FnMut(usize, &JobId, &Arc<str>) -> Option<Late<T, E>>,
+        keep: Keep<'_, T, E>,
         effects: &mut Effects<I>,
     ) -> Leftover<T, E> {
         effects.progress = true;

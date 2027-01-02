@@ -39,6 +39,8 @@ async fn keep_moving(clock: ManualClock, stop: Arc<AtomicBool>) {
     }
 }
 
+// The signature `weigh_by` asks for.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn weight(n: &u32) -> u32 {
     n % 7 + 1
 }

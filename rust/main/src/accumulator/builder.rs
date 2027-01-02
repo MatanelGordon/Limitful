@@ -349,7 +349,15 @@ where
     /// after the batch started, or every caller of a batch that was cancelled
     /// or timed out as a whole.
     ///
-    /// The call happens after the batch function has returned. A failure or a
+    /// The call happens after the batch function has returned. A result that
+    /// had reached its [`Submit`](super::Submit) is the caller's: if that
+    /// future is then dropped before it was polled again, nobody read the
+    /// result, and `f` is called for it alone, with
+    /// [`CompensationReason::CallersGaveUp`](super::CompensationReason::CallersGaveUp).
+    /// That call is started on the runtime of the task that dropped the
+    /// future, and may come after the batch's own call.
+    ///
+    /// A failure or a
     /// panic of `f` is reported as
     /// [`AccumulatorEvent::CompensationFailed`] and nothing else: it is not
     /// retried and changes no outcome. [`closed`](AsyncAccumulator::closed)

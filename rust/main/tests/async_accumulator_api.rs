@@ -284,7 +284,7 @@ fn a_runtime_without_timers_refuses_the_submission() {
         "{outcome:?}"
     );
     assert_eq!(events.all().len(), 1, "one rejection: {:?}", events.all());
-    assert!(probe.seen.all().is_empty());
+    assert!(probe.seen.all().is_empty(), "no batch ran");
     // The same accumulator works on a runtime that keeps time.
     assert_eq!(runtime(true).block_on(acc.submit(2)), Ok(4));
 }

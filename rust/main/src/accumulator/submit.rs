@@ -286,15 +286,13 @@ impl<T, E> Future for Submit<T, E> {
             if fired {
                 entered.home.leave(entered.seq);
                 // Leaving settles the item unless its outcome arrived first.
-                return match entered.slot.take() {
-                    Some(taken) => this.finish(taken),
-                    None => {
-                        this.0 = Stage::Done;
-                        Poll::Ready(Err(Error::Cancelled {
-                            stage: CancelStage::Executing,
-                        }))
-                    }
-                };
+                if let Some(taken) = entered.slot.take() {
+                    return this.finish(taken);
+                }
+                this.0 = Stage::Done;
+                return Poll::Ready(Err(Error::Cancelled {
+                    stage: CancelStage::Executing,
+                }));
             }
             let Some(at) = due else {
                 return Poll::Pending;

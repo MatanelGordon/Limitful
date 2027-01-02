@@ -179,12 +179,11 @@ where
     };
     let stage = std::mem::replace(&mut *lock(stage), Stage::Done);
     let limits = &inner.limits;
-    let (leftover, effects) = inner.change(None, |state, effects| match &stage {
-        Stage::Ready(claim) => {
+    let (leftover, effects) = inner.change(None, |state, effects| {
+        if let Stage::Ready(claim) = &stage {
             let outcome = || Raw::Stopped(unplaced.clone());
             Some(state.abandon(limits, claim.batch, &outcome, effects))
-        }
-        _ => {
+        } else {
             state.release(limits, id);
             state.refuse_batch(limits, &unplaced, effects);
             None

@@ -545,7 +545,7 @@ async fn a_token_that_already_fired_cancels_at_submission() {
     assert_eq!(events.terminal(), 1);
 }
 
-// AA-024, AA-035: an item execution timeout answers the caller; the batch runs on and its value is discarded
+// AA-024: an item execution timeout answers the caller; the batch runs on and its value is discarded. (It counts from the batch's start for every caller, so it cannot show a sibling that is left alone: AA-035 is shown by cancellation and by a dropped `Submit`.)
 #[tokio::test(start_paused = true)]
 async fn an_item_timeout_answers_the_caller_and_leaves_the_batch() {
     let probe = Probe::gated();

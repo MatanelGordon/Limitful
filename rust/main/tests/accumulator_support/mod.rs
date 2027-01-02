@@ -53,10 +53,8 @@ pub fn limited(seconds: u64, test: impl FnOnce() + Send + 'static) {
 
 /// Waits for `work` for at most a minute of paused time.
 pub async fn within<F: Future>(work: F, what: &str) -> F::Output {
-    match tokio::time::timeout(Duration::from_secs(60), work).await {
-        Ok(output) => output,
-        Err(_) => panic!("HUNG: {what}"),
-    }
+    let limited = tokio::time::timeout(Duration::from_secs(60), work).await;
+    limited.unwrap_or_else(|_| panic!("HUNG: {what}"))
 }
 
 /// A task error that is neither `Clone` nor `Default`.

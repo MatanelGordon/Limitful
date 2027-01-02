@@ -6,7 +6,7 @@
 
 mod accumulator_support;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use accumulator_support::{
     Acc, Boom, Events, MS, Probe, all, doubled, hand_over, limited, record, runtime, within,
@@ -72,7 +72,8 @@ fn a_timer_dropped_before_its_first_poll_does_not_stop_later_windows() {
         let abandoned = first.block_on(async {
             let mut submit = acc.submit(1);
             assert!(poll!(&mut submit).is_pending());
-            submit
+            // Handed out unfinished, to be polled on another runtime.
+            Some(submit)
         });
         drop(first);
         drop(abandoned);
@@ -94,12 +95,13 @@ fn a_caller_whose_runtime_died_is_served_where_it_is_polled_next() {
         let orphan = first.block_on(async {
             let mut submit = acc.submit(1);
             assert!(poll!(&mut submit).is_pending());
-            submit
+            // Handed out unfinished, to be polled on another runtime.
+            Some(submit)
         });
         drop(first);
         runtime(true).block_on(async {
             let start = Instant::now();
-            let outcome = within(orphan, "the caller of the dead runtime").await;
+            let outcome = within(orphan.unwrap(), "the caller of the dead runtime").await;
             assert_eq!(outcome, Ok(2));
             assert!(start.elapsed() <= 20 * MS, "it kept its window");
         });
@@ -257,7 +259,7 @@ fn a_submit_that_is_not_polled_keeps_no_time_and_loses_nothing() {
             // Its window is long over: it runs as soon as it is polled again.
             let start = Instant::now();
             assert_eq!(within(alone, "the item that was left alone").await, Ok(2));
-            assert_eq!(start.elapsed(), 0 * MS);
+            assert_eq!(start.elapsed(), Duration::ZERO);
 
             // A caller that does wait ends the window for the one that does not.
             let mut alone = acc.submit(3);
