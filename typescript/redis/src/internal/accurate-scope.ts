@@ -128,12 +128,16 @@ export class AccurateScope {
   /** Listeners ask again, because what they know about the limit is outdated. */
   healthChanged(): void {
     this.#listeners.signal();
+  }
+
+  /** Tells Redis what ended or started while a recovery was finishing. */
+  catchUp(): Promise<void> {
     const unsaid =
       this.#removals.size + this.#unsent.size + this.#unforgotten.size;
-    if (this.#isHealthy && unsaid > 0) {
-      // What ended or started while the recovery was finishing.
-      void this.#track(this.#tell(() => this.#catchUp()));
+    if (this.#isClosed || !this.#isHealthy || unsaid === 0) {
+      return Promise.resolve();
     }
+    return this.#track(this.#tell(() => this.#sendUnsaid()));
   }
 
   synchronize(): Promise<void> {
@@ -348,7 +352,7 @@ export class AccurateScope {
   }
 
   /** Sends only what Redis has not heard of. */
-  async #catchUp(): Promise<void> {
+  async #sendUnsaid(): Promise<void> {
     await this.#remove(Array.from(this.#removals));
     await this.#extendLeases(Array.from(this.#unsent));
     await this.#countStarts();

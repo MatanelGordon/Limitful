@@ -362,6 +362,37 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     expect(await claimAll(run, 9, tenPer("sliding-window", 1_000))).toBe(10);
   });
 
+  // SP-029, RDS-022: a failover to a server whose clock is behind
+  it.each([
+    ["a little", 30_000],
+    ["more than a lease", 60_000],
+  ])(
+    "grants nothing twice when the server clock steps back %s",
+    async (_, step) => {
+      const clock = new VirtualClock(10_000_000);
+      const prefix = redis.prefix();
+      const run = scriptAt(clock, prefix);
+      const rule: ThroughputRule = {
+        ...tenPer("sliding-window", 100),
+        quota: {
+          type: "reset",
+          capacity: 15,
+          credits: 15,
+          every: ms(86_400_000),
+        },
+      };
+      expect(await claimAll(run, 1, rule)).toBe(10);
+      const behind = new VirtualClock(10_000_000 - step);
+      const after = scriptAt(behind, prefix);
+      expect(await claimAll(after, 1, rule)).toBe(0);
+      // A step within a lease is waited for. After a longer one, time goes on.
+      behind.skip(step > 45_000 ? 100 : step + 100);
+      expect(await claimAll(after, 1, rule)).toBe(5);
+      behind.skip(100);
+      expect(await claimAll(after, 1, rule)).toBe(0);
+    },
+  );
+
   it("gives a start back only to the quota that it was taken from", async () => {
     // The time stands still while a server clock that stepped back catches up.
     const clock = new VirtualClock();
