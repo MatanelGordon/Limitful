@@ -144,7 +144,7 @@ impl Ledger {
         let post = self
             .db_limit
             .wrap(|entry: Entry| db.insert_entry(entry))
-            .name("post-entry") // appears in every event as `task`
+            .name("post-entry") // the `task_name` of this wrapper's job events
             .deduplicate_by(|entry| entry.idempotency_key.clone()); // a queued duplicate fails with AlreadyQueued
         futures::future::join_all(entries.into_iter().map(|entry| post.call(entry))).await
     }
@@ -543,7 +543,7 @@ impl Crm {
 | `DeadlineUnreachable` | The start deadline is provably unreachable | No | `true` | Only with a later deadline |
 | `AlreadyQueued { key }` | `deduplicate_by` found the key queued | No | `true` | No: the queued twin will run |
 | `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`) | No | `true` | No: a bug in the call |
-| `UnmatchedGroup { group }` | Grouped controllers: no group and no default | No | `true` | No: a routing bug |
+| `UnmatchedGroup { group }` | `DynamicGroupController`: `configure_group` returned `GroupPolicy::reject()` for the key | No | `true` | No: a routing bug |
 | `InvalidGroupConfiguration { group, reason }` | The group's policy could not build its controller | No | `true` | No: a bug in the group policy |
 | `GroupCapacityReached { .. }` | `DynamicGroupController` at `max_active_groups` | No | `true` | Yes, after idle groups expire |
 | `Closed` | Submitted after `close` (INV-10) | No | `true` | No: this controller is shutting down for good |
