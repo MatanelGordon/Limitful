@@ -1,4 +1,5 @@
-//! A job's own timer, kept by the future that runs the job.
+//! A wait of one's own: running work keeps one for its execution timeout, and
+//! a caller of `closed` one for the grace period.
 
 use std::{
     sync::Mutex,
@@ -12,13 +13,11 @@ use tokio::{
 
 use crate::{BoxFuture, Clock};
 
-/// The wait for the moment at which a job's current stage runs out of time: its
-/// deadline, its queue-wait, pre-admission or execution timeout.
+/// The wait for one moment, made anew when the moment or the runtime changes.
 ///
-/// The job's future holds it and polls it, so the wait is a timer of whichever
-/// runtime polls that future. No other runtime can delay it by being idle,
-/// blocked or gone, and a job that is not polled needs no timer: the engine
-/// applies what is overdue whenever it changes.
+/// A future holds it and polls it, so the wait is a timer of whichever runtime
+/// polls that future. No other runtime can delay it by being idle, blocked or
+/// gone.
 #[derive(Default)]
 pub(crate) struct Alarm(Option<Set>);
 

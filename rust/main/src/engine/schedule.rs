@@ -115,6 +115,7 @@ impl Engine {
         };
         // It was never queued and never waited: only its runtime knows of it.
         if let Some(job) = state.jobs.remove(&seq) {
+            state.revocable.remove(&seq);
             state.timers.leave(job.runtime);
         }
         // Only if this job is the one the engine waits with at the shared
@@ -339,6 +340,7 @@ impl Engine {
             state.waiting.remove(seq);
         }
         state.in_flight += 1;
+        state.revocable.remove(&seq);
         effects.starts += 1;
         let now = state.now;
         let expiry = self
@@ -568,8 +570,9 @@ impl Engine {
 }
 
 impl State {
-    /// Notes when the job's current stage runs out of time. The job's own
-    /// future waits for that moment: it is woken if it has to wait for another.
+    /// Notes when the job's current stage runs out of time. The engine's timer
+    /// tasks wait for that moment, and so does the future of running work: it
+    /// is woken if it has to wait for another.
     pub(super) fn set_expiry(&mut self, effects: &mut Effects, seq: u64, expiry: Option<Instant>) {
         let Some(job) = self.jobs.get_mut(&seq) else {
             return;
@@ -586,7 +589,18 @@ impl State {
     /// Takes a job in, and notes the runtime it came from.
     fn admit_job(&mut self, seq: u64, mut job: Job) {
         job.runtime = self.timers.enter();
+        if job.cancellation.is_some() || job.callers.is_some() {
+            self.revocable.insert(seq);
+        }
         self.jobs.insert(seq, job);
+    }
+
+    /// The job is polled on another runtime now: that one serves it.
+    pub(super) fn rehome(&mut self, seq: u64) {
+        if let Some(job) = self.jobs.get_mut(&seq) {
+            let before = std::mem::replace(&mut job.runtime, self.timers.enter());
+            self.timers.leave(before);
+        }
     }
 
     /// Tells running work to stop. Its slot stays taken until the work is dropped.
@@ -613,6 +627,7 @@ impl State {
     /// Removes a job from everywhere but the counters.
     pub(super) fn take(&mut self, seq: u64) -> Option<Job> {
         let job = self.jobs.remove(&seq)?;
+        self.revocable.remove(&seq);
         if let Some(at) = job.expiry {
             self.expiries.remove(&(at, seq));
         }
