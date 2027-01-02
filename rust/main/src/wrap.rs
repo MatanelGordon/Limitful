@@ -44,6 +44,21 @@ impl<I, F> Controlled<I, F> {
     /// while a job with the same key is queued. A running job does not count.
     ///
     /// Wrappers with the same [`name`](Self::name) on one controller share their keys.
+    ///
+    /// A wrapper has one duplicate policy. The wrapper returned here has no
+    /// [`share_job_by`](Self::share_job_by), so refusing duplicates and answering
+    /// them cannot be mixed:
+    ///
+    /// ```compile_fail,E0599
+    /// # // JO-035: deduplication and sharing cannot both be set
+    /// use limitful::RateController;
+    ///
+    /// let limit = RateController::builder(4).build().unwrap();
+    /// let load = limit
+    ///     .wrap(|id: u32| async move { Ok::<_, std::io::Error>(id) })
+    ///     .deduplicate_by(|id| id.to_string())
+    ///     .share_job_by(|id| id.to_string()); // no such method
+    /// ```
     #[must_use]
     pub fn deduplicate_by(
         self,
@@ -67,8 +82,9 @@ where
     /// Lets concurrent calls with the same key share one job and its outcome.
     ///
     /// Use it for reads that may be repeated, such as loading settings. The outcome
-    /// is not cached: a call made after the job ended starts a new one. Your error
-    /// reaches every caller as `Error::Task(Arc<E>)`.
+    /// is not cached: once the work has ended, a call starts a new job, even a call
+    /// made by a listener that hears the job finish. Your error reaches every
+    /// caller as `Error::Task(Arc<E>)`.
     ///
     /// ```
     /// use limitful::RateController;
