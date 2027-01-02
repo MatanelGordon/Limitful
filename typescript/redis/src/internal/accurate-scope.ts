@@ -66,6 +66,8 @@ export class AccurateScope {
   /** Claims that Redis may still hold although they are over. */
   readonly #removals = new Map<string, SynchronizationClaim>();
   readonly #uncounted = new Map<string, Uncounted>();
+  /** Those of them that did not happen after all. */
+  readonly #returned = new WeakSet<Uncounted>();
   /** Granted locally, and never mentioned to Redis. */
   readonly #unsent = new Set<string>();
   readonly #denials = new RecentMap<Denial>(REMEMBERED_DENIALS);
@@ -107,7 +109,7 @@ export class AccurateScope {
     const { request } = claim;
     const id = this.#idOf(request.identity);
     void this.#options.local.release(claim, { signal: NEVER });
-    this.#uncounted.delete(id);
+    this.#takeBackUncounted(id);
     const wasHeld = this.#held.delete(id);
     if (this.#unsent.delete(id)) return;
     if (request.type !== "throughput" && !wasHeld) return;
@@ -323,11 +325,19 @@ export class AccurateScope {
       return { type: "granted", claim };
     }
     this.#held.delete(id);
-    this.#uncounted.delete(id);
+    this.#takeBackUncounted(id);
     this.#unsent.delete(id);
     // Redis may have granted it before the answer got lost.
     if (wasSent) this.#removals.set(id, request);
     return decision;
+  }
+
+  /** A start that did not happen is not counted, or taken back if it just was. */
+  #takeBackUncounted(id: string): void {
+    const start = this.#uncounted.get(id);
+    if (start === undefined) return;
+    this.#returned.add(start);
+    this.#uncounted.delete(id);
   }
 
   /** Starts that no longer matter to the rule need no counting. */
@@ -452,22 +462,29 @@ export class AccurateScope {
 
   async #countStarts(): Promise<void> {
     this.#forgetOldStarts();
+    // As they are now, because others change the map while Redis is told.
+    const sent = new Map(this.#uncounted);
     const starts = Array.from(
-      this.#uncounted,
+      sent,
       ([id, { request }]) => [id, request] as const,
     );
     await this.#inBatches(starts, async (batch) => {
       const [[, first]] = batch as [[string, ThroughputClaim]];
       const now = this.#options.membership.connection.clock.now();
       const operands = batch.flatMap(([id, request]) => {
-        const { at } = this.#uncounted.get(id) ?? { at: now };
+        const { at } = sent.get(id) as Uncounted;
         const { cost } = request as ThroughputClaim;
         return [id, String(cost), String(Math.max(0, now - at))];
       });
       for (const [id] of batch) this.#unsent.delete(id);
       await this.#rateWithRule("record", first, operands);
       for (const [id, request] of batch) {
-        if (!this.#uncounted.delete(id)) this.#removals.set(id, request);
+        // Gone from the map is not enough: a catch-up and a heartbeat may both
+        // count a start, and the second must not take it back.
+        this.#uncounted.delete(id);
+        if (this.#returned.has(sent.get(id) as Uncounted)) {
+          this.#removals.set(id, request);
+        }
       }
     });
   }
