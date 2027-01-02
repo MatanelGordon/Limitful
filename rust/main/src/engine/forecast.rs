@@ -106,7 +106,9 @@ impl State {
             return None;
         };
         let waits = |job: &Job| !matches!(job.place, Place::Running { .. });
-        let cancelled = self.jobs.iter();
+        // Only the jobs that wait are looked at: those that run may be many more.
+        let waiting = self.queue.iter().chain(self.waiting.iter().copied());
+        let cancelled = |seq: &u64| self.jobs.get(seq).is_some_and(Job::is_cancelled);
         let line = Line {
             credits,
             queue: &self.queue,
@@ -114,10 +116,7 @@ impl State {
             expiries: &self.expiries,
             max_queued: self.max_queued,
             queue_wait_timeout: settings.queue_wait_timeout,
-            cancelled: cancelled
-                .filter(|(_, job)| waits(job) && job.is_cancelled())
-                .map(|(seq, _)| *seq)
-                .collect(),
+            cancelled: waiting.filter(cancelled).collect(),
             waiter: |seq| {
                 let job = self.jobs.get(&seq).filter(|job| waits(job))?;
                 Some(Waiter {
