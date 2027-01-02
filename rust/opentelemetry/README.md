@@ -12,6 +12,7 @@ configure the OpenTelemetry SDK and its exporter.
 limitful = "1"
 limitful-opentelemetry = "1"
 opentelemetry = "0.33"
+tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
 ```rust

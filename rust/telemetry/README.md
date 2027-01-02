@@ -12,6 +12,7 @@ the listeners. Each facade is a Cargo feature and neither is on by default:
 [dependencies]
 limitful = "1"
 limitful-telemetry = { version = "1", features = ["tracing", "metrics"] }
+tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
 ```rust
