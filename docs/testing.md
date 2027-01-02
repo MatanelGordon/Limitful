@@ -62,7 +62,7 @@ through the public API. Each test has its case IDs in a comment above it.
 | Adaptive capacity | AC-001 through AC-018, AC-022 through AC-026 |
 | Probe | PB-001 through PB-018 |
 | Observability | OB-001 through OB-006, OB-008 |
-| Job options | JO-001 through JO-023, JO-027 through JO-037 |
+| Job options | JO-001 through JO-023, JO-027 through JO-037, JO-039 |
 | Errors | ER-001 through ER-005 |
 
 Some of these rows are marked Blocked. Their tests check the behavior the package has

@@ -6,6 +6,7 @@ import {
   type DynamicGroupConfiguration,
   type DynamicGroupEvent,
   milliseconds,
+  type TaskContext,
 } from "../src/index.js";
 import { manualPolicy } from "./support/adaptive.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
@@ -106,6 +107,10 @@ async function play(seed: number, variant: Variant) {
   let pending = 0;
   let started = 0;
   let announced = 0;
+  /** Jobs that had their turn and whose task has not been called. */
+  const uncalled = new Set<string>();
+  /** Those that ended before it was. */
+  let skipped = 0;
   let isClosing = false;
   const runningIn = (key: string): number =>
     Array.from(running.values()).filter((it) => it.key === key).length;
@@ -130,8 +135,12 @@ async function play(seed: number, variant: Variant) {
       period === undefined ? undefined : milliseconds(period),
   });
 
-  const task = ({ tenant: key }: Input): Promise<string> => {
+  const task = (
+    { tenant: key }: Input,
+    { jobId }: TaskContext,
+  ): Promise<string> => {
     const turn = started++;
+    if (!uncalled.delete(jobId)) problems.push(`${jobId} had no turn`);
     startsOf.set(key, [...(startsOf.get(key) ?? []), clock.now()]);
     if (random(15) === 0) callAgain(pick(keys, random));
     return new Promise((resolve, reject) => {
@@ -174,7 +183,19 @@ async function play(seed: number, variant: Variant) {
 
   controller.subscribe((event: DynamicGroupEvent) => {
     const { group } = event as { group?: string };
-    if (event.type === "job-started") announced++;
+    if (event.type === "job-started") {
+      announced++;
+      uncalled.add(event.jobId);
+    } else if (event.type === "job-finished" && uncalled.has(event.jobId)) {
+      // It ended between its turn and its task, so the stage must allow for both.
+      const { error } = event;
+      const stage = error && "stage" in error ? error.stage : undefined;
+      if (stage !== "executing" && stage !== "execution") {
+        problems.push(`${event.jobId} ended as ${stage} without its task`);
+      }
+      uncalled.delete(event.jobId);
+      skipped++;
+    }
     if (event.type === "group-created") {
       if (live.has(event.group)) problems.push(`"${group}" created twice`);
       live.add(event.group);
@@ -280,8 +301,7 @@ async function play(seed: number, variant: Variant) {
     waitingForQueue: 0,
     totals: { started: announced },
   });
-  // A call that is cancelled between the two never runs.
-  expect(started).toBeLessThanOrEqual(announced);
+  expect(started + skipped).toBe(announced);
 
   for (const [key, times] of startsOf) {
     const { limit, per, strategy } = groups.get(

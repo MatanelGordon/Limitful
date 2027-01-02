@@ -55,7 +55,10 @@ export class JobRunner {
     return this.#running;
   }
 
-  /** Commits the start. The task itself runs as an effect. */
+  /**
+   * Commits the start. The task is called as an effect, or a microtask after it
+   * if its caller has left already. It counts as started from here on.
+   */
   launch(job: Job): void {
     const { effects, reporter, timers } = this.#parts;
     const lane = this.#laneOf(job);
@@ -116,7 +119,7 @@ export class JobRunner {
 
   #invoke(job: Job): void {
     if (job.settled) {
-      // An event listener cancelled the job before its task was called.
+      // The job ended between its turn and this call. What it spent stays spent.
       this.#finish(job, { ok: true, value: undefined });
       return;
     }

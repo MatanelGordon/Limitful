@@ -51,8 +51,9 @@ await upload({ asset }, { cost: asset.estimatedCredits });
 ```
 
 - `cost` is a whole number of at least 1.
-- Credits are spent when the task starts, and never given back. The other service
-  may have counted the call already. A call that never starts spends nothing.
+- Credits are spent when a call has its turn, just before its task is called, and
+  never given back. The other service may have counted the call already. A call that
+  never starts spends nothing.
 - A cost that could never start gives `invalid-call-options` at once. The most a
   call can cost is the bucket's `capacity`, or `limit` for the two windows, and
   never more than the `capacity` of a quota.
