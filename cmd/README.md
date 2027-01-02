@@ -98,7 +98,7 @@ limitful each --from urls.txt --rate 10/s -- curl -fsS {}
 | `-p, --param <name>=<value>` | none | Set a [parameter](#passing-parameters) for this run (repeatable) |
 | `--dry-run` | off | Print the commands that would run, and run nothing |
 | `--stream` | off | Print output live with an `[input]` prefix instead of buffered |
-| `--shell <name>` | none | Run the command through a shell: `bash`, `sh`, `pwsh`, `powershell`, `cmd` or `auto` (see [Shell-neutral by design](#shell-neutral-by-design)) |
+| `--shell <name>` | none | Run the command through a shell: `bash`, `sh`, `pwsh`, `powershell`, `cmd` or `auto`; `none` (the default) means no shell (see [Shell-neutral by design](#shell-neutral-by-design)) |
 
 ### Passing parameters
 
@@ -285,7 +285,7 @@ tool removes the class of problem instead of papering over it:
    limitful each --shell pwsh -- "Get-Item {} | Measure-Object" ::: a.txt b.txt
    ```
 
-   `--shell` accepts `bash`, `sh`, `pwsh`, `powershell`, `cmd`, or `auto`
+   `--shell` accepts `bash`, `sh`, `pwsh`, `powershell`, `cmd`, `auto`, or `none` (no shell, the default)
    (`$SHELL`, else `pwsh`/`cmd` on Windows, else `sh`). With a shell selected,
    the whole quoted string is passed to it and each input is escaped for that
    shell.

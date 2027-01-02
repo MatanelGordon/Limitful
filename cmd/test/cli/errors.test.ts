@@ -240,3 +240,9 @@ describe('commands', () => {
     expect('command' in outcome ? outcome.command : undefined).toBeUndefined();
   });
 });
+
+describe('short flag with = (review nit)', () => {
+  it('explains that = works with long flags only', () => {
+    expect(parseFail('each', '-j=8')).toContain('separate argument');
+  });
+});

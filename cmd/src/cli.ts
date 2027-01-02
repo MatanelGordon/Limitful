@@ -4,6 +4,7 @@
 // `runBin` is the thin wrapper that wires it to the real process: signals, stdout and the exit code.
 
 import { readFileSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderHelp } from './args/help.js';
 import { parseArgs } from './args/parse.js';
@@ -127,10 +128,12 @@ export async function runBin(
 function isEntryPoint(): boolean {
   const entry = process.argv[1];
   if (entry === undefined) return false;
+  const self = realpathSync(fileURLToPath(import.meta.url));
   try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+    return realpathSync(entry) === self;
   } catch {
-    return false;
+    // `node dist/cli` (no extension): the entry cannot be resolved as given, so compare without `.js`.
+    return self.replace(/\.js$/, '') === resolve(entry);
   }
 }
 

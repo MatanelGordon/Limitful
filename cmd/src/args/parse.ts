@@ -61,6 +61,11 @@ function readFlag(argv: readonly string[], at: number, command: CommandName | un
   const token = argv[at] ?? '';
   if (!token.startsWith('--') && token.length > 2) {
     const first = findFlag(token.slice(0, 2));
+    if (first !== undefined && token[2] === '=') {
+      return fail(
+        `${token}: a short flag takes its value as a separate argument (for example \`${token.slice(0, 2)} ${token.slice(3)}\`); \`=\` works with long flags only`,
+      );
+    }
     return first === undefined
       ? fail(unknownFlag(token, command))
       : fail(
