@@ -27,7 +27,7 @@ from .._synchronization import (
     SynchronizationScope,
 )
 from .._time import Clock
-from ._healthcheck import RedisHealthcheck, membership_of
+from ._healthcheck import RedisHealthcheck, bind_loop_of, membership_of
 from ._shares import Held, Ledger, Outage
 
 Mode = Literal["accurate", "loose"]
@@ -216,17 +216,19 @@ class RedisProvider(Resource, Generic[S]):
             self._busy.discard(scope)
 
     def require_loop(self) -> None:
+        """Bind the loop, which must be the healthcheck's too."""
         self._bind_loop()
+        bind_loop_of(self._healthcheck)
 
     def require_open(self) -> None:
         """Bind the loop, and refuse a claim once closed."""
-        self._bind_loop()
+        self.require_loop()
         if self.is_closed:
             raise ControllerClosedError(source=self.name)
 
     def first_use(self) -> None:
         """Start the background work, once."""
-        self._bind_loop()
+        self.require_loop()
         if not self.is_closed:
             self.membership.start()
 

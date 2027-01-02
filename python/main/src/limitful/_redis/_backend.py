@@ -8,6 +8,11 @@ from ._adapter import RedisAdapter, RedisValue
 from ._scripts import Script
 
 
+# Loop turns a reply gets after the timer: a blocked loop fires the timer while
+# the reply is already in the socket.
+_GRACE_TURNS = 20
+
+
 class BackendTimeoutError(Exception):
     """Redis did not answer in time, so it counts as down (D-208)."""
 
@@ -16,7 +21,8 @@ def reason_for(error: Exception) -> str:
     """The short text a `SynchronizationDegraded` event carries."""
     if isinstance(error, BackendTimeoutError):
         return "backend-timeout"
-    return f"backend-error: {type(error).__name__}: {error}"[:200]
+    # Never the client's message, which can name hosts.
+    return f"backend-error: {type(error).__name__}: the Redis call failed"
 
 
 def is_request_error(error: Exception) -> bool:
@@ -34,7 +40,7 @@ class Backend:
 
     def __init__(self, adapter: RedisAdapter, *, timeout: float, clock: Clock) -> None:
         self._adapter = adapter
-        self._timeout = timeout
+        self.timeout = timeout
         self._clock = clock
         # Calls that were given up on, held until they have unwound.
         self._abandoned: set[asyncio.Task[object]] = set()
@@ -48,9 +54,13 @@ class Backend:
         call = loop.create_task(self._invoke(script, keys, args))
         # Whoever stops waiting, a failure of the call is never "never retrieved".
         call.add_done_callback(_retrieve)
-        timer = loop.create_task(self._clock.sleep_until(self._clock.now() + self._timeout))
+        timer = loop.create_task(self._clock.sleep_until(self._clock.now() + self.timeout))
         try:
             await asyncio.wait((call, timer), return_when=asyncio.FIRST_COMPLETED)
+            for _ in range(_GRACE_TURNS):
+                if call.done():
+                    break
+                await asyncio.sleep(0)
         finally:
             timer.cancel()
             if not call.done():

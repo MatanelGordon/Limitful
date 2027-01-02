@@ -135,12 +135,13 @@ class FakeRedisAdapter:
         key, instance, stale = keys[0], args[0], int(args[1])
         self._live(key)
         entries = self._keys.setdefault(key, {})
+        known = int(instance in entries and entries[instance] >= self._now_ms() - stale)
         entries[instance] = self._now_ms()
         dead = self._remove_up_to(key, self._now_ms() - stale, inclusive=False)
         self._expires[key] = self._now_ms() + stale
         members = self._keys[key]
         rank = sum(member < instance for member in members)
-        return [len(members), rank, *(member.encode() for member in dead)]
+        return [len(members), rank, known, *(member.encode() for member in dead)]
 
     def _leave(self, keys: Sequence[str], args: list[str]) -> object:
         return self._remove(keys[0], args[:1])

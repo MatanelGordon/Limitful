@@ -24,6 +24,9 @@ def _require_prefix(key_prefix: object) -> str:
     # A brace would change which part of a key Redis Cluster hashes.
     if not key_prefix or "{" in key_prefix or "}" in key_prefix:
         raise ValueError(f"key_prefix must be non-empty and without braces, got {key_prefix!r}")
+    # Its members key would be the claims key of the scope "members" of the prefix before.
+    if key_prefix.endswith(":claims"):
+        raise ValueError(f"key_prefix must not end with ':claims', got {key_prefix!r}")
     _require_utf8(key_prefix, "key_prefix")
     return key_prefix
 
@@ -63,9 +66,14 @@ class RedisHealthcheck(Resource):
         prefix = _require_prefix(key_prefix)
         every = duration_seconds(heartbeat_every, "heartbeat_every")
         stale = duration_seconds(stale_after, "stale_after")
-        if stale <= every:
-            raise ValueError(f"stale_after ({stale}) must exceed heartbeat_every ({every})")
         timeout = duration_seconds(backend_timeout, "backend_timeout")
+        # One lost heartbeat must not end the leases of what is running.
+        minimum = 2 * every + timeout
+        if stale < minimum:
+            raise ValueError(
+                f"stale_after ({stale:g}) must be at least {minimum:g} "
+                "(2 x heartbeat_every + backend_timeout)"
+            )
         self._membership = Membership(
             backend=Backend(adapter, timeout=timeout, clock=self._clock),
             key_prefix=prefix,
@@ -93,6 +101,11 @@ class RedisHealthcheck(Resource):
 
     async def _wait_closed(self) -> None:
         await self._membership.leave()
+
+
+def bind_loop_of(healthcheck: RedisHealthcheck) -> None:
+    """Refuse a synchronizer on another event loop than its healthcheck."""
+    healthcheck._bind_loop()  # pyright: ignore[reportPrivateUsage]  # the package's own seam
 
 
 def membership_of(healthcheck: object) -> Membership:

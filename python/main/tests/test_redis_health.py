@@ -42,9 +42,9 @@ def build(server: FakeRedisAdapter, **options: Any) -> RedisHealthcheck:
     [
         (
             {"heartbeat_every": 30.0, "stale_after": 20.0},
-            r"stale_after \(20.0\) must exceed heartbeat_every \(30.0\)",
+            r"stale_after \(20\) must be at least 60.5",
         ),
-        ({"heartbeat_every": 20.0, "stale_after": 20.0}, "must exceed"),
+        ({"heartbeat_every": 20.0, "stale_after": 20.0}, "at least 40.5"),
         ({"key_prefix": ""}, "key_prefix"),
         ({"key_prefix": "app:{tag}"}, "key_prefix"),
         ({"heartbeat_every": 0.0}, "heartbeat_every"),

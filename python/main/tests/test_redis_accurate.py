@@ -100,7 +100,7 @@ def test_the_private_healthcheck_takes_the_same_options(
     )
 
     assert sync.snapshot().state == "healthy"
-    with pytest.raises(ValueError, match="must exceed"):
+    with pytest.raises(ValueError, match="at least 60.5"):
         RedisSynchronization(server, key_prefix=PREFIX, heartbeat_every=30.0, stale_after=20.0)
 
 

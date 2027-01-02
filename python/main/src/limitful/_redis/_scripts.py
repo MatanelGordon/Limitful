@@ -37,12 +37,16 @@ local now = time[1] * 1000 + math.floor(time[2] / 1000)
 """
 
 # KEYS: members. ARGV: instance id, staleness in ms.
-# Returns the live count, the caller's rank by id, then the ids it removed.
+# Returns the live count, the caller's rank by id, 1 if the caller was still a
+# member and 0 if not, then the ids it removed.
 HEARTBEAT = Script(
     "heartbeat",
     _NOW
     + """
 local stale = tonumber(ARGV[2])
+local seen = redis.call('ZSCORE', KEYS[1], ARGV[1])
+local known = 0
+if seen and tonumber(seen) >= now - stale then known = 1 end
 redis.call('ZADD', KEYS[1], now, ARGV[1])
 local oldest = '(' .. string.format('%.0f', now - stale)
 local dead = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', oldest)
@@ -53,7 +57,7 @@ local rank = 0
 for _, member in ipairs(members) do
   if member < ARGV[1] then rank = rank + 1 end
 end
-local reply = { #members, rank }
+local reply = { #members, rank, known }
 for _, member in ipairs(dead) do
   reply[#reply + 1] = member
 end
