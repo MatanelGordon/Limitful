@@ -527,3 +527,57 @@ fn close_wakes_the_callers_of_closed_with_no_lock_held() {
         assert!(closed.as_mut().poll(&mut cx).is_ready());
     });
 }
+
+/// A clock that can be told to panic when it is read.
+#[derive(Clone)]
+struct Breaks(ManualClock, Arc<AtomicBool>);
+
+impl Clock for Breaks {
+    fn now(&self) -> Instant {
+        assert!(
+            !self.1.load(Ordering::SeqCst),
+            "the clock panics on purpose"
+        );
+        self.0.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        self.0.sleep_until(until)
+    }
+}
+
+// DGC-034: a group that is offered a freed global slot and panics in its own
+// clock does not keep the shutdown from ending: the group that freed the slot
+// still says that it is closed
+#[test]
+fn closed_resolves_although_a_group_offered_the_slot_panicked() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let clock = Breaks(ManualClock::new(), Arc::clone(&broken));
+    let tenants = DynamicGroupController::builder(move |key: &Key| {
+        let group = GroupPolicy::rate(1).max_queued(10);
+        match *key {
+            "broken" => group.clock(clock.clone()),
+            _ => group,
+        }
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(8)
+    .global_concurrency(1)
+    .clock(ManualClock::new())
+    .build()
+    .unwrap();
+    let (open, gate) = tokio::sync::oneshot::channel::<()>();
+    let mut running = waiting(tenants.run("a", async move {
+        let _ = gate.await;
+        Ok(())
+    }));
+    let queued = waiting(tenants.run("broken", ok()));
+    tenants.close(Shutdown::Drain);
+    broken.store(true, Ordering::SeqCst);
+    open.send(()).unwrap();
+    let ended = catch_unwind(AssertUnwindSafe(|| (&mut running).now_or_never()));
+    broken.store(false, Ordering::SeqCst);
+    assert!(ended.is_err(), "the panic reaches the caller");
+    drop((running, queued));
+    assert_eq!(tenants.closed().now_or_never(), Some(()));
+}

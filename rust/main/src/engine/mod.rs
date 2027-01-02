@@ -23,7 +23,7 @@ mod window;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::{Future, poll_fn},
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -591,9 +591,12 @@ impl Engine {
         // Before any listener can run: a free slot waits for none of them. A
         // child that closes has its end announced by the dynamic controller
         // right below.
-        if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
-            ceiling.wake();
-        }
+        let woken = match &self.ceiling {
+            Some(ceiling) if effects.wake_ceiling => {
+                catch_unwind(AssertUnwindSafe(|| ceiling.wake()))
+            }
+            _ => Ok(()),
+        };
         if let Some(closer) = effects.closed {
             // Behind every event so far, so that `closed` resolves only once the
             // listeners have seen everything, whichever thread delivers it.
@@ -601,6 +604,11 @@ impl Engine {
                 let _ = closer.complete(());
             });
             self.tell_parent_closed();
+        }
+        // Another group's clock may have panicked while it was offered the
+        // slot. It goes on only now: the shutdown must be told all the same.
+        if let Err(panic) = woken {
+            resume_unwind(panic);
         }
         (result, effects.more)
     }
