@@ -111,7 +111,11 @@ impl Engine {
             self.pump(state, effects);
         };
         state.jobs.remove(&seq);
-        self.settle_registration(state, effects, None);
+        // Only if this job is the one the engine waits with at the shared
+        // ceiling. A queued head keeps its place in that line.
+        if state.registered == Some(seq) {
+            self.settle_registration(state, effects, None);
+        }
         let (id, name) = (ticket.job_id.clone(), ticket.task_name.clone());
         Err(self.reject(state, id, name, refusal))
     }
@@ -186,6 +190,7 @@ impl Engine {
                 ControllerEvent::EligibilityDelayed {
                     controller_id,
                     occurred_at,
+                    group: self.settings.group.clone(),
                     until,
                 }
             });
@@ -264,13 +269,16 @@ impl Engine {
                 return false;
             }
         }
+        if self.starts_are_over() {
+            self.settle_registration(state, effects, None);
+            return false;
+        }
         if let Some(ceiling) = &self.ceiling {
-            if !ceiling.try_acquire(seq) {
-                self.settle_registration(state, effects, Some(seq));
+            // Refused and noted as waiting in one step: see `acquire_or_register`.
+            let taken = ceiling.acquire_or_register(seq, &self.me);
+            self.settle_registration(state, effects, (!taken).then_some(seq));
+            if !taken {
                 return false;
-            }
-            if state.registered == Some(seq) {
-                state.registered = None;
             }
         }
         self.start(state, effects, seq);
@@ -281,6 +289,7 @@ impl Engine {
                 ControllerEvent::CreditsSpent {
                     controller_id,
                     occurred_at,
+                    group: self.settings.group.clone(),
                     cost,
                     remaining,
                 }
@@ -590,8 +599,9 @@ impl Engine {
         self.pump(state, effects);
     }
 
-    /// Keeps the shared ceiling's record of which job this engine waits for.
-    /// Other engines may be waiting behind it, so a withdrawal wakes them.
+    /// Notes which job this engine waits for at the shared ceiling, if any, and
+    /// withdraws the job it waited for before. Other engines may be waiting
+    /// behind that one, so a withdrawal wakes them.
     fn settle_registration(
         &self,
         state: &mut State,
@@ -599,15 +609,9 @@ impl Engine {
         waiting_for: Option<u64>,
     ) {
         let Some(ceiling) = &self.ceiling else { return };
-        if state.registered != waiting_for {
-            if let Some(old) = state.registered {
-                ceiling.deregister(old);
-                effects.wake_ceiling = true;
-            }
-            state.registered = waiting_for;
-        }
-        if let Some(seq) = waiting_for {
-            ceiling.register(seq, self.me.clone());
+        let before = std::mem::replace(&mut state.registered, waiting_for);
+        if let Some(old) = before.filter(|&old| Some(old) != waiting_for) {
+            effects.wake_ceiling |= ceiling.deregister(old);
         }
     }
 

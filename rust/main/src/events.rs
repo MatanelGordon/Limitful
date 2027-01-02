@@ -224,6 +224,8 @@ controller_events! {
     },
     /// A starting job spent its cost.
     CreditsSpent {
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
         /// Credits spent.
         cost: u32,
         /// The quota balance left, if a quota is configured.
@@ -231,6 +233,8 @@ controller_events! {
     },
     /// The next queued job must wait for time to pass.
     EligibilityDelayed {
+        /// The group's key, as text.
+        group: Option<Arc<str>>,
         /// The earliest moment it can start.
         until: Instant,
     },
@@ -275,7 +279,9 @@ controller_events! {
     GroupCapacityReached {
         /// The refused key, as text.
         group: String,
-        /// The groups in use, which is the configured maximum.
+        /// The groups that exist. That is the configured maximum, or fewer
+        /// while other groups are being created: each of those holds a place
+        /// too.
         active_groups: usize,
     },
     /// The controller moved to another lifecycle state.

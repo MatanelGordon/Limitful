@@ -28,8 +28,8 @@
 //! | `JobFinished` | `DEBUG` | `job finished` | `outcome`, `duration_seconds` |
 //! | `JobRejected` | `WARN` | `job rejected` | `reason` |
 //! | `CallCoalesced` | `DEBUG` | `call coalesced` | `caller_id` |
-//! | `CreditsSpent` | `TRACE` | `credits spent` | `cost`, `remaining` |
-//! | `EligibilityDelayed` | `DEBUG` | `eligibility delayed` | `eligible_in_seconds` |
+//! | `CreditsSpent` | `TRACE` | `credits spent` | `group`, `cost`, `remaining` |
+//! | `EligibilityDelayed` | `DEBUG` | `eligibility delayed` | `group`, `eligible_in_seconds` |
 //! | `QuotaAdjusted` | `INFO` | `quota adjusted` | `balance` |
 //! | `ConfigurationUpdated` | `INFO` | `configuration updated` | `from_generation`, `to_generation` |
 //! | `EffectiveConcurrencyChanged` | `INFO` | `effective concurrency changed` | `from`, `to`, `reason` |
@@ -183,12 +183,14 @@ fn emit(controller_event: &ControllerEvent) {
         ),
         ControllerEvent::CreditsSpent {
             controller_id,
+            group,
             cost,
             remaining,
             ..
         } => emit!(
             Level::TRACE,
             controller_id = &**controller_id,
+            group = group.as_deref(),
             cost,
             remaining,
             "credits spent"
@@ -197,9 +199,12 @@ fn emit(controller_event: &ControllerEvent) {
             controller_id,
             occurred_at,
             until,
+            group,
+            ..
         } => emit!(
             Level::DEBUG,
             controller_id = &**controller_id,
+            group = group.as_deref(),
             // An `Instant` means nothing outside the process; the wait does.
             eligible_in_seconds = until.saturating_duration_since(*occurred_at).as_secs_f64(),
             "eligibility delayed"

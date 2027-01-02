@@ -1,4 +1,5 @@
-//! Gates and recorders shared by the behavior tests. Nothing here sleeps.
+//! Gates and recorders shared by the behavior tests. Nothing here sleeps: the
+//! only real time is the watchdog of [`within`], which no passing test reaches.
 #![allow(
     dead_code,
     unreachable_pub,
@@ -10,12 +11,16 @@
 use std::{
     convert::Infallible,
     future::Future,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     task::{Context, Poll},
+    thread,
+    time::Duration,
 };
 
 use limitful::{
@@ -264,4 +269,41 @@ pub fn listen_once_then_explode(limit: &impl Observed) {
 #[allow(clippy::unused_async)]
 pub async fn must_not_run() -> Result<(), ()> {
     panic!("this job must never run")
+}
+
+/// How long a test that may hang is given. Far more than any of them needs.
+pub const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Runs `test` on a thread of its own and fails if it has not ended in time, so
+/// that a hang fails one test instead of blocking the whole run.
+pub fn within<T: Send + 'static>(limit: Duration, test: impl FnOnce() -> T + Send + 'static) -> T {
+    within_on(thread::Builder::new(), limit, test)
+}
+
+/// [`within`] on a thread the caller describes, for a test that needs a stack
+/// of a certain size.
+pub fn within_on<T: Send + 'static>(
+    thread: thread::Builder,
+    limit: Duration,
+    test: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, finished) = mpsc::channel();
+    let run = move || {
+        let _ = done.send(catch_unwind(AssertUnwindSafe(test)));
+    };
+    drop(thread.spawn(run).expect("a thread"));
+    let ended = finished.recv_timeout(limit);
+    match ended.unwrap_or_else(|_| panic!("still running after {limit:?}")) {
+        Ok(value) => value,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// A runtime with several worker threads, for tests that race on purpose.
+pub fn threads(workers: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("a runtime")
 }
