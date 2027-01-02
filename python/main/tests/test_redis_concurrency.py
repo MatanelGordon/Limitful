@@ -15,7 +15,12 @@ from _redis_helpers import (
     request,
 )
 
-from limitful import ClaimDecision, GrantedClaim, SynchronizationDegraded
+from limitful import (
+    ClaimDecision,
+    ControllerClosedError,
+    GrantedClaim,
+    SynchronizationDegraded,
+)
 from limitful.redis import RedisSynchronization
 from limitful.testing import EventRecorder, FakeRedisAdapter, ManualClock, settle
 
@@ -143,6 +148,29 @@ async def test_releases_waiting_for_the_cap_are_kept_once_redis_is_down(
         built.link.up()
         await clock.advance(HEARTBEAT_EVERY)
         assert server.stored_keys() == [f"{PREFIX}:members"]
+
+
+async def test_a_claim_waiting_for_the_cap_fails_as_closed_when_the_provider_closes(
+    server: FakeRedisAdapter, clock: ManualClock
+) -> None:
+    built = Instance(server, clock, max_concurrent_calls=1)
+    async with built.sync:
+        gate = built.link.gates["claim"] = asyncio.Event()
+        # The limit is full once the first claim is in, and Redis is healthy.
+        first = asyncio.create_task(built.claim(1, limit=1))
+        await settle()  # its call is out, and holds the only slot
+        second = asyncio.create_task(built.claim(2, limit=1))
+        await settle()
+        closing = asyncio.create_task(built.sync.aclose())
+        await settle()
+        gate.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        await closing
+
+    assert [type(result) for result in results] == [ControllerClosedError] * 2
+    assert built.link.count("claim") == 1
+    assert entries(server, CLAIMS) == {}
+    assert built.events.of_type(SynchronizationDegraded) == []
 
 
 @pytest.mark.parametrize(("value", "error"), [(0, ValueError), (1.5, TypeError), (None, TypeError)])
