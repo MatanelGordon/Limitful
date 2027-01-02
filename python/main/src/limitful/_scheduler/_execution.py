@@ -30,7 +30,12 @@ class TaskExecution:
         return self._task is not None and self._task.done()
 
     def start(self, job: Job, finished: Finished) -> None:
-        task = asyncio.get_running_loop().create_task(self._run(job), context=job.context)
+        coroutine = self._run(job)
+        try:
+            task = asyncio.get_running_loop().create_task(coroutine, context=job.context)
+        except BaseException:
+            coroutine.close()  # no task will ever run it
+            raise
         self._task = task
         task.add_done_callback(lambda ended: self._ended(job, finished, ended))
         # An eager task factory runs the job inside create_task.

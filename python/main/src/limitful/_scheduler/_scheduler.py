@@ -34,6 +34,7 @@ from ._gates import Gate, Request
 from ._jobs import CancelReason, Execution, Job, JobState
 from ._ready import ReadyQueue
 from ._settings import QueueSettings
+from ._timers import NOISE
 
 # Orders queued jobs across schedulers that share a dispatcher.
 _sequence = itertools.count(1)
@@ -182,9 +183,7 @@ class Scheduler:
         now = self._clock.now()
         job_id = options.id or uuid.uuid4().hex
         if not self._accepting:
-            self.refuse(
-                task_name, job_id, "controller-closed", ControllerClosedError(source=self.source)
-            )
+            self._refuse_closed(task_name, job_id)
         job = Job(
             id=job_id,
             task_name=task_name,
@@ -209,6 +208,8 @@ class Scheduler:
         if self._waiting or self.queued >= self.settings.max_queued:
             # An expired entry may still hold a place, and waiters go in first.
             self._dispatcher.pump()
+            if not self._accepting:
+                self._refuse_closed(task_name, job_id)  # a listener of that pump closed us
         direct = not self._waiting and self.queued < self.settings.max_queued
         if direct:
             self._enqueue(job, now)
@@ -227,6 +228,10 @@ class Scheduler:
         self._rejected += 1
         self._announce.rejected(task_name, job_id, reason)
         raise error
+
+    def _refuse_closed(self, task_name: str, job_id: str) -> Never:
+        error = ControllerClosedError(source=self.source)
+        self.refuse(task_name, job_id, "controller-closed", error)
 
     async def join(self, job: Job) -> object:
         """Wait for the outcome of `job` as one of its callers.
@@ -311,8 +316,13 @@ class Scheduler:
         self._track()
         if self._starter is None:
             self.launch(job)
-        else:
+            return
+        try:
             self._starter(job)
+        except Exception as error:
+            # Its own job fails; whoever happened to pump never sees it.
+            if job.state is JobState.RESERVED:
+                self._withdraw(job, "failed", error)
 
     def launch(self, job: Job) -> bool:
         """Start a reserved job. False if it is no longer reserved or ran out of time."""
@@ -334,9 +344,15 @@ class Scheduler:
                 now + self.settings.execution_timeout,
                 partial(self.cancel_running, job, CancelReason.EXECUTION_TIMEOUT),
             )
-        job.dequeued()
+        self._dequeue(job)
         self._announce.started(job)
-        job.execution.start(job, self._finished)
+        try:
+            job.execution.start(job, self._finished)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:
+            # The work never began: its own job fails and gives its gates back.
+            self._finished(job, None, error, False)
         self._dispatcher.pump()  # the queue has a free place
         return True
 
@@ -382,7 +398,7 @@ class Scheduler:
             del self._waiting[job]
             job.stop_timer()
             job.move(JobState.FINISHED)
-            job.dequeued()
+            self._dequeue(job)
             self._rejected += 1
             self._track()
             job.resolve(error=ControllerClosedError(source=self.source))
@@ -435,6 +451,17 @@ class Scheduler:
         return None
 
     def _expire(self, job: Job, stage: TimeoutStage) -> None:
+        if job.state not in _NOT_LAUNCHED:
+            return
+        now = self._clock.now()
+        if (
+            job.deadline_at is not None
+            and job.deadline_at <= now + NOISE
+            and self._overdue(job, now) is None
+        ):
+            # Exactly at its deadline a job may still start, and the gate's own
+            # wake-up for this instant was armed after this timer.
+            self._dispatcher.pump()
         if job.state in _NOT_LAUNCHED:
             self._time_out(job, stage)
             self._dispatcher.pump()
@@ -454,7 +481,7 @@ class Scheduler:
             self._cancel_grants(job)
         job.move(JobState.FINISHED)
         self._track()
-        job.dequeued()
+        self._dequeue(job)
         self._ended[outcome] += 1
         job.resolve(error=error)
         self._announce.finished(job, outcome, 0.0, error)
@@ -501,13 +528,18 @@ class Scheduler:
         if not self._was_busy or not self.idle:
             return
         self._was_busy = False
-        if self.on_idle is None:
-            return
+        if self.on_idle is not None:
+            self._guard("on_idle", self.on_idle)
+
+    def _dequeue(self, job: Job) -> None:
+        self._guard("on_dequeue", job.dequeued)
+
+    def _guard(self, name: str, hook: Callable[[], None]) -> None:
         try:
-            self.on_idle()
+            hook()
         except Exception as error:  # the owner's bug must not disturb the scheduler
             asyncio.get_running_loop().call_exception_handler(
-                {"message": f"on_idle of {describe(self.source)} raised", "exception": error}
+                {"message": f"{name} of {describe(self.source)} raised", "exception": error}
             )
 
     def announce_queued(self, job: Job) -> None:

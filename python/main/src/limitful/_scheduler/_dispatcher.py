@@ -6,7 +6,7 @@ from typing import Protocol
 
 from .._time import Clock
 from ._gates import Blocked, Gate, Request
-from ._jobs import Job
+from ._jobs import Job, JobState
 from ._timers import TimerHandle, Timers
 
 
@@ -157,6 +157,8 @@ class Dispatcher:
             if blocked is not None:
                 # Never skip the longest-queued head for a cheaper one behind it.
                 return _earliest(wake_at, blocked.until)
+            if job.state is not JobState.QUEUED:
+                continue  # a listener ended it while the others were looked at
             gates = (*self.gates, *member.gates)
             for gate in gates:
                 gate.commit(job, now)
