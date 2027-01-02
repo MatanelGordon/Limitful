@@ -241,6 +241,12 @@ pub struct RateBuilder {
 impl RateBuilder {
     /// How many jobs may wait. The default is 1,024. Zero means a job starts at
     /// once or overflows.
+    ///
+    /// With a [`concurrency_sampler`](Self::concurrency_sampler), a job that
+    /// arrives while the first sample is being taken cannot start at once, so
+    /// with zero it overflows: it is refused with
+    /// [`Error::QueueFull`](crate::Error::QueueFull), or waits outside under an
+    /// [`overflow`](Self::overflow) mode that waits.
     pub fn max_queued(mut self, max_queued: usize) -> Self {
         self.queue.max_queued = max_queued;
         self
@@ -252,11 +258,13 @@ impl RateBuilder {
     ///
     /// It is called before the first job and then once per
     /// [`sample_interval`](Self::sample_interval), until the controller has
-    /// closed. Jobs submitted while the first call runs wait in the queue for
-    /// its value. The value is clamped to
-    /// `1..=concurrency`; `None` keeps the current one. It runs on the timer, so
-    /// it must be quick and do no I/O. A panic keeps the current value and is
-    /// counted in the snapshot.
+    /// closed. A job submitted while the first call runs cannot start yet and
+    /// follows the [`overflow`](Self::overflow) policy like any job that has to
+    /// wait: it waits in the queue for the value when the queue has room. The
+    /// value is clamped to `1..=concurrency`; `None` keeps the current one. The
+    /// first call runs in the first submitter's task and the later ones on a
+    /// timer, so it must be quick and do no I/O. A panic keeps the current
+    /// value and is counted in the snapshot.
     ///
     /// # Examples
     ///

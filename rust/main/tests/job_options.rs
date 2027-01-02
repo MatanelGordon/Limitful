@@ -3,14 +3,15 @@
 
 mod common;
 
-use std::{error::Error as _, pin::pin, time::Duration};
+use std::{collections::VecDeque, error::Error as _, pin::pin, sync::Arc, time::Duration};
 
-use common::{Log, MS, hold, must_not_run, ok, record};
+use common::{Log, MS, hold, must_not_run, ok, record, settle};
 use futures::{future::join_all, poll};
 use limitful::{
     CancelStage, CancellationToken, ControllerEvent, Error, JobOptions, ManualClock, Overflow,
-    RateController, StartDeadline, TimeoutStage,
+    RateController, Shutdown, StartDeadline, TimeoutStage,
 };
+use tokio::sync::Semaphore;
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -81,12 +82,58 @@ async fn priority_orders_queued_work_only() {
     assert_eq!(order.all(), [2, 3, 4, 5, 6, 7, 8, 9, 0, 10, 11, 12, 13, 1]);
 }
 
+// JO-011: low priority work is not starved when its callers are impatient. A
+// caller that gives up does not reset the count of starts that overtook the rest
+#[tokio::test]
+async fn impatient_low_priority_callers_are_not_starved() {
+    let limit = one_slot();
+    let (step, order) = (Arc::new(Semaphore::new(0)), Log::default());
+    let submit = |name: &'static str, priority: i32, token: CancellationToken| {
+        let (step, order) = (Arc::clone(&step), order.clone());
+        let options = JobOptions::new().priority(priority).cancellation(token);
+        limit.spawn_with(options, async move {
+            order.push(name);
+            step.acquire().await.unwrap().forget();
+            ok().await
+        })
+    };
+    let never = CancellationToken::new();
+    let mut jobs = vec![submit("high", 1, never.clone())];
+    let mut low = VecDeque::new();
+    // One low and one high priority job arrive per start. Each low priority
+    // caller leaves after 12 starts, all of which overtook its job.
+    for _ in 0..200 {
+        let token = CancellationToken::new();
+        jobs.push(submit("low", 0, token.clone()));
+        jobs.push(submit("high", 1, never.clone()));
+        low.push_back(token);
+        step.add_permits(1);
+        settle().await;
+        if low.len() == 12 {
+            low.pop_front().unwrap().cancel();
+            settle().await;
+        }
+    }
+    let starts = order.all();
+    let lows = starts.iter().filter(|name| **name == "low").count();
+    // Every ninth start goes to the oldest job, which is of low priority.
+    assert!(lows >= 20, "{lows} low priority starts in {}", starts.len());
+    limit.close(Shutdown::CancelPending);
+    join_all(jobs).await;
+}
+
 // JO-013, JO-014, JO-015, JO-017: queries are honest, free and not a reservation
 #[tokio::test]
 async fn queries_reserve_nothing() {
     let limit = one_slot();
     let options = JobOptions::new();
     assert!(limit.can_start_now(&options) && limit.can_start_now(&options));
+    // Two callers were told yes. Both submit, and the ceiling still holds.
+    let both = [limit.spawn(ok()), limit.spawn(ok())];
+    let now = limit.snapshot();
+    assert_eq!((now.in_flight, now.queued), (1, 1));
+    assert!(join_all(both).await.iter().all(Result::is_ok));
+    let limit = one_slot();
     let now = limit.estimated_start_at(&options).unwrap();
     assert_eq!(now.starts_in(), Duration::ZERO);
     assert_eq!(limit.snapshot().state, limitful::ControllerState::Created);

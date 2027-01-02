@@ -124,11 +124,11 @@ where
         let Stage::Admitted(admitted) = this.stage else {
             return polled_after_completion();
         };
-        let Some(ticket) = admitted.ticket() else {
+        if !admitted.is_open() {
             return polled_after_completion();
-        };
+        }
 
-        let refusal = match ticket.poll_step(cx) {
+        let refusal = match admitted.poll_step(cx) {
             Poll::Ready(Step::Return(refusal)) => {
                 this.work.set(None);
                 admitted.release();

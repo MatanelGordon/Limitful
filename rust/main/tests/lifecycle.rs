@@ -3,9 +3,9 @@
 
 mod common;
 
-use std::{pin::pin, time::Duration};
+use std::{pin::pin, task::Poll, time::Duration};
 
-use common::{Log, MS, hold, must_not_run, ok, record};
+use common::{LateClock, Log, MS, hold, must_not_run, ok, record, settle};
 use futures::{future::join_all, poll};
 use limitful::{
     CancelCause, CancelStage, ControllerEvent, ControllerState, Error, JobOutcome, ManualClock,
@@ -107,6 +107,51 @@ async fn a_drain_ends_with_its_grace_period() {
     assert_eq!(queued.await, cancelled(CancelStage::Queued));
     assert_eq!(held.job.await, cancelled(CancelStage::Executing));
     limit.closed().await;
+}
+
+// D-248 with a late timer: once the grace period is over nothing queued starts,
+// whether or not the timer has run
+#[tokio::test]
+async fn nothing_starts_after_the_grace_period() {
+    let clock = LateClock::new();
+    let limit = RateController::builder(1)
+        .graceful_shutdown_period(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let mut queued = pin!(limit.run(must_not_run()));
+    assert!(poll!(queued.as_mut()).is_pending());
+    limit.close(Shutdown::Drain);
+    settle().await; // the timer has looked, and sleeps
+    clock.jump(SECOND * 10); // the period is over, and nothing wakes the timer
+    held.finish(()).await;
+    assert_eq!(limit.snapshot().in_flight, 0, "started after the period");
+    let outcome = poll!(queued.as_mut());
+    assert_eq!(outcome, Poll::Ready(cancelled(CancelStage::Queued)));
+}
+
+// D-248 with a late timer, for paced work: a job whose credits came back only
+// after the grace period had ended does not start either
+#[tokio::test]
+async fn a_paced_job_does_not_start_after_the_grace_period() {
+    let clock = LateClock::new();
+    let strategy = limitful::ThroughputStrategy::FixedWindow;
+    let pace = limitful::ThroughputController::builder(1, SECOND * 10, strategy)
+        .graceful_shutdown_period(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    pace.run(ok()).await.unwrap(); // this window is used up
+    let mut queued = pin!(pace.run(must_not_run()));
+    assert!(poll!(queued.as_mut()).is_pending());
+    pace.close(Shutdown::Drain);
+    settle().await;
+    clock.jump(SECOND * 30); // the period is over, and so is the window
+    assert_eq!(pace.run(ok()).await, Err(Error::Closed)); // the controller looks
+    let outcome = poll!(queued.as_mut());
+    assert_eq!(outcome, Poll::Ready(cancelled(CancelStage::Queued)));
+    pace.closed().await;
 }
 
 // D-248 without a runtime: a grace period that nothing can time is refused

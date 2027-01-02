@@ -25,6 +25,7 @@ impl Attempt {
 #[non_exhaustive]
 pub enum RetryEvent<'a, E> {
     AttemptFailed {
+        operation_id: &'a JobId,
         attempt: u32,
         class: OutcomeClass,
         next_delay: Option<Duration>,
@@ -32,14 +33,17 @@ pub enum RetryEvent<'a, E> {
         elapsed: Duration,
     },
     Succeeded {
+        operation_id: &'a JobId,
         attempts: u32,
         elapsed: Duration,
     },
     Exhausted {
+        operation_id: &'a JobId,
         attempts: u32,
         elapsed: Duration,
     },
     Stopped {
+        operation_id: &'a JobId,
         error: &'a Error<E>,
     },
 }

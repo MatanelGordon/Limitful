@@ -5,11 +5,15 @@ mod common;
 
 use std::{
     convert::Infallible,
-    future::{Pending, Ready},
+    future::{Future, Pending, Ready},
+    pin::{Pin, pin},
     rc::Rc,
+    sync::{Arc, Mutex, mpsc},
+    task::{Context, Wake, Waker},
+    time::Duration,
 };
 
-use common::{Log, hold, ok, record};
+use common::{Log, forever, hold, ok, record};
 use futures::poll;
 use limitful::{
     CancelCause, CancelStage, Controlled, Controller, ControllerEvent, Error, JobHandle,
@@ -152,6 +156,69 @@ async fn a_listener_whose_destructor_panics_is_isolated() {
     assert_eq!(events.outcomes().len(), 1, "events are still delivered");
 }
 
+/// A waker that owns a task, as in an executor whose tasks live in their wakers.
+struct Owner<F>(#[allow(dead_code)] Mutex<Option<Pin<Box<F>>>>);
+
+// Waking does nothing here, but dropping the waker drops the task it owns.
+#[allow(clippy::manual_noop_waker)]
+impl<F: Send + 'static> Wake for Owner<F> {
+    fn wake(self: Arc<Self>) {}
+}
+
+// INV-12 for wakers: a waker is the caller's code, so it is cloned and dropped
+// with no lock held. Here dropping the replaced waker ends another job of the
+// same controller, which starts this one
+#[test]
+fn a_replaced_waker_is_dropped_without_a_lock() {
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let limit = RateController::builder(1).build().unwrap();
+        let noop = Waker::noop();
+        let mut running = Box::pin(limit.run(forever()));
+        let first = running.as_mut().poll(&mut Context::from_waker(noop));
+        assert!(first.is_pending());
+        let mut queued = pin!(limit.run(forever()));
+        {
+            let owner = Waker::from(Arc::new(Owner(Mutex::new(Some(running)))));
+            let waiting = queued.as_mut().poll(&mut Context::from_waker(&owner));
+            assert!(waiting.is_pending());
+        }
+        // Drops the old waker, and with it the running job: `queued` may start.
+        let _ = queued.as_mut().poll(&mut Context::from_waker(noop));
+        done.send(limit.snapshot().in_flight).ok();
+    });
+    // A lock held across the drop stops the thread for good.
+    let in_flight = finished.recv_timeout(Duration::from_secs(5));
+    assert_eq!(in_flight, Ok(1), "the thread is deadlocked");
+}
+
+// INV-4 for a job that is not polled: work that still exists holds its slot, and
+// no timeout of the controller takes it away. A caller that stops polling a
+// `run` future drops it before asking the same controller again
+#[tokio::test(start_paused = true)]
+async fn an_unpolled_job_keeps_its_slot_until_it_is_dropped() {
+    let second = Duration::from_secs(1);
+    let limit = RateController::builder(1)
+        .execution_timeout(second)
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let mut first = Box::pin(limit.run(forever()));
+    assert!(poll!(first.as_mut()).is_pending()); // it runs, and is not polled again
+    let next = tokio::time::timeout(second * 3600, limit.run(ok())).await;
+    assert!(
+        next.is_err(),
+        "the slot was given away under work that exists"
+    );
+    assert_eq!(limit.snapshot().in_flight, 1);
+    drop(first);
+    let stage = limitful::TimeoutStage::Execution;
+    let timed_out = [JobOutcome::TimedOut { stage }];
+    let outcomes: Vec<_> = events.outcomes().into_iter().map(|job| job.1).collect();
+    assert!(outcomes.ends_with(&timed_out), "{outcomes:?}");
+    assert_eq!(limit.run(ok()).await, Ok(()));
+}
+
 #[tokio::test]
 async fn work_may_borrow_and_need_not_be_send() {
     let limit = RateController::builder(1).build().unwrap();
@@ -184,16 +251,21 @@ async fn concurrent_submitters_lose_nothing() {
             job
         })
         .collect();
-    for (n, job) in jobs.into_iter().enumerate() {
-        match job.await {
-            Ok(value) => assert_eq!(value, n),
-            Err(Error::Cancelled { .. }) => assert_eq!(n % 7, 0),
-            Err(other) => panic!("job {n}: {other:?}"),
+    // A lost job would be awaited for ever: give the whole run a limit of its own.
+    let all = async {
+        for (n, job) in jobs.into_iter().enumerate() {
+            match job.await {
+                Ok(value) => assert_eq!(value, n),
+                Err(Error::Cancelled { .. }) => assert_eq!(n % 7, 0),
+                Err(other) => panic!("job {n}: {other:?}"),
+            }
         }
-    }
-    assert!(meter.peak() <= 3);
-    limit.close(limitful::Shutdown::Drain);
-    limit.closed().await;
+        assert!(meter.peak() <= 3);
+        limit.close(limitful::Shutdown::Drain);
+        limit.closed().await;
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(60), all).await;
+    assert!(finished.is_ok(), "a job was lost");
 }
 
 #[test]
