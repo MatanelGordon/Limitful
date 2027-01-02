@@ -14,8 +14,8 @@ type MapResult[I, O any] struct {
 
 // Map calls fn for every input under c with at most workers calls submitted
 // at once and yields one MapResult per input in completion order. It panics
-// if workers < 1. Stopping the loop early cancels queued calls and joins the
-// running ones before the loop statement returns.
+// if workers < 1. Stopping the loop early cancels every outstanding call and
+// waits for those calls to return.
 func Map[I, O any](ctx context.Context, c Controller, workers int, inputs iter.Seq[I], fn func(context.Context, I) (O, error)) iter.Seq[MapResult[I, O]] {
 	panic("unimplemented")
 }

@@ -50,6 +50,24 @@ func Example_x() {
 }
 ```
 
+## Helper
+
+<!-- dx: helper double -->
+```go
+package examples
+
+func double(n int) int { return 2 * n }
+```
+
+## Uses the helper
+
+<!-- dx: uses double -->
+```go
+package examples
+
+func four() int { return double(2) }
+```
+
 ## Not Go
 
 ```sh

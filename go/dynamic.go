@@ -104,7 +104,17 @@ func newDynamic[I any, K comparable](groupBy func(I) K, idleTimeToLive time.Dura
 // For returns a gate to the group of input's key. The key is computed and its
 // group looked up anew for each job, when it is submitted.
 func (c *DynamicGroupController[I, K]) For(input I) *GroupGate {
-	return &GroupGate{route: func(ctx context.Context, s submission) error { return c.submit(ctx, input, s) }}
+	return &GroupGate{
+		owner: c.owner,
+		route: func(ctx context.Context, s submission) error { return c.submit(ctx, input, s) },
+		group: func() string {
+			key, err := c.keyOf(input)
+			if err != nil {
+				return ""
+			}
+			return fmt.Sprint(key)
+		},
+	}
 }
 
 func (c *DynamicGroupController[I, K]) submit(ctx context.Context, input I, s submission) error {

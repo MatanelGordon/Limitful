@@ -3,7 +3,8 @@
 Core exports raw values and never logs by itself. Each observed owner
 exposes `Snapshot()` with only the fields it can report.
 Treat nested maps and slices as read-only detached copies. Don't infer
-admission from a dashboard read.
+admission from a dashboard read. `InFlight` counts functions that have not
+returned, including those whose [caller has already left](controller.md#who-stops-what).
 
 | Snapshot type | Fields (counts are `int`) |
 | --- | --- |
@@ -75,6 +76,7 @@ Neither replaces the caller result except for [deferred retry](retry-decorator.m
 `Stage Stage`, `Err error`, `ControllerID`, `JobID`, `TaskName`, `Group`, `WorkerID`, `BatchID`, `Reason`
 (strings), `Size`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
 applicable. `ItemComplete` includes non-execution, with nil error for success.
+`CallCoalesced` reports a call that [joined another's job](controller.md#share-one-job-between-identical-calls).
 Worker counts, compensation, capacity and health events are listed on the
 owning pages. `ControllerID` is generated per owner; `TaskName` is the
 [`Named`](controller.md#name-an-operation) operation, empty for unnamed jobs,
@@ -171,7 +173,7 @@ func serveMetrics(reg prometheus.Registerer, c *limitful.RateController, serve f
 
 ## OpenTelemetry: inject providers
 
-The proposed `go/opentelemetry` module accepts caller-owned providers.
+The `go/opentelemetry` module accepts caller-owned providers.
 `NewObserver` creates metrics and targeted spans, not a global SDK. The
 adapter's `Observe` consumes events. `Do` below is its context-aware
 admission helper: it records the wait, passes the original trace parent into

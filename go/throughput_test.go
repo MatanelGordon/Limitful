@@ -438,3 +438,28 @@ func TestThroughputRefusesQueuedDuplicates(t *testing.T) {
 		wantNil(t, <-first)
 	})
 }
+
+// JO-031, JO-036: calls that share a job spend its credits once.
+func TestThroughputSharesOneJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events recorder
+		c := newThroughput(t, 2, time.Second, limitful.FixedWindow(), limitful.WithObserver(events.observe))
+		defer c.Close(limitful.Drain)
+		load := limitful.Wrap(c, func(_ context.Context, s string) (string, error) {
+			<-time.After(ms)
+			return s + "!", nil
+		}, limitful.WithShareJobBy(func(s string) string { return s }))
+		var calls sync.WaitGroup
+		for range 3 {
+			calls.Go(func() {
+				if got, err := load(t.Context(), "a"); got != "a!" || err != nil {
+					t.Errorf("got %q, %v", got, err)
+				}
+			})
+		}
+		calls.Wait()
+		if joined, spent := len(events.of(limitful.CallCoalesced)), len(events.of(limitful.CreditsSpent)); joined != 2 || spent != 1 {
+			t.Errorf("%d calls joined and %d jobs spent credits, want 2 and 1", joined, spent)
+		}
+	})
+}

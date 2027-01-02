@@ -69,6 +69,10 @@ func WithObserver(observe func(Event)) ObservedOption {
 // WithSynchronization shares the limit with every instance that uses the same
 // scope. Construction fails when the scope lacks a capability the utility
 // needs.
+//
+// A claim carries a limit or a rate and nothing else, so a throughput
+// controller refuses it together with [WithQuota], [WithMinimumStartSpacing]
+// and [WithSmooth]: each instance would enforce those on its own.
 func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 	return option{"WithSynchronization", notNil(scope), func(c *config) { c.scope = scope }}
 }
@@ -91,13 +95,21 @@ func WithSafety(safety func() (safe, fresh bool)) AdaptiveOption {
 	return option{"WithSafety", notNil(safety), func(c *config) { c.safety = safety }}
 }
 
-// WorkerSampler returns the number of workers wanted now. The result is
-// clamped to the configured bounds. An error, a panic or a timeout keeps the
-// current number.
+// WorkerSampler returns the number of workers wanted now.
+//
+// A number outside the configured bounds counts as the nearest bound, so zero
+// asks for the minimum. Events and snapshots report the number after that. A
+// negative number is invalid ([ErrContractViolation]). An invalid number, an
+// error, a panic or a timeout keeps the current number and is announced by a
+// [Failed] event.
+//
+// The function must return when ctx ends, which happens at the timeout and at
+// shutdown. Until it returns, no other sample is taken and a shutdown waits.
 type WorkerSampler func(ctx context.Context, now WorkerSnapshot) (int, error)
 
 // WithSample lets sample adjust the number of workers at each sampling
-// interval.
+// interval. Closing the owner waits for a running sample, without a limit if
+// it ignores its context. See [WorkerSampler] for what it may return.
 func WithSample(sample WorkerSampler) SamplingOption {
 	return option{"WithSample", notNil(sample), func(c *config) { c.sample = sample }}
 }

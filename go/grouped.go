@@ -111,13 +111,23 @@ func NewGroupedRateController[I any](groups []Group[I], options ...GroupedOption
 // For returns a gate to the group that input belongs to. The group is looked up
 // anew for each job, when it is submitted.
 func (c *GroupedRateController[I]) For(input I) *GroupGate {
-	return &GroupGate{route: func(ctx context.Context, s submission) error {
-		e, refusal := c.find(input)
-		if refusal != nil {
-			return c.owner.refuse(s, "", refusal)
-		}
-		return e.do(ctx, s)
-	}}
+	return &GroupGate{
+		owner: c.owner,
+		route: func(ctx context.Context, s submission) error {
+			e, refusal := c.find(input)
+			if refusal != nil {
+				return c.owner.refuse(s, "", refusal)
+			}
+			return e.do(ctx, s)
+		},
+		group: func() string {
+			e, refusal := c.find(input)
+			if refusal != nil {
+				return ""
+			}
+			return e.group
+		},
+	}
 }
 
 // find calls the match functions, which are caller code: no lock is held.

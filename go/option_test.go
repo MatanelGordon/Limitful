@@ -17,7 +17,7 @@ func (stubController) Do(ctx context.Context, fn func(context.Context) error) er
 
 type stubScheduler struct{}
 
-func (stubScheduler) probeScheduler() {}
+func (stubScheduler) probeScheduler() *probeScheduler { return nil }
 
 type stubScope struct{ SynchronizationScope }
 

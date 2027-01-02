@@ -151,6 +151,40 @@ func TestGroupJobOptions(t *testing.T) {
 	})
 }
 
+// JO-031, JO-036: calls of a group can share a job, and the event about it names
+// the group.
+func TestGroupSharesJobs(t *testing.T) {
+	for _, kind := range []string{"static", "dynamic"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				seen := &recorder{}
+				var lane limitful.JobController
+				var finish func(limitful.ShutdownMode)
+				if kind == "static" {
+					c := newGrouped(t, cardAndBank(1, 1), limitful.WithObserver(seen.observe))
+					lane, finish = c.For("card"), c.Close
+				} else {
+					c := newTenants(t, slotsFor(1), time.Minute, 1, limitful.WithObserver(seen.observe))
+					lane, finish = c.For("card"), c.Close
+				}
+				l := share(limitful.Named(lane, "lookup"))
+				first, second := l.start(t.Context(), "k"), l.start(t.Context(), "k")
+				l.release <- answer{value: "v"}
+				wantAnswer(t, first, "v")
+				wantAnswer(t, second, "v")
+				finish(limitful.Drain)
+				if n := l.runs.Load(); n != 1 {
+					t.Errorf("%d runs for two calls that share", n)
+				}
+				joined := seen.of(limitful.CallCoalesced)
+				if len(joined) != 1 || joined[0].Group != "card" || joined[0].TaskName != "lookup" {
+					t.Errorf("unexpected events %+v", joined)
+				}
+			})
+		})
+	}
+}
+
 // QA-022: a static group without a bound of its own queues 1024 jobs.
 func TestStaticGroupDefaultBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -46,13 +46,15 @@ func directory(c limitful.Controller, lookup func(context.Context, int) (string,
 Only queued keys collide. Each wrapper owns a namespace; invoking another
 wrapper with the same key is independent. `ErrAlreadyQueued` rejects a
 duplicate instead of joining the original. Neither `ID` nor deduplication
-makes a payment idempotent. Don't wrap an already gated function in the same
-gate: with one slot the outer call would wait for itself.
+makes a payment idempotent. To join the original instead, [share the job](#share-one-job-between-identical-calls).
+Don't wrap an already gated function in the same gate: with one slot the
+outer call would wait for itself.
 
 `WrapDo` accepts `func(context.Context, I) error` and returns that same
 shape. Both wrappers accept `...WrapOption[I]`. If metadata changes per
-job, use `CallWith` on a `JobController` instead. Here a handler can opt
-into the caller's deadline as a latest **start** without passing it to I/O.
+job, use `CallWith` on a `JobController` instead. Here the caller's deadline,
+which already bounds the running work, also becomes the latest **start**, so a
+request that cannot start in time is refused before it waits.
 
 ```go
 package examples
@@ -71,6 +73,50 @@ func quote(ctx context.Context, c limitful.JobController, load func(context.Cont
 	return limitful.CallWith(ctx, c, job, load)
 }
 ```
+
+## Share one job between identical calls
+
+A burst of identical reads should cost one call. With `WithShareJobBy`, a
+call whose key matches a queued or running job joins that job instead of
+submitting its own ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls),
+[D-251](../../decisions.md#d-251-the-coalescing-key-option-is-named-sharejobby)).
+
+```go
+package examples
+
+import (
+	"context"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+type Settings struct {
+	Theme string
+	Beta  bool
+}
+
+func tenantSettings(c limitful.Controller, load func(context.Context, string) (Settings, error)) func(context.Context, string) (Settings, error) {
+	return limitful.Wrap(c, load, limitful.WithShareJobBy(func(tenant string) string { return tenant }))
+}
+```
+
+- There is one queue entry, one slot, one execution and one outcome. A failure
+  reaches every caller too; it is not retried once per caller. Each join emits
+  `CallCoalesced` with the shared job's ID.
+- Nothing is cached. After the outcome is delivered, the next call starts a
+  new job.
+- Every caller receives the same value, so treat it as read-only. The key must
+  cover everything the function depends on, including a tenant or user it
+  takes from the context. Use it for reads, never for a payment.
+- Each caller keeps its own context ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
+  One that is cancelled or runs out of time leaves alone with `ErrCancelled`;
+  the job is cancelled only when every caller has left.
+- A wrapped function has no `JobOptions`, so a shared call has no priority,
+  cost, ID or latest start. To bound one caller's wait, give its context a
+  deadline.
+- `WithShareJobBy` and `WithDeduplicateBy` answer the same question
+  differently. A wrapper with both returns `ErrInvalidConfig` from every call,
+  because `Wrap` itself has no error result.
 
 ## Name an operation
 
@@ -137,16 +183,19 @@ func export(ctx context.Context, c *limitful.ThroughputController, write func(co
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `ID` | `string` | generated if empty | Correlation only |
-| `Priority` | `int` | neutral zero | Bounded bands; FIFO within a band |
+| `Priority` | `int` | zero | -5 to 5, higher first; values outside count as the nearest bound |
 | `Cost` | `*int` | nil, one unit | Positive credits; any explicit value rejected by concurrency gates |
 | `Deadline` | `time.Time` | zero, absent | Reject proven impossibility now; check again at launch |
 | First argument | `context.Context` | required | Use `context.Background()` for no caller cancellation |
 
 Options are evaluated once and copied. Zero, negative, impossible and
-out-of-range costs fail; never truncate or round. The portable numeric range,
-band count and choice of aging or weighted fairness are
-[Undecided](../../subsystems/controller-contract.md#open-items). Strict priority
-can starve ordinary jobs and never bypasses a limit.
+out-of-range costs fail; never truncate or round. The portable numeric range
+is [Undecided](../../subsystems/controller-contract.md#open-items).
+
+The 11 priority bands are the same as in C# and TypeScript. Jobs of equal
+priority start in submission order, and every eighth start goes to the oldest
+queued job of any band, so urgent work cannot starve the rest. Priority never
+bypasses a limit.
 
 ## Admission without reservation
 
@@ -190,12 +239,11 @@ with the option name for an invalid setting. The last value of the
 same option wins; contradictory options still fail. No mutable config escapes.
 
 **`WithMaxQueued` is optional.** Every queue is finite: without it the bound
-is 1024 ([GO-004](decisions.md#go-004-how-are-settings-validated)). A dynamic
-group's child is the exception: the key cap multiplies its bound, so
-`ConcurrencyGroup` and `ThroughputGroup` take it as a required parameter
-([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)). Set it when you know your service's numbers
-([sizing](#sizing-the-bounds)); an invalid value fails `New` at startup with
-`ErrInvalidConfig` naming `WithMaxQueued`.
+is 1024 ([GO-004](decisions.md#go-004-how-are-settings-validated)). Set it
+when you know your service's numbers ([sizing](#sizing-the-bounds)); an
+invalid value fails `New` at startup with `ErrInvalidConfig` naming
+`WithMaxQueued`. Only a dynamic group's child has no default: its bound is a
+[required `MaxQueued(n)`](dynamic-group-controller.md#options-and-defaults).
 
 ```go
 package examples
@@ -223,21 +271,23 @@ func searchGate(concurrency, backlog int) (*limitful.RateController, error) {
 | `WithMaxWaiting` | `int` | absent | Positive outside bound; invalid unless `Wait` |
 | `WithPreAdmissionTimeout` | `time.Duration` | absent | Time outside a full queue |
 | `WithQueueWaitTimeout` | `time.Duration` | absent | Time queued before launch |
-| `WithExecutionTimeout` | `time.Duration` | none | Signals running work, not a forced kill |
+| `WithExecutionTimeout` | `time.Duration` | none | Cancels the work's context, not a forced kill |
+| `WithGracefulShutdownPeriod` | `time.Duration` | none | Time running work gets to finish after the first [`Close`](#shutdown) |
 | `WithClock` | `Clock` | system | [Time and wake-ups](testing.md) |
 | `WithSynchronization` | `SynchronizationScope` | none | [Coordination](synchronization-provider.md) |
 | `WithObserver` | `func(Event)` | none | [Raw events](observability.md) |
-| `WithAdaptive` | `AdaptiveCapacityPolicy` | off | [Policy](adaptive-capacity-policy.md) |
-| `WithDeduplicateBy` on `Wrap` | `func(I) string` | off | Queued duplicates only |
+| `WithAdaptive` | `AdaptiveCapacityPolicy` | off | [Policy](adaptive-capacity-policy.md); `Warnings()` reports a setup that makes no sense |
+| `WithDeduplicateBy` on `Wrap` | `func(I) string` | off | Rejects a queued duplicate |
+| `WithShareJobBy` on `Wrap` | `func(I) string` | off | [Joins](#share-one-job-between-identical-calls) a queued or running duplicate |
 
 When both bounds fill, reject the newcomer with `ErrWaitingRoomFull`. An
 existing waiter's timer instead returns `ErrTimedOut` at `PreAdmission`.
 Size both bounds from retained memory per request and tolerable backlog,
 not CPU count. Admission waiters have no FIFO
-guarantee. Never drop the oldest. The
-[queue contract](../../subsystems/queue-and-admission.md#open-items) leaves
-arbitration of simultaneous claims and the fate of existing outside waiters
-on shutdown **Undecided**; there is still exactly one outcome.
+guarantee, and a shutdown rejects them with `ErrClosed` in both modes. Never
+drop the oldest. The [queue contract](../../subsystems/queue-and-admission.md#open-items)
+leaves arbitration of simultaneous claims **Undecided**; there is still
+exactly one outcome.
 
 ### Sizing the bounds
 
@@ -251,9 +301,10 @@ service. Start from these and adjust from `Snapshot()` under real load.
 | `WithMaxWaiting` | Memory you accept for callers blocked outside a full queue ÷ memory each retains | 64 MiB ÷ 256 KiB per request body: 256 |
 | `WithQueueWaitTimeout` | The caller's own patience, below its upstream timeout | Client times out at 5 s: 2 s |
 | `WithExecutionTimeout` | A little above the dependency's p99.9 latency | p99.9 of 800 ms: 2 s |
+| `WithGracefulShutdownPeriod` | Your host's kill deadline, minus time to close what comes after | Killed after 30 s: 20 s |
 | Accumulator `maxBatchSize` | The bulk statement's parameter or payload limit | PostgreSQL's 65535 parameters ÷ 4 columns: 16383, or less for latency |
 | Accumulator `interval` | Latency you accept adding to the first row of a batch | 10 ms |
-| Retry `attempts`, `backoff` | The dependency's recovery time and your caller's deadline | 3 attempts, `FixedBackoff(200 * time.Millisecond)`, inside a 2 s budget |
+| Retry `WithAttempts`, `WithDelay` | The dependency's recovery time and your caller's deadline | 3 attempts, 200 ms apart, inside a 2 s budget |
 
 A queue larger than `concurrency × tolerable wait ÷ latency` only holds
 callers who will time out anyway; a smaller one rejects work you could have
@@ -265,7 +316,7 @@ Direct controller failures are `*limitful.Error` (`Kind error`, `Stage Stage`,
 `JobID string`, `Cause error`). `Is` matches the category; `Unwrap` exposes
 the cause. A callback failure is `*limitful.TaskError{Err: cause}` and
 unwraps to it. A recovered user panic supplies `*PanicError` with `Value any`
-and `Stack []byte`. A non-nil error from `Call` means the value is discarded.
+and `Stack []byte`. With a non-nil error `Call` returns the zero value.
 
 This classifier expects the **direct** result, before adding application
 wrapping. A domain error wrapping `ErrQueueFull` isn't a rejection by this gate.
@@ -313,8 +364,8 @@ as applicable. A controller timer matches `ErrTimedOut`, not caller cancellation
 
 `ErrClosed` is its own category: a submission after shutdown began is a
 rejection, like `ErrQueueFull`, and does **not** match `ErrCancelled`. A job
-that was already queued when `Close(CancelPending)` ran is a cancellation:
-`ErrCancelled` at stage `Queued`, with `ErrClosed` as its cause, so
+that [shutdown](#shutdown) stopped is a cancellation: `ErrCancelled` at
+`Queued` or `Executing`, with `ErrClosed` as its cause, so
 `errors.Is(err, limitful.ErrClosed)` answers "was shutdown the reason?" for
 both. Map `ErrClosed` to "the server is leaving" (HTTP 503, gRPC
 `Unavailable`), never to a client-side status.
@@ -323,8 +374,9 @@ both. Map `ErrClosed` to "the server is leaving" (HTTP 503, gRPC
 refusal is the outer callback's error, so it reaches you as
 `*TaskError{Err: *limitful.Error}`. A type switch on the outer result would
 call an inner `ErrQueueFull` a task failure. Classify nested results with
-`errors.Is`, which searches the whole chain, and give `Retry` an explicit
-predicate rather than retrying every "ordinary failure".
+`errors.Is`, which searches the whole chain. An inner refusal is still a
+refusal to [`Retry`](retry-decorator.md#what-is-retried), which does not repeat
+it by default.
 
 ```go
 package examples
@@ -343,31 +395,105 @@ func fetchPaced(ctx context.Context, pace, pool limitful.Controller, get func(co
 }
 ```
 
+`Stage` says where it ended, with different names for a timeout and a
+cancellation. Running work has two: `Execution` is a **timeout**, reported after
+the function returned; `Executing` is a **cancellation**, reported while it may
+still run.
+
 | When | Timeout `Stage` | Cancellation `Stage` | What happens |
 | --- | --- | --- | --- |
 | Outside queue | `PreAdmission` (`pre-admission`) | `PreAdmission` | Never admitted |
-| Queued | `QueueWait` (`queue-wait`) | `Queued` (`queued`) | Removed permanently |
-| Running | `Execution` (`execution`) | `Executing` (`executing`) | Timer signals work; the caller's deadline also signals it; caller cancellation only discards the eventual result |
+| Queued | `QueueWait` (`queue-wait`) | `Queued` (`queued`) | Removed for good, never runs |
+| Running | `Execution` (`execution`) | `Executing` (`executing`) | The function is called, and its context is cancelled. [Who stops what?](#who-stops-what) |
 
 ## Who stops what?
 
-At launch `Do` derives the work context from `context.WithoutCancel(ctx)`,
-re-armed with the caller's deadline when it has one, plus the execution
-timer. It expires at whichever comes first. Pass **that** context to
-downstream calls. A task ignoring its execution signal keeps its slot until
-it returns. When the execution timer fires, any error the callback then
-returns is reported as `ErrTimedOut` at `Execution` (with the callback's
-error as `Cause`); a callback that still returns `nil` succeeds and its value
-is kept, as the neutral flow says.
+Your function runs on a goroutine of its own, with a context derived from the
+one you gave `Do`: same values, same cancellation, same deadline
+([GO-007](decisions.md#go-007-whose-context-runs-the-work)). Pass that context
+to downstream calls. Cancelling it is all Limitful can do; a function that
+ignores it runs on, and keeps its slot until it returns.
 
-The work context keeps the caller's deadline but not its cancellation
-([GO-007](decisions.md#go-007-whose-context-runs-the-work)): a closed browser
-tab does not abort a payment halfway, and a request that must answer within
-200 ms does not leave its query running after that. When the caller's
-deadline passes or the caller cancels while the job runs, `Do` still waits
-for the callback, then returns `ErrCancelled` at `Executing` and discards the
-value. Work that must outlive the request's deadline is given a context
-without one.
+| Who stops a running job | Its context | When `Do` returns | Outcome |
+| --- | --- | --- | --- |
+| The caller: cancelled, or its deadline passed | Cancelled at once | **At once** | `ErrCancelled` at `Executing`, caused by the context's error |
+| The execution timeout | Cancelled, with cause `ErrTimedOut` | When the function returns | An error becomes `ErrTimedOut` at `Execution` with it as `Cause`; `nil` is a success and keeps its value |
+| [Shutdown](#shutdown) | Cancelled, with cause `ErrClosed` | At once | `ErrCancelled` at `Executing`, caused by `ErrClosed` |
+
+**A launched job's function is always called, exactly once**, even if its context
+is already cancelled by then. A controller reports `Executing` and `Execution`
+only for launched jobs. So with those two stages or a `*TaskError` your function
+is called; with any other error it never is.
+
+### After an error, leave captured variables alone
+
+Because `Do` can return first, a function that is still running can still
+write to what it captured. After an error, do not read or reuse those
+variables: that is a data race. `Call` hands the value over safely, so prefer
+it whenever the function produces something.
+
+```go
+package examples
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+func stock(ctx context.Context, c limitful.Controller, db *sql.DB, sku string) (int, error) {
+	return limitful.Call(ctx, c, func(work context.Context) (int, error) {
+		var n int // belongs to the function, not to the caller
+		err := db.QueryRowContext(work, "SELECT units FROM stock WHERE sku = $1", sku).Scan(&n)
+		return n, err
+	})
+}
+```
+
+A value that arrives after its caller has left is dropped and nobody closes
+it. Read and close files, rows and response bodies inside the function.
+
+### Wait for the function when it uses something you must give back
+
+A response writer, a stream, a pooled buffer or a transaction belongs to the
+caller and must not be in use after the caller returns. Let the function
+close a channel, and wait for it when `Do` left early.
+
+<!-- dx: helper joined -->
+```go
+package examples
+
+import (
+	"context"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+// joined is Do for a function that uses something its caller must give back:
+// it returns only when fn is no longer running.
+func joined(ctx context.Context, c limitful.Controller, fn func(context.Context) error) error {
+	finished := make(chan struct{})
+	err := c.Do(ctx, func(work context.Context) error {
+		defer close(finished)
+		return fn(work)
+	})
+	if e, ok := err.(*limitful.Error); ok && e.Stage == limitful.Executing {
+		<-finished // fn is called for certain, and Do did not wait for it
+	}
+	return err
+}
+```
+
+The wait always ends if the function does: at `Executing` it is called, and its
+context is already cancelled. With nested gates, join at every level: the outer
+function returns as soon as the inner `Do` does.
+
+### Finish work whose caller leaves
+
+A payment must not stop halfway because a browser tab closed. Give `Do` a
+context that does not carry the cancellation or the deadline. `Do` then waits
+for the payment to end.
 
 ```go
 package examples
@@ -378,25 +504,38 @@ import (
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-// settle must finish even if the request that started it times out.
 func settle(ctx context.Context, c limitful.Controller, pay func(context.Context) error) error {
 	return c.Do(context.WithoutCancel(ctx), pay)
 }
 ```
 
-`context.WithoutCancel` here also gives up removing the job while it is
-queued, so pair it with `WithQueueWaitTimeout` on the gate.
+This also gives up removing the job while it is queued, so pair it with
+`WithQueueWaitTimeout`, and with `WithExecutionTimeout` because the request no
+longer bounds it.
 
-The owner's `Close(mode ShutdownMode)` blocks until running work has
-returned. `Drain` completes the backlog; `CancelPending` cancels queued calls
-but does not interrupt running callbacks. Close is idempotent, and every call
-waits for the shutdown in progress. A `Close(CancelPending)` during a drain
-escalates it: the jobs still queued are cancelled and running ones finish. A
-`Close(Drain)` after cancel-pending changes nothing
-([GO-008](decisions.md#go-008-how-does-shutdown-join)). New calls fail with `ErrClosed`. `Done() <-chan struct{}`
-closes after cleanup. Waiting on `Done()` after `Close` returns is redundant.
-Never close from the callback being joined.
+## Shutdown
 
-See [the shared contract](../../subsystems/controller-contract.md),
-[GO-007](decisions.md#go-007-whose-context-runs-the-work) and
+The owner calls `Close(mode ShutdownMode)`, which blocks until every function
+has returned ([GO-008](decisions.md#go-008-how-does-shutdown-join)).
+
+| | Queued jobs | Running jobs |
+| --- | --- | --- |
+| `Close(Drain)` | All run | Finish, however long they take |
+| `Close(Drain)` with `WithGracefulShutdownPeriod(d)` | Run during `d`; then cancelled | Finish during `d`; then their contexts are cancelled |
+| `Close(CancelPending)` | Cancelled at once | Their contexts are cancelled at once |
+| `Close(CancelPending)` with the period | Cancelled at once | Finish during `d`; then their contexts are cancelled |
+
+The period counts from the first `Close`. A later `Close(CancelPending)`
+escalates a drain; a later `Close(Drain)` changes nothing. Every call waits
+for the same shutdown, and `Done() <-chan struct{}` closes when it is over, so
+waiting on `Done()` after `Close` is redundant. New calls fail with `ErrClosed`.
+
+Limitful never listens for process signals. The application maps each signal to
+a mode ([SIGTERM and Ctrl+C recipe](channels.md#shut-down-on-a-process-signal)).
+
+`Close` waits for functions, not callers: one that ignores its context keeps
+`Close` waiting after its caller has been told. Never call `Close` from a
+function it waits for.
+
+See [the shared contract](../../subsystems/controller-contract.md) and
 [deterministic cancellation tests](testing.md).

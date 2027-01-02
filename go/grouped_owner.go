@@ -12,7 +12,10 @@ import (
 // holds no capacity, has nothing to close, and looks its group up again for
 // every job.
 type GroupGate struct {
+	owner *groupOwner
 	route func(ctx context.Context, s submission) error
+	// group names the group of the input, or returns "" when there is none.
+	group func() string
 }
 
 var _ JobController = (*GroupGate)(nil)
@@ -41,6 +44,11 @@ func (g *GroupGate) submit(ctx context.Context, s submission) error {
 		return err
 	}
 	return g.route(ctx, s)
+}
+
+func (g *GroupGate) emit(e Event) {
+	e.Group = g.group()
+	g.owner.hub.emit(e)
 }
 
 // groupOwner is what both grouping controllers are made of: the domain of all

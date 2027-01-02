@@ -109,8 +109,7 @@ type engine struct {
 	stopWake func() bool
 
 	claim claim // on the domain's ceiling
-	// emptied, if set, is called under the lock whenever the engine may have
-	// run out of jobs.
+	// emptied, if set, is called under the lock when the last job has left.
 	emptied func()
 }
 
@@ -206,6 +205,9 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 		band:     bandOf(s.options.Priority),
 		deadline: s.options.Deadline,
 		done:     make(chan struct{}),
+	}
+	if s.track != nil {
+		s.track.Store(j)
 	}
 	if goesFirst(ctx) {
 		j.band = frontBand

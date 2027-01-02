@@ -126,6 +126,8 @@ func (c *ThroughputController) submit(ctx context.Context, s submission) error {
 	return c.engine.do(ctx, s)
 }
 
+func (c *ThroughputController) emit(e Event) { c.hub.emit(e) }
+
 // AdjustQuota adds delta credits to the balance of [WithQuota], or takes -delta
 // away, and starts the queued jobs that this allows. An addition stops at the
 // capacity of a [RefillQuota] or [ResetQuota]. It works until a shutdown is
