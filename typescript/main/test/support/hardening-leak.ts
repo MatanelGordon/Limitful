@@ -15,15 +15,24 @@ const gc = runInNewContext("gc") as () => void;
 export const listenersOf = (signal: AbortSignal): number =>
   getEventListeners(signal, "abort").length;
 
-/** One turn of the event loop. A `WeakRef` keeps its target until the turn ends. */
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+/** A macrotask of its own. A `WeakRef` keeps its target until the job ends. */
+const later = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export async function collectGarbage(): Promise<void> {
-  for (let round = 0; round < 3; round++) {
-    await turn();
-    gc();
-  }
-}
+/*
+ * A value that nothing refers to any more is not always freed by the next
+ * collection. On Node 22 and two cores, whole closed controllers needed up to 11
+ * collections and 350 ms, and with V8's optimizing compilers off three were
+ * enough. So a check collects until it sees what it expects. What something
+ * really refers to is still there when the time is up.
+ */
+const LONGEST_WAIT = 5_000;
+const PAUSE = 20;
+
+/** What is still reachable, by name. */
+export type Alive = Readonly<Record<string, number>>;
+
+const isNothing = (alive: Alive) => Object.keys(alive).length === 0;
 
 /** Remembers objects without keeping them alive. */
 export class Watched {
@@ -38,9 +47,25 @@ export class Watched {
     return this.#refs.length;
   }
 
-  /** How many of each name are still reachable after a full collection. */
-  async survivors(): Promise<Record<string, number>> {
-    await collectGarbage();
+  /**
+   * How many of each name are still reachable. It collects until `isExpected`
+   * says so, or for `longestWait` milliseconds.
+   */
+  async survivors(
+    isExpected: (alive: Alive) => boolean = isNothing,
+    longestWait = LONGEST_WAIT,
+  ): Promise<Alive> {
+    const until = Date.now() + longestWait;
+    for (let round = 1; ; round++) {
+      await later(round <= 3 ? 0 : PAUSE);
+      gc();
+      if (round < 3) continue;
+      const alive = this.#alive();
+      if (isExpected(alive) || Date.now() >= until) return alive;
+    }
+  }
+
+  #alive(): Alive {
     const alive: Record<string, number> = {};
     for (const { name, ref } of this.#refs) {
       if (ref.deref() !== undefined) alive[name] = (alive[name] ?? 0) + 1;

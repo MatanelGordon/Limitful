@@ -45,12 +45,21 @@ describe("the neverthrow adapter", () => {
       await watched(asResultAsync(pending));
     };
     for (let from = 0; from < 2_000; from += 100) await round(from);
-    for (let turn = 0; turn < 3; turn++) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    // V8 may let go of a value without a referrer only some turns later, so this
+    // collects until nothing is left, or for five seconds.
+    const until = Date.now() + 5_000;
+    let alive = refs.length;
+    for (let pass = 1; alive > 0 && Date.now() < until; pass++) {
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, pass <= 3 ? 0 : 20),
+      );
       gc();
+      if (pass >= 3) {
+        alive = refs.filter((it) => it.deref() !== undefined).length;
+      }
     }
     expect(refs.length).toBeGreaterThan(4_000);
-    expect(refs.filter((it) => it.deref() !== undefined).length).toBe(0);
+    expect(alive).toBe(0);
     await controller.close();
   });
 });

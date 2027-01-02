@@ -285,8 +285,13 @@ describe("a probe", () => {
     expect(events).toBeGreaterThan(500);
     const { history } = probe.snapshot();
     expect(history).toHaveLength(4);
-    const alive = await watched.survivors();
     // The values of the history, and the error of the last failure if it stands.
+    const alive = await watched.survivors(
+      (it) =>
+        it["value"] === 4 &&
+        (it["error"] ?? 0) <= 1 &&
+        (it["refresh"] ?? 0) <= 1,
+    );
     expect(alive["value"]).toBe(4);
     expect(alive["error"] ?? 0).toBeLessThanOrEqual(1);
     expect(alive["refresh"] ?? 0).toBeLessThanOrEqual(1);
