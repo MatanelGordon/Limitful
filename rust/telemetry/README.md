@@ -46,7 +46,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 target `limitful`: job and group events at `DEBUG`, rejections at `WARN`,
 lifecycle and capacity changes at `INFO`, samples and credits at `TRACE`. Fields
 include `controller_id`, `job_id`, `queued_for_seconds`, `duration_seconds`,
-`outcome` and `reason`. Durations are numbers of seconds.
+`outcome` and `reason`. Durations are numbers of seconds. An event newer than
+this crate is recorded whole, in one field named `event`.
 
 Every event is a root event, outside any span: a controller often delivers a
 job's event on another job's task, so the current span may belong to another
@@ -68,7 +69,12 @@ request. Find a job's events by `job_id`.
 Counters and histograms come from `metrics::controller_listener(component)`;
 the gauges from `metrics::record_rate_snapshot(component, &snapshot)`. A gauge
 keeps the value it was last set to, so record one more snapshot after the
-controller has closed.
+controller has closed. A task that records snapshots in a loop holds a handle,
+which keeps the controller alive: close the controller, or abort the task.
+
+Give each controller a `component` of its own. The gauges of one `component`
+hold the values of the controller recorded last, while the counters and
+histograms of controllers that share one add up.
 
 Job ids, task names and group keys never become labels.
 

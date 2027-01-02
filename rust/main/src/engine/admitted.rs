@@ -5,7 +5,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::time::Instant;
+use tokio::{
+    runtime::{Handle, Id},
+    time::Instant,
+};
 
 use super::{Engine, Request, State, Step, Ticket, alarm::Alarm};
 use crate::{CancelStage, Clock, ControllerEvent, JobId, JobOutcome, RejectReason, error::Refusal};
@@ -17,8 +20,10 @@ use crate::{CancelStage, Clock, ControllerEvent, JobId, JobOutcome, RejectReason
 pub(crate) struct Admitted {
     engine: Arc<Engine>,
     ticket: Option<Arc<Ticket>>,
-    /// The job's own timer: the wait for the end of its current stage.
+    /// The job's own timer: the wait for the end of its execution.
     alarm: Alarm,
+    /// The runtime whose timer task serves this job.
+    home: Option<Id>,
     /// Set while the work is polled, and while it is dropped after it finished, so
     /// that an unwinding drop is a panic.
     pub(crate) polling: bool,
@@ -30,6 +35,7 @@ impl Admitted {
             engine,
             ticket: Some(ticket),
             alarm: Alarm::default(),
+            home: runtime_here(),
             polling: false,
         }
     }
@@ -42,14 +48,22 @@ impl Admitted {
     /// What the job's future does next: `Pending` while the job waits for its
     /// start.
     ///
-    /// The job's deadline and timeouts are timed here, by the task that polls
-    /// the job, so on that task's runtime. When the time of the current stage
-    /// is up, the engine decides under its lock what that means: a start at
-    /// that very moment wins.
+    /// A job that waits is timed by the engine's timer task on the runtime
+    /// that polls it, so a job that is polled on another runtime than before
+    /// takes its place there. Running work also has a wait of its own for its
+    /// execution timeout. When that is up, the engine decides under its lock
+    /// what it means.
     pub(crate) fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
         let Some(ticket) = &self.ticket else {
             return Poll::Pending;
         };
+        // Outside a runtime the job stays where it was served last.
+        let here = runtime_here();
+        if here.is_some() && here != self.home {
+            self.home = here;
+            let seq = ticket.seq;
+            self.engine.commit(|_, state, _| state.rehome(seq));
+        }
         let mut step = Poll::Pending;
         for _ in 0..2 {
             let look = ticket.look(cx);
@@ -58,7 +72,9 @@ impl Admitted {
                 self.alarm.clear();
                 return step;
             }
-            if !self.alarm.poll(look.due, &**self.engine.clock(), cx) {
+            // A job that waits needs no sleep of its own (D-166).
+            let due = look.due.filter(|_| step.is_ready());
+            if !self.alarm.poll(due, &**self.engine.clock(), cx) {
                 return step;
             }
             self.engine.catch_up();
@@ -92,6 +108,10 @@ impl Admitted {
     }
 }
 
+fn runtime_here() -> Option<Id> {
+    Handle::try_current().ok().map(|handle| handle.id())
+}
+
 impl Drop for Admitted {
     fn drop(&mut self) {
         if self.polling {
@@ -108,6 +128,17 @@ pub(crate) trait Admission: Send + Sync {
 
     /// The clock that times jobs admitted here.
     fn clock(&self) -> Arc<dyn Clock>;
+
+    /// The clock that will time a job submitted now, for a call that reads its
+    /// deadline before it submits. A dynamic group makes the key's child first,
+    /// so a refusal can already be decided here: it is announced and returned.
+    fn timeline(
+        &self,
+        _job_id: &JobId,
+        _task_name: Option<&Arc<str>>,
+    ) -> Result<Arc<dyn Clock>, Refusal> {
+        Ok(self.clock())
+    }
 
     /// Counts and announces a refusal decided before submission, and returns it.
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal;

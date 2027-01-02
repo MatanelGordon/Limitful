@@ -87,16 +87,21 @@
 //!   read a [`Clock`], which is tokio's clock unless you pass another one.
 //!   Under `#[tokio::test(start_paused = true)]` every timeout is virtual, and
 //!   [`ManualClock`] moves only when a test says so.
-//! - **A job's timeouts run where the job runs.** A deadline and the stage
-//!   timeouts are timed by the task that awaits the job, on that task's
-//!   runtime. A controller shared by several runtimes depends on none of them
-//!   in particular: one that is idle, blocked or gone delays nothing.
+//! - **Timeouts run where the jobs run.** A controller keeps one timer task on
+//!   each runtime that has a job of it. The task applies the deadlines and stage
+//!   timeouts that are due, also for a queued job whose future is not polled;
+//!   running work times its own execution timeout as well. So a controller
+//!   shared by several runtimes depends on none of them in particular: one that
+//!   is idle, blocked or gone delays no timeout of a job that is awaited
+//!   elsewhere. A job on an idle runtime still holds what it was given: once it
+//!   is granted a slot it keeps it until it is polled or dropped, and jobs of
+//!   other runtimes wait for that slot.
 //! - **Nothing runs before first use.** A builder spawns nothing and needs no
-//!   runtime. Jobs with a deadline or a timeout, every job of a
-//!   [`ThroughputController`] and every item of an [`AsyncAccumulator`] must
-//!   be submitted from inside a tokio runtime with time enabled. A controller
-//!   refuses such a job anywhere else with [`Error::InvalidJobOptions`], so a
-//!   timeout is never silently off.
+//!   runtime. Jobs with a deadline or a timeout, jobs of a controller with a
+//!   grace period or a sampler, every job of a [`ThroughputController`] and
+//!   every item of an [`AsyncAccumulator`] must be submitted from inside a
+//!   tokio runtime with time enabled. A controller refuses such a job anywhere
+//!   else with [`Error::InvalidJobOptions`], so a timeout is never silently off.
 //!
 //! # Shutdown
 //!

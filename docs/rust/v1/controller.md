@@ -540,19 +540,26 @@ just before launch, where an expired deadline is a `QueueWait` timeout, also
 for a caller that is still waiting for queue room. A `RateController` rejects
 at submission only a deadline that has already passed.
 
-**A job times itself.** Its deadline and its timeouts are timed by the task
-that awaits the job (`run`), or by the job's own task (`spawn`), on that
-task's runtime. No other runtime is involved, so a controller shared by
-several runtimes keeps every timeout when one of them is idle, blocked or
-shut down. Two things follow:
+**Each runtime times its jobs.** A controller keeps one timer task on each
+runtime that has a job of it, whether that job was spawned there or is awaited
+there. The task sleeps until the next moment at which something is due: a
+deadline or a stage timeout, the next eligible start, the end of a grace
+period, or a sample. So queued jobs share one armed wake-up on a runtime
+([D-166](../../decisions.md#d-166-throughputcontroller-uses-one-bounded-event-driven-scheduler));
+only running work also has a sleep of its own, for its execution timeout. Each
+task acts for the whole controller, so a controller shared by several runtimes
+keeps every timeout when one of them is idle, blocked or shut down. A future
+that moves to another runtime takes its job's timers with it at its next poll.
+Two things follow:
 
 - A job with a deadline, or on a controller with a timeout, a grace period, a
   sampler or a throughput limit, must be submitted from inside a tokio
   runtime. Outside one it is refused with `InvalidJobOptions`.
 - A `run` future that is not polled does not report its timeout until it is
-  polled again. Its job still never starts late, and it holds no place
-  against a newcomer: the controller takes out what is overdue at its next
-  change and announces it then.
+  polled again. A queued or waiting job is still taken out and announced when
+  its time is up, as long as its runtime, or another one with a job of the
+  controller, is driven. A running job keeps its slot until its work is
+  dropped, which takes a poll.
 
 ## Errors and outcomes
 
@@ -707,7 +714,8 @@ It returns `None` when:
 - the `global_concurrency` ceiling of a dynamic group controller has no room.
 
 `can_start_now` is `false` for options that submission would refuse: a
-`deadline` that has passed, or a token that has fired. `estimated_start_at`
+`deadline` that has passed, a token that has fired, or a job that needs a timer
+where nothing can time it (then there is no estimate either). `estimated_start_at`
 does not look at the deadline, so it still reports a start that lies after it;
 that is what lets you tell a client how long to wait.
 
@@ -789,6 +797,12 @@ It has no default, and zero is a `ConfigError::Invalid`. It counts from the
 first `close` call. Work that finishes within the period returns its own result.
 With no period, `Drain` waits for the work without a limit.
 A dropped job's event carries `CancelCause::Shutdown`.
+
+`closed()` of a `RateController` or a `ThroughputController` times the shutdown
+too, so queued jobs on a runtime that nobody drives are cancelled when the
+period ends, whoever called `close`.
+Running work on such a runtime cannot be dropped until it is polled again, and
+`closed()` waits for it.
 
 **The creator closes; borrowers never do.** Every clone can call `close`,
 because a handle is one `Clone` type, so this is a convention, the same one

@@ -157,6 +157,10 @@ impl Engine {
     /// Removes every job that must not start any more but still holds a place,
     /// in the queue or outside it. Returns whether there was one.
     pub(super) fn drop_stale(&self, state: &mut State, effects: &mut Effects) -> bool {
+        // A refusal at a full queue costs no walk through it for nothing.
+        if !state.may_hold_stale_jobs() {
+            return false;
+        }
         let outside = state.waiting.iter();
         let places: Vec<u64> = state.queue.iter().chain(outside).collect();
         let mut any = false;
@@ -204,5 +208,54 @@ impl Engine {
         };
         self.remove_unstarted(state, effects, seq, refusal, outcome);
         true
+    }
+}
+
+impl State {
+    /// Whether a job that holds a place may be one that must not start any
+    /// more: its time is up, or it can have been given up without a word.
+    fn may_hold_stale_jobs(&self) -> bool {
+        let overdue = |&(at, _): &(Instant, u64)| at < self.now;
+        !self.revocable.is_empty() || self.expiries.first().is_some_and(overdue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        JobOptions, ManualClock,
+        builder::QueueOptions,
+        controller::request,
+        engine::{Admission, Gate},
+        events::Hub,
+    };
+
+    // QA-006: a full queue of jobs that nothing can take away is not searched
+    // for stale ones, and one with a token makes it worth a look until it leaves
+    #[test]
+    fn only_jobs_that_can_go_stale_are_worth_a_search() {
+        let settings = QueueOptions::new(4).settings("owner".into(), None);
+        let gate = Gate::Slots {
+            limit: 1,
+            effective: 1,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let engine = Engine::new(settings, gate, clock, Hub::new(None), None, None);
+        let admit = |options| Arc::clone(&engine).admit(request(options));
+        let searched = || engine.lock().may_hold_stale_jobs();
+        let token = CancellationToken::new();
+        let with_token = || JobOptions::new().cancellation(token.clone());
+        let running = admit(with_token()).ok();
+        assert!(!searched(), "running work is not in the queue");
+        let plain = admit(JobOptions::new()).ok();
+        assert!(!searched());
+        let revocable = admit(with_token()).ok();
+        assert!(searched());
+        drop(revocable);
+        assert!(!searched(), "it left");
+        drop((plain, running));
     }
 }

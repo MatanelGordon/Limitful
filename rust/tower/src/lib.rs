@@ -58,6 +58,12 @@
 //! layer outside this one needs a boxed error, see
 //! [Order of layers](#order-of-layers).
 //!
+//! A server answers a failed service in its own way. tonic turns the error of
+//! a layer into a gRPC status only when the error is a `tonic::Status`, or has
+//! one as a source; for any other error it resets the stream, and the client
+//! sees no status and no message. So as a layer of a tonic server, put
+//! `.map_err(..)` to a `Status` directly outside this layer.
+//!
 //! # Cancellation
 //!
 //! Dropping the response future cancels the request, as a server does when its
@@ -109,9 +115,12 @@ struct ReadmeExamples;
 /// Puts every service it wraps behind one controller.
 ///
 /// The layer holds a handle to the controller, so all services made by it, and
-/// all their clones, share the controller's slots and queue. `C` is any Limitful
-/// controller, for example [`RateController`](limitful::RateController) or
-/// [`ThroughputController`](limitful::ThroughputController).
+/// all their clones, share the controller's slots and queue. `C` is anything
+/// that implements [`Controller`]: a
+/// [`RateController`](limitful::RateController), a
+/// [`ThroughputController`](limitful::ThroughputController), or the handle of
+/// one group of a [`DynamicGroupController`](limitful::DynamicGroupController),
+/// which its [`group`](limitful::DynamicGroupController::group) returns.
 ///
 /// The limit is the controller's, so the layer takes a controller and not a
 /// number:
@@ -119,6 +128,47 @@ struct ReadmeExamples;
 /// ```compile_fail
 /// let layer = limitful_tower::ControllerLayer::new(8_usize);
 /// ```
+///
+/// # Dynamic groups
+///
+/// A `DynamicGroupController` itself is not a [`Controller`], because each of
+/// its jobs names a group, and a layer has no key to name one with:
+///
+/// ```compile_fail
+/// use limitful::{DynamicGroupController, GroupPolicy};
+/// use limitful_tower::ControllerLayer;
+/// use std::time::Duration;
+///
+/// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+///     .idle_time_to_live(Duration::from_secs(600))
+///     .max_active_groups(5_000)
+///     .build()
+///     .unwrap();
+/// let layer = ControllerLayer::new(tenants); // which group?
+/// ```
+///
+/// The handle of one group is a `Controller`, and puts that group in front of
+/// a service:
+///
+/// ```
+/// use limitful::{DynamicGroupController, GroupPolicy};
+/// use limitful_tower::ControllerLayer;
+/// use std::time::Duration;
+///
+/// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+///     .idle_time_to_live(Duration::from_secs(600))
+///     .max_active_groups(5_000)
+///     .build()
+///     .unwrap();
+/// let layer = ControllerLayer::new(tenants.group(42)); // tenant 42's budget
+/// # let _ = layer;
+/// ```
+///
+/// To choose the group from each request, as a limit for each tenant does,
+/// call the controller in a middleware of your own: the
+/// [per-tenant recipe] shows it for axum.
+///
+/// [per-tenant recipe]: https://github.com/MatanelGordon/Limitful/blob/master/docs/rust/v1/dynamic-group-controller.md#per-tenant-concurrency-under-a-global-ceiling-in-axum
 #[derive(Clone, Debug)]
 pub struct ControllerLayer<C> {
     controller: C,

@@ -27,7 +27,7 @@ tracing = { workspace = true, features = ["std"], optional = true }
 [dev-dependencies]
 limitful.workspace = true
 metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 tracing = { workspace = true, features = ["std"] }
 
 [package.metadata.docs.rs]

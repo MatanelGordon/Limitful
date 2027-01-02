@@ -18,8 +18,10 @@
 //!
 //! # Events
 //!
-//! Every event carries `controller_id`. The job events also carry `job_id`, and
-//! `task_name` and `group` when the job has them.
+//! Every event in this table but the last carries `controller_id`. The job
+//! events also carry `job_id`, and `task_name` and `group` when the job has
+//! them. A variant newer than this crate is recorded whole, in the one field
+//! `event`.
 //!
 //! | Controller event | Level | Message | Other fields |
 //! | --- | --- | --- | --- |

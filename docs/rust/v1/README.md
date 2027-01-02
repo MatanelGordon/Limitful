@@ -358,12 +358,12 @@ explicit steps:
 - **Timers follow tokio time** (`TokioClock`), so `#[tokio::test(start_paused = true)]`
   makes every timeout virtual. A late timer delays a start; it never starts
   early or bursts to catch up.
-- **A job's timeouts run where the job runs.** Its deadline and stage timeouts
-  are timed by the task that awaits it (`run`), or by its own task (`spawn`),
-  on that task's runtime. Another runtime that is idle, blocked or gone delays
-  nothing, so one controller can serve several runtimes. A job that needs a
-  timer must be submitted from inside a runtime
-  ([timers](./building-blocks.md#timers)).
+- **A job's timeouts run where the job runs.** A timer task on the runtime
+  that awaits or spawned the job applies its deadline and stage timeouts.
+  Another runtime that is idle, blocked or gone delays no timeout of it, so one
+  controller can serve several runtimes; a job on an idle runtime does keep the
+  slot it was granted. A job that needs a timer must be submitted from inside a
+  runtime ([timers](./building-blocks.md#timers)).
 - **Nothing runs before first use.** Builders spawn nothing. `Probe` and
   `RedisHealthcheck`, which come after v1, say `.spawn()` because they start tasks.
 - **Asyncband is used privately.** Shared outcomes and `closed()` use

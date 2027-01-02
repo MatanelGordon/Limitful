@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::{convert::Infallible, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use common::recorder::{gauge, read, series};
 use limitful::{ControllerState, RateController, Shutdown};
@@ -125,4 +125,43 @@ async fn without_a_recorder_the_controller_works_as_without_the_adapter() {
     assert_eq!(with_adapter, outcomes(plain, false).await);
     assert_eq!(with_adapter.0.0, Err(limitful::Error::QueueFull));
     assert_eq!(with_adapter.2, 0);
+}
+
+// Review R09b-5. What the docs of the loop say: it owns a handle, so a
+// controller that is dropped and never closed lives on in it and is still
+// recorded. Aborting the task lets go of the controller
+#[tokio::test(start_paused = true)]
+async fn the_documented_loop_holds_its_controller_until_the_task_is_aborted() {
+    let recorder = DebuggingRecorder::new();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let owned = Arc::new(());
+    let alive = Arc::downgrade(&owned);
+    let limit = RateController::builder(2)
+        .on_event(move |_| {
+            let _ = &owned;
+        })
+        .build()
+        .unwrap();
+    let exporting = export(limit.clone());
+
+    drop(limit);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert!(!exporting.is_finished(), "the loop ends on close only");
+    assert!(alive.upgrade().is_some(), "the loop holds a handle");
+    let recorded = read(&recorder);
+    let component = [("component", "payments")];
+    assert_eq!(
+        recorded[&series("limitful_effective_concurrency", component)],
+        gauge(2.0)
+    );
+
+    exporting.abort();
+    let ended = tokio::time::timeout(Duration::from_secs(60), exporting).await;
+    assert!(
+        ended
+            .expect("an aborted task ends")
+            .unwrap_err()
+            .is_cancelled()
+    );
+    assert!(alive.upgrade().is_none());
 }

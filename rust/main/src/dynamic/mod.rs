@@ -152,11 +152,16 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// submissions for the same key block their thread until it returns, and
     /// then use the group it made.
     ///
-    /// It may use the controller for other keys. A submission made from inside
-    /// it never waits for a group that is being configured, though: for the key
-    /// it is asked about, or for a key that another thread is configuring at
-    /// that moment, the submission is refused with
-    /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration).
+    /// It may use the controller for other keys, and that may create their
+    /// groups. Work for a key that is still being configured is refused with
+    /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration)
+    /// instead of waiting for it. Inside it,
+    /// [`can_start_now`](DynamicGroup::can_start_now) and
+    /// [`estimated_start_at`](DynamicGroup::estimated_start_at) for a key with no
+    /// group do not ask it, and answer `false` and `None`.
+    /// Do not make it wait for another thread that uses the controller
+    /// for the same key (a thread it starts and joins, say): that thread waits
+    /// for the group, and neither ever returns.
     ///
     /// Only a key with a usable policy can make an idle group leave: at the
     /// group limit, a key that is refused, or for which `configure_group`
@@ -355,6 +360,12 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// created.
     ///
     /// A later `CancelPending` escalates a drain. Any other repeat does nothing.
+    ///
+    /// # Panics
+    ///
+    /// If a group's clock panics while the groups are told, the panic comes out
+    /// of this call after every other group has been told. Call `close` again
+    /// to tell the group that was left out.
     pub fn close(&self, mode: Shutdown) {
         self.owner.close(mode);
     }

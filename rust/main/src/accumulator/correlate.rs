@@ -37,8 +37,8 @@ pub(super) enum Raw<T, E> {
     Violation(Arc<str>),
     /// The injected controller stopped the batch while it ran.
     Stopped(Refusal),
-    /// The batch function panicked.
-    Panicked(Option<Arc<str>>),
+    /// A function of the caller panicked: which one, and its message.
+    Panicked(Arc<str>),
 }
 
 impl<I, T, E> Correlation<I, T, E> {

@@ -135,12 +135,13 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
     /// Whether a job with these options would start at once. Reserves nothing.
     fn can_start_now(&self, options: &JobOptions) -> bool {
         // A deadline already passed or a token already fired refuses the job.
-        let now = self.admission(sealed::Token).clock().now();
-        let start_by = options.deadline.and_then(|deadline| deadline.resolve(now));
+        // Only a deadline that names a moment can have passed, so only then is
+        // the clock asked for.
         let cancelled = options.cancellation.as_ref();
+        let moment = options.deadline.and_then(crate::StartDeadline::instant);
         self.estimate(options, sealed::Token) == Some(Duration::ZERO)
-            && start_by.is_none_or(|start_by| start_by >= now)
             && !cancelled.is_some_and(crate::CancellationToken::is_cancelled)
+            && moment.is_none_or(|by| by >= self.admission(sealed::Token).clock().now())
     }
 
     /// When a job with these options would start, if that can be said honestly.
@@ -169,14 +170,14 @@ macro_rules! admission_methods {
         /// begins, use [`spawn`](Self::spawn), or poll from a task of its own.
         ///
         /// Dropping the returned future cancels the job. Until then the job
-        /// holds its place, polled or not: running work keeps its slot, and a
-        /// timeout is noticed when the future is next polled. Drop a future
+        /// holds its place, polled or not: running work keeps its slot, and an
+        /// execution timeout stops it when the future is next polled. Drop a future
         /// you have stopped polling (the losing branch of a `select!` over a
         /// pinned future) before you ask the same controller again, or the
         /// new call may wait for the slot the old one still holds.
         ///
-        /// The job's deadline and timeouts are timed by the task that awaits
-        /// this future, on that task's runtime.
+        /// The job's deadline and timeouts are timed on the runtime of the task
+        /// that awaits this future.
         ///
         /// # Errors
         ///

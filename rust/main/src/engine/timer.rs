@@ -1,14 +1,16 @@
 //! The engine's own timer tasks: one on each runtime that has a job here.
 //!
-//! A job's deadline and timeouts are timed by the job's own future (see
-//! `alarm`). What is left has no such owner: the moment credits are back for
-//! the head of the queue, the end of the grace period, and the next sample.
-//! A task waits for the earliest of them.
+//! A task waits for the earliest moment at which time changes something: a
+//! job runs out of time, credits are back for the head of the queue, the grace
+//! period ends, or a sample is due. So a queued job is timed whether or not
+//! its future is polled, and no job that waits has a sleep of its own. Only
+//! running work also times itself (see `alarm`).
 //!
 //! Every runtime with a job here has a task of its own, and each of them does
-//! the same work for everybody. So a runtime that nobody drives, or whose
-//! thread is blocked, delays nothing for the others, and a runtime that goes
-//! away takes only its own task with it.
+//! the same work for everybody. A job counts for the runtime that polls it. So
+//! a runtime that nobody drives, or whose thread is blocked, delays no timeout
+//! of a job that is polled elsewhere, and a runtime that goes away takes only
+//! its own task with it.
 
 use std::{
     collections::HashMap,
@@ -140,11 +142,14 @@ impl Timers {
     /// The task of this runtime looked and now waits until `next`. Returns
     /// `next` if the task goes on, and `None` if it ends here: when nothing is
     /// due, or when its runtime has no job left and another task is there.
+    /// While samples are due it does not end for that reason: the other task's
+    /// runtime may not be driven, and sampling would stop with it.
     pub(super) fn retime(
         &mut self,
         runtime: Id,
         generation: u64,
         next: Option<Instant>,
+        sampling: bool,
     ) -> Option<Instant> {
         let others = self
             .homes
@@ -158,7 +163,7 @@ impl Timers {
             .as_mut()
             .filter(|task| task.generation == generation)?;
         match next {
-            Some(next) if home.jobs > 0 || !others => {
+            Some(next) if home.jobs > 0 || sampling || !others => {
                 task.until = next;
                 Some(next)
             }
@@ -320,17 +325,20 @@ mod tests {
         let tasks = started(&timers.arm(Some(due), &nobody));
         let generation = |id| tasks.iter().find(|task| task.0 == id).expect("started").1;
         timers.leave(Some(a));
+        // A task without a job stays while samples are due.
+        let sampled = timers.retime(a, generation(a), Some(due), true);
+        assert_eq!(sampled, Some(due));
         assert_eq!(
-            timers.retime(a, generation(a) + 9, Some(due)),
+            timers.retime(a, generation(a) + 9, Some(due), false),
             None,
             "not it"
         );
-        assert_eq!(timers.retime(b, generation(b), Some(due)), Some(due));
-        assert_eq!(timers.retime(a, generation(a), Some(due)), None);
+        assert_eq!(timers.retime(b, generation(b), Some(due), false), Some(due));
+        assert_eq!(timers.retime(a, generation(a), Some(due), false), None);
         timers.leave(Some(b));
-        assert_eq!(timers.retime(b, generation(b), Some(due)), Some(due));
+        assert_eq!(timers.retime(b, generation(b), Some(due), false), Some(due));
         assert_eq!(
-            timers.retime(b, generation(b), None),
+            timers.retime(b, generation(b), None, false),
             None,
             "nothing is due"
         );
