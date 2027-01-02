@@ -1,0 +1,101 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "import"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "rules": {
+    "typescript/no-explicit-any": "error",
+    "unicorn/require-module-specifiers": "off",
+    "no-unused-vars": [
+      "error",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_"
+      }
+    ],
+    "unicorn/no-array-sort": "off",
+    "typescript/no-unsafe-type-assertion": "off",
+    "typescript/consistent-return": "off"
+  },
+  "overrides": [
+    {
+      "files": ["**/src/**"],
+      "rules": {
+        "no-console": "error"
+      }
+    },
+    {
+      "files": ["main/src/**"],
+      "rules": {
+        "import/no-nodejs-modules": "error",
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "window",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "document",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "self",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "name",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "event",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "status",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "origin",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "parent",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "top",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "location",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "navigator",
+            "message": "Core also runs outside browsers."
+          },
+          {
+            "name": "localStorage",
+            "message": "Core also runs outside browsers."
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/test/**"],
+      "rules": {
+        "no-shadow": [
+          "error",
+          {
+            "allow": ["it"]
+          }
+        ],
+        "typescript/unbound-method": "off",
+        "no-underscore-dangle": "off",
+        "typescript/no-unnecessary-type-parameters": "off"
+      }
+    }
+  ]
+}

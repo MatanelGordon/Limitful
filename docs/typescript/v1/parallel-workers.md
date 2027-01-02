@@ -1,50 +1,31 @@
-# ParallelWorkers — intentionally absent from TypeScript
+# No ParallelWorkers in TypeScript
 
-> [TypeScript v1](./README.md) preserves the accepted
-> TypeScript omission recorded by D-216; it does not change the C# utility.
+The TypeScript package has no `ParallelWorkers`. Promises share one thread, so
+several "workers" in one process would not run CPU work in parallel.
 
-Limitful does not expose `ParallelWorkers` in TypeScript.
+Use what fits the need:
 
-The portable utility models several recurring workers executing in parallel and
-scales their count from samples. In ordinary JavaScript, several promise
-callbacks still execute on one event-loop thread. Naming them workers suggests
-CPU parallelism that the runtime does not provide.
-
-The TypeScript-native replacements are specific to the actual need:
-
-| Need                        | Use                                                                            |
-| --------------------------- | ------------------------------------------------------------------------------ |
-| Bound unsettled async I/O   | [`RateController`](./rate-controller.md)                                       |
-| Batch asynchronous requests | [`AsyncAccumulator`](./async-accumulator.md)                                   |
-| Refresh periodic values     | [`Probe`](./probe.md) and `ProbeScheduler`                                     |
-| Run CPU work in parallel    | A worker-thread pool such as [`Piscina`](https://github.com/piscinajs/piscina) |
-| Scale service replicas      | The deployment platform, using exported metrics                                |
+| You want to | Use |
+| --- | --- |
+| Limit asynchronous calls | [RateController](./rate-controller.md) |
+| Process a list with a limit | [`map`](./controller.md#call-a-function-for-many-items) |
+| Combine single requests into bulk calls | [AsyncAccumulator](./async-accumulator.md) |
+| Refresh a value periodically | [Probe](./probe.md) |
+| Run CPU work in parallel | A worker pool such as [Piscina](https://github.com/piscinajs/piscina) |
 
 ## Integrating a real worker pool
 
 ```ts
+import { createRateController } from "limitful";
 import Piscina from "piscina";
 
-const pool = new Piscina({
-  filename: workerModuleUrl,
-  minThreads: 1,
-  maxThreads: 8,
-});
+const pool = new Piscina({ filename: workerFile, maxThreads: 8 });
+const controller = createRateController({ concurrency: 16, maxQueued: 1_000 });
 
-const submissions = createRateController({
-  concurrency: 16,
-  maxQueued: 1_000,
-});
-
-const hashFile = submissions.wrap(
+const hashFile = controller.wrap(
   ({ path }: Readonly<{ path: string }>, { signal }) =>
     pool.run({ path }, { signal }),
 );
 ```
 
-The pool owns threads, worker failure, and CPU scheduling. Limitful optionally
-bounds admission into it. This boundary is honest about which component creates
-parallel execution.
-
-No `@limitful/node` worker abstraction should ship until there is a concrete
-cross-pool contract that adds value beyond established worker-pool libraries.
+The pool owns the threads. Limitful only limits how much work goes into it.
