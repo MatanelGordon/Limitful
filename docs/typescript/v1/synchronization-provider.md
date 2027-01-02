@@ -20,9 +20,8 @@ const writes = createRateController({
 queue.
 
 `createInMemorySynchronization()` shares limits within **one process**. To share
-them between processes, use a provider with a backend. The one for
-[Redis](./redis-synchronization.md) is not available yet. You can also
-[write your own](#write-a-provider).
+them between processes, use [`@limitful/redis`](./redis-synchronization.md), or
+[write your own provider](#write-a-provider).
 
 Without `synchronization`, nothing is shared and no scope is asked. The
 language-neutral rules are in

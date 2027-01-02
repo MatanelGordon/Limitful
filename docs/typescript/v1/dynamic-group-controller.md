@@ -178,7 +178,6 @@ or its own [adaptive policy](./adaptive-capacity-policy.md), but not both.
 Give every group a scope of its own. Groups with the same scope would share one
 limit.
 
-<!-- dx: later -->
 ```ts
 const synchronization = createInMemorySynchronization();
 
@@ -194,7 +193,6 @@ const controller = createDynamicGroupController({
 });
 ```
 
-<!-- dx: later -->
 ```ts
 const controller = createDynamicGroupController({
   groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,

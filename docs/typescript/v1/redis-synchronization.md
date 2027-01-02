@@ -49,7 +49,19 @@ time, so the clocks of the machines are never compared.
 
 Create the healthcheck separately to use several synchronizers in one process:
 
+<!-- dx: continues -->
 ```ts
+import {
+  createThroughputController,
+  milliseconds,
+  minutes,
+  seconds,
+} from "limitful";
+import {
+  createLooseRedisSynchronization,
+  createRedisHealthcheck,
+} from "@limitful/redis";
+
 const healthcheck = createRedisHealthcheck({
   adapter: createNodeRedisAdapter(redisClient),
   keyPrefix: "billing:limitful",
@@ -88,6 +100,7 @@ counts from the next sample, so that a restart does not change every share twice
 
 ## Advanced: groups, outage policy and events
 
+<!-- dx: continues -->
 ```ts
 const synchronization = createRedisSynchronization({
   adapter: createNodeRedisAdapter(redisClient),
