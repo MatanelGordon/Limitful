@@ -12,8 +12,8 @@ import (
 	limitful "github.com/MatanelGordon/Limitful/go"
 )
 
-// is returns a match function for one routing value.
-func is(want string) func(string) bool { return func(got string) bool { return got == want } }
+// input returns a match function for one routing value.
+func input(want string) func(string) bool { return func(got string) bool { return got == want } }
 
 // newGrouped returns a controller, failing the test when it is refused.
 func newGrouped(t testing.TB, groups []limitful.Group[string], options ...limitful.GroupedOption) *limitful.GroupedRateController[string] {
@@ -28,21 +28,24 @@ func newGrouped(t testing.TB, groups []limitful.Group[string], options ...limitf
 // cardAndBank returns groups "card" and "bank" with these limits.
 func cardAndBank(card, bank int, options ...limitful.GroupOption) []limitful.Group[string] {
 	return []limitful.Group[string]{
-		limitful.NewGroup("card", card, is("card"), options...),
-		limitful.NewGroup("bank", bank, is("bank"), options...),
+		limitful.NewGroup("card", card, input("card"), options...),
+		limitful.NewGroup("bank", bank, input("bank"), options...),
 	}
 }
 
-// order records which jobs ran, in the order they started.
-type order chan string
+// elapse lets virtual time pass. Use it only inside a synctest bubble.
+func elapse(d time.Duration) { <-time.After(d) }
+
+// startLog records which jobs ran, in the order they started.
+type startLog chan string
 
 // job returns a job that records name when it starts.
-func (o order) job(name string) func(context.Context) error {
+func (o startLog) job(name string) func(context.Context) error {
 	return func(context.Context) error { o <- name; return nil }
 }
 
 // want checks and forgets what has been recorded.
-func (o order) want(t *testing.T, want ...string) {
+func (o startLog) want(t *testing.T, want ...string) {
 	t.Helper()
 	var got []string
 	for len(o) > 0 {
@@ -128,8 +131,8 @@ func TestRouting(t *testing.T) {
 		limitful.NewGroup("short", 1, func(s string) bool { return len(s) < 3 }),
 		limitful.NewGroup("rest", 1, func(string) bool { return false }),
 	}, limitful.WithDefaultGroup("rest"), limitful.WithObserver(seen.observe))
-	for _, input := range []string{"AB", "ab", "ABC", "abc"} {
-		wantNil(t, c.For(input).Do(t.Context(), nothing))
+	for _, text := range []string{"AB", "ab", "ABC", "abc"} {
+		wantNil(t, c.For(text).Do(t.Context(), nothing))
 	}
 	c.Close(limitful.Drain)
 	var groups []string
@@ -147,7 +150,7 @@ func TestRouting(t *testing.T) {
 func TestInputWithoutGroup(t *testing.T) {
 	seen := &recorder{}
 	c := newGrouped(t, []limitful.Group[string]{
-		limitful.NewGroup("card", 1, is("card")),
+		limitful.NewGroup("card", 1, input("card")),
 		limitful.NewGroup("broken", 1, func(s string) bool {
 			if s == "boom" {
 				panic("boom")
@@ -198,7 +201,7 @@ func TestLongestWaitingJobGoesFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newGrouped(t, cardAndBank(5, 5), limitful.WithGlobalConcurrency(1))
 		running := hold(t.Context(), c.For("card"))
-		started := make(order, 10)
+		started := make(startLog, 10)
 		jobs := []string{"bank 1", "card 1", "card 2", "bank 2", "card 3"}
 		for _, job := range jobs {
 			submit(t.Context(), c.For(job[:4]), started.job(job))
@@ -216,7 +219,7 @@ func TestFullGroupHoldsNobodyBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newGrouped(t, cardAndBank(1, 2), limitful.WithGlobalConcurrency(2))
 		card, bank := hold(t.Context(), c.For("card")), hold(t.Context(), c.For("bank"))
-		started := make(order, 10)
+		started := make(startLog, 10)
 		for _, job := range []string{"card 1", "bank 1", "bank 2"} {
 			submit(t.Context(), c.For(job[:4]), started.job(job))
 			synctest.Wait()
@@ -301,7 +304,7 @@ func TestBusyGroupStarvesNobody(t *testing.T) {
 				if urgent++; urgent < 50 {
 					next()
 				}
-				time.Sleep(time.Second)
+				elapse(time.Second)
 				return nil
 			})
 		}
@@ -309,7 +312,7 @@ func TestBusyGroupStarvesNobody(t *testing.T) {
 		next()
 		synctest.Wait()
 		running.finish(nil)
-		time.Sleep(time.Hour)
+		elapse(time.Hour)
 		if len(overtaken) != 2 || overtaken["bank"] > 0 || overtaken["card"] > 8 {
 			t.Errorf("overtaken by %v urgent jobs", overtaken)
 		}
@@ -427,9 +430,9 @@ func TestSampledGroup(t *testing.T) {
 		seen := &recorder{}
 		want := 1
 		c := newGrouped(t, []limitful.Group[string]{
-			limitful.NewGroup("card", 3, is("card"), limitful.WithMaxScalingDelta(3),
+			limitful.NewGroup("card", 3, input("card"), limitful.WithMaxScalingDelta(3),
 				limitful.WithSample(func(context.Context, limitful.WorkerSnapshot) (int, error) { return want, nil })),
-			limitful.NewGroup("bank", 1, is("bank")),
+			limitful.NewGroup("bank", 1, input("bank")),
 		}, limitful.WithObserver(seen.observe))
 		first := hold(t.Context(), c.For("card"))
 		synctest.Wait()
@@ -454,13 +457,13 @@ func TestGroupsAreFixed(t *testing.T) {
 	groups := cardAndBank(1, 1)
 	c := newGrouped(t, groups)
 	defer c.Close(limitful.Drain)
-	groups[0] = limitful.NewGroup("cash", 1, is("cash"))
+	groups[0] = limitful.NewGroup("cash", 1, input("cash"))
 	wantNil(t, c.For("card").Do(t.Context(), nothing))
 	wantRefusal(t, c.For("cash").Do(t.Context(), mustNotRun(t)), limitful.ErrUnmatchedGroup, "")
 }
 
 func TestGroupedConfiguration(t *testing.T) {
-	good := limitful.NewGroup("good", 1, is("good"))
+	good := limitful.NewGroup("good", 1, input("good"))
 	one := func(concurrency int, match func(string) bool, options ...limitful.GroupOption) []limitful.Group[string] {
 		return []limitful.Group[string]{good, limitful.NewGroup("a", concurrency, match, options...)}
 	}
@@ -471,16 +474,16 @@ func TestGroupedConfiguration(t *testing.T) {
 	}{
 		"no groups":            {nil, nil, "groups"},
 		"zero group":           {[]limitful.Group[string]{good, {}}, nil, "group 2 has no name"},
-		"empty name":           {[]limitful.Group[string]{limitful.NewGroup("", 1, is(""))}, nil, "group 1 has no name"},
+		"empty name":           {[]limitful.Group[string]{limitful.NewGroup("", 1, input(""))}, nil, "group 1 has no name"},
 		"duplicate name":       {[]limitful.Group[string]{good, good}, nil, `"good" is defined twice`},
-		"no concurrency":       {one(0, is("a")), nil, "concurrency"},
+		"no concurrency":       {one(0, input("a")), nil, "concurrency"},
 		"no match":             {one(1, nil), nil, "match"},
-		"zero bound":           {one(1, is("a"), limitful.QueueBound{}), nil, `group "a": MaxQueued`},
-		"nil option":           {one(1, is("a"), nil), nil, "option 1"},
-		"wait without bound":   {one(1, is("a"), limitful.WithOverflow(limitful.Wait)), nil, "WithMaxWaiting"},
-		"interval, no sampler": {one(1, is("a"), limitful.WithSampleInterval(1)), nil, "WithSample"},
-		"unknown default":      {one(1, is("a")), []limitful.GroupedOption{limitful.WithDefaultGroup("bad")}, `no group "bad"`},
-		"no global slots":      {one(1, is("a")), []limitful.GroupedOption{limitful.WithGlobalConcurrency(0)}, "WithGlobalConcurrency"},
+		"zero bound":           {one(1, input("a"), limitful.QueueBound{}), nil, `group "a": MaxQueued`},
+		"nil option":           {one(1, input("a"), nil), nil, "option 1"},
+		"wait without bound":   {one(1, input("a"), limitful.WithOverflow(limitful.Wait)), nil, "WithMaxWaiting"},
+		"interval, no sampler": {one(1, input("a"), limitful.WithSampleInterval(1)), nil, "WithSample"},
+		"unknown default":      {one(1, input("a")), []limitful.GroupedOption{limitful.WithDefaultGroup("bad")}, `no group "bad"`},
+		"no global slots":      {one(1, input("a")), []limitful.GroupedOption{limitful.WithGlobalConcurrency(0)}, "WithGlobalConcurrency"},
 	} {
 		c, err := limitful.NewGroupedRateController(test.groups, test.options...)
 		if c != nil || !errors.Is(err, limitful.ErrInvalidConfig) || !strings.Contains(err.Error(), test.want) {
