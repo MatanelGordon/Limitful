@@ -17,7 +17,6 @@ tokio = { version = "1", features = ["macros", "rt"] }
 
 ```rust
 use limitful::RateController;
-use limitful_telemetry::{metrics, tracing};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,16 +25,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .name("payments")
         .max_queued(1_000)
         // Counters and histograms, labelled component="payments".
-        .on_event(metrics::controller_listener("payments"))
+        .on_event(limitful_telemetry::metrics::controller_listener("payments"))
         .build()?;
     // One `tracing` event per controller event, under the target `limitful`.
-    limit.subscribe(tracing::controller_listener()).detach();
+    limit
+        .subscribe(limitful_telemetry::tracing::controller_listener())
+        .detach();
 
     let answer = limit.run(async { Ok::<_, std::io::Error>(42) }).await?;
     assert_eq!(answer, 42);
 
     // Gauges come from a snapshot, whenever you want fresh values.
-    metrics::record_rate_snapshot("payments", &limit.snapshot());
+    limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot());
     Ok(())
 }
 ```

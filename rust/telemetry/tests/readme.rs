@@ -40,7 +40,7 @@ fn the_dependency_list_names_every_crate_the_example_uses() {
         .collect();
     let used = crates_used(block("rust"));
     assert!(
-        used.contains("limitful_telemetry") && used.contains("tokio"),
+        used.contains("limitful") && used.contains("tokio"),
         "the example was not read: {used:?}"
     );
 
@@ -49,4 +49,22 @@ fn the_dependency_list_names_every_crate_the_example_uses() {
         missing.is_empty(),
         "the example uses {missing:?}, which [dependencies] does not list"
     );
+}
+
+// The modules are named after the facades. An example that imports one of them
+// hides the reader's own `tracing::info!` or `metrics::counter!` in that file
+#[test]
+fn the_example_does_not_import_a_name_that_hides_a_facade() {
+    for line in block("rust").lines().map(str::trim) {
+        let Some(import) = line.strip_prefix("use limitful_telemetry::") else {
+            continue;
+        };
+        let names = import.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'));
+        for name in names {
+            assert!(
+                !["tracing", "metrics"].contains(&name),
+                "`{line}` shadows the `{name}` crate"
+            );
+        }
+    }
 }
