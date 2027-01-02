@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CancelStage, Error, Run,
-    engine::{Admission, Request},
+    engine::{Admission, Request, Watch},
     error::Refusal,
 };
 
@@ -26,13 +26,21 @@ use crate::{
 pub struct JobHandle<T, E> {
     task: JoinHandle<Result<Result<T, E>, Refusal>>,
     cancellation: CancellationToken,
+    /// Absent if the job was refused.
+    watch: Option<Watch>,
 }
 
 impl<T, E> JobHandle<T, E> {
     /// Cancels the job: a queued job never runs, and running work is dropped.
     /// The handle then resolves to [`Error::Cancelled`].
+    ///
+    /// A queued job leaves the queue before this returns, so its place is free
+    /// for the next one.
     pub fn cancel(&self) {
         self.cancellation.cancel();
+        if let Some(watch) = &self.watch {
+            watch.review();
+        }
     }
 
     /// Lets the job finish on its own.
@@ -93,11 +101,16 @@ where
     request.options.cancellation = Some(cancellation.clone());
     let mut run = Box::pin(Run::new(admission, request, work));
     let submitted = run.as_mut().submit();
+    let watch = run.watch();
     let task = runtime.spawn(async move {
         match submitted {
             Ok(()) => poll_fn(|cx| run.as_mut().poll_outcome(cx)).await,
             Err(refusal) => Err(refusal),
         }
     });
-    JobHandle { task, cancellation }
+    JobHandle {
+        task,
+        cancellation,
+        watch,
+    }
 }
