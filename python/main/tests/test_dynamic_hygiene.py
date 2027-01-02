@@ -13,7 +13,6 @@ from limitful import (
     GroupEvicted,
     InvalidJobOptionsError,
     LimitfulEvent,
-    SlidingWindow,
     Wait,
 )
 from limitful._dynamic._controller import EXPIRY_SLICE
@@ -29,8 +28,6 @@ def members(controller: DynamicGroupController) -> int:
 
 
 def bad_config(kind: str, other: ManualClock) -> GroupConfig:
-    if kind == "throughput":
-        return GroupConfig.throughput(1, 1.0, strategy=SlidingWindow(), max_queued=1)
     if kind == "clock":
         return GroupConfig.rate(1, max_queued=1, clock=other)
     if kind == "raises":
@@ -40,7 +37,7 @@ def bad_config(kind: str, other: ManualClock) -> GroupConfig:
 
 
 # A scheduler attaches itself when built, so a refused config must not build one.
-@pytest.mark.parametrize("kind", ["throughput", "clock", "raises", "nonsense"])
+@pytest.mark.parametrize("kind", ["clock", "raises", "nonsense"])
 async def test_a_refused_config_leaves_no_scheduler_behind(kind: str, clock: ManualClock) -> None:
     other = ManualClock()
     controller = build(lambda key: bad_config(kind, other), clock=clock)

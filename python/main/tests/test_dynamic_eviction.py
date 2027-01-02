@@ -16,6 +16,7 @@ from limitful import (
     GroupCreated,
     GroupEvicted,
     JobFinished,
+    RateControllerSnapshot,
     TimedOutError,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
@@ -263,7 +264,8 @@ async def test_a_returning_group_is_configured_again(clock: ManualClock) -> None
     second = controller.group_snapshot("acme")
 
     assert configure.keys == ["acme", "acme"]
-    assert first is not None and second is not None
+    assert isinstance(first, RateControllerSnapshot)
+    assert isinstance(second, RateControllerSnapshot)
     assert (first.concurrency, second.concurrency) == (1, 3)
     assert second.totals.succeeded == 1  # a returning group starts afresh
     await controller.aclose()

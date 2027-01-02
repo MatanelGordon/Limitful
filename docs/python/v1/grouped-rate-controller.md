@@ -260,6 +260,8 @@ asyncio.run(main())
 | Queue scope (one queue per group or a partitioned shared queue) | — | `Undecided` ([open item](../../utilities/grouped-rate-controller.md#open-items)) | Internal |
 | Reserved shares | — | Deferred ([D-132](../../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)) | Not available |
 
+**Not wired yet:** `synchronization=` is refused with `ValueError`.
+
 `wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
 `run(fn, *args, group, **job_options)`. `cost` is rejected as on `RateController`.
 `deduplicate_by` and `share_job_by` are exclusive

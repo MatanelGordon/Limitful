@@ -157,7 +157,7 @@ async def test_wrap_refuses_a_group_by_that_cannot_give_a_name() -> None:
         with pytest.raises(TypeError, match="synchronous"):
             limits.wrap(_echo, group_by=later)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="group_by"):
-            limits.wrap(_echo, group_by="free")  # type: ignore[arg-type]
+            limits.wrap(_echo, group_by="free")  # type: ignore[call-overload]
 
 
 async def test_an_enum_group_name_is_its_value(recorder: EventRecorder) -> None:
@@ -216,7 +216,7 @@ async def test_submission_mistakes_are_named() -> None:
         with pytest.raises(TypeError, match="group"):
             await limits.run(_echo, "x")  # type: ignore[call-arg]
         with pytest.raises(TypeError, match="takes a function"):
-            limits.wrap(3, group_by=lambda: "free")  # type: ignore[arg-type]
+            limits.wrap(3, group_by=lambda: "free")  # type: ignore[call-overload]
         with pytest.raises(ValueError, match="name"):
             limits.wrap(_echo, group_by=_by_value, name="")
         assert limits.snapshot().groups["free"].totals.accepted == 0
@@ -232,23 +232,6 @@ async def test_a_cost_is_refused_everywhere() -> None:
         with pytest.raises(InvalidJobOptionsError, match="cost"):
             limits.estimated_start_at("free", cost=2)  # type: ignore[call-arg]
         assert limits.snapshot().groups["free"].totals.accepted == 0
-
-
-# Features a later ticket wires are absent, not accepted and dropped.
-async def test_features_not_wired_yet_are_not_part_of_the_surface() -> None:
-    def key(value: str, *, suffix: str = "") -> str:
-        return value
-
-    def plan(value: str, *, suffix: str = "") -> str:
-        return "free"
-
-    async with GroupedRateController(groups=GROUPS) as limits:
-        with pytest.raises(TypeError, match="deduplicate_by"):
-            limits.wrap(_echo, group_by=plan, deduplicate_by=key)  # type: ignore[call-arg]
-        with pytest.raises(TypeError, match="share_job_by"):
-            limits.wrap(_echo, group_by=plan, share_job_by=key)  # type: ignore[call-arg]
-        assert not hasattr(limits, "slot")
-        assert not hasattr(limits, "map")
 
 
 @pytest.mark.parametrize(

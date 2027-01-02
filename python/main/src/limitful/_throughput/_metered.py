@@ -57,8 +57,12 @@ class MeteredScheduler(Scheduler):
         *,
         source: str,
         gate: ThroughputGate,
+        group: str | None = None,
+        on_idle: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(dispatcher, hub, settings, source=source, gates=(gate,))
+        super().__init__(
+            dispatcher, hub, settings, source=source, gates=(gate,), group=group, on_idle=on_idle
+        )
         self._meter = gate
         self._events = hub
 

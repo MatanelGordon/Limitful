@@ -323,6 +323,9 @@ to scan the keywords to learn what `limit` means
 | `synchronization` | This group's scope; needs the rate capabilities | This group's scope; needs the throughput capabilities |
 | `clock` | Overrides the owner's `clock` for this child only | Same |
 
+- **Not wired yet.** `GroupConfig` refuses `adaptive=` and `synchronization=`
+  with `ValueError`, so `classify=` is never called. A child `clock` other than
+  the owner's is refused with `ValueError` when the group is first used.
 - `GroupConfig(...)` itself is not a public constructor. A throughput-only
   argument on `GroupConfig.rate`, `GroupConfig.throughput` without `strategy`,
   or either constructor without `max_queued`, is a type error, and a

@@ -27,7 +27,6 @@ from limitful import (
     LimitfulEvent,
     QueueFullError,
     Reject,
-    SlidingWindow,
     TimedOutError,
     Wait,
     WaitingRoomFullError,
@@ -408,7 +407,7 @@ class Run:
             junk: Any = 8
             return junk  # type: ignore[no-any-return]  # what an untyped caller can do
         if key == "tp":
-            return GroupConfig.throughput(1, 1.0, strategy=SlidingWindow(), max_queued=1)
+            return GroupConfig.rate(1, max_queued=1, clock=ManualClock())  # unsupported
         if key == "read":  # re-entering for reading is allowed
             self.controller.snapshot()
             self.controller.can_start_now("a")

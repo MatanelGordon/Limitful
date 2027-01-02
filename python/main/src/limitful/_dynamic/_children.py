@@ -4,13 +4,21 @@ A new policy kind is one more child class and one branch in `build_child`.
 """
 
 from collections.abc import Callable
-from typing import Never
+from typing import cast
 
 from .._errors import InvalidJobOptionsError
 from .._events import EventHub, ResourceState
 from .._groups import GroupConfig
-from .._scheduler import ConcurrencyGate, Dispatcher, Scheduler, queue_settings
-from .._snapshots import JobTotals, RateControllerSnapshot, SyncStatus
+from .._options import ParsedJobOptions, StartEstimate, Strategy
+from .._scheduler import ConcurrencyGate, Dispatcher, Query, Scheduler, queue_settings
+from .._snapshots import (
+    JobTotals,
+    RateControllerSnapshot,
+    SyncStatus,
+    ThroughputControllerSnapshot,
+)
+from .._throughput._meter import ThroughputGate, build_gate
+from .._throughput._metered import MeteredScheduler, require_possible
 
 _NONE_YET = JobTotals(0, 0, 0, 0, 0, 0, 0)
 
@@ -19,23 +27,18 @@ class UnsupportedGroupError(ValueError):
     """A `GroupConfig` that asks for something not enforced yet."""
 
 
-class RateChild:
-    """One group under a concurrency limit: its gate and its scheduler."""
+class _Child:
+    """What every group has: its config, its scheduler and its place in the ledger."""
 
-    __slots__ = ("_gate", "_retire", "config", "folded", "scheduler")
+    __slots__ = ("_retire", "config", "folded", "scheduler")
 
     def __init__(
-        self,
-        config: GroupConfig,
-        scheduler: Scheduler,
-        gate: ConcurrencyGate,
-        retire: "Callable[[RateChild], None]",
+        self, config: GroupConfig, scheduler: Scheduler, retire: "Callable[[Child], None]"
     ) -> None:
         self.config = config
         self.scheduler = scheduler
         # How much of the scheduler's counts the ledger already holds.
         self.folded = _NONE_YET
-        self._gate = gate
         self._retire = retire
 
     @property
@@ -43,16 +46,37 @@ class RateChild:
         """Nothing is waiting, queued or running, cancelled work included."""
         return self.scheduler.idle
 
+
+class RateChild(_Child):
+    """One group under a concurrency limit: its gate and its scheduler."""
+
+    __slots__ = ("_gate",)
+
+    def __init__(
+        self,
+        config: GroupConfig,
+        scheduler: Scheduler,
+        gate: ConcurrencyGate,
+        retire: "Callable[[Child], None]",
+    ) -> None:
+        super().__init__(config, scheduler, retire)
+        self._gate = gate
+
     def close(self) -> None:
         """Leave the dispatcher. The group table calls this once, on an idle group."""
         self._retire(self)
 
-    def require_cost_support(self) -> Never:
+    def check_cost(self, cost: int, *, given: bool) -> None:
         """A rate group spends no credits (D-116)."""
-        raise InvalidJobOptionsError(
-            "cost is not supported by a rate group; only a throughput group spends it",
-            source=self.scheduler.source,
-        )
+        if given:
+            raise InvalidJobOptionsError(
+                "cost is not supported by a rate group; only a throughput group spends it",
+                source=self.scheduler.source,
+            )
+
+    def estimated_start_at(self, options: ParsedJobOptions, now: float) -> StartEstimate | None:
+        """Always `None`: a slot frees when user code ends."""
+        return None
 
     def snapshot(self, name: str, state: ResourceState) -> RateControllerSnapshot:
         """This group's counts and limit now."""
@@ -72,6 +96,68 @@ class RateChild:
         )
 
 
+class ThroughputChild(_Child):
+    """One group under a throughput limit: its gate and its metered scheduler."""
+
+    __slots__ = ("_gate", "_now")
+
+    def __init__(
+        self,
+        config: GroupConfig,
+        scheduler: MeteredScheduler,
+        gate: ThroughputGate,
+        retire: "Callable[[Child], None]",
+        now: Callable[[], float],
+    ) -> None:
+        super().__init__(config, scheduler, retire)
+        self._gate = gate
+        self._now = now
+
+    def close(self) -> None:
+        """Leave the dispatcher, and with it the group's spend history."""
+        self._retire(self)
+
+    def check_cost(self, cost: int, *, given: bool) -> None:
+        """Refuse a cost this group could never grant."""
+        require_possible(self._gate, cost, source=self.scheduler.source)
+
+    def estimated_start_at(self, options: ParsedJobOptions, now: float) -> StartEstimate | None:
+        """Computed from the limits and the queue, or `None` if nothing can say."""
+        if self.scheduler.waiting_for_queue:
+            return None
+        at = self.scheduler.earliest_start(Query(options.cost, options.priority))
+        if at is None:
+            return None
+        return StartEstimate(at=at, starts_in=max(0.0, at - now), basis="computed")
+
+    def snapshot(self, name: str, state: ResourceState) -> ThroughputControllerSnapshot:
+        """This group's counts, limits and balances now."""
+        scheduler = self.scheduler
+        reading = self._gate.reading(self._now())
+        effective = min(reading.effective_limit, reading.limit_in_force)
+        return ThroughputControllerSnapshot(
+            name=name,
+            state=state,
+            in_flight=scheduler.in_flight,
+            queued=scheduler.queued,
+            waiting_for_queue=scheduler.waiting_for_queue,
+            max_queued=scheduler.settings.max_queued,
+            totals=scheduler.totals(),
+            synchronization=SyncStatus("local", "healthy", 1, effective),
+            limit=reading.limit,
+            per=reading.per,
+            effective_limit=effective,
+            strategy=reading.strategy,
+            available_credits=reading.available_credits,
+            next_eligible_in=reading.next_eligible_in,
+            quota=reading.quota,
+            generation=0,
+        )
+
+
+Child = RateChild | ThroughputChild
+
+
 def build_child(
     config: GroupConfig,
     *,
@@ -80,11 +166,9 @@ def build_child(
     hub: EventHub,
     source: str,
     on_idle: Callable[[], None],
-    retire: Callable[[RateChild], None],
-) -> RateChild:
+    retire: Callable[[Child], None],
+) -> Child:
     """The child that enforces `config`, attached to `dispatcher`."""
-    if config.per is not None:
-        raise UnsupportedGroupError("throughput groups are not supported yet")
     if config.clock is not None and config.clock is not dispatcher.clock:
         # One dispatcher has one clock, and the global ceiling needs one dispatcher.
         raise UnsupportedGroupError(
@@ -97,6 +181,27 @@ def build_child(
         queue_wait_timeout=config.queue_wait_timeout,
         execution_timeout=config.execution_timeout,
     )
+    if config.per is not None:
+        clock = dispatcher.clock
+        meter = build_gate(
+            config.limit,
+            config.per,
+            strategy=cast("Strategy", config.strategy),  # a throughput config always has one
+            now=clock.now(),
+            minimum_start_spacing=config.minimum_start_spacing,
+            smooth=config.smooth,
+            quota=config.quota,
+        )
+        metered = MeteredScheduler(
+            dispatcher,
+            hub,
+            settings,
+            source=source,
+            gate=meter,
+            group=key,
+            on_idle=on_idle,
+        )
+        return ThroughputChild(config, metered, meter, retire, clock.now)
     gate = ConcurrencyGate(config.limit)
     scheduler = Scheduler(
         dispatcher, hub, settings, source=source, gates=(gate,), group=key, on_idle=on_idle
@@ -125,13 +230,13 @@ class Ledger:
     def __init__(self) -> None:
         self._settled = _NONE_YET
         # Only these may have counts that `_settled` does not hold yet.
-        self._unsettled: dict[RateChild, None] = {}
+        self._unsettled: dict[Child, None] = {}
 
-    def touch(self, child: RateChild) -> None:
+    def touch(self, child: Child) -> None:
         """Call before anything that can change the child's counts."""
         self._unsettled[child] = None
 
-    def settle(self, child: RateChild) -> None:
+    def settle(self, child: Child) -> None:
         """Take the child's counts in, and stop watching it once it is idle."""
         if child not in self._unsettled:
             return

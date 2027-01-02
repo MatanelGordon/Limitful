@@ -9,10 +9,11 @@ jobs run. Nothing is ever submitted to a scheduler outside `_enter`.
 import asyncio
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Hashable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast
+from typing import Any, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast, overload
 
 from .._errors import (
     ControllerClosedError,
@@ -22,9 +23,19 @@ from .._errors import (
 )
 from .._events import JobRejected, RejectionReason
 from .._groups import GroupConfig, GroupTable, dynamic_key, require_group_by, resolve_dynamic_key
-from .._options import JobOptions, ParsedJobOptions, StartEstimate, parse_job_options, require_int
+from .._options import (
+    JobInfo,
+    JobOptions,
+    ParsedJobOptions,
+    StartEstimate,
+    parse_job_options,
+    require_int,
+)
 from .._resource import CloseMode
 from .._scheduler import (
+    SLOT_TASK_NAME,
+    CallerExecution,
+    CallerSlot,
     ConcurrencyGate,
     ControllerResource,
     Job,
@@ -33,11 +44,16 @@ from .._scheduler import (
     TaskExecution,
     require_function,
     task_name_of,
+    wrapped_calls,
 )
 from .._scheduler._timers import TimerHandle
-from .._snapshots import DynamicSnapshot, RateControllerSnapshot
+from .._snapshots import (
+    DynamicSnapshot,
+    RateControllerSnapshot,
+    ThroughputControllerSnapshot,
+)
 from .._time import Clock
-from ._children import Ledger, RateChild, UnsupportedGroupError, build_child
+from ._children import Child, Ledger, UnsupportedGroupError, build_child
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -98,7 +114,7 @@ class DynamicGroupController(ControllerResource):
             graceful_shutdown_period=graceful_shutdown_period,
             gates=ceiling,
         )
-        self._table: GroupTable[RateChild] = GroupTable(
+        self._table: GroupTable[Child] = GroupTable(
             configure_group=configure_group,
             create_child=self._create_child,
             idle_time_to_live=idle_time_to_live,
@@ -151,6 +167,36 @@ class DynamicGroupController(ControllerResource):
         call = functools.partial(fn, *args)
         return cast("T", await self._submit(call, key, parsed, "cost" in options, task_name))
 
+    def slot(
+        self, *, group: str, **options: Unpack[JobOptions]
+    ) -> AbstractAsyncContextManager[JobInfo]:
+        """Hold capacity of `group` for the `async with` block, which runs in the caller's task.
+
+        The group is found, or configured, when the block is entered.
+        """
+        parsed = self._parse(options, "slot")
+        has_cost = "cost" in options
+
+        def submit(execution: CallerExecution) -> tuple[Scheduler, Job]:
+            self._bind_loop()
+            key = self._resolved(
+                SLOT_TASK_NAME,
+                parsed.id,
+                functools.partial(dynamic_key, group, source=self.name),
+            )
+            self._require_accepting(SLOT_TASK_NAME, parsed.id, key)
+
+            def put(child: Child) -> tuple[Scheduler, Job]:
+                child.check_cost(parsed.cost, given=has_cost)
+                job = child.scheduler.submit(execution, parsed, task_name=SLOT_TASK_NAME)
+                return child.scheduler, job
+
+            return self._enter(key, SLOT_TASK_NAME, parsed.id, put)
+
+        return CallerSlot(submit, controller=self.name)
+
+    # deduplicate_by and share_job_by are exclusive: no overload accepts both.
+    @overload
     def wrap(
         self,
         fn: Callable[P, Awaitable[T]],
@@ -158,13 +204,48 @@ class DynamicGroupController(ControllerResource):
         *,
         group_by: Callable[P, str],
         name: str | None = None,
+        deduplicate_by: Callable[P, Hashable] | None = None,
+        share_job_by: None = None,
+    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    @overload
+    def wrap(
+        self,
+        fn: Callable[P, Awaitable[T]],
+        /,
+        *,
+        group_by: Callable[P, str],
+        name: str | None = None,
+        deduplicate_by: None = None,
+        share_job_by: Callable[P, Hashable],
+    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    def wrap(
+        self,
+        fn: Callable[P, Awaitable[T]],
+        /,
+        *,
+        group_by: Callable[P, str],
+        name: str | None = None,
+        deduplicate_by: Callable[P, Hashable] | None = None,
+        share_job_by: Callable[P, Hashable] | None = None,
     ) -> Callable[P, Coroutine[Any, Any, T]]:
-        """An async function with `fn`'s signature that runs it in the group `group_by` names."""
+        """An async function with `fn`'s signature that runs it in the group `group_by` names.
+
+        `deduplicate_by` refuses a call whose key is still queued and `share_job_by`
+        attaches a call to the job of its key. Keys are per wrapper, not per group.
+        """
         require_function(fn, "wrap")
         require_group_by(group_by)
         if name is not None and not (isinstance(cast("object", name), str) and name):
             raise ValueError(f"wrap() name must be a non-empty string, got {describe(name)}")
         label = name or task_name_of(fn)
+        calls = wrapped_calls(
+            deduplicate_by=deduplicate_by,
+            share_job_by=share_job_by,
+            hub=self._hub,
+            clock=self._clock,
+        )
 
         @functools.wraps(fn)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
@@ -175,7 +256,14 @@ class DynamicGroupController(ControllerResource):
             )
             key = self._resolved(label, None, resolve)
             call = functools.partial(fn, *args, **kwargs)
-            return cast("T", await self._submit(call, key, ParsedJobOptions(), False, label))
+
+            def put(child: Child) -> tuple[Scheduler, Job]:
+                return calls.start(
+                    child.scheduler, call, (args, kwargs), controller=self.name, task_name=label
+                )
+
+            owner, job = self._enter(key, label, None, put)
+            return cast("T", await owner.join(job))  # no await since `start`
 
         return wrapper
 
@@ -187,25 +275,22 @@ class DynamicGroupController(ControllerResource):
         has_cost: bool,
         task_name: str,
     ) -> object:
-        def put(child: RateChild) -> tuple[Scheduler, Job]:
-            if has_cost:
-                child.require_cost_support()
+        def put(child: Child) -> tuple[Scheduler, Job]:
+            child.check_cost(options.cost, given=has_cost)
             execution = TaskExecution(call, controller=self.name)
             return child.scheduler, child.scheduler.submit(execution, options, task_name=task_name)
 
         scheduler, job = self._enter(key, task_name, options.id, put)
         return await scheduler.join(job)  # no await since `submit`, as `join` requires
 
-    def _enter(
-        self, key: str, task_name: str, job_id: str | None, into: Callable[[RateChild], R]
-    ) -> R:
+    def _enter(self, key: str, task_name: str, job_id: str | None, into: Callable[[Child], R]) -> R:
         """Get or create the group of `key` and hand it to `into`, as one synchronous step.
 
         `into` must leave the group busy before it returns, or it may be evicted.
         """
-        entered: RateChild | None = None
+        entered: Child | None = None
 
-        def hold(child: RateChild) -> R:
+        def hold(child: Child) -> R:
             nonlocal entered
             entered = child
             self._ledger.touch(child)
@@ -258,7 +343,7 @@ class DynamicGroupController(ControllerResource):
 
     # -- group lifetime -----------------------------------------------------
 
-    def _create_child(self, key: str, config: GroupConfig) -> RateChild:
+    def _create_child(self, key: str, config: GroupConfig) -> Child:
         return build_child(
             config,
             key=key,
@@ -277,7 +362,7 @@ class DynamicGroupController(ControllerResource):
         self._table.observe(key, self._clock.now())
         self._arm_expiry()
 
-    def _retire(self, child: RateChild) -> None:
+    def _retire(self, child: Child) -> None:
         self._dispatcher.detach(child.scheduler)
         self._ledger.settle(child)
 
@@ -305,8 +390,8 @@ class DynamicGroupController(ControllerResource):
         parsed = self._parse(options, "can_start_now")
         key = dynamic_key(group, source=self.name)
         child = self._table.get(key)
-        if child is not None and "cost" in options:
-            child.require_cost_support()
+        if child is not None:
+            child.check_cost(parsed.cost, given="cost" in options)
         if self._state != "running":
             return False
         query = Query(parsed.cost, parsed.priority)
@@ -318,12 +403,17 @@ class DynamicGroupController(ControllerResource):
         )
 
     def estimated_start_at(self, group: str, **options: Unpack[JobOptions]) -> StartEstimate | None:
-        """Always `None`: every group is a rate group, whose slots free when user code ends."""
-        self._parse(options, "estimated_start_at")
+        """When a job of a live throughput group submitted now could start.
+
+        `None` for a rate group, whose slots free when user code ends, and for a
+        group that does not exist: asking never configures one.
+        """
+        parsed = self._parse(options, "estimated_start_at")
         child = self._table.get(dynamic_key(group, source=self.name))
-        if child is not None and "cost" in options:
-            child.require_cost_support()
-        return None
+        if child is None:
+            return None
+        child.check_cost(parsed.cost, given="cost" in options)
+        return child.estimated_start_at(parsed, self._clock.now())
 
     def snapshot(self) -> DynamicSnapshot:
         """Group counts now, and the job counts of every group there has been."""
@@ -339,7 +429,9 @@ class DynamicGroupController(ControllerResource):
             totals=self._ledger.totals(refused=self._refused),
         )
 
-    def group_snapshot(self, group: str) -> RateControllerSnapshot | None:
+    def group_snapshot(
+        self, group: str
+    ) -> RateControllerSnapshot | ThroughputControllerSnapshot | None:
         """One live group's counts and limit, or `None`. Looking does not count as a use."""
         child = self._table.get(dynamic_key(group, source=self.name))
         return None if child is None else child.snapshot(self.name, self._state)
