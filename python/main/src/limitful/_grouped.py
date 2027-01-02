@@ -11,16 +11,18 @@ then one call hands the job to that scheduler.
 
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
-from typing import Any, Never, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast
+from typing import Any, Never, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast, overload
 
 from ._errors import ControllerClosedError, RejectedError, UnmatchedGroupError, describe
 from ._events import JobRejected, RejectionReason
 from ._groups import Group, require_group_by, route_static, static_groups
 from ._options import (
+    JobInfo,
     ParsedJobOptions,
     RateJobOptions,
     StartEstimate,
@@ -28,14 +30,19 @@ from ._options import (
     require_int,
 )
 from ._scheduler import (
+    SLOT_TASK_NAME,
+    CallerExecution,
+    CallerSlot,
     ConcurrencyGate,
     ControllerResource,
+    Job,
     Query,
     Scheduler,
     TaskExecution,
     queue_settings,
     require_function,
     task_name_of,
+    wrapped_calls,
 )
 from ._snapshots import GroupedSnapshot, RateControllerSnapshot, SyncStatus
 from ._synchronization import SynchronizationScope
@@ -159,6 +166,21 @@ class GroupedRateController(ControllerResource):
         queue = self._route(group, parsed, label)
         return await self._submit(queue, functools.partial(fn, *args), parsed, label)
 
+    def slot(
+        self, *, group: str, **options: Unpack[RateJobOptions]
+    ) -> AbstractAsyncContextManager[JobInfo]:
+        """Hold one slot of `group` for the `async with` block, which runs in the caller's task."""
+        parsed = self._parse(options, "slot")
+
+        def submit(execution: CallerExecution) -> tuple[Scheduler, Job]:
+            self._bind_loop()
+            queue = self._route(group, parsed, SLOT_TASK_NAME)
+            return queue, queue.submit(execution, parsed, task_name=SLOT_TASK_NAME)
+
+        return CallerSlot(submit, controller=self.name)
+
+    # deduplicate_by and share_job_by are exclusive: no overload accepts both.
+    @overload
     def wrap(
         self,
         fn: Callable[P, Awaitable[T]],
@@ -166,23 +188,59 @@ class GroupedRateController(ControllerResource):
         *,
         group_by: Callable[P, str],
         name: str | None = None,
+        deduplicate_by: Callable[P, Hashable] | None = None,
+        share_job_by: None = None,
+    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    @overload
+    def wrap(
+        self,
+        fn: Callable[P, Awaitable[T]],
+        /,
+        *,
+        group_by: Callable[P, str],
+        name: str | None = None,
+        deduplicate_by: None = None,
+        share_job_by: Callable[P, Hashable],
+    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    def wrap(
+        self,
+        fn: Callable[P, Awaitable[T]],
+        /,
+        *,
+        group_by: Callable[P, str],
+        name: str | None = None,
+        deduplicate_by: Callable[P, Hashable] | None = None,
+        share_job_by: Callable[P, Hashable] | None = None,
     ) -> Callable[P, Coroutine[Any, Any, T]]:
         """An async function with `fn`'s signature that runs it in the group `group_by` names.
 
-        `group_by` receives the call's own arguments.
+        `group_by` receives the call's own arguments, and so do `deduplicate_by`,
+        which refuses a call whose key is still queued, and `share_job_by`, which
+        attaches a call to the job of its key. Keys are per wrapper, not per group.
         """
         require_function(fn, "wrap")
         require_group_by(group_by)
         if name is not None and not (isinstance(cast("object", name), str) and name):
             raise ValueError(f"wrap() name must be a non-empty string, got {describe(name)}")
         label = name or task_name_of(fn)
+        calls = wrapped_calls(
+            deduplicate_by=deduplicate_by,
+            share_job_by=share_job_by,
+            hub=self._hub,
+            clock=self._clock,
+        )
 
         @functools.wraps(fn)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
             self._bind_loop()
-            parsed = ParsedJobOptions()
-            queue = self._route(group_by(*args, **kwargs), parsed, label)
-            return await self._submit(queue, functools.partial(fn, *args, **kwargs), parsed, label)
+            queue = self._route(group_by(*args, **kwargs), ParsedJobOptions(), label)
+            call = functools.partial(fn, *args, **kwargs)
+            outcome = await calls.run(
+                queue, call, (args, kwargs), controller=self.name, task_name=label
+            )
+            return cast("T", outcome)
 
         return wrapper
 
