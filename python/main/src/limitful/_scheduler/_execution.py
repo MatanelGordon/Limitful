@@ -50,6 +50,10 @@ class TaskExecution:
     async def _run(self, job: Job) -> None:
         set_current_job(JobInfo(job.id, self._controller, job.task_name, job.group))
         try:
+            if self._task is None:
+                # An eager task factory runs this inside `create_task`, inside the
+                # pump: suspend first, so the job's code never runs there.
+                await asyncio.sleep(0)
             # Typed code cannot return anything else; untyped code can.
             result = cast("object", self._call())
             if not inspect.isawaitable(result):

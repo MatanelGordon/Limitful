@@ -12,6 +12,7 @@ from _core_helpers import Bench, Rig, clean_loop, spawn  # noqa: F401
 from limitful import (
     ControllerClosedError,
     JobFinished,
+    JobQueued,
     LimitfulEvent,
     RateController,
 )
@@ -103,3 +104,29 @@ async def test_no_admission_after_an_eager_shutdown_began_inside_submit() -> Non
     await controller.aclose()
     assert "late" not in bench.started
     assert isinstance(results[2], ControllerClosedError), repr(results[2])
+
+
+async def test_an_eager_job_runs_outside_the_pump() -> None:
+    """Its fan-out is admitted like any other, and no start is reported as queued."""
+    factory = getattr(asyncio, "eager_task_factory", None)
+    if factory is None:
+        pytest.skip("eager tasks arrived in Python 3.12")
+    loop = asyncio.get_running_loop()
+    events: list[LimitfulEvent] = []
+    loop.set_task_factory(factory)
+    try:
+        async with RateController(4, max_queued=1) as controller:
+            controller.subscribe(events.append)
+
+            async def leaf(n: int) -> int:
+                await asyncio.sleep(0)
+                return n
+
+            async def parent() -> list[int]:
+                calls = [asyncio.create_task(controller.run(leaf, n)) for n in range(3)]
+                return list(await asyncio.gather(*calls))
+
+            assert await controller.run(parent) == [0, 1, 2]
+    finally:
+        loop.set_task_factory(None)
+    assert not [event for event in events if isinstance(event, JobQueued)]
