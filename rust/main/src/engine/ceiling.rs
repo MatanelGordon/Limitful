@@ -100,6 +100,8 @@ impl Ceiling {
     /// lead back here, from the same thread or from another: that call returns at
     /// once and this loop goes on to the next engine, so the stack does not grow
     /// with the number of engines.
+    ///
+    /// No listener is called in here. Deliver the events after it returns.
     pub(super) fn wake(&self) {
         {
             let mut state = self.lock();
@@ -138,7 +140,7 @@ impl Ceiling {
             };
             let Some((seq, engine)) = next else { return };
             match engine.upgrade() {
-                Some(engine) => engine.resume(),
+                Some(engine) => engine.resume_for_ceiling(),
                 None => {
                     self.deregister(seq);
                 }

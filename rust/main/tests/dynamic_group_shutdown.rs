@@ -1,0 +1,313 @@
+//! DGC: closing a dynamic controller. The end of a grace period across groups
+//! that share a ceiling, a panic in the caller's code while the groups are
+//! told, and which event is the last one.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::{
+    convert::Infallible,
+    fmt,
+    future::Future,
+    hash::{Hash, Hasher},
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use common::{LateClock, Log, Meter, PATIENCE, forever, ok, record, runtime, threads, within};
+use futures::FutureExt;
+use limitful::{
+    BoxFuture, CancelStage, Clock, ControllerEvent, ControllerState, DynamicGroupController, Error,
+    GroupPolicy, ManualClock, Shutdown, TokioClock,
+};
+use tokio::time::Instant;
+
+const TTL: Duration = Duration::from_secs(60);
+const SECOND: Duration = Duration::from_secs(1);
+
+type Key = &'static str;
+type Job = Pin<Box<dyn Future<Output = Result<(), Error<Infallible>>> + Send>>;
+
+/// A job that has been submitted and has not ended.
+fn waiting(job: impl Future<Output = Result<(), Error<Infallible>>> + Send + 'static) -> Job {
+    let mut job: Job = Box::pin(job);
+    assert!((&mut job).now_or_never().is_none());
+    job
+}
+
+fn count(events: &Log<ControllerEvent>, wanted: impl Fn(&ControllerEvent) -> bool) -> usize {
+    events.all().iter().filter(|event| wanted(event)).count()
+}
+
+/// One slot and ten queue places for every key, and a second for running work
+/// to end in once shutdown began.
+fn a_second_of_grace<K>(_: &K) -> GroupPolicy {
+    GroupPolicy::rate(1)
+        .max_queued(10)
+        .graceful_shutdown_period(SECOND)
+        .into()
+}
+
+// DGC-023, D-248, with DGC-018: once the grace period of a drain is over,
+// nothing queued starts, in whichever group. The timers are late here, so only
+// the time of the next change counts: the global slot that the running job
+// gives back starts nothing in the other group, whose period is over as well
+#[test]
+fn a_freed_slot_starts_nothing_in_a_group_whose_period_is_over() {
+    within(PATIENCE, || {
+        let runtime = runtime(false);
+        let _inside = runtime.enter();
+        let clock = LateClock::new();
+        let tenants = DynamicGroupController::builder(a_second_of_grace::<Key>)
+            .idle_time_to_live(TTL)
+            .max_active_groups(4)
+            .global_concurrency(1)
+            .clock(clock.clone())
+            .build()
+            .unwrap();
+        let events = record(&tenants);
+        let running = waiting(tenants.run("a", forever()));
+        let queued = waiting(tenants.run("b", forever()));
+
+        tenants.close(Shutdown::Drain);
+        clock.jump(SECOND);
+        drop(running);
+        assert_eq!(tenants.group("b").snapshot().in_flight, 0);
+        let stage = CancelStage::Queued;
+        assert_eq!(queued.now_or_never(), Some(Err(Error::Cancelled { stage })));
+        let started = count(&events, |event| {
+            matches!(event, ControllerEvent::JobStarted { .. })
+        });
+        assert_eq!(started, 1, "only the job that ran before the shutdown");
+        assert!(tenants.closed().now_or_never().is_some());
+    });
+}
+
+// DGC-023, D-248, with DGC-018: on four threads, a drain of two hundred groups
+// behind four global slots. When the grace period ends, the groups' timers are
+// woken one after the other, and the slots that the stopped work gives back
+// start nothing in the groups whose timer has not run yet. Every job ends,
+// the ceiling holds, and the controller closes
+#[test]
+fn a_drain_with_a_grace_period_and_a_ceiling_starts_nothing_late_on_four_threads() {
+    const GROUPS: u32 = 200;
+    const CEILING: usize = 4;
+    let late = within(PATIENCE, || {
+        threads(4).block_on(async {
+            let mut late = Vec::new();
+            for round in 0..5 {
+                let clock = ManualClock::new();
+                let tenants = DynamicGroupController::builder(a_second_of_grace::<u32>)
+                    .idle_time_to_live(TTL)
+                    .max_active_groups(GROUPS as usize)
+                    .global_concurrency(CEILING)
+                    .clock(clock.clone())
+                    .build()
+                    .unwrap();
+                let events = record(&tenants);
+                let meter = Meter::default();
+                let jobs: Vec<_> = (0..GROUPS)
+                    .map(|key| {
+                        let meter = meter.clone();
+                        let work = async move { meter.measure(forever()).await };
+                        tenants.group(key).spawn(work)
+                    })
+                    .collect();
+                let accepted = |event: &ControllerEvent| {
+                    let started = matches!(event, ControllerEvent::JobStarted { .. });
+                    started || matches!(event, ControllerEvent::JobQueued { .. })
+                };
+                while count(&events, accepted) < GROUPS as usize {
+                    tokio::task::yield_now().await;
+                }
+
+                tenants.close(Shutdown::Drain);
+                let end = clock.now() + SECOND;
+                clock.advance(SECOND).await;
+                for job in jobs {
+                    assert!(matches!(job.await, Err(Error::Cancelled { .. })));
+                }
+                tenants.closed().await;
+                let started_late = count(&events, |event| {
+                    matches!(event, ControllerEvent::JobStarted { occurred_at, .. } if *occurred_at >= end)
+                });
+                if started_late > 0 {
+                    late.push((round, started_late));
+                }
+                assert!(meter.peak() <= CEILING, "peak {}", meter.peak());
+                assert_eq!(meter.current(), 0);
+            }
+            late
+        })
+    });
+    assert!(late.is_empty(), "(round, jobs started late): {late:?}");
+}
+
+/// Panics at the next reading after it was armed, once.
+#[derive(Clone, Default)]
+struct Faulty(Arc<AtomicBool>);
+
+impl Clock for Faulty {
+    fn now(&self) -> Instant {
+        let armed = self.0.swap(false, Ordering::SeqCst);
+        assert!(!armed, "the clock fails on purpose");
+        TokioClock.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        TokioClock.sleep_until(until)
+    }
+}
+
+/// Sixty-four groups with one waiting job each. Group 0 reads `clock`.
+fn one_faulty_group(clock: &Faulty) -> (DynamicGroupController<u32>, Vec<Job>) {
+    let for_zero = clock.clone();
+    let tenants = DynamicGroupController::builder(move |key: &u32| -> GroupPolicy {
+        let policy = GroupPolicy::rate(1).max_queued(1);
+        if *key == 0 {
+            policy.clock(for_zero.clone()).into()
+        } else {
+            policy.into()
+        }
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(64)
+    .build()
+    .unwrap();
+    let jobs = (0..64)
+        .map(|key| waiting(tenants.run(key, forever())))
+        .collect();
+    (tenants, jobs)
+}
+
+// DGC-023: a panic in the caller's code while the groups are told to close (one
+// group's clock here) reaches the caller of `close`, and every other group has
+// been told all the same. A second `close` tells the group that the panic
+// kept from hearing it, and the controller closes
+#[test]
+fn a_panic_while_closing_leaves_no_group_untold() {
+    within(PATIENCE, || {
+        let clock = Faulty::default();
+        let (tenants, mut jobs) = one_faulty_group(&clock);
+        clock.0.store(true, Ordering::SeqCst);
+        let unwound = catch_unwind(AssertUnwindSafe(|| tenants.close(Shutdown::CancelPending)));
+        assert!(unwound.is_err(), "the panic reaches the caller");
+        jobs.retain_mut(|job| job.now_or_never().is_none());
+        assert_eq!(jobs.len(), 1, "every group but the one whose clock failed");
+        assert!(tenants.closed().now_or_never().is_none());
+
+        tenants.close(Shutdown::CancelPending);
+        jobs.retain_mut(|job| job.now_or_never().is_none());
+        assert_eq!(
+            jobs.len(),
+            0,
+            "the last group hears it from the second call"
+        );
+        assert!(tenants.closed().now_or_never().is_some());
+        assert_eq!(tenants.snapshot().state, ControllerState::Closed);
+    });
+}
+
+// DGC-023: the same for a drain: the second `close` tells the group that was
+// left out to drain, and does not cancel anything
+#[test]
+fn a_panic_while_draining_leaves_no_group_untold() {
+    within(PATIENCE, || {
+        let clock = Faulty::default();
+        let (tenants, mut jobs) = one_faulty_group(&clock);
+        clock.0.store(true, Ordering::SeqCst);
+        let unwound = catch_unwind(AssertUnwindSafe(|| tenants.close(Shutdown::Drain)));
+        assert!(unwound.is_err(), "the panic reaches the caller");
+
+        tenants.close(Shutdown::Drain);
+        jobs.retain_mut(|job| job.now_or_never().is_none());
+        assert_eq!(jobs.len(), 64, "a drain lets running work go on");
+        drop(jobs);
+        assert!(
+            tenants.closed().now_or_never().is_some(),
+            "every group drained"
+        );
+    });
+}
+
+/// A key that runs a hook the first time it is printed. The hook stands for
+/// another thread.
+#[derive(Clone)]
+struct Printed(u32, Arc<Mutex<Option<Hook>>>);
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+impl PartialEq for Printed {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Printed {}
+
+impl Hash for Printed {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl fmt::Display for Printed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hook = self.1.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        write!(f, "{}", self.0)
+    }
+}
+
+// DGC-021, OB-001: `GroupCapacityReached` never follows `Closed`. A refusal for
+// want of a group slot is counted and announced in one step, and the key is
+// printed before that step, not inside it: a shutdown that another thread
+// completes while the key is printed is what the submission then finds
+#[test]
+fn a_capacity_refusal_is_never_announced_after_the_end() {
+    within(PATIENCE, || {
+        let tenants =
+            DynamicGroupController::builder(|_: &Printed| GroupPolicy::rate(1).max_queued(1))
+                .idle_time_to_live(TTL)
+                .max_active_groups(1)
+                .build()
+                .unwrap();
+        let events = record(&tenants);
+        let first = tenants.run(Printed(1, Arc::default()), ok());
+        assert_eq!(first.now_or_never(), Some(Ok(())));
+        let (closer, counted) = (tenants.clone(), Log::default());
+        let noted = counted.clone();
+        let hook: Hook = Box::new(move || {
+            noted.push(closer.snapshot().refusals);
+            let closing = thread::spawn(move || closer.close(Shutdown::CancelPending));
+            closing.join().unwrap();
+        });
+        let late = Printed(2, Arc::new(Mutex::new(Some(hook))));
+        let refused = tenants.run(late, ok()).now_or_never();
+        assert_eq!(refused, Some(Err(Error::Closed)));
+        assert_eq!(
+            counted.all(),
+            [0],
+            "nothing is decided when the key is printed"
+        );
+
+        let closed = |event: &ControllerEvent| {
+            let end = ControllerState::Closed;
+            matches!(event, ControllerEvent::ControllerStateChanged { to, .. } if *to == end)
+        };
+        let all = events.all();
+        let end = all.iter().position(closed).expect("the end is announced");
+        let after = &all[end + 1..];
+        let only_the_refused_job = matches!(after, [ControllerEvent::JobRejected { .. }]);
+        assert!(only_the_refused_job, "after `Closed`: {after:?}");
+        assert_eq!(tenants.snapshot().refusals, 0, "no group slot was refused");
+    });
+}

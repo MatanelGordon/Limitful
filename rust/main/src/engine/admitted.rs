@@ -109,6 +109,17 @@ pub(crate) trait Admission: Send + Sync {
     /// The clock that times jobs admitted here.
     fn clock(&self) -> Arc<dyn Clock>;
 
+    /// The clock that will time a job submitted now, for a call that reads its
+    /// deadline before it submits. A dynamic group makes the key's child first,
+    /// so a refusal can already be decided here: it is announced and returned.
+    fn timeline(
+        &self,
+        _job_id: &JobId,
+        _task_name: Option<&Arc<str>>,
+    ) -> Result<Arc<dyn Clock>, Refusal> {
+        Ok(self.clock())
+    }
+
     /// Counts and announces a refusal decided before submission, and returns it.
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal;
 
