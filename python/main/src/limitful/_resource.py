@@ -52,7 +52,7 @@ from abc import ABC, abstractmethod
 from types import TracebackType
 from typing import Literal, Self
 
-from ._errors import ControllerClosedError
+from ._errors import ControllerClosedError, describe
 from ._events import EventHub, Listener, ResourceState, StateChanged, Subscription
 from ._options import clear_current_job, context_without_job, reset_current_job
 from ._time import Clock, resolve_clock
@@ -116,7 +116,7 @@ class Resource(ABC):
         reverse. Cancelling this call stops the waiting, not the shutdown.
         """
         if mode not in ("drain", "cancel-pending"):
-            raise ValueError(f"mode must be 'drain' or 'cancel-pending', got {mode!r}")
+            raise ValueError(f"mode must be 'drain' or 'cancel-pending', got {describe(mode)}")
         self._bind_loop()
         if self._announcing:
             # Only an eager task started by a `StateChanged` listener gets here.
@@ -177,7 +177,7 @@ class Resource(ABC):
             self._loop = loop
         elif self._loop is not loop:
             raise RuntimeError(
-                f"{self._name!r} is bound to another event loop. A Limitful resource works on "
+                f"{describe(self._name)} is bound to another event loop. A Limitful resource works on "
                 "one loop only: create it inside that loop (main(), a lifespan, or a test)."
             )
 
@@ -201,7 +201,7 @@ class Resource(ABC):
     def _transition(self, current: ResourceState) -> None:
         previous = self._state
         if current not in _TRANSITIONS[previous]:
-            raise RuntimeError(f"{self._name!r} cannot go from {previous} to {current}")
+            raise RuntimeError(f"{describe(self._name)} cannot go from {previous} to {current}")
         self._state = current
         if self._hub.has_listeners:
             self._hub.emit(StateChanged(self._name, self._clock.now(), previous, current))
@@ -263,7 +263,7 @@ class Resource(ABC):
             # as a cancellation nobody asked for, and the state would never end.
             self._transition("closed")
             raise RuntimeError(
-                f"closing {self._name!r} failed: _wait_closed let a CancelledError "
+                f"closing {describe(self._name)} failed: _wait_closed let a CancelledError "
                 "of its own work escape"
             ) from error
         except Exception:
@@ -282,7 +282,7 @@ class Resource(ABC):
 
     def _report(self, error: BaseException) -> None:
         asyncio.get_running_loop().call_exception_handler(
-            {"message": f"closing {self._name!r} failed", "exception": error}
+            {"message": f"closing {describe(self._name)} failed", "exception": error}
         )
 
     async def _on_enter(self) -> None:

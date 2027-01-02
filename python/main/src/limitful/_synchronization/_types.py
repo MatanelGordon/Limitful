@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Protocol, Self
 
+from .._errors import describe
 from .._events import LimitfulEvent, Subscription
 from .._options import (
     FixedWindow,
@@ -125,7 +126,10 @@ class SynchronizationClaim:
         # A claim that can never fit would otherwise be denied for ever.
         ceiling = self._largest_cost()
         if self.cost > ceiling:
-            raise ValueError(f"cost {self.cost} can never fit: at most {ceiling} can be granted")
+            raise ValueError(
+                f"cost {describe(self.cost)} can never fit: "
+                f"at most {describe(ceiling)} can be granted"
+            )
 
     def _largest_cost(self) -> int:
         if self.rate is None:
@@ -148,7 +152,7 @@ def _checked_retry_in(retry: object, retry_in: object) -> float | None:
     if retry == "at":
         return duration_seconds(retry_in, "retry_in", allow_zero=True)
     if retry != "when-signalled":
-        raise ValueError(f"retry must be 'when-signalled' or 'at', got {retry!r}")
+        raise ValueError(f"retry must be 'when-signalled' or 'at', got {describe(retry)}")
     if retry_in is not None:
         raise ValueError("retry_in belongs to retry='at'; 'when-signalled' takes none")
     return None

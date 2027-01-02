@@ -6,6 +6,7 @@ from dataclasses import dataclass, fields
 from datetime import timedelta
 from typing import TYPE_CHECKING, Self
 
+from .._errors import describe
 from .._events import OutcomeClass
 from .._options import (
     DEFAULT_MAX_QUEUED,
@@ -46,7 +47,7 @@ def _check_queue_options(
     if not isinstance(overflow, (Reject, Wait, UnboundedWait)):
         raise TypeError(
             "overflow must be Reject(), Wait(max_waiting=n) or UnboundedWait(), "
-            f"got {overflow!r:.60}"
+            f"got {describe(overflow):.60}"
         )
     optional_seconds(pre_admission_timeout, "pre_admission_timeout")
     optional_seconds(queue_wait_timeout, "queue_wait_timeout")
@@ -85,14 +86,14 @@ def _check_pacing(
     if not isinstance(strategy, (FixedWindow, SlidingWindow, TokenBucket)):
         raise TypeError(
             "strategy must be FixedWindow(), SlidingWindow() or TokenBucket(capacity=n), "
-            f"got {strategy!r:.60}"
+            f"got {describe(strategy):.60}"
         )
     optional_seconds(minimum_start_spacing, "minimum_start_spacing")
     if not isinstance(smooth, bool):
         raise TypeError(f"smooth must be a bool, got {type(smooth).__name__}")
     if quota is not None and not isinstance(quota, (ManualQuota, RefillQuota, ResetQuota)):
         raise TypeError(
-            f"quota must be a ManualQuota, RefillQuota, ResetQuota or None, got {quota!r:.60}"
+            f"quota must be a ManualQuota, RefillQuota, ResetQuota or None, got {describe(quota):.60}"
         )
 
 

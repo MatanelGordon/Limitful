@@ -34,7 +34,13 @@ from limitful import (
     WaitingRoomFullError,
     capture,
 )
-from limitful._outcomes import adopt_job_failure, is_job_failure, mark_job_failure, outcome_copy
+from limitful._outcomes import (
+    _captures,
+    adopt_job_failure,
+    is_job_failure,
+    mark_job_failure,
+    outcome_copy,
+)
 from limitful.testing import settle
 
 T = TypeVar("T")
@@ -359,8 +365,9 @@ async def test_an_id_is_dropped_when_it_cannot_be_told_apart() -> None:
     first = await _failed_submission(shared, "acc", "job-1")
     await _failed_submission(shared, "acc", "job-2")
 
-    # This task stamped nothing, and "job-2" may well be someone else's.
-    assert _origin(await capture(first)) == ("acc", None)
+    assert first.done()
+    # This reader stamped nothing, and "job-2" may well be someone else's.
+    assert _origin(await capture(_raises(shared))) == ("acc", None)
 
 
 async def test_one_job_id_seen_by_several_callers_stays() -> None:
@@ -540,7 +547,7 @@ async def test_the_adopted_stamp_is_the_last_one_for_a_reader_elsewhere() -> Non
     wrapper = asyncio.create_task(adopt())
     await asyncio.wait((wrapper,))
 
-    assert _origin(await capture(wrapper)) == ("mine", "j1")
+    assert _origin(await capture(_raises(shared))) == ("mine", "j1")
 
 
 @pytest.mark.parametrize("marked", [False, True], ids=["unmarked", "stamped-by-another"])
@@ -569,3 +576,81 @@ async def test_an_exception_whose_repr_raises_is_still_an_err() -> None:
     assert isinstance(outcome, Err) and isinstance(outcome.error, TaskFailedError)
     assert outcome.error.cause is error
     assert "BrokenReprError" in str(outcome.error)
+
+
+async def test_a_captured_task_answers_with_its_own_stamp() -> None:
+    shared = ValueError()
+    first = await _failed_submission(shared, "acc", "job-1")
+    await _failed_submission(shared, "acc", "job-2")
+
+    assert _origin(await capture(first)) == ("acc", "job-1")
+
+
+async def _await_directly_and_catch(error: Exception, source: str, job_id: str) -> None:
+    with pytest.raises(type(error)):
+        await _leave(error, source, job_id)
+
+
+async def test_a_newer_stamp_from_inside_the_call_beats_one_left_by_a_plain_await() -> None:
+    cached = ValueError("cached")
+    await _await_directly_and_catch(cached, "first", "j1")
+
+    async def through_a_child() -> None:
+        await asyncio.create_task(_leave(cached, "second", "j2"))
+
+    assert _origin(await capture(through_a_child())) == ("second", "j2")
+
+
+async def test_a_finished_child_beats_a_stamp_left_by_a_plain_await() -> None:
+    cached = ValueError("cached")
+    await _await_directly_and_catch(cached, "first", "j1")
+    child = asyncio.create_task(_leave(cached, "second", "j2"))
+    await asyncio.wait((child,))
+
+    assert _origin(await capture(child)) == ("second", "j2")
+
+
+async def test_another_callers_newer_stamp_does_not_replace_my_own() -> None:
+    shared = ValueError()
+    await _await_directly_and_catch(shared, "a", "ja")
+    await _failed_submission(shared, "b", "jb")
+
+    assert _origin(await capture(_raises(shared))) == ("a", "ja")
+
+
+async def test_an_old_child_behind_a_wrapper_leaves_the_earlier_job() -> None:
+    # One of the two cases left, both stated in `capture`'s docstring.
+    cached = ValueError("cached")
+    await _await_directly_and_catch(cached, "first", "j1")
+    child = asyncio.create_task(_leave(cached, "second", "j2"))
+    await asyncio.wait((child,))
+
+    async def wrapper() -> None:
+        await child
+
+    assert _origin(await capture(wrapper())) == ("first", "j1")
+
+
+async def test_the_record_of_surrounding_captures_stays_small() -> None:
+    depths: list[int] = []
+
+    async def nest(levels: int) -> None:
+        depths.append(len(_captures.get()))
+        if levels:
+            await capture(nest(levels - 1))
+
+    await nest(30)
+
+    assert max(depths) == 8
+    assert _captures.get() == ()
+
+
+async def test_a_plain_await_inside_the_same_call_leaves_the_earlier_job() -> None:
+    # The other case stated in `capture`'s docstring.
+    cached = ValueError("cached")
+
+    async def catch_then_use_a_child() -> None:
+        await _await_directly_and_catch(cached, "first", "j1")
+        await asyncio.create_task(_leave(cached, "second", "j2"))
+
+    assert _origin(await capture(catch_then_use_a_child())) == ("first", "j1")

@@ -11,6 +11,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable, Sequence
 from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
 
+from .._errors import describe
 from .._options import ParsedJobOptions, StartEstimate
 from .._time import Clock
 from ._execution import TaskExecution
@@ -49,7 +50,7 @@ def require_function(fn: object, method: str) -> None:
 
 def _require_name(name: object) -> None:
     if name is not None and not (isinstance(name, str) and name):
-        raise ValueError(f"wrap() name must be a non-empty string, got {name!r}")
+        raise ValueError(f"wrap() name must be a non-empty string, got {describe(name)}")
 
 
 def task_name_of(fn: object) -> str:
