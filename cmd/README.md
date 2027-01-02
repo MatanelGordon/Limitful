@@ -408,8 +408,8 @@ limitful each --profile hq --from files.txt           # crf=18
 limitful each --profile hq -p crf=12 --from files.txt  # crf=12, from the flag
 ```
 
-Order, highest first: `--param`, then `LIMITFUL_PARAM_<NAME>`, then the profile's
-`params`, then the top-level `params`. Use a profile when a set of parameters
+Order, highest first: `--param`, then `LIMITFUL_PARAM_<NAME>`, then the job's group
+`params`, then the profile's `params`, then the top-level `params`. Use a profile when a set of parameters
 belongs together; use `--param` for one-off values.
 
 ### Inspecting what will run
@@ -449,6 +449,8 @@ overall `concurrency` (the library's
 | `match` | none | Globs tested against the input text (`{}`). `*` is anything except `/`, `**` is anything |
 | `concurrency` | required | This group's maximum |
 | `retry-id` | the controller's | Retry this group's jobs differently |
+| `params` | unset | Named values for this group's jobs; override the global `params` of the same name |
+| `args` | unset | Extra arguments added to the command for this group's jobs, as an array |
 
 - A group's limit is a **maximum**, not a reservation. If `video` is idle, its share
   is not held back; others may use it, up to the overall `concurrency`.
@@ -462,6 +464,33 @@ overall `concurrency` (the library's
 - Without groups there is just the overall `concurrency`. To make groups fully
   independent, set `concurrency` to at least their sum.
 - `--dry-run` shows the group each command would run in.
+
+**One command, different values per group.** Groups can change what the command
+receives without repeating it:
+
+```toml
+[params]
+crf = "23"
+
+[rate-controller]
+command = ["ffmpeg", "-i", "{}", "-crf", "{crf}", "out/{name}.mkv"]
+
+[rate-controller.groups.video]
+match       = ["**/*.mov"]
+concurrency = 2
+params      = { crf = "18" }            # video uses crf 18
+args        = ["-preset", "slow"]       # and gets these arguments appended
+
+[rate-controller.groups.image]
+match       = ["**/*.jpg"]
+concurrency = 6                         # uses crf 23, no extra arguments
+```
+
+The arguments of one job are assembled in this order: `command` from config, the
+group's `args`, the extra arguments after `--` on the command line, and then the
+input if the command has no placeholder. `{name}`-style placeholders work inside
+`args` and `params` values, and `--param` on the command line still beats a group's
+`params`.
 
 ### Waiting holds no slot
 
@@ -765,6 +794,6 @@ Anything here can be added later without breaking the v1 surface.
 | 7 | `limitful status` needs each claim to carry the `machine` name and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
 | 8 | Should `LIMITFUL_SYNC_LAN_URL` alone (no `[[sync]]` entry) be enough to create that sync, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
 | 9 | `sync-id` on `[async-accumulator]` means "one PC runs a batch at a time". Is that the behavior wanted, and does the library spec define it enough? | Yes; needs a line in the library spec |
-| 10 | Should a group also set its own `command`, `timeout` and `params`? `params` per group would let one command cover videos and images with different values | Not in v1 |
+| 10 | Should a group also set its own `command` and `timeout`? Groups already have `params` and `args`, which cover most of it | Not in v1 |
 | 11 | `--sep` splits by exact text. Do we also need CSV quoting (`"a,b",c`)? | No; use a different separator |
 | 12 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
