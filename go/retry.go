@@ -22,25 +22,32 @@ import "context"
 // those. Nothing retries a done ctx, a job that Limitful cancelled, a closed
 // controller, invalid configuration or a panic.
 //
-// To bound a single attempt, give the controller [WithExecutionTimeout]. If fn
-// shortens the context itself, a controller reports the end of that context as
-// a cancellation, which is never retried.
+// To bound a single attempt, give the controller [WithExecutionTimeout] and
+// accept [ErrTimedOut] in a predicate. A shorter context made inside fn does
+// not work with a controller: it reports the end of that context as
+// [ErrCancelled], which is never retried.
 //
 // The error is one of these:
 //
-//   - the failure exactly as fn returned it, if it is never retried, or if the
-//     first attempt's failure is not retryable;
+//   - an [*Error] of category [ErrCancelled] if ctx is done, whoever noticed it
+//     first. Its cause matches the context's error and cause and the error of
+//     every attempt. Its stage is [Queued] if fn never ran, and [Executing]
+//     otherwise;
+//   - the failure exactly as fn returned it, if it is one that nothing retries,
+//     or if the first attempt's failure is not to be retried. A failure that
+//     nothing retries hides the errors of earlier attempts; [WithOnAttempt]
+//     sees them all;
 //   - a [*RetryExhaustedError] with the error of every attempt, if the last
-//     allowed attempt failed or a later attempt's failure is not retryable;
-//   - an [*Error] of category [ErrCancelled] if ctx is done. Its cause matches
-//     the context's cause and the errors of the attempts made. Its stage is
-//     [Queued] if fn never ran, and [Executing] otherwise;
+//     allowed attempt failed or a later attempt's failure is not to be retried;
 //   - a [*TaskError] with a [*PanicError] if fn panicked;
 //   - an [*Error] of category [ErrContractViolation] if a function given as an
 //     option panicked. Its cause matches the panic and the attempts' errors;
 //   - an [*Error] of category [ErrInvalidConfig], before the first attempt.
 func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), options ...RetryOption) (T, error) {
 	var zero T
+	if ctx == nil {
+		return zero, invalid("ctx", "must not be nil")
+	}
 	c, err := resolve(options, RetryOption.retryOption)
 	if err != nil {
 		return zero, err

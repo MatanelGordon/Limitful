@@ -12,12 +12,12 @@ import (
 // never retries. Create one with [NewRateController] and share it: it is safe
 // for concurrent use.
 type RateController struct {
-	engine  *engine
-	slots   *slots   // the engine's gate, guarded by its lock
-	sampler *sampler // nil without WithSample
-	hub     *eventHub
-	closing atomic.Bool
-	done    chan struct{}
+	engine     *engine
+	slots      *slots      // the engine's gate, guarded by its lock
+	adaptation *adaptation // nil without WithAdaptive
+	hub        *eventHub
+	closing    atomic.Bool
+	done       chan struct{}
 }
 
 var _ JobController = (*RateController)(nil)
@@ -25,8 +25,12 @@ var _ JobController = (*RateController)(nil)
 // NewRateController returns a controller that runs at most concurrency jobs at
 // once. Nothing runs in the background before the first submission.
 //
+// [WithAdaptive] and [WithSample] may each lower the limit below concurrency.
+// With both, the lower of their two numbers is in force.
+//
 // The error matches [ErrInvalidConfig] when concurrency is not positive, an
-// option has an invalid value, or options contradict each other.
+// option has an invalid value, or options contradict each other. A setup that
+// works but makes no sense is reported by [RateController.Warnings].
 func NewRateController(concurrency int, options ...RateOption) (*RateController, error) {
 	if concurrency <= 0 {
 		return nil, invalid("concurrency", "must be positive, got %d", concurrency)
@@ -35,24 +39,26 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"WithSynchronization", "WithAdaptive", "WithClassify", "WithSafety"} {
-		if c.has(name) {
-			return nil, invalid(name, "is not supported yet")
-		}
-	}
-	if err := errors.Join(c.checkOverflow(), c.checkSampling()); err != nil {
+	if err := errors.Join(c.checkOverflow(), c.checkSampling(), c.checkAdaptive()); err != nil {
 		return nil, err
+	}
+	if c.has("WithSynchronization") {
+		return nil, invalid("WithSynchronization", "is not supported yet")
 	}
 	hub := newEventHub(nextID("rate"), c.clock, c.observer)
 	gate := &slots{limit: concurrency}
 	controller := &RateController{
-		engine: newEngine(new(domain), gate, c, hub, ""),
+		engine: newEngine(newDomain(c), gate, c, hub, ""),
 		slots:  gate,
 		hub:    hub,
 		done:   make(chan struct{}),
 	}
-	if c.sample != nil {
-		controller.sampler = newSampler(controller.engine, gate)
+	if c.adaptive != nil {
+		a, err := newAdaptation(c, 1, concurrency, hub, controller)
+		if err != nil {
+			return nil, err
+		}
+		controller.adaptation, controller.engine.adaptation, gate.adaptation = a, a, a
 	}
 	return controller, nil
 }
@@ -112,8 +118,8 @@ func (c *RateController) DoWith(ctx context.Context, job JobOptions, fn func(con
 }
 
 func (c *RateController) submit(ctx context.Context, s submission) error {
-	if c.sampler != nil {
-		c.sampler.begin()
+	if c.adaptation != nil {
+		c.adaptation.begin()
 	}
 	return c.engine.do(ctx, s)
 }
@@ -139,13 +145,42 @@ func (c *RateController) EstimatedStartAt(job JobOptions) (StartEstimate, bool) 
 	return StartEstimate{At: now, Kind: EstimateComputed}, true
 }
 
+// Warnings returns what the check of the [WithAdaptive] policy found at
+// construction: settings that work but make no sense together. Limitful does
+// not log them, so read them at startup.
+func (c *RateController) Warnings() []ConfigWarning {
+	if c.adaptation == nil {
+		return nil
+	}
+	return c.adaptation.warnings()
+}
+
+// adaptiveLoad implements [adaptiveOwner].
+func (c *RateController) adaptiveLoad() adaptiveLoad {
+	c.engine.Lock()
+	defer c.engine.Unlock()
+	now := c.engine.snapshot()
+	queued := now.Queued + now.Waiting
+	return adaptiveLoad{used: c.slots.taken, queued: queued, busy: queued+now.InFlight > 0}
+}
+
+// adaptiveResize implements [adaptiveOwner]. The gate reads the new limit
+// itself, so all that is left is to start the jobs that now fit.
+func (c *RateController) adaptiveResize() {
+	var fx effects
+	c.engine.Lock()
+	c.engine.pump(c.engine.config.clock.Now(), &fx)
+	c.engine.Unlock()
+	fx.apply()
+}
+
 // Snapshot returns the controller's state now.
 func (c *RateController) Snapshot() RateSnapshot {
 	c.engine.Lock()
 	defer c.engine.Unlock()
 	snapshot := RateSnapshot{QueueSnapshot: c.engine.snapshot()}
-	if c.sampler != nil {
-		snapshot.WorkerSnapshot = c.sampler.snapshot()
+	if c.engine.sampler != nil {
+		snapshot.WorkerSnapshot = c.engine.sampler.snapshot()
 	} else {
 		snapshot.WorkerSnapshot = c.slots.snapshot()
 	}
@@ -164,12 +199,13 @@ func (c *RateController) Subscribe(buffer int) *Subscription { return c.hub.subs
 //
 // Close may be called again: CancelPending cuts a drain in progress short, and
 // every call returns when the one shutdown is over. Do not call it from a job
-// of the same controller or from its observer, which it waits for.
+// of the same controller, or from its observer, sampler, policy, classifier or
+// safety function: it waits for them.
 func (c *RateController) Close(mode ShutdownMode) {
 	c.engine.shut(mode)
 	if c.closing.CompareAndSwap(false, true) {
-		if c.sampler != nil {
-			c.sampler.stop()
+		if c.adaptation != nil {
+			c.adaptation.stop()
 		}
 		c.engine.wait()
 		c.hub.close()
@@ -185,8 +221,17 @@ func (c *RateController) Done() <-chan struct{} { return c.done }
 // slots is the gate of a concurrency limit: a job holds one slot while its
 // function runs.
 type slots struct {
-	limit int // in force now
-	taken int
+	limit      int         // without the policy
+	adaptation *adaptation // holds the policy's limit, or nil
+	taken      int
+}
+
+// inForce returns the lower of the two limits.
+func (s *slots) inForce() int {
+	if s.adaptation == nil {
+		return s.limit
+	}
+	return min(s.limit, s.adaptation.effective())
 }
 
 func (s *slots) price(requested *int) (int, error) {
@@ -197,17 +242,31 @@ func (s *slots) price(requested *int) (int, error) {
 }
 
 func (s *slots) check(time.Time, int) eligibility {
-	return eligibility{ready: s.taken < s.limit}
+	return eligibility{ready: s.taken < s.inForce()}
 }
 
 func (s *slots) take(time.Time, int)    { s.taken++ }
 func (s *slots) release(time.Time, int) { s.taken-- }
 
-// snapshot describes a limit that nothing adjusts.
+// snapshot describes a limit that no sampler adjusts.
 func (s *slots) snapshot() WorkerSnapshot {
-	return WorkerSnapshot{
-		CapacitySnapshot: CapacitySnapshot{Nominal: s.limit, Effective: s.limit, Minimum: 1, Maximum: s.limit},
-		Workers:          s.limit,
-		DesiredWorkers:   s.limit,
+	snapshot := s.adapt(WorkerSnapshot{CapacitySnapshot: CapacitySnapshot{
+		Nominal: s.limit, Effective: s.limit, Minimum: 1, Maximum: s.limit,
+	}})
+	snapshot.DesiredWorkers = snapshot.Workers
+	return snapshot
+}
+
+// adapt completes a snapshot that knows nothing of the policy.
+func (s *slots) adapt(snapshot WorkerSnapshot) WorkerSnapshot {
+	if s.adaptation != nil {
+		policy := s.adaptation.snapshot()
+		snapshot.Nominal = policy.Nominal
+		if policy.Effective < snapshot.Effective || snapshot.Reason == "" {
+			snapshot.Reason = policy.Reason
+		}
+		snapshot.Effective = min(snapshot.Effective, policy.Effective)
 	}
+	snapshot.Workers = snapshot.Effective
+	return snapshot
 }

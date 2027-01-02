@@ -37,8 +37,12 @@ func (c *ManualClock) Now() time.Time {
 }
 
 // AfterFunc schedules fn to run during the Advance or Set that reaches d from
-// now. A d of zero or less is due at the next Advance, including Advance(0).
+// now. A d of zero or less is due at the next Advance, including Advance(0). A
+// nil fn panics.
 func (c *ManualClock) AfterFunc(d time.Duration, fn func()) (stop func() bool) {
+	if fn == nil {
+		panic("limitfultest: ManualClock.AfterFunc: nil function")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &timer{due: c.now.Add(max(d, 0)), fn: fn}
