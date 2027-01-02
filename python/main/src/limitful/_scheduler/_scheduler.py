@@ -34,6 +34,7 @@ from ._gates import Gate, Request, with_slack
 from ._jobs import CancelReason, Execution, Job, JobState
 from ._ready import ReadyQueue
 from ._settings import QueueSettings
+from ._timers import NOISE
 
 # Orders queued jobs across schedulers that share a dispatcher.
 _sequence = itertools.count(1)
@@ -152,8 +153,10 @@ class Scheduler:
 
     def can_start_now(self, query: Request) -> bool:
         """Whether a submission would start at once. Reserves nothing."""
-        if not self._accepting or self._ready.has_ahead(query.priority):
+        if not self._accepting or self._waiting or self._ready.has_ahead(query.priority):
             return False
+        if len(self._ready) >= self.settings.max_queued:
+            return False  # it would be refused, or held outside the queue
         gates = (*self._dispatcher.gates, *self.gates)
         return first_refusal(gates, query, self._clock.now()) is None
 
@@ -193,9 +196,7 @@ class Scheduler:
         now = self._clock.now()
         job_id = options.id or uuid.uuid4().hex
         if not self._accepting:
-            self.refuse(
-                task_name, job_id, "controller-closed", ControllerClosedError(source=self.source)
-            )
+            self._refuse_closed(task_name, job_id)
         job = Job(
             id=job_id,
             task_name=task_name,
@@ -218,10 +219,15 @@ class Scheduler:
                 "deadline-unreachable",
                 DeadlineUnreachableError(source=self.source),
             )
-        if self._waiting or self.queued >= self.settings.max_queued:
+        # Only ready jobs fill the queue. A reserved one already holds its capacity,
+        # so the total stays within `max_queued` plus what the gates grant.
+        if self._waiting or len(self._ready) >= self.settings.max_queued:
             # An expired entry may still hold a place, and waiters go in first.
-            self._dispatcher.pump()
-        direct = not self._waiting and self.queued < self.settings.max_queued
+            self._dispatcher.touch(self)
+            self._dispatcher.pump_changed()
+            if not self._accepting:
+                self._refuse_closed(task_name, job_id)  # a listener of that pump closed us
+        direct = not self._waiting and len(self._ready) < self.settings.max_queued
         if direct:
             self._enqueue(job, now)
         else:
@@ -230,7 +236,7 @@ class Scheduler:
         # clock has moved on: without this, `deadline=0` could never start.
         self._arriving = job
         try:
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
         finally:
             self._arriving = None
         # A parked job that got in meanwhile has been announced by the pump.
@@ -245,6 +251,10 @@ class Scheduler:
         self._rejected += 1
         self._announce.rejected(task_name, job_id, reason)
         raise error
+
+    def _refuse_closed(self, task_name: str, job_id: str) -> Never:
+        error = ControllerClosedError(source=self.source)
+        self.refuse(task_name, job_id, "controller-closed", error)
 
     async def join(self, job: Job) -> object:
         """Wait for the outcome of `job` as one of its callers.
@@ -297,7 +307,7 @@ class Scheduler:
     def admit_waiting(self) -> list[Job]:
         """Move waiting callers into free places and return those admitted."""
         admitted: list[Job] = []
-        while self._waiting and self.queued < self.settings.max_queued:
+        while self._waiting and len(self._ready) < self.settings.max_queued:
             job = next(iter(self._waiting))
             now = self._clock.now()
             if (stage := self._overdue(job, now)) is not None:
@@ -333,8 +343,13 @@ class Scheduler:
         self._track()
         if self._starter is None:
             self.launch(job)
-        else:
+            return
+        try:
             self._starter(job)
+        except Exception as error:
+            # Its own job fails; whoever happened to pump never sees it.
+            if job.state is JobState.RESERVED:
+                self._withdraw(job, "failed", error)
 
     def launch(self, job: Job) -> bool:
         """Start a reserved job. False if it is no longer reserved or ran out of time."""
@@ -343,7 +358,7 @@ class Scheduler:
         now = self._clock.now()
         if (stage := self._overdue(job, now)) is not None:
             self._time_out(job, stage)
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
             return False
         del self._reserved[job]
         job.move(JobState.RUNNING)
@@ -351,15 +366,22 @@ class Scheduler:
         self._started += 1
         job.started_at = now
         job.stop_timer()
+        self._track()  # one place fewer in use: a waiting caller may move in
         if self.settings.execution_timeout is not None:
             job.timer = self._dispatcher.timers.call_at(
                 now + self.settings.execution_timeout,
                 partial(self.cancel_running, job, CancelReason.EXECUTION_TIMEOUT),
             )
-        job.dequeued()
+        self._dequeue(job)
         self._announce.started(job)
-        job.execution.start(job, self._finished)
-        self._dispatcher.pump()  # the queue has a free place
+        try:
+            job.execution.start(job, self._finished)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:
+            # The work never began: its own job fails and gives its gates back.
+            self._finished(job, None, error, False)
+        self._dispatcher.pump_changed()  # the queue has a free place
         return True
 
     def unreserve(self, job: Job) -> bool:
@@ -374,7 +396,7 @@ class Scheduler:
         job.move(JobState.QUEUED)
         self._ready.restore(job)
         self._track()
-        self._dispatcher.pump()
+        self._dispatcher.pump_changed()
         return True
 
     # -- ending ---------------------------------------------------------------
@@ -404,7 +426,7 @@ class Scheduler:
             del self._waiting[job]
             job.stop_timer()
             job.move(JobState.FINISHED)
-            job.dequeued()
+            self._dequeue(job)
             self._rejected += 1
             self._track()
             job.resolve(error=ControllerClosedError(source=self.source))
@@ -430,7 +452,7 @@ class Scheduler:
         """
         if job.state in _NOT_LAUNCHED:
             self._withdraw(job, "cancelled", None)
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
         else:
             self.cancel_running(job, CancelReason.CALLER)
 
@@ -462,9 +484,21 @@ class Scheduler:
         return None
 
     def _expire(self, job: Job, stage: TimeoutStage) -> None:
+        if job.state not in _NOT_LAUNCHED:
+            return
+        now = self._clock.now()
+        if (
+            job.deadline_at is not None
+            and job.deadline_at <= now + NOISE
+            and self._overdue(job, now) is None
+        ):
+            # Exactly at its deadline a job may still start, and the gate's own
+            # wake-up for this instant was armed after this timer.
+            self._dispatcher.touch(self)
+            self._dispatcher.pump_changed()
         if job.state in _NOT_LAUNCHED:
             self._time_out(job, stage)
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
 
     def _time_out(self, job: Job, stage: TimeoutStage) -> None:
         self._withdraw(job, "timed-out", TimedOutError(stage, source=self.source, job_id=job.id))
@@ -481,7 +515,7 @@ class Scheduler:
             self._cancel_grants(job)
         job.move(JobState.FINISHED)
         self._track()
-        job.dequeued()
+        self._dequeue(job)
         self._ended[outcome] += 1
         job.resolve(error=error)
         self._announce.finished(job, outcome, 0.0, error)
@@ -491,6 +525,7 @@ class Scheduler:
         grants, job.grants = job.grants, ()
         for gate in grants:
             gate.cancel(job)
+        self._dispatcher.released(grants)
 
     def _finished(
         self, job: Job, value: object, raised: BaseException | None, from_job: bool
@@ -503,6 +538,7 @@ class Scheduler:
         grants, job.grants = job.grants, ()
         for gate in grants:
             gate.release(job)
+        self._dispatcher.released(grants)
         outcome: JobOutcome
         if job.cancel_reason is None:
             outcome = "succeeded" if raised is None else "failed"
@@ -519,7 +555,7 @@ class Scheduler:
             # A stop signal from the hook's user code must not strand the queue.
             self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
             self._report_idle()
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
 
     def _tell_ran(self, job: Job, raised: BaseException | None) -> None:
         if self.on_ran is None:
@@ -535,7 +571,12 @@ class Scheduler:
     def _track(self) -> None:
         busy = not self.idle
         self._was_busy = self._was_busy or busy
-        self._dispatcher.track(self, queued=bool(len(self._ready) or self._waiting), busy=busy)
+        self._dispatcher.track(
+            self,
+            queued=bool(len(self._ready) or self._waiting),
+            busy=busy,
+            waiting=bool(self._waiting),
+        )
         if busy and self.on_busy is not None:
             self.on_busy()
 
@@ -543,13 +584,18 @@ class Scheduler:
         if not self._was_busy or not self.idle:
             return
         self._was_busy = False
-        if self.on_idle is None:
-            return
+        if self.on_idle is not None:
+            self._guard("on_idle", self.on_idle)
+
+    def _dequeue(self, job: Job) -> None:
+        self._guard("on_dequeue", job.dequeued)
+
+    def _guard(self, name: str, hook: Callable[[], None]) -> None:
         try:
-            self.on_idle()
+            hook()
         except Exception as error:  # the owner's bug must not disturb the scheduler
             asyncio.get_running_loop().call_exception_handler(
-                {"message": f"on_idle of {describe(self.source)} raised", "exception": error}
+                {"message": f"{name} of {describe(self.source)} raised", "exception": error}
             )
 
     def announce_queued(self, job: Job) -> None:

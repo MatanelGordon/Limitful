@@ -27,7 +27,7 @@ ended; `cancel` undoes a commit that never launched; `earliest_start` gives a
 lower bound, or `None`. To add a limit, write a gate and pass it in
 `gates=`. `Blocked(until=t)` makes the dispatcher arm one wake-up timer for the
 earliest such time. After changing a gate from outside (a new limit), call
-`Dispatcher.pump()`.
+`Dispatcher.pump()`; capacity the scheduler itself gives back needs nothing.
 
 The pump
 --------
@@ -53,8 +53,11 @@ queue's owner learns that nothing is left from `Scheduler.on_idle` (or `idle`).
 Cost of a pump
 --------------
 A scheduler tells its dispatcher where it stands (`Dispatcher.track`) after every
-job that moves, so a pump visits only those with queued or waiting work. Attached
-but idle schedulers cost nothing.
+job that moves. The scheduler's own pumps (`Dispatcher.pump_changed`) look only at
+those that moved and at the top of a heap of turns, so a start costs O(log K) for
+K busy schedulers. One refused by its own gates is parked until it moves, one of
+those gates gets a slot back, or `Blocked.until` passes. `pump()` looks at every
+queued scheduler again. Attached but idle schedulers cost nothing.
 
 Starting is two steps
 ---------------------

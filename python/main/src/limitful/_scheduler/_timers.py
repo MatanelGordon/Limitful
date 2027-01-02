@@ -9,9 +9,13 @@ from collections.abc import Callable
 from .._time import Clock
 
 # Matches the clocks' own tolerance for floating-point noise.
-_NOISE = 1e-9
+NOISE = 1e-9
 # Cancelled entries kept before the heap is rebuilt, so churn cannot grow it.
 _SLACK = 32
+
+
+def _dropped() -> None:
+    """What a cancelled timer holds instead of its callback."""
 
 
 class TimerHandle:
@@ -31,6 +35,8 @@ class TimerHandle:
     def cancel(self) -> None:
         if self.active:
             self.active = False
+            # It stays in the heap for a while, and must not keep its job alive there.
+            self.callback = _dropped
             self._timers.discard()
 
 
@@ -97,10 +103,21 @@ class Timers:
         )
         self._sleeper = task
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._ended)
+
+    def _ended(self, task: "asyncio.Task[None]") -> None:
+        self._tasks.discard(task)
+        if task is not self._sleeper:
+            return  # it fired, or `_disarm` let it go
+        # It ended without firing: cancelled from outside, or the clock raised.
+        self._sleeper = None
+        if task.cancelled():
+            # Not at once: at loop shutdown the jobs must drop their timers first.
+            # After a raising clock the next change arms again, never a hot loop.
+            task.get_loop().call_soon(self._rearm)
 
     async def _sleep(self, when: float) -> None:
-        if when <= self._clock.now() + _NOISE:
+        if when <= self._clock.now() + NOISE:
             # An eager task factory runs this inside `create_task`: suspend first,
             # or a due callback would run, or be lost, inside `call_at`.
             await asyncio.sleep(0)
@@ -115,7 +132,7 @@ class Timers:
         self._fire()
 
     def _fire(self) -> None:
-        due_at = self._clock.now() + _NOISE
+        due_at = self._clock.now() + NOISE
         # Entries armed by these callbacks wait for the next wake-up.
         first_new = next(self._order)
         self._firing = True

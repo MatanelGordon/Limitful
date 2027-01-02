@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from _core_helpers import clean_loop  # noqa: F401
 
+from limitful import RateController, TimedOutError
 from limitful._scheduler._timers import Timers
 from limitful.testing import ManualClock, settle
 
@@ -118,3 +119,74 @@ async def test_an_eager_task_factory_cannot_fire_a_due_timer_early_or_never() ->
         await timers.aclose()
     finally:
         loop.set_task_factory(None)
+
+
+async def test_timeouts_survive_a_cancel_all_tasks_sweep(clock: ManualClock) -> None:
+    """A sweep that cancels every other task also hits the timer task. A job that
+    absorbs its cancellation must still meet its execution timeout afterwards."""
+    controller = RateController(1, execution_timeout=3, clock=clock)
+    hits: list[str] = []
+    release = asyncio.Event()
+
+    async def careless() -> None:
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                hits.append("cancelled")
+                if len(hits) > 1:
+                    raise
+
+    call = asyncio.create_task(controller.run(careless))
+    await settle()
+    for task in asyncio.all_tasks():
+        if task not in (asyncio.current_task(), call):
+            task.cancel()
+    await settle()
+    assert hits == ["cancelled"]
+    await clock.advance(4)
+    assert len(hits) == 2, "execution_timeout never fires again"
+    release.set()
+    with pytest.raises(TimedOutError):
+        await call
+    await controller.aclose()
+
+
+async def test_a_timer_task_lost_to_a_raising_clock_is_replaced_at_the_next_change(
+    loop_errors: list[dict[str, Any]],
+) -> None:
+    class Flaky(ManualClock):
+        failing = True
+
+        async def sleep_until(self, deadline: float) -> None:
+            if self.failing:
+                self.failing = False
+                raise OSError("no clock")
+            await super().sleep_until(deadline)
+
+    clock = Flaky()
+    timers = Timers(clock)
+    fired: list[str] = []
+    timers.call_at(5, partial(fired.append, "first"))
+    await settle()
+    assert len(loop_errors) == 1
+    loop_errors.clear()
+    timers.call_at(9, partial(fired.append, "second"))  # later than the lost wake-up
+    await clock.advance(9)
+    assert fired == ["first", "second"]
+    await timers.aclose()
+
+
+async def test_a_swept_timer_task_with_nothing_left_to_do_stays_gone(
+    clock: ManualClock,
+) -> None:
+    timers = Timers(clock)
+    handle = timers.call_at(5, lambda: None)
+    await settle()
+    for task in asyncio.all_tasks():
+        if task is not asyncio.current_task():
+            task.cancel()
+    handle.cancel()
+    await settle()
+    assert len(asyncio.all_tasks()) == 1
+    await timers.aclose()
