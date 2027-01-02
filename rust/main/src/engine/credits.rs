@@ -99,15 +99,16 @@ impl Credits {
         }
     }
 
-    /// Whether replacing this configuration by `next` leaves a queued job of this
-    /// cost unable to start by waiting. If so: the cost, the option of `next`
-    /// that it is too expensive for, and the most that a job may cost. A job
-    /// that already waits for an adjustment is not in the way.
-    pub(crate) fn strands(&self, next: &Self, cost: u32) -> Option<(u32, &'static str, u32)> {
-        let most = next.max_by_waiting();
-        if cost <= next.max_cost() && (cost <= most || cost > self.max_by_waiting()) {
-            return None;
-        }
+    /// Whether replacing this configuration by `next` leaves one of the queued
+    /// jobs with these costs unable to start by waiting. If so: the highest such
+    /// cost, the option of `next` that it is too expensive for, and the most that
+    /// a job may cost. A job that already waits for an adjustment is not in the
+    /// way, and hides no cheaper one.
+    pub(crate) fn strands(&self, next: &Self, costs: &[u32]) -> Option<(u32, &'static str, u32)> {
+        let (capacity, most) = (next.max_cost(), next.max_by_waiting());
+        let waited = self.max_by_waiting();
+        let stranded = |cost: &u32| *cost > capacity || (*cost > most && *cost <= waited);
+        let cost = costs.iter().copied().filter(stranded).max()?;
         let rule = next.rate.newest();
         let option = match rule.capacity() {
             _ if cost <= rule.max_cost() => "quota",

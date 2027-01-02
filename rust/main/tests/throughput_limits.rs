@@ -696,3 +696,27 @@ async fn the_longest_period_is_the_one_the_message_names() {
         other => panic!("expected an error, got {other:?}"),
     }
 }
+
+// TC-018 is blocked; Rust's documented choice: a job that already waits for an
+// adjustment does not hide a cheaper one that the update would strand
+#[tokio::test(start_paused = true)]
+async fn a_job_waiting_for_an_adjustment_does_not_hide_a_stranded_one() {
+    let reset = |credits| Quota::Reset {
+        capacity: 10,
+        credits,
+        every: SECOND,
+    };
+    let pace = per_second(100, FIXED).quota(reset(5)).build().unwrap();
+    pace.run_with(cost(5), ok()).await.unwrap(); // the balance is spent
+    let cheap = pace.spawn_with(cost(4), ok());
+    let costly = pace.spawn_with(cost(8), ok());
+    let smaller = ThroughputUpdate::new(100, SECOND, FIXED).quota(reset(2));
+    let refused = pace.update(smaller).await;
+    let Err(UpdateError::Invalid { option, reason }) = refused else {
+        panic!("a reset to 2 credits never starts a job that costs 4: {refused:?}");
+    };
+    assert_eq!(option, "quota");
+    assert!(reason.contains('4') && reason.contains('2'), "{reason}");
+    cheap.await.unwrap();
+    drop(costly);
+}

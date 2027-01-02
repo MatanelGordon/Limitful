@@ -438,7 +438,7 @@ impl ThroughputController {
                 quota: update.quota,
             };
             next.update(&change, parts.now);
-            let stranded = parts.largest_queued.and_then(|cost| credits.strands(&next, cost));
+            let stranded = credits.strands(&next, &parts.queued_costs);
             if let Some((cost, option, most)) = stranded {
                 let reason = format!(
                     "a queued job costs {cost} and could no longer start by waiting: at most {most} credits would ever be available at once"
