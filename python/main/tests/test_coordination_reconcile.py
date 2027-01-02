@@ -5,7 +5,13 @@ import asyncio
 from _coordination_helpers import FakeScope
 from _core_helpers import Bench
 
-from limitful import GrantedClaim, InMemorySynchronization, RateController
+from limitful import (
+    GrantedClaim,
+    InMemorySynchronization,
+    LimitfulEvent,
+    RateController,
+    SynchronizationRecovered,
+)
 from limitful.testing import ManualClock, settle
 
 
@@ -97,3 +103,22 @@ async def test_unanswered_claims_are_kept_and_resent_within_bounds(clock: Manual
     assert sent == 100  # the newest; leases end the rest
     assert peak <= 8
     assert clock.pending_timers == 0
+
+
+# SP-019: a backend that took the parked claims back is no longer degraded.
+async def test_resent_claims_end_the_degradation_of_an_idle_controller(
+    clock: ManualClock,
+) -> None:
+    scope = FakeScope()
+    scope.answers = [TimeoutError()]
+    events: list[LimitfulEvent] = []
+    async with RateController(1, synchronization=scope, clock=clock) as controller:
+        controller.subscribe(events.append)
+        await controller.run(_noop)
+        assert controller.snapshot().synchronization.state == "degraded"
+        await clock.advance(1.0)
+        assert scope.released == scope.claimed()
+        assert controller.snapshot().synchronization.state == "healthy"
+    assert [type(e) for e in events if isinstance(e, SynchronizationRecovered)] == [
+        SynchronizationRecovered
+    ]
