@@ -16,6 +16,8 @@ npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 - [Commands](#commands)
 - [Shell-neutral by design](#shell-neutral-by-design)
 - [The `.limitful` file](#the-limitful-file)
+- [Environment injection](#environment-injection)
+- [Several machines, one limit](#several-machines-one-limit)
 - [Precedence](#precedence)
 - [Exit codes](#exit-codes)
 - [Architecture](#architecture)
@@ -212,6 +214,9 @@ limitful batch --profile build          # no command needed: it is in the profil
 | `window` | duration string | `batch` | `"200ms"` |
 | `max` | integer ≥ 1 | `batch` | `1000` |
 | `command` | array of strings | both | unset |
+| `env_file` | string or array of paths | both | unset |
+| `env` | table of strings | both | unset |
+| `sync` | table, see [below](#several-machines-one-limit) | both | unset (no coordination) |
 | `extends` | profile name | profiles only | unset |
 
 Rules:
@@ -235,12 +240,106 @@ limitful config --profile api
 This is the only non-`each`/`batch` command; it exists because layered config
 is impossible to debug without it.
 
+## Environment injection
+
+Any **string value** in `.limitful` may reference environment variables. This
+keeps secrets (Redis URLs, tokens) out of the committed file.
+
+| Syntax | Result |
+| --- | --- |
+| `${NAME}` | Value of `NAME`; **error** if unset |
+| `${NAME:-fallback}` | Value of `NAME`, or `fallback` if unset or empty |
+| `${NAME:?message}` | Error with `message` if unset or empty |
+| `$$` | A literal `$` |
+
+Rules:
+
+- Expansion happens once, when the file is loaded, on values only. Keys are never
+  expanded, and an expanded value is never expanded again.
+- A missing variable is a configuration error (exit `2`, nothing runs) that names
+  the variable, the key, and the line. It never becomes an empty string.
+- `${NAME}` works the same on bash, PowerShell, and cmd, because the tool
+  expands it, not the shell. Nothing needs escaping in the file.
+- `env_file = ".env"` (or a list) loads `KEY=value` files first. Real environment
+  variables win over file values, and later files win over earlier ones.
+- `limitful config` shows the *reference* (`${LIMITFUL_REDIS_URL}`), never the
+  resolved value, so pasting its output into a chat or issue does not leak a secret.
+
+The same injection applies to the commands that run. `[env]` sets variables in
+every spawned process, and each job also gets `LIMITFUL_INPUT` (its input, for
+`each`) or `LIMITFUL_FILES` (newline-separated, for `batch`):
+
+```toml
+env_file = ".env"
+
+[env]
+NODE_ENV = "production"
+API_TOKEN = "${API_TOKEN}"        # pass one variable through explicitly
+
+[profiles.api.env]
+API_BASE = "${API_BASE:-https://api.example.com}"
+```
+
+Spawned commands inherit the parent environment as usual; `[env]` adds to it.
+
+## Several machines, one limit
+
+Without a `sync` table, limits apply to this process only. Add one and
+`concurrency` becomes a limit shared by **every machine using the same
+`key`**, so several PCs never run more than `N` commands in total.
+
+```toml
+# .limitful (committed; the secret stays in the environment)
+concurrency = 6                        # total across all machines
+
+[sync]
+backend = "redis"
+url     = "${LIMITFUL_REDIS_URL}"      # e.g. redis://:pw@host:6379/0
+key     = "team/nightly-build"         # same key = same shared limit
+mode    = "accurate"                   # or "loose"
+
+[profiles.lan]                          # tables merge key by key, so `url` and `mode` are inherited
+sync.key = "team/lan-jobs"             # a separate pool per profile
+```
+
+```sh
+# on PC 1, PC 2, PC 3 (same .limitful, each has its own LIMITFUL_REDIS_URL)
+limitful each --profile lan --from tasks.txt -- ./run-task {}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `backend` | required | `"redis"` (the only backend in v1) |
+| `url` | required | Connection string; use `${...}` |
+| `key` | required | Name of the shared limit. Machines with different keys do not affect each other |
+| `mode` | `"accurate"` | `accurate`: each start asks Redis, and the total never exceeds `concurrency` (one round trip per start and one per finish). `loose`: each machine enforces `concurrency ÷ live machines` locally with no per-job Redis call |
+
+This maps to the library's `RedisSynchronization` and `LooseRedisSynchronization`
+([synchronization-provider.md](../docs/utilities/synchronization-provider.md),
+[redis-synchronization.md](../docs/subsystems/redis-synchronization.md)); behavior
+and tests are inherited from there, not redefined here.
+
+What is shared and what is not:
+
+- **Shared:** the concurrency ceiling. (`rate` stays per machine in v1.) Each machine still
+  decides which of *its own* commands to start next.
+- **Not shared:** the queue. Each machine runs its own inputs. `each` does not
+  hand one machine's inputs to another.
+- **Crashed machine:** its slots are released by Redis peer liveness checks, so a
+  dead PC does not hold the limit.
+- **Redis unreachable:** the tool keeps running on its last known share and does
+  not stop (library rule
+  [D-199](../docs/decisions.md#d-199-losing-the-synchronization-backend-never-stops-the-application)).
+  During an outage the total can therefore exceed `concurrency`; a warning is
+  printed once.
+- With `limitful config`, the `key` and `mode` are shown; the `url` is not.
+
 ## Precedence
 
 Highest wins:
 
 1. Command-line flags
-2. Environment (`LIMITFUL_CONCURRENCY`, `LIMITFUL_PROFILE`, … one per key, upper-cased)
+2. Environment (`LIMITFUL_CONCURRENCY`, `LIMITFUL_PROFILE`, … one per top-level key, upper-cased; `sync` keys use `LIMITFUL_SYNC_URL`, `LIMITFUL_SYNC_KEY`, `LIMITFUL_SYNC_MODE`)
 3. The selected profile (after resolving `extends`)
 4. Top-level keys in the project `.limitful`
 5. Top-level keys in `~/.limitful`
@@ -300,7 +399,8 @@ cmd/
 To keep the first version small, these are **not** in v1:
 
 - A JavaScript API. It is a CLI; use the `limitful` library package from code.
-- Redis or any cross-machine coordination.
+- Any coordination backend besides Redis (Postgres etc. follow the library's provider model later).
+- Global queue order or priority across machines; only the limit is shared.
 - Adaptive concurrency, probes, or grouped/keyed limits.
 - Job dependencies, pipelines, DAGs, or task-runner features.
 - Persistent queues or resuming an interrupted run.
@@ -319,4 +419,5 @@ Anything here can be added later without breaking the v1 surface.
 | 3 | Should `batch` also accept `--watch` without a long-lived process (`--once` for "files changed since last run")? | Not in v1 |
 | 4 | `.limitful` merge: should `~/.limitful` profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
 | 5 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
-| 6 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
+| 6 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
+| 7 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
