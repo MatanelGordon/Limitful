@@ -21,8 +21,9 @@ python scripts/heavy_lock run -- go test ./...
 python scripts/heavy_lock shell "cd go && go test ./..."
 ```
 
-It needs Python 3.8 or newer and nothing else. On Windows the `make` targets run
-in Git Bash; PowerShell can call the two forms above directly.
+The lock needs Python 3.8 or newer and nothing else. On Windows the `make`
+targets run in Git Bash. Git for Windows does not include `make`, so install it or
+use the two forms above, which PowerShell can call too.
 
 **A busy lock is not an error.** The command stays running, prints who holds the
 lock, sleeps a random 10 to 20 seconds (chosen anew each time) and tries again.
