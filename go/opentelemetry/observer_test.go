@@ -3,6 +3,7 @@ package opentelemetry_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"sync"
@@ -25,7 +26,8 @@ func refusal(kind error, stage limitful.Stage) *limitful.Error {
 
 func TestEveryOutcomeIsCounted(t *testing.T) {
 	// A nested controller's refusal is this job's own failure, not a refusal of
-	// this controller.
+	// this controller. An accumulator reports a batch that its controller refused
+	// in the same way, so the duration may be time in the queue.
 	nested := refusal(limitful.ErrQueueFull, "")
 	for name, tt := range map[string]struct {
 		err    error
@@ -35,8 +37,10 @@ func TestEveryOutcomeIsCounted(t *testing.T) {
 	}{
 		"success":             {nil, "finished", "outcome=succeeded", true},
 		"failure":             {&limitful.TaskError{Err: errDisk}, "finished", "outcome=failed", true},
-		"nested refusal":      {&limitful.TaskError{Err: nested}, "finished", "outcome=failed", true},
+		"nested refusal":      {&limitful.TaskError{Err: nested}, "finished", "outcome=failed", false},
 		"panic":               {&limitful.TaskError{Err: &limitful.PanicError{Value: 1}}, "finished", "outcome=panicked", true},
+		"nested cancellation": {&limitful.TaskError{Err: refusal(limitful.ErrCancelled, limitful.Executing)}, "finished", "outcome=failed", true},
+		"nested wait":         {&limitful.TaskError{Err: refusal(limitful.ErrTimedOut, limitful.QueueWait)}, "finished", "outcome=failed", false},
 		"foreign error":       {errDisk, "finished", "outcome=failed", false},
 		"contract violation":  {refusal(limitful.ErrContractViolation, ""), "finished", "outcome=failed", false},
 		"no category":         {&limitful.Error{}, "finished", "outcome=failed", false},
@@ -97,6 +101,28 @@ func TestAttributesStayBounded(t *testing.T) {
 	}
 	if got := sdk.counts("limitful.job"); !maps.Equal(got, map[string]int{"component=checkout,task_name=refund": 3}) {
 		t.Errorf("got %v", got)
+	}
+}
+
+// Attribute sets are kept for a bounded number of names. Names beyond it are
+// still recorded correctly.
+func TestManyTaskNames(t *testing.T) {
+	sdk := newTelemetry(t)
+	o := sdk.observer("checkout")
+	const names = 1500 // more than are kept, and below the SDK's own limit
+	for range 2 {
+		for i := range names {
+			o.Observe(limitful.Event{Kind: limitful.ItemComplete, TaskName: fmt.Sprint("task-", i)})
+		}
+	}
+	got := sdk.counts("limitful.jobs.finished")
+	if len(got) != names {
+		t.Errorf("%d series for %d names", len(got), names)
+	}
+	for series, n := range got {
+		if n != 2 {
+			t.Errorf("%s: %d", series, n)
+		}
 	}
 }
 
@@ -216,50 +242,26 @@ func TestCloseKeepsTheCounts(t *testing.T) {
 }
 
 // flusher is what the providers of the OpenTelemetry SDK can do.
-type flusher struct {
-	err     error
-	flushes int
-	bounded bool
-}
+type flusher struct{ flushes int }
 
-func (f *flusher) ForceFlush(ctx context.Context) error {
-	f.flushes++
-	_, f.bounded = ctx.Deadline()
-	return f.err
-}
+func (f *flusher) ForceFlush(context.Context) error { f.flushes++; return nil }
 
-func TestCloseFlushesTheProvidersOnce(t *testing.T) {
-	errTraces := errors.New("no collector")
-	meters, traces := &flusher{err: errDisk}, &flusher{err: errTraces}
+// The providers serve the whole application, and a flush waits for a collector
+// that may be down. Closing one observer must not do that to all of them.
+func TestCloseLeavesTheProvidersAlone(t *testing.T) {
+	var f flusher
 	o, err := lfotel.NewObserver(struct {
 		metric.MeterProvider
 		*flusher
-	}{metricnoop.NewMeterProvider(), meters}, struct {
+	}{metricnoop.NewMeterProvider(), &f}, struct {
 		trace.TracerProvider
 		*flusher
-	}{tracenoop.NewTracerProvider(), traces}, "checkout")
+	}{tracenoop.NewTracerProvider(), &f}, "checkout")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := o.Close(); !errors.Is(err, errDisk) || !errors.Is(err, errTraces) {
-			t.Errorf("got %v", err)
-		}
-	}
-	for _, f := range []*flusher{meters, traces} {
-		if f.flushes != 1 || !f.bounded {
-			t.Errorf("%d flushes, deadline %v", f.flushes, f.bounded)
-		}
-	}
-}
-
-func TestCloseNeedsNoFlush(t *testing.T) {
-	o, err := lfotel.NewObserver(metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider(), "checkout")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := o.Close(); err != nil {
-		t.Error(err)
+	if err := o.Close(); err != nil || f.flushes != 0 {
+		t.Errorf("%d flushes, error %v", f.flushes, err)
 	}
 }
 
