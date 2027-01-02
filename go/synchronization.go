@@ -57,7 +57,9 @@ type SynchronizationClaim struct {
 	Strategy ThroughputStrategy
 	// Epoch is the version of the configuration behind the claim. A claim older
 	// than the newest epoch seen for its group never gets more than the newest
-	// configuration allows.
+	// configuration allows, at least while some utility is registered with the
+	// scope's Notify. Claims of one epoch have the same configuration. If they do
+	// not, none gets more than its own allows, and it may get less.
 	Epoch uint64
 	// Divisor divides every limit of the claim. Zero means one. Utilities leave
 	// it alone: it is how a provider asks an [InMemoryScope] to enforce one
@@ -120,8 +122,8 @@ type SynchronizationScope interface {
 	// has changed: a claim was given back, this instance's part of a limit grew,
 	// or the health changed. Calls come from any goroutine, also during a call
 	// to Claim, Release or Withdraw, and never under a lock of the provider. They
-	// may be spurious. The returned function ends them; calling it again does
-	// nothing.
+	// may be spurious. The returned function ends them, except for one already
+	// under way; calling it again does nothing.
 	Notify(changed func()) (stop func())
 }
 
