@@ -203,13 +203,14 @@ async fn a_job_s_events_never_land_in_another_request_s_span() {
         .filter(|each| each.message.starts_with("job "))
         .map(|each| (each.message.as_str(), each.span))
         .collect();
+    // D-268: b's start is delivered ahead of the end that freed its slot.
     assert_eq!(
         placed,
         [
             ("job started", None),
             ("job queued", None),
-            ("job finished", None),
             ("job started", None),
+            ("job finished", None),
             ("job finished", None),
         ]
     );
