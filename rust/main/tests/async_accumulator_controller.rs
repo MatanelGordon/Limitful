@@ -600,7 +600,7 @@ async fn a_panic_during_an_admission_gives_the_room_a_fresh_window() {
     assert!(
         ended[..2]
             .iter()
-            .all(|each| each.as_ref().is_err_and(|e| e.is_panic()))
+            .all(|each| each.as_ref().is_err_and(tokio::task::JoinError::is_panic))
     );
     let served: Vec<_> = ended.split_off(2).into_iter().map(Result::unwrap).collect();
     assert_eq!(served, doubled([3, 4]));
