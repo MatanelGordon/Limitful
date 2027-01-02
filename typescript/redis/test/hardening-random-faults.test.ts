@@ -220,7 +220,11 @@ async function runSeed(kind: Kind, mode: "accurate" | "loose", seed: number) {
       .then(() => synchronization.close())
       .then(() => closed++);
   }
-  await clock.advance(200_000);
+  // Queued calls still run first, at the share of a process that has lost Redis.
+  for (let step = 0; step < 50; step++) {
+    await clock.advance(20_000);
+    if (closed === PROCESSES) break;
+  }
   expect(closed, `seed ${seed}: closed`).toBe(PROCESSES);
   expect(settled, `seed ${seed}: settled`).toBe(submitted);
   expect(running, `seed ${seed}`).toEqual({ a: 0, b: 0 });
