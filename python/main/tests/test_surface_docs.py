@@ -137,10 +137,6 @@ def test_the_capture_map_example_goes_on_past_a_failure(
     _uploads(tmp_path, "a.jpg", "bad.jpg", "c.jpg")
     monkeypatch.chdir(tmp_path)
     source = _program("controller.md", "storage_api.map(upload")
-    source = _rewrite(source, r"ThroughputController, TokenBucket", "RateController")
-    source = _rewrite(
-        source, r"ThroughputController\(\n[^\n]*\n    \)", "RateController(8, max_queued=64)"
-    )
 
     printed = _run(source, monkeypatch, capsys)
 

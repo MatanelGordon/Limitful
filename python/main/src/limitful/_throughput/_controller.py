@@ -2,11 +2,11 @@
 
 import functools
 import warnings
-from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any, TypeVar, TypeVarTuple, Unpack
+from typing import Any, Literal, TypeVar, TypeVarTuple, Unpack, overload
 
 from .._adaptive import AdaptiveCapacityPolicy
 from .._adaptive._driver import AdaptiveDriver, build_engine
@@ -14,6 +14,7 @@ from .._errors import ControllerClosedError, LimitfulWarning
 from .._events import OutcomeClass
 from .._options import (
     DEFAULT_MAX_QUEUED,
+    JobInfo,
     JobOptions,
     Overflow,
     ParsedJobOptions,
@@ -25,6 +26,7 @@ from .._options import (
     parse_job_options,
     require_int,
 )
+from .._outcomes import Err, Ok
 from .._resource import CloseMode
 from .._scheduler import QueueController, queue_settings, require_function, task_name_of
 from .._snapshots import SyncStatus, ThroughputControllerSnapshot
@@ -33,6 +35,7 @@ from ._meter import build_gate
 from ._metered import MeteredScheduler, require_possible
 
 T = TypeVar("T")
+I = TypeVar("I")  # noqa: E741  # the stub's name for the item type of `map`
 Ts = TypeVarTuple("Ts")
 
 _REJECT = Reject()  # frozen, so one instance serves every controller
@@ -218,6 +221,55 @@ class ThroughputController(QueueController):
         self._bind_loop()
         parsed = self._parse(options, "run")
         return await self._submit(functools.partial(fn, *args), parsed, task_name_of(fn))
+
+    def slot(self, **options: Unpack[JobOptions]) -> AbstractAsyncContextManager[JobInfo]:
+        """Spend `cost` and hold the `async with` block, which runs in the caller's own task.
+
+        The credits are spent when the block is entered and never come back.
+        """
+        return self._slot(self._parse(options, "slot"))
+
+    @overload
+    def map(
+        self,
+        fn: Callable[[I], Awaitable[T]],
+        items: Iterable[I],
+        *,
+        max_pending: int,
+        capture: Literal[False] = False,
+    ) -> AbstractAsyncContextManager[AsyncIterator[T]]: ...
+
+    @overload
+    def map(
+        self,
+        fn: Callable[[I], Awaitable[T]],
+        items: Iterable[I],
+        *,
+        max_pending: int,
+        capture: Literal[True],
+    ) -> AbstractAsyncContextManager[AsyncIterator[Ok[T] | Err]]: ...
+
+    def map(
+        self,
+        fn: Callable[[I], Awaitable[T]],
+        items: Iterable[I],
+        *,
+        max_pending: int,
+        capture: bool = False,
+    ) -> AbstractAsyncContextManager[AsyncIterator[T | Ok[T] | Err]]:
+        """Run `fn` over `items`, lazily, and yield the results in input order.
+
+        Each item costs 1. `max_pending` bounds this call's own submissions and may
+        not exceed `max_queued`. Without `capture`, the first failure is raised and
+        the rest is cancelled, as on leaving the block early.
+        """
+        return self._map(
+            fn,
+            items,
+            max_pending=max_pending,
+            capture=capture,
+            ceiling=self._queue.settings.max_queued,
+        )
 
     def can_start_now(self, **options: Unpack[JobOptions]) -> bool:
         """Whether a job submitted now would start at once. Reserves nothing."""
