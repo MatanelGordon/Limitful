@@ -59,6 +59,9 @@ type domain struct {
 	arrivals uint64
 	load     QueueSnapshot // of all engines together
 	ceiling  *ceiling      // on their running jobs, or nil
+	// reserved counts the jobs that are not running but hold a slot of a scope,
+	// or may get one. The ceiling counts them too.
+	reserved int
 
 	closing   bool
 	stopGrace func() bool

@@ -68,15 +68,21 @@ type staticGroup[I any] struct {
 // change afterwards. An input belongs to the first group, in the given order,
 // whose match function accepts it.
 //
+// With [WithSynchronization], the limit of each group and that of
+// [WithGlobalConcurrency] count for all controllers on the same scope together,
+// as described at [NewRateController]. Groups of the same name share a limit, so
+// every instance should define them alike.
+//
 // The error matches [ErrInvalidConfig] when there is no group, a group has an
 // empty or duplicate name, an invalid concurrency or option, or no match
-// function, or [WithDefaultGroup] names no group.
+// function, [WithDefaultGroup] names no group, or the scope of
+// [WithSynchronization] lacks a capability that the groups need.
 func NewGroupedRateController[I any](groups []Group[I], options ...GroupedOption) (*GroupedRateController[I], error) {
 	c, err := resolve(options, GroupedOption.groupedOption)
 	if err != nil {
 		return nil, err
 	}
-	if err := refuseUnsupported(c); err != nil {
+	if err := errors.Join(refuseUnsupported(c), c.checkCoordination("GroupedRateController", groupedNeeds)); err != nil {
 		return nil, err
 	}
 	if len(groups) == 0 {
@@ -97,6 +103,7 @@ func NewGroupedRateController[I any](groups []Group[I], options ...GroupedOption
 			return nil, within(fmt.Sprintf("group %q", g.name), err)
 		}
 		controller.owner.checkLimit(fmt.Sprintf("group %q", g.name), g.concurrency)
+		controller.owner.share(e, g.name, SynchronizationClaim{Limit: g.concurrency})
 		controller.groups = append(controller.groups, staticGroup[I]{match: g.match, engine: e})
 		if g.name == c.defaultGroup {
 			controller.fallback = e
@@ -105,6 +112,7 @@ func NewGroupedRateController[I any](groups []Group[I], options ...GroupedOption
 	if c.has("WithDefaultGroup") && controller.fallback == nil {
 		return nil, invalid("WithDefaultGroup", "there is no group %q", c.defaultGroup)
 	}
+	controller.owner.listen()
 	return controller, nil
 }
 

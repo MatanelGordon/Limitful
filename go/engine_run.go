@@ -64,6 +64,7 @@ func (e *engine) finish(j *job, err error) {
 		e.settle(j, jobFinished, outcome, now, &fx)
 	}
 	if j.permit != nil && j.permit.grant != nil {
+		e.reserved++
 		defer e.release(j, *j.permit.grant, e.desk.scope.Release) // the caller need not wait for it
 	} else {
 		e.gate.release(now, j.cost)

@@ -119,6 +119,7 @@ func (t *groupTable[K]) complete(g *dynamicGroup[K], policy GroupConfig, gate ga
 	}
 	g.policy = policy
 	g.engine = newEngine(o.domain, gate, policy.config, o.hub, g.name)
+	o.share(g.engine, g.name, SynchronizationClaim{Limit: policy.limit, Per: policy.per, Strategy: policy.strategy})
 	g.engine.activity = func(active bool) {
 		if active {
 			heap.Remove(&t.idle, g.index)

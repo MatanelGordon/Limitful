@@ -533,9 +533,8 @@ func TestGroupsRefuseWhatTheyCannotHonour(t *testing.T) {
 		options []limitful.DynamicOption
 		want    []string
 	}{
-		"shared owner":  {slotsFor(1), []limitful.DynamicOption{share}, []string{"WithSynchronization", "divide"}},
-		"shared slots":  {slotsFor(1, share), nil, []string{"WithSynchronization", "divide"}},
-		"shared rate":   {rate(share), nil, []string{"WithSynchronization", "divide"}},
+		"shared slots":  {slotsFor(1, share), nil, []string{"WithSynchronization", "owns the group"}},
+		"shared rate":   {rate(share), nil, []string{"WithSynchronization", "owns the group"}},
 		"adapted slots": {slotsFor(1, limitful.WithAdaptive(policy)), nil, []string{"WithAdaptive", "RateController"}},
 		"adapted rate":  {rate(limitful.WithAdaptive(policy)), nil, []string{"WithAdaptive", "ThroughputController"}},
 		"classified":    {slotsFor(1, limitful.WithClassify(func(error) limitful.OutcomeClass { return 0 })), nil, []string{"WithClassify", "RateController"}},
@@ -544,8 +543,6 @@ func TestGroupsRefuseWhatTheyCannotHonour(t *testing.T) {
 		_, err := limitful.NewDynamicGroupController(sameKey, test.group, 1, 1, test.options...)
 		wantMentions(t, name, err, test.want)
 	}
-	_, err = limitful.NewGroupedRateController(cardAndBank(1, 1), share)
-	wantMentions(t, "static", err, []string{"WithSynchronization", "divide"})
 }
 
 func wantMentions(t *testing.T, name string, err error, words []string) {

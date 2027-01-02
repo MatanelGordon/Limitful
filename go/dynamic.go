@@ -36,6 +36,13 @@ type DynamicGroupController[I any, K comparable] struct {
 // groupBy runs for every job, on the goroutine that submits it, and may run
 // concurrently. It must be fast and free of side effects.
 //
+// With [WithSynchronization], the limit or rate of each group and the limit of
+// [WithGlobalConcurrency] count for all controllers on the same scope together,
+// as described at [NewRateController] and [NewThroughputController]. Keys share a
+// limit across instances when [fmt.Sprint] writes them alike, so a key must be
+// written the same in every instance, which a pointer is not. A [ThroughputGroup]
+// then refuses the options that [NewThroughputController] refuses with a scope.
+//
 // The error matches [ErrInvalidConfig] and names the setting that is missing or
 // invalid.
 func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group GroupConfig, idleTimeToLive time.Duration, maxActiveGroups int, options ...DynamicOption) (*DynamicGroupController[I, K], error) {
@@ -50,6 +57,7 @@ func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group Gro
 	if group.kind == concurrencyGroup {
 		c.owner.checkLimit("every group", group.limit)
 	}
+	c.owner.listen()
 	return c, nil
 }
 
@@ -70,6 +78,7 @@ func NewDynamicGroupControllerFunc[I any, K comparable](groupBy func(I) K, confi
 		return nil, err
 	}
 	c.configure = configureGroup
+	c.owner.listen()
 	return c, nil
 }
 
@@ -88,7 +97,8 @@ func newDynamic[I any, K comparable](groupBy func(I) K, idleTimeToLive time.Dura
 	if problem := positive(maxActiveGroups); problem != "" {
 		problems = append(problems, invalid("maxActiveGroups", "%s", problem))
 	}
-	if err := errors.Join(append(problems, refuseUnsupported(c))...); err != nil {
+	problems = append(problems, refuseUnsupported(c), c.checkCoordination("DynamicGroupController", groupedNeeds))
+	if err := errors.Join(problems...); err != nil {
 		return nil, err
 	}
 	owner := newGroupOwner("dynamic", c)

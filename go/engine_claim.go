@@ -38,7 +38,7 @@ func (e *engine) sharesRate() bool { return e.desk != nil && e.credits != nil }
 // bounds how many there are.
 func (e *engine) hasRoom(now time.Time, cost int) bool {
 	return e.queue.len < e.config.maxQueued ||
-		e.desk != nil && e.queue.len == e.queue.claiming.len && e.check(now, cost).ready
+		e.desk != nil && e.queue.len == e.queue.claiming.len && !e.ceiling.full() && e.check(now, cost).ready
 }
 
 // ask asks the scope about j, which next has just returned. The job keeps its
@@ -51,6 +51,7 @@ func (e *engine) ask(j *job, now time.Time, fx *effects) {
 	j.permit = &permit{ctx: ctx, cancel: cancel, heard: e.desk.heard}
 	e.desk.asking++
 	e.desk.cost += j.cost
+	e.reserved++
 	if !e.sharesRate() {
 		e.gate.take(now, j.cost)
 	}
@@ -90,7 +91,7 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	late, alone := j.state != jobClaiming, false
 	unused := late && err == nil && decision.Granted != nil
 	if !unused {
-		e.gate.release(now, j.cost)
+		e.unreserve(now, j.cost)
 	}
 	switch {
 	case late:
@@ -98,7 +99,7 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	case err != nil:
 		// The engine's own limit is all that is left.
 		alone = true
-		if own := e.gate.check(now, j.cost); own.ready {
+		if own := e.gate.check(now, j.cost); own.ready && !e.ceiling.full() {
 			e.withdraw(j)
 			e.start(j, now, &fx)
 		} else {
@@ -136,6 +137,13 @@ func (e *engine) putBack(j *job) {
 	e.queue.uncountStart()
 }
 
+// unreserve frees what ask, or a finished job whose grant is still out, holds of
+// the gate and of the ceiling. The lock is held.
+func (e *engine) unreserve(now time.Time, cost int) {
+	e.reserved--
+	e.gate.release(now, cost)
+}
+
 // release returns a grant through Release or Withdraw, and then the slot of the
 // gate that j had for it: until the scope has the grant back, a claim for the
 // next job would be denied.
@@ -144,7 +152,7 @@ func (e *engine) release(j *job, grant GrantedClaim, back func(context.Context, 
 		var fx effects
 		e.Lock()
 		now := e.clock.Now()
-		e.gate.release(now, j.cost)
+		e.unreserve(now, j.cost)
 		e.pump(now, &fx)
 		e.Unlock()
 		fx.apply()

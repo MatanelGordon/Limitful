@@ -108,7 +108,7 @@ func (g *GroupConfig) takeBound(maxQueued QueueBound) error {
 	if g.config.has("WithMaxQueued") {
 		problems = append(problems, invalid("WithMaxQueued", "contradicts the MaxQueued of the group"))
 	}
-	for _, name := range []string{"WithGracefulShutdownPeriod", "WithObserver"} {
+	for _, name := range []string{"WithGracefulShutdownPeriod", "WithObserver", "WithSynchronization"} {
 		if g.config.has(name) {
 			problems = append(problems, invalid(name, "belongs to the controller that owns the group"))
 		}
@@ -123,6 +123,11 @@ func (g *GroupConfig) takeBound(maxQueued QueueBound) error {
 // newGate returns the unused capacity of a new group of owner, or what is wrong
 // with g.
 func (g GroupConfig) newGate(owner *config) (gate, error) {
+	if g.kind != "" && g.problem == nil && owner.scope != nil {
+		if err := g.checkShareable(owner.scope); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case g.kind == "":
 		return nil, errors.New("must come from ConcurrencyGroup or ThroughputGroup")
@@ -141,10 +146,6 @@ func (g GroupConfig) newGate(owner *config) (gate, error) {
 // refuseUnsupported refuses the options that a grouping controller and its
 // groups cannot honour.
 func refuseUnsupported(c *config) error {
-	if c.has("WithSynchronization") {
-		return invalid("WithSynchronization",
-			"cannot be honoured by a grouping controller, which counts the jobs of its own process only; divide its limits among the processes")
-	}
 	for _, name := range []string{"WithAdaptive", "WithClassify", "WithSafety"} {
 		if c.has(name) {
 			return invalid(name,
