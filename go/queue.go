@@ -74,7 +74,8 @@ func bandOf(priority int) int {
 // jobQueue decides which admitted job starts next: the first of the highest
 // band, and every eighth time the oldest of all.
 type jobQueue struct {
-	bands    [frontBand + 1]jobList
+	// bands is made for the first job: most groups of many never queue one.
+	bands    *[frontBand + 1]jobList
 	claiming jobList // jobs that a scope is asked about, which next skips
 	len      int     // of all lists
 	cost     int
@@ -84,6 +85,9 @@ type jobQueue struct {
 }
 
 func (q *jobQueue) add(j *job) {
+	if q.bands == nil {
+		q.bands = new([frontBand + 1]jobList)
+	}
 	q.bands[j.band].add(j)
 	q.len++
 	q.cost += j.cost
@@ -114,6 +118,9 @@ func (q *jobQueue) putBack(j *job) {
 // next returns the job that starts next, or nil. It stays queued: until
 // countStart is called the answer changes only with the content of the queue.
 func (q *jobQueue) next() *job {
+	if q.len == 0 {
+		return nil
+	}
 	if q.starts == fairStartInterval-1 {
 		return q.oldest()
 	}
@@ -134,6 +141,9 @@ func (q *jobQueue) uncountStart() {
 }
 
 func (q *jobQueue) oldest() *job {
+	if q.len == 0 {
+		return nil
+	}
 	var oldest *job
 	for i := range q.bands {
 		if j := q.bands[i].first; j != nil && (oldest == nil || j.place < oldest.place) {

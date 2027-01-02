@@ -15,6 +15,9 @@ type sampler struct {
 	slots  *slots
 	fn     WorkerSampler
 	first  sync.Once
+	// retire, if set, is called without the lock before every sample. It may end
+	// the sampling because nobody needs the limit any more.
+	retire func()
 
 	// Guarded by the engine's lock.
 	maximum  int
@@ -36,13 +39,16 @@ func (s *sampler) begin() { s.first.Do(s.tick) }
 // tick arms the next tick and starts a sample, or cancels one that took too
 // long. That one is reported here, because it may never return.
 func (s *sampler) tick() {
+	if s.retire != nil {
+		s.retire()
+	}
 	e := s.engine
 	e.Lock()
 	if s.stopped {
 		e.Unlock()
 		return
 	}
-	s.stopTick = e.config.clock.AfterFunc(e.config.sampleInterval, s.tick)
+	s.stopTick = e.clock.AfterFunc(e.config.sampleInterval, s.tick)
 	if s.cancel == nil {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		s.cancel, s.overdue = cancel, false
@@ -115,7 +121,7 @@ func (s *sampler) apply(ctx context.Context, desired int, err error) {
 	s.adjusted = s.adjusted || step != 0
 	current := s.slots.inForce()
 	queued := e.queue.len
-	e.pump(e.config.clock.Now(), &fx)
+	e.pump(e.clock.Now(), &fx)
 	e.Unlock()
 	fx.apply()
 	e.hub.emit(Event{Kind: Sample, Group: e.group, Size: queued, Current: current, Desired: desired})

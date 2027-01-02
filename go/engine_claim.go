@@ -71,7 +71,7 @@ func (e *engine) await(j *job) {
 func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	var fx effects
 	e.Lock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	e.desk.asking--
 	// A late timer must not let an expired job start.
 	if j.state == jobClaiming && !j.expires.IsZero() && now.After(j.expires) {
@@ -129,7 +129,7 @@ func (e *engine) release(j *job, grant GrantedClaim, back func(context.Context, 
 	defer func() {
 		var fx effects
 		e.Lock()
-		now := e.config.clock.Now()
+		now := e.clock.Now()
 		e.gate.release(now, j.cost)
 		e.pump(now, &fx)
 		e.Unlock()

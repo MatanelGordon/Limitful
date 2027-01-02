@@ -29,8 +29,10 @@ type GroupConfig struct {
 	limit    int
 	per      time.Duration      // of a throughput group
 	strategy ThroughputStrategy // of a throughput group
-	config   *config            // shared by every group with this policy; read-only
-	problem  error
+	// config is shared by every group with this policy and read-only. Its clock
+	// is nil if the groups follow the one of their owner.
+	config  *config
+	problem error
 }
 
 // groupKind names what a group limits. The names appear as the Reason of a
@@ -95,8 +97,9 @@ func ThroughputGroup(limit int, per time.Duration, strategy ThroughputStrategy, 
 	return g
 }
 
-// takeBound applies the queue bound and refuses the options that contradict a
-// group's place under an owner.
+// takeBound applies the queue bound, leaves the choice of a clock to the owner
+// if there is none, and refuses the options that contradict a group's place
+// under an owner.
 func (g *GroupConfig) takeBound(maxQueued QueueBound) error {
 	var problems []error
 	if problem := positive(maxQueued.n); problem != "" {
@@ -111,38 +114,41 @@ func (g *GroupConfig) takeBound(maxQueued QueueBound) error {
 		}
 	}
 	g.config.maxQueued = maxQueued.n
+	if !g.config.has("WithClock") {
+		g.config.clock = nil
+	}
 	return errors.Join(problems...)
 }
 
-// under returns g as a group of owner, or what is wrong with it.
-func (g GroupConfig) under(owner *config) (GroupConfig, error) {
-	if g.kind == "" {
-		return g, errors.New("must come from ConcurrencyGroup or ThroughputGroup")
-	}
-	if g.problem != nil {
-		return g, g.problem
-	}
-	if !g.config.has("WithClock") {
-		c := *g.config
-		c.clock = owner.clock
-		g.config = &c
-	}
-	return g, nil
-}
-
-// newGate returns the unused capacity of a new group.
-func (g GroupConfig) newGate() (gate, error) {
-	if g.kind == concurrencyGroup {
+// newGate returns the unused capacity of a new group of owner, or what is wrong
+// with g.
+func (g GroupConfig) newGate(owner *config) (gate, error) {
+	switch {
+	case g.kind == "":
+		return nil, errors.New("must come from ConcurrencyGroup or ThroughputGroup")
+	case g.problem != nil:
+		return nil, g.problem
+	case g.kind == concurrencyGroup:
 		return &slots{limit: g.limit}, nil
 	}
-	return newThroughputGate(g.limit, g.per, g.strategy, g.config, g.config.clock.Now())
+	clock := g.config.clock
+	if clock == nil {
+		clock = owner.clock
+	}
+	return newThroughputGate(g.limit, g.per, g.strategy, g.config, clock.Now())
 }
 
-// refuseUnsupported refuses the options that no controller honours yet.
+// refuseUnsupported refuses the options that a grouping controller and its
+// groups cannot honour.
 func refuseUnsupported(c *config) error {
-	for _, name := range []string{"WithSynchronization", "WithAdaptive", "WithClassify", "WithSafety"} {
+	if c.has("WithSynchronization") {
+		return invalid("WithSynchronization",
+			"cannot be honoured by a grouping controller, which counts the jobs of its own process only; divide its limits among the processes")
+	}
+	for _, name := range []string{"WithAdaptive", "WithClassify", "WithSafety"} {
 		if c.has(name) {
-			return invalid(name, "is not supported yet")
+			return invalid(name,
+				"cannot be honoured by a group, whose limit is not adapted; use a RateController or ThroughputController of its own")
 		}
 	}
 	return nil

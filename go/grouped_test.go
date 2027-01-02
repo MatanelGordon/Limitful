@@ -258,6 +258,28 @@ func TestClaimEndsWithItsJob(t *testing.T) {
 	})
 }
 
+// GRC-007: a group whose oldest job leaves queues up again with its next one,
+// behind the older jobs of other groups.
+func TestClaimMovesBackWithItsNextJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newGrouped(t, cardAndBank(5, 5), limitful.WithGlobalConcurrency(1))
+		running := hold(t.Context(), c.For("card"))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancelled := submit(ctx, c.For("card"), mustNotRun(t))
+		synctest.Wait()
+		started := make(startLog, 10)
+		for _, job := range []string{"bank 1", "card 2", "bank 3"} {
+			submit(t.Context(), c.For(job[:4]), started.job(job))
+			synctest.Wait()
+		}
+		cancel()
+		wantRefusal(t, <-cancelled, limitful.ErrCancelled, limitful.Queued)
+		running.finish(nil)
+		c.Close(limitful.Drain)
+		started.want(t, "bank 1", "card 2", "bank 3")
+	})
+}
+
 // QA-004: a caller waiting outside one group's full queue is let in as soon as
 // the queue has room, although the global ceiling is reached.
 func TestWaitingCallerEntersUnderAFullCeiling(t *testing.T) {
@@ -490,6 +512,51 @@ func TestGroupedConfiguration(t *testing.T) {
 		c, err := limitful.NewGroupedRateController(test.groups, test.options...)
 		if c != nil || !errors.Is(err, limitful.ErrInvalidConfig) || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: got %v, want mention of %q", name, err, test.want)
+		}
+	}
+}
+
+// An option that a grouping controller cannot honour is refused by name, with
+// what to use instead.
+func TestGroupsRefuseWhatTheyCannotHonour(t *testing.T) {
+	provider, err := limitful.NewInMemorySynchronization()
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := limitful.WithSynchronization(provider.Scope("a"))
+	policy := limitful.DefaultOverclockPolicy(1)
+	rate := func(options ...limitful.ThroughputOption) limitful.GroupConfig {
+		return limitful.ThroughputGroup(1, 1, limitful.FixedWindow(), limitful.MaxQueued(1), options...)
+	}
+	for name, test := range map[string]struct {
+		group   limitful.GroupConfig
+		options []limitful.DynamicOption
+		want    []string
+	}{
+		"shared owner":  {slotsFor(1), []limitful.DynamicOption{share}, []string{"WithSynchronization", "divide"}},
+		"shared slots":  {slotsFor(1, share), nil, []string{"WithSynchronization", "divide"}},
+		"shared rate":   {rate(share), nil, []string{"WithSynchronization", "divide"}},
+		"adapted slots": {slotsFor(1, limitful.WithAdaptive(policy)), nil, []string{"WithAdaptive", "RateController"}},
+		"adapted rate":  {rate(limitful.WithAdaptive(policy)), nil, []string{"WithAdaptive", "ThroughputController"}},
+		"classified":    {slotsFor(1, limitful.WithClassify(func(error) limitful.OutcomeClass { return 0 })), nil, []string{"WithClassify", "RateController"}},
+		"with safety":   {slotsFor(1, limitful.WithSafety(func() (bool, bool) { return true, true })), nil, []string{"WithSafety", "RateController"}},
+	} {
+		_, err := limitful.NewDynamicGroupController(sameKey, test.group, 1, 1, test.options...)
+		wantMentions(t, name, err, test.want)
+	}
+	_, err = limitful.NewGroupedRateController(cardAndBank(1, 1), share)
+	wantMentions(t, "static", err, []string{"WithSynchronization", "divide"})
+}
+
+func wantMentions(t *testing.T, name string, err error, words []string) {
+	t.Helper()
+	if !errors.Is(err, limitful.ErrInvalidConfig) {
+		t.Errorf("%s: got %v, want a refusal", name, err)
+		return
+	}
+	for _, word := range words {
+		if !strings.Contains(err.Error(), word) {
+			t.Errorf("%s: %q does not mention %q", name, err, word)
 		}
 	}
 }

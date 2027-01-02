@@ -72,7 +72,7 @@ func (c *coordination) retry() {
 	for _, e := range c.engines {
 		e.desk.heard++
 		e.desk.denied = denial{}
-		e.pump(e.config.clock.Now(), &fx)
+		e.pump(e.clock.Now(), &fx)
 	}
 	c.Unlock()
 	fx.apply()

@@ -183,7 +183,7 @@ func (c *RateController) adaptiveLoad() adaptiveLoad {
 func (c *RateController) adaptiveResize() {
 	var fx effects
 	c.engine.Lock()
-	c.engine.pump(c.engine.config.clock.Now(), &fx)
+	c.engine.pump(c.engine.clock.Now(), &fx)
 	c.engine.Unlock()
 	fx.apply()
 }

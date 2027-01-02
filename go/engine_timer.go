@@ -15,7 +15,7 @@ func (e *engine) armExpiry(j *job, timeout time.Duration, now time.Time) {
 		return
 	}
 	state := j.state
-	j.stopExpiry = e.config.clock.AfterFunc(j.expires.Sub(now), func() { e.expire(j, state) })
+	j.stopExpiry = e.clock.AfterFunc(j.expires.Sub(now), func() { e.expire(j, state) })
 }
 
 func (e *engine) disarmExpiry(j *job) {
@@ -29,7 +29,7 @@ func (e *engine) disarmExpiry(j *job) {
 func (e *engine) expire(j *job, state jobState) {
 	var fx effects
 	e.Lock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	if j.state == state {
 		// The time limit is inclusive, and capacity that comes back with time
 		// may do so at this very moment.
@@ -60,7 +60,7 @@ func (e *engine) armWake(at, now time.Time) {
 	}
 	e.wake = at
 	if !at.IsZero() {
-		e.stopWake = e.config.clock.AfterFunc(at.Sub(now), func() { e.wakeUp(at) })
+		e.stopWake = e.clock.AfterFunc(at.Sub(now), func() { e.wakeUp(at) })
 	}
 }
 
@@ -70,7 +70,7 @@ func (e *engine) wakeUp(at time.Time) {
 	e.Lock()
 	if at.Equal(e.wake) {
 		e.wake, e.stopWake = time.Time{}, nil
-		e.pump(e.config.clock.Now(), &fx)
+		e.pump(e.clock.Now(), &fx)
 	}
 	e.Unlock()
 	fx.apply()

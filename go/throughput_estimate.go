@@ -47,7 +47,7 @@ func (c *ThroughputController) forecast(job JobOptions, atOnce bool) (time.Time,
 	e := c.engine
 	e.Lock()
 	defer e.Unlock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	if e.closing || e.queue.len >= e.config.maxQueued ||
 		atOnce && !job.Deadline.IsZero() && now.After(job.Deadline) {
 		return time.Time{}, false
@@ -103,6 +103,9 @@ type queueWalk struct {
 
 func newQueueWalk(queue *jobQueue, band int) *queueWalk {
 	w := &queueWalk{band: band, starts: queue.starts}
+	if queue.len == 0 {
+		return w
+	}
 	for i := range queue.bands {
 		w.heads[i] = queue.bands[i].first
 	}

@@ -30,15 +30,18 @@ func (c *ceiling) full() bool { return c != nil && c.domain.load.InFlight >= c.l
 func (c *ceiling) offer(e *engine, j *job, fx *effects) {
 	c.enter(e, j)
 	for len(c.claims) > 0 && !c.full() {
-		e := c.claims[0]
-		now := e.config.clock.Now()
-		j := e.front(now, fx)
+		first := c.claims[0]
+		now := first.clock.Now()
+		next := first.front(now, fx)
 		// The job the claim is for may have expired, and another one comes later.
-		if j != nil && j.place == e.claim.place {
-			e.startFront(j, now, fx)
-			j = e.front(now, fx)
+		if next != nil && next.place == first.claim.place {
+			first.startFront(next, now, fx)
+			next = first.front(now, fx)
 		}
-		c.enter(e, j)
+		c.enter(first, next)
+		if first.empty() { // its last job has expired
+			first.setActive(false)
+		}
 	}
 }
 

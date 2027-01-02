@@ -30,7 +30,8 @@ type groupModel struct {
 	all    meter
 	mu     sync.Mutex
 	trials map[string]*trial
-	starts []time.Time // of rated
+	keys   map[string]string // of each trial
+	starts []time.Time       // of rated
 }
 
 // A rated group starts two jobs in every ratedPeriod, which is longer than most
@@ -38,7 +39,7 @@ type groupModel struct {
 const ratedPeriod = 10 * time.Millisecond
 
 func newGroupModel(t *testing.T, limits map[string]int, global int) *groupModel {
-	m := &groupModel{t: t, limits: limits, global: global, groups: map[string]*meter{}, trials: map[string]*trial{}}
+	m := &groupModel{t: t, limits: limits, global: global, groups: map[string]*meter{}, trials: map[string]*trial{}, keys: map[string]string{}}
 	for key := range limits {
 		m.groups[key] = &meter{}
 	}
@@ -63,7 +64,7 @@ func (m *groupModel) run(ctx context.Context, cancel context.CancelFunc, key str
 	tr := &trial{cancel: cancel}
 	m.mu.Lock()
 	job.ID = strconv.Itoa(len(m.trials))
-	m.trials[job.ID] = tr
+	m.trials[job.ID], m.keys[job.ID] = tr, key
 	m.mu.Unlock()
 	go func() {
 		tr.err = m.gate(key).DoWith(ctx, job, func(ctx context.Context) error {
@@ -158,9 +159,29 @@ func (m *groupModel) dynamic(groupOptions []limitful.RateOption, options []limit
 		m.t.Fatal(err)
 	}
 	m.gate, m.close = c.For, c.Close
-	m.check = func(bool) {
-		if s := c.Snapshot(); s.ActiveGroups > maxGroups || m.global > 0 && s.InFlight > m.global {
+	m.check = func(quiet bool) {
+		s := c.Snapshot()
+		if s.ActiveGroups > maxGroups || m.global > 0 && s.InFlight > m.global {
 			m.t.Errorf("out of bounds: %+v", s)
+		}
+		if quiet && (m.global == 0 || s.InFlight < m.global) {
+			m.checkAwake()
+		}
+	}
+}
+
+// checkAwake looks for jobs that wait although their group has a free slot. The
+// ceiling has room and nothing can move.
+func (m *groupModel) checkAwake() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, tr := range m.trials {
+		key := m.keys[id]
+		if key == m.rated || tr.ran.Load() > 0 || tr.returned.Load() > 0 {
+			continue
+		}
+		if running, _, _ := m.groups[key].read(); running < m.limits[key] {
+			m.t.Errorf("%s: group %s sleeps although it could run", id, key)
 		}
 	}
 }
