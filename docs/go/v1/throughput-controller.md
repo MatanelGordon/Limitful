@@ -34,6 +34,11 @@ may delay a job by up to 1/4096 of the period, and never starts one early.
 `ThroughputStrategy` has `Kind()` and `Capacity()`, for a
 [synchronization provider](synchronization-provider.md) that must apply it.
 
+A call counts from the moment the controller starts it, just before your function
+runs, not when it reaches the dependency. A busy machine or a slow network can
+delay one call more than the next, so calls may arrive closer together than they
+started. Leave some room below a partner's strict limit.
+
 ## Recipes
 
 ### Charge by export size

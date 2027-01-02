@@ -283,6 +283,7 @@ can `select` on it while one of them is blocked in `Close`
 `Close` blocks, so the drain gets its own goroutine and the signal loop stays
 free for the second press.
 
+<!-- dx: test signal -->
 ```go
 package examples
 

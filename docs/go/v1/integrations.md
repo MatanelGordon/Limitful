@@ -38,6 +38,7 @@ download. Only use this adapter for bounded, non-streaming endpoints, never
 upgrades. It does not retry, follow redirects or reinterpret status codes. The
 inner transport closes the request body; a job that never ran has to close it here.
 
+<!-- dx: test http_client -->
 ```go
 package examples
 
@@ -104,7 +105,7 @@ and `next` may still be writing when the client disconnects, so the middleware
 uses `joined`. It writes a status of its own only when `next` never ran, and
 uses `ErrAbortHandler` for a panic rather than a second status.
 
-<!-- dx: uses joined -->
+<!-- dx: uses joined, test http_server -->
 ```go
 package examples
 
@@ -171,6 +172,7 @@ The module takes no logger, because Limitful never logs on your behalf. A
 handler panic reaches the controller's `WithObserver` as a `*PanicError` with
 its stack, and the client sees only `codes.Internal`. So log it there:
 
+<!-- dx: test grpc_module -->
 ```go
 package examples
 
@@ -215,7 +217,7 @@ the following local versions instead.
 - **Errors.** The handler's own status passes through. A panic reaches the peer
   only as a fixed `Internal` text, and the observer above with its stack.
 
-<!-- dx: uses joined -->
+<!-- dx: uses joined, test grpc_local -->
 ```go
 package examples
 

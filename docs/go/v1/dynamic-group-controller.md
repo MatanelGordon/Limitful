@@ -39,9 +39,14 @@ controller, take the same options and behave the same
 ([GO-020](decisions.md#go-020-how-is-a-dynamic-groups-policy-given)).
 `ConcurrencyGroup` omits the period;
 `ThroughputGroup` supplies a positive period and a mandatory strategy (D-230).
-[Idle eviction](../../utilities/dynamic-group-controller-draft.md)
-is lazy on access and existing samples; it never discards pending or active work.
-No dedicated polling loop. Close the owner to close all children.
+
+**Eviction.** A key's idle time starts when its last queued or running job has
+ended. After `idleTimeToLive` the key may go, the next time any job is submitted:
+nothing runs in the background. A key with work is never evicted. A throughput
+key also stays while its past starts still count against its limit, so leaving
+and coming back buys no fresh allowance. When all `maxActiveGroups` keys are in
+use or not idle long enough, a job for a new key gets `ErrGroupCapacityReached`.
+Close the owner to close all children.
 
 ## Recipes
 
@@ -131,25 +136,25 @@ func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], erro
 | --- | --- | --- | --- |
 | `groupBy` | `func(I) K` | required | Pure selector, `K comparable` |
 | `group` (`NewDynamicGroupController`) | `GroupConfig` | required | The policy for every key; validated by `New` |
-| `configureGroup` (`NewDynamicGroupControllerFunc`) | `func(K) GroupConfig` | required | The policy per key; each result validated when that key's child is created |
+| `configureGroup` (`NewDynamicGroupControllerFunc`) | `func(K) GroupConfig` | required | The policy per key; each result validated when that key's child is created, and again when an evicted key returns. The key's other jobs wait for it. It must not use the controller |
 | `idleTimeToLive`, `maxActiveGroups` | `time.Duration`, `int` | required | Positive and finite |
 | Constructor options | `...DynamicOption` | none | Owner settings |
-| `WithGlobalConcurrency` | `int` | absent | Across both kinds of child |
+| `WithGlobalConcurrency` | `int` | absent | Across both kinds of child. `Warnings() []ConfigWarning` reports a `group` limit above it; the policies of `configureGroup` are not known there |
 | `ConcurrencyGroup` | `limit int, maxQueued QueueBound, ...RateOption` | no period | Rate child including worker sampling |
-| `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, maxQueued QueueBound, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child |
-| `MaxQueued(n)` of a child | `QueueBound` | required | Per-key backlog. Leaving it out, passing a bare number or swapping it with the limit does not compile; a zero `QueueBound{}` is invalid. A `WithMaxQueued` among a child's options contradicts it and is invalid. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
+| `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, maxQueued QueueBound, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child. `ManualQuota` is invalid, because nothing could refill it |
+| `MaxQueued(n)` of a child | `QueueBound` | required | Per-key backlog. Leaving it out, passing a bare number or swapping it with the limit does not compile; a zero `QueueBound{}` is invalid. A `WithMaxQueued` among a child's options contradicts it and is invalid, as are `WithObserver` and `WithGracefulShutdownPeriod`, which belong to the owner. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
 | `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every child, counted from the owner's first [`Close`](controller.md#shutdown) |
 | `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Child may override clock; per-key distributed scope layout [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items) |
 | `WithObserver` | `func(Event)` | none | One observer for every child; events carry `Group` |
 
-TTL origin, tie-breaking among idle keys and live reconfiguration are
-[Undecided](../../utilities/dynamic-group-controller-draft.md#open-items).
-Do not rely on eviction to reset usage or on local TTL to enforce a global quota.
+Which of several idle keys goes first, and changing a live key's policy, are
+[open](../../utilities/dynamic-group-controller-draft.md#open-items).
 
 ## Errors and outcomes
 
 Capacity pressure and invalid tenant configuration deserve different responses.
-The returned error still identifies the original cause.
+`ErrGroupResolutionFailed` also covers a selector or a policy function that
+panics, and a key that is not equal to itself, such as a NaN.
 
 ```go
 package examples
@@ -221,13 +226,20 @@ func lookup(ctx context.Context, pace, slots *limitful.DynamicGroupController[st
 
 ## Observability
 
-Read `Snapshot().ActiveGroups` and `.InFlight`; `GroupCreated`, `GroupEvicted`
-and `GroupCapacityReached` show churn. Raw keys are not safe metric labels.
+`Snapshot()` costs the same for any number of keys, so it lists none. Read
+`InFlight` and `Queued` for all keys together, `ActiveGroups` and
+`PeakActiveGroups` against the cap, and `EvictedGroups` and `RefusedJobs` for
+churn. `MaxInFlight` is the most jobs that can run at once, and `Bound` says why:
+the configured ceiling, the sum of the present keys' limits, or `Unbounded` when a
+throughput key exists without a ceiling.
+
+`GroupCreated` (its `Reason` is `concurrency` or `throughput`), `GroupEvicted` and
+`GroupCapacityReached` report each change. Raw keys are not safe metric labels.
 
 ## Testing
 
-With a one-key cap and no time passing between submission and completion,
-either proposed TTL origin permits reuse after two minutes of virtual time.
+With a one-key cap a second key is refused until the first has been idle for the
+TTL.
 
 ```go
 package examples

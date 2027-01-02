@@ -4,7 +4,9 @@ go 1.27.0
 
 require (
 	github.com/MatanelGordon/Limitful/go v0.0.0
+	github.com/MatanelGordon/Limitful/go/grpc v0.0.0
 	github.com/MatanelGordon/Limitful/go/opentelemetry v0.0.0
+	github.com/MatanelGordon/Limitful/go/prometheus v0.0.0
 	github.com/MatanelGordon/Limitful/go/redis v0.0.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.24.1
@@ -16,8 +18,6 @@ require (
 )
 
 require (
-	github.com/MatanelGordon/Limitful/go/grpc v0.0.0
-	github.com/MatanelGordon/Limitful/go/prometheus v0.0.0
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
@@ -34,12 +34,12 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-replace github.com/MatanelGordon/Limitful/go => ./stub/limitful
+replace github.com/MatanelGordon/Limitful/go => ../../../../go
 
 replace github.com/MatanelGordon/Limitful/go/redis => ./stub/redis
 
-replace github.com/MatanelGordon/Limitful/go/opentelemetry => ./stub/opentelemetry
+replace github.com/MatanelGordon/Limitful/go/opentelemetry => ../../../../go/opentelemetry
 
-replace github.com/MatanelGordon/Limitful/go/grpc => ./stub/grpc
+replace github.com/MatanelGordon/Limitful/go/grpc => ../../../../go/grpc
 
-replace github.com/MatanelGordon/Limitful/go/prometheus => ./stub/prometheus
+replace github.com/MatanelGordon/Limitful/go/prometheus => ../../../../go/prometheus

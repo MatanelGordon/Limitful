@@ -13,4 +13,4 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 )
 
-replace github.com/MatanelGordon/Limitful/go => ../limitful
+replace github.com/MatanelGordon/Limitful/go => ../../../../../../go

@@ -13,7 +13,8 @@ returned, including those whose [caller has already left](controller.md#who-stop
 | `WorkerSnapshot` | Embedded `CapacitySnapshot`, `Workers`, `DesiredWorkers` |
 | `RateSnapshot` | Embedded `QueueSnapshot` and `WorkerSnapshot` |
 | `ThroughputSnapshot` | Embedded `QueueSnapshot` and `CapacitySnapshot` |
-| `GroupedSnapshot`, `DynamicSnapshot` | Embedded `QueueSnapshot` plus `Groups map[string]GroupSnapshot` (InFlight, Allocation) or `ActiveGroups`, respectively |
+| `GroupedSnapshot` | Embedded `QueueSnapshot` and `Groups map[string]GroupSnapshot`, each an embedded `QueueSnapshot` and `Allocation` |
+| `DynamicSnapshot` | Embedded `QueueSnapshot`, `ActiveGroups`, `ConcurrencyGroups`, `ThroughputGroups`, `PeakActiveGroups`, `EvictedGroups` and `RefusedJobs` (`uint64`), `Bound ConcurrencyBound`, `MaxInFlight` |
 | `BatchSnapshot`, `WeightedSnapshot` | Queue fields, `BatchSize`, `InFlightBatches`; weighted embeds `BatchSnapshot` and adds `QueuedWeight` |
 | `RetrySnapshot` | Deferred queue `Attempts`, `Delayed` |
 | `ProviderSnapshot` | Provider or healthcheck `LiveInstances`, `LimitDivisor`, `Degraded bool`, `Reconciling bool` |
