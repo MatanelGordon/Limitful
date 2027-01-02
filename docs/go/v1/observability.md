@@ -197,7 +197,6 @@ package examples
 
 import (
 	"context"
-	"errors"
 
 	"github.com/MatanelGordon/Limitful/go"
 	lfotel "github.com/MatanelGordon/Limitful/go/opentelemetry"
@@ -219,8 +218,11 @@ func newOrders(meters metric.MeterProvider, traces trace.TracerProvider) (*order
 	if err != nil {
 		return nil, err
 	}
-	err = telemetry.ObserveQueue(func() limitful.QueueSnapshot { return gate.Snapshot().QueueSnapshot })
-	return &orders{gate, telemetry}, err
+	queue := func() limitful.QueueSnapshot { return gate.Snapshot().QueueSnapshot }
+	if err := telemetry.ObserveQueue(queue); err != nil {
+		return nil, err
+	}
+	return &orders{gate, telemetry}, nil
 }
 
 func (o *orders) save(ctx context.Context, write func(context.Context) error) error {
