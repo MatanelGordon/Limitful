@@ -108,6 +108,26 @@ export class QuotaLedger {
     );
   }
 
+  /**
+   * Takes in what a rule that is gone had left of the same quota: the least
+   * balance, and the later refill or reset. A ledger that `isNew` has not been
+   * in force, so its own time does not delay what has less left.
+   */
+  takeIn(gone: QuotaLedger, now: number, isNew: boolean): QuotaLedger {
+    const own = this.#apply(now);
+    const other = gone.#apply(now);
+    const isLess = other.balance < own.balance;
+    const least = isLess ? gone : this;
+    const appliedAt =
+      isLess && isNew
+        ? other.appliedAt
+        : Math.max(own.appliedAt, other.appliedAt);
+    const { balance, appliedAt: kept } = least.#ledger;
+    if (this.#quota.type === "manual" || appliedAt === kept) return least;
+    // A new ledger, as the refunds of the old one cannot move to another time.
+    return new QuotaLedger(this.#quota, appliedAt, balance, least.#lastSpendAt);
+  }
+
   add(credits: number): void {
     this.set(this.#ledger.balance + credits);
   }

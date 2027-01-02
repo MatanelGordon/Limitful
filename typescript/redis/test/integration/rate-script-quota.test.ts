@@ -48,6 +48,7 @@ describe.skipIf(REDIS_URL === undefined)(
       const run = scriptAt(redis.client, clock, redis.prefix());
       const model = createInMemorySynchronization({ clock }).scope("model");
       let reservation = 0;
+      let refundLast: () => Promise<void>;
       /** The credits that each of them grants. */
       const take = async (
         id: string,
@@ -69,6 +70,12 @@ describe.skipIf(REDIS_URL === undefined)(
         const decision = valueOf(
           await model.claim({ ...request, identity }, { signal }),
         );
+        const taken = reservation;
+        refundLast = async () => {
+          await run("refund", taken, cost);
+          if (decision.type !== "granted") return;
+          valueOf(await model.release(decision.claim, { signal }));
+        };
         return {
           script: isGranted * cost,
           memory: decision.type === "granted" ? cost : 0,
@@ -77,6 +84,8 @@ describe.skipIf(REDIS_URL === undefined)(
       return {
         clock,
         take,
+        /** Gives back the start of the last claim. */
+        refundLast: () => refundLast(),
         forget: async (id: string) => {
           model.forgetRule(id);
           await run("forget", id);
@@ -185,6 +194,91 @@ describe.skipIf(REDIS_URL === undefined)(
         const granted = await drain("small", small);
         expect(granted.script).toBe(granted.memory);
         expect(granted.script).toBeLessThanOrEqual(2);
+      },
+    );
+
+    // SP-015: a rule that allows less at once still counts all of a large job
+    it.each(quotas)(
+      "counts all of a large job in the quota of a rule with a small limit: $type",
+      async (quota) => {
+        const { clock, drain, forget, take } = both();
+        const small = { ...wide(quota), limit: 2 };
+        await take("large", online);
+        await take("small", small);
+        clock.skip(1_000);
+        expect(await take("large", online, 6)).toEqual(each(6));
+        // Past the pause. Only `small` asks, as its lease would end otherwise.
+        clock.skip(70_000_000);
+        await forget("large");
+        expect(await drain("small", small)).toEqual(each(3));
+      },
+    );
+
+    // SP-015: more than the quota holds takes all of it, once it is whole
+    it("lets a cost above the quota of another rule wait until it is whole", async () => {
+      const { clock, take } = both();
+      const small = { ...wide(reset), limit: 2 };
+      const other = { ...online, limit: 100 };
+      await take("other", other);
+      await take("small", small);
+      clock.skip(1_000);
+      expect(await take("other", other, 15)).toEqual(each(0));
+      clock.skip(86_400_000);
+      expect(await take("other", other, 15)).toEqual(each(15));
+    });
+
+    // SP-015: a start that did not happen gives back all that it took
+    it.each(quotas)(
+      "gets all of a large job back when it never starts: $type",
+      async (quota) => {
+        const { clock, drain, refundLast, take } = both();
+        const small = { ...wide(quota), limit: 2 };
+        await take("large", online);
+        await take("small", small);
+        clock.skip(1_000);
+        expect(await take("large", online, 6)).toEqual(each(6));
+        await refundLast();
+        clock.skip(70_000_000);
+        expect(await drain("small", small)).toEqual(each(9));
+      },
+    );
+
+    // SP-015: a rule that goes keeps its later reset
+    it.each(["is taken over later", "meets one that stays"] as const)(
+      "does not reset before the rule that goes would have, which %s",
+      async (way) => {
+        const { clock, forget, take } = both();
+        const isKept = way === "is taken over later";
+        const period = ms(isKept ? 40_000 : 20_000);
+        const ten: Quota = {
+          type: "reset",
+          capacity: 10,
+          credits: 10,
+          every: period,
+        };
+        // Another quota, which the scope still has when the rule is gone.
+        const twenty: Quota = { ...ten, capacity: 20, credits: 20 };
+        const stays = wide(isKept ? twenty : ten);
+        const goes = { ...wide(ten), limit: 200 };
+        const bare = { ...online, limit: 1_000 };
+        const cost = isKept ? 8 : 4;
+        await take("goes", bare);
+        await take("stays", stays);
+        clock.skip(30_000);
+        expect(await take("goes", goes, cost, 2)).toEqual(each(cost));
+        await forget("goes");
+        if (isKept) {
+          expect(await take("stays", stays, 10)).toEqual(each(10));
+          clock.skip(2_000);
+          expect(await take("next", goes)).toEqual(each(1));
+          clock.skip(9_000);
+        } else clock.skip(11_000);
+        const id = isKept ? "next" : "stays";
+        const rule = isKept ? goes : stays;
+        // Past the earlier reset, but not yet past that of the rule that is gone.
+        expect(await take(id, rule, 10)).toEqual(each(0));
+        clock.skip(30_000);
+        expect(await take(id, rule, 10)).toEqual(each(10));
       },
     );
 

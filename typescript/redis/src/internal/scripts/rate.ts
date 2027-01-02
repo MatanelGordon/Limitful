@@ -37,7 +37,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "baae770195e342f93c175486dda29e88114e8f14",
+  "f719848b611238413cde968a133a1f8f8d1ef77d",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -76,10 +76,9 @@ local function parse(wire)
   rule.perToken = rule.per / rule.limit
   rule.most = rule.kind == 'token' and rule.capacity or rule.limit
   if rule.quota ~= 'none' then
-    rule.most = math.min(rule.most, rule.quotaCapacity)
-  end
-  if rule.quota == 'reset' then
-    rule.most = math.min(rule.most, rule.quotaCredits)
+    rule.quotaMost = rule.quota == 'reset'
+      and math.min(rule.quotaCapacity, rule.quotaCredits) or rule.quotaCapacity
+    rule.most = math.min(rule.most, rule.quotaMost)
   end
   return rule
 end
@@ -144,14 +143,14 @@ if state then
   now = math.max(now, state.time)
 end
 
--- What a cost takes from a rule. One that can never fit at once takes all of
--- it, and the rest is paid for with time.
+-- A cost that can never fit the limit at once takes all of it, and is paid for
+-- with time. A quota counts up to 'quotaMost', however small the limit is.
 local function charge(rule, cost) return math.min(cost, rule.most) end
 
-local function creditsOf(rule, entry)
+local function creditsOf(rule, entry, most)
   local kind, cost = string.match(entry, '^(%a)|([^|]+)|')
   cost = tonumber(cost)
-  return kind == 's' and charge(rule, cost) or cost
+  return kind == 's' and math.min(cost, most or rule.most) or cost
 end
 
 -- Credits of the logged starts between two times, given as Redis wants them.
@@ -371,14 +370,20 @@ local function countUsers()
   return users
 end
 
--- Lowers a rule to what another one with the same quota has left.
-local function lower(rule, other)
+-- Lowers a rule to what another one of the same quota has left, and if that one
+-- is 'gone', keeps the later reset, unless a 'new' rule has more left than it.
+local function lower(rule, other, gone)
   advanceQuota(rule)
   advanceQuota(other)
-  if other.balance < rule.balance then
+  local isLess = other.balance < rule.balance
+  local applied = isLess and other.applied or rule.applied
+  if gone and rule.quota ~= 'manual' and not (isLess and gone == 'new') then
+    applied = math.max(rule.applied, other.applied)
+  end
+  if isLess or applied ~= rule.applied then
     -- Earlier starts are not part of it, so a refund must not add to it.
-    rule.balance, rule.applied, rule.quoted =
-      other.balance, other.applied, state.last
+    rule.balance = math.min(rule.balance, other.balance)
+    rule.applied, rule.quoted = applied, state.last
   end
 end
 
@@ -399,12 +404,11 @@ local function leave(rule)
   if rule.quota == 'none' then return end
   local quota = quotaOf(rule)
   local rules = sharing(quota)
-  for _, other in ipairs(rules) do lower(other, rule) end
+  for _, other in ipairs(rules) do lower(other, rule, 'gone') end
   if #rules > 0 then return end
-  advanceQuota(rule)
   local known = spent[quota]
-  if known then advanceQuota(known) end
-  if not known or rule.balance <= known.balance then spent[quota] = rule end
+  if known then lower(rule, known, 'gone') end
+  spent[quota] = rule
 end
 
 -- A new rule has no more left of its quota than a rule that is in force, or one
@@ -415,7 +419,7 @@ local function takeOver(rule)
   for _, other in ipairs(sharing(quota)) do lower(rule, other) end
   local gone = spent[quota]
   if not gone then return end
-  lower(rule, gone)
+  lower(rule, gone, 'new')
   spent[quota] = nil
   redis.call('HDEL', STATE, 'quota|' .. quota)
 end
@@ -577,10 +581,11 @@ local function eligible(rule, cost)
   -- A microsecond absorbs rounding, which is far smaller.
   if rule.kind == 'token' and at <= now + 1 then at = 0 end
   if rule.paced > now + 1 then at = math.max(at, rule.paced) end
-  if rule.quota ~= 'none' and credits > rule.balance then
+  local wanted = rule.quota ~= 'none' and math.min(cost, rule.quotaMost)
+  if wanted and wanted > rule.balance then
     if rule.quota == 'manual' then return nil end
     local times = rule.quota == 'reset' and 1
-      or math.ceil((credits - rule.balance) / rule.quotaCredits)
+      or math.ceil((wanted - rule.balance) / rule.quotaCredits)
     at = math.max(at, rule.applied + times * rule.quotaEvery)
   end
   return math.max(at, rule.blocked, state.last + rule.spacing)
@@ -605,7 +610,8 @@ local function spend(rule, cost, at)
   end
   if rule.quota ~= 'none'
     and (rule.quota ~= 'reset' or at >= rule.applied) then
-    rule.balance = rule.balance - credits
+    rule.balance = rule.balance
+      - math.min(cost, math.max(rule.quotaMost, rule.balance))
   end
   if rule.smooth then
     local pause = credits * rule.perToken
@@ -629,11 +635,11 @@ local function start(id, cost, at)
 end
 
 -- Calls 'visit' with the credits and time of every start since 'from'.
-local function eachStart(rule, from, visit)
+local function eachStart(rule, from, visit, most)
   local starts = redis.call('ZRANGEBYSCORE', LOG, text(from), '+inf',
     'WITHSCORES')
   for index = 1, #starts, 2 do
-    visit(creditsOf(rule, starts[index]), tonumber(starts[index + 1]))
+    visit(creditsOf(rule, starts[index], most), tonumber(starts[index + 1]))
   end
 end
 
@@ -659,7 +665,7 @@ local function refundRefills(rule, credits, at)
   eachStart(rule, at, function(other, time)
     refillUntil(time)
     missing = missing + other
-  end)
+  end, rule.quotaMost)
   refillUntil(now)
   local before = rule.quotaCapacity - rule.balance
   rule.balance = rule.quotaCapacity - math.max(before - credits, missing)
@@ -674,10 +680,11 @@ local function refund(rule, cost, at)
     rule.used = math.max(0, rule.used - credits)
   end
   if rule.quota == 'none' or at <= rule.quoted then return end
+  local taken = math.min(cost, rule.quotaMost)
   if rule.quota == 'refill' then
-    refundRefills(rule, credits, at)
+    refundRefills(rule, taken, at)
   elseif rule.quota == 'manual' or at >= rule.applied then
-    rule.balance = math.min(rule.quotaCapacity, rule.balance + credits)
+    rule.balance = math.min(rule.quotaCapacity, rule.balance + taken)
   end
 end
 
