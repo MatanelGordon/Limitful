@@ -11,39 +11,37 @@ import (
 	limitful "github.com/MatanelGordon/Limitful/go"
 )
 
-// Each worker takes one order per call. The function blocks while there is
-// nothing to do, so an idle pool costs nothing.
+// Each worker takes one order per call. A call gives up after a short wait
+// when there is none: Close and a smaller sample take effect only between
+// calls.
 func ExampleParallelWorkers() {
 	orders := make(chan string, 3)
-	for _, id := range []string{"a-1", "a-2", "a-3"} {
-		orders <- id
-	}
 	shipped := make(chan string, 3)
-
 	w, err := limitful.NewParallelWorkers(func(ctx context.Context) error {
 		select {
 		case id := <-orders:
 			shipped <- id
-			return nil
+		case <-time.After(20 * time.Millisecond): // no order: the next call waits again
 		case <-ctx.Done():
-			return nil
 		}
+		return nil
 	}, 2)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
+		for _, id := range []string{"a-1", "a-2", "a-3"} {
+			orders <- id
+		}
 		for range 3 {
 			<-shipped
 		}
-		cancel()
+		w.Close() // the source is idle, and the workers still stop
 	}()
-	err = w.Run(ctx)
-	fmt.Println(errors.Is(err, context.Canceled), len(orders))
-	// Output: true 0
+	fmt.Println(w.Run(context.Background()), len(orders))
+	// Output: <nil> 0
 }
 
 // A failing source is called again at once, so the function itself waits
@@ -71,8 +69,9 @@ func ExampleNewParallelWorkers_failures() {
 	// Output: limitful: task failed: source is down
 }
 
-// The sampler follows the backlog of a channel. When the producer closes the
-// channel, Close lets the jobs already taken finish; cancelling Run's context
+// The sampler follows the backlog of a channel. While the channel is open and
+// empty, a call gives up after a short wait, so the pool can shrink. When the
+// producer closes the channel, Close lets the jobs already taken finish; cancelling Run's context
 // would cut them short.
 func ExampleParallelWorkers_channel() {
 	jobs := make(chan int, 100)
@@ -88,10 +87,10 @@ func ExampleParallelWorkers_channel() {
 				return nil
 			}
 			total.Add(int64(job))
-			return nil
+		case <-time.After(20 * time.Millisecond):
 		case <-ctx.Done():
-			return nil
 		}
+		return nil
 	}, 8, limitful.WithMinWorkers(2), limitful.WithSample(
 		func(context.Context, limitful.WorkerSnapshot) (int, error) {
 			return 2 + len(jobs)/20, nil

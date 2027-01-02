@@ -32,7 +32,8 @@ type poolTest struct {
 	gate    chan struct{}
 	started int
 	ctxs    []context.Context
-	events  []limitful.Event
+
+	recorder
 }
 
 func newPoolTest(t *testing.T, work func(context.Context) error, maxWorkers int, options ...limitful.WorkerOption) *poolTest {
@@ -74,12 +75,6 @@ func (p *poolTest) hold(ctx context.Context) error {
 	p.mu.Unlock()
 	<-gate
 	return nil
-}
-
-func (p *poolTest) observe(e limitful.Event) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.events = append(p.events, e)
 }
 
 // run starts the pool and waits until nothing moves. The pool is stopped when
@@ -128,8 +123,8 @@ func (p *poolTest) invocations() int {
 }
 
 func (p *poolTest) eventsOf(kinds ...limitful.EventKind) []limitful.Event {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.recorder.mu.Lock()
+	defer p.recorder.mu.Unlock()
 	return slices.DeleteFunc(slices.Clone(p.events), func(e limitful.Event) bool { return !slices.Contains(kinds, e.Kind) })
 }
 
@@ -301,7 +296,7 @@ func TestCloseDuringRun(t *testing.T) {
 		p := samplingPool(t, 2, 4)
 		stream := p.pool.Subscribe(32)
 		p.run()
-		closed := make(chan struct{})
+		closed := make(chan struct{}, 2)
 		for range 2 {
 			go func() { p.pool.Close(); closed <- struct{}{} }()
 		}
@@ -309,6 +304,9 @@ func TestCloseDuringRun(t *testing.T) {
 		p.advance(10 * time.Second)
 		if len(p.result) != 0 || p.pool.Snapshot().Workers != 2 || p.samples.Load() != 1 {
 			t.Errorf("after Close: %+v, %d samples", p.pool.Snapshot(), p.samples.Load())
+		}
+		if len(closed) != 0 {
+			t.Error("Close returned while invocations run")
 		}
 		for _, ctx := range p.ctxs {
 			if ctx.Err() != nil {
@@ -366,6 +364,61 @@ func TestCloseDuringAResize(t *testing.T) {
 			p.releaseAll()
 			if err := <-p.result; err != nil || p.invocations() != 2 {
 				t.Errorf("desired %d: Run returned %v after %d invocations", desired, err, p.invocations())
+			}
+		})
+	}
+}
+
+// A cancellation while a resize waits stops the whole pool, also when the
+// resize is the first to see a worker leave because of it. That worker's exit
+// and the end of the resize are ready together and either may be picked, hence
+// the repetitions.
+func TestCancellingRunDuringAResize(t *testing.T) {
+	for range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			var p *poolTest
+			var calls atomic.Int64
+			gates := [...]chan struct{}{make(chan struct{}), make(chan struct{})}
+			busy := make(chan struct{})
+			first := sync.OnceFunc(func() { <-busy })
+			p = newPoolTest(t, func(ctx context.Context) error {
+				if n := calls.Add(1); n > 1 {
+					<-gates[n-2]
+					return nil
+				}
+				<-ctx.Done() // the oldest worker, which is not retired
+				return nil
+			}, 3, limitful.WithMaxScalingDelta(2), limitful.WithStartupSampling(limitful.SamplingDeferred),
+				limitful.WithSample(func(_ context.Context, now limitful.WorkerSnapshot) (int, error) {
+					return 4 - now.Workers, nil // 1 becomes 3, and 3 becomes 1
+				}),
+				limitful.WithObserver(func(e limitful.Event) {
+					p.observe(e)
+					if e.Kind == limitful.WorkerStop {
+						first()
+					}
+				}))
+			p.run()
+			p.advance(time.Second)
+			p.wantWorkers(3)
+			p.advance(time.Second)
+			close(gates[0])
+			synctest.Wait() // the pool is announcing the first retired worker
+			p.cancel()
+			synctest.Wait() // the oldest worker has left, before the second retired one
+			close(gates[1])
+			synctest.Wait()
+			close(busy)
+			if err := <-p.result; !errors.Is(err, context.Canceled) {
+				t.Errorf("Run returned %v", err)
+			}
+			var reasons []string
+			for _, e := range p.eventsOf(limitful.WorkerStop) {
+				reasons = append(reasons, e.Reason)
+			}
+			slices.Sort(reasons)
+			if want := []string{"scaled-down", "scaled-down", "shutdown"}; !slices.Equal(reasons, want) {
+				t.Errorf("workers stopped for %q, want %q", reasons, want)
 			}
 		})
 	}
@@ -448,7 +501,7 @@ func TestStoppingDuringASample(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		returnNow := make(chan struct{})
 		var sampling context.Context
-		p := newPoolTest(t, func(context.Context) error { time.Sleep(time.Millisecond); return nil }, 2,
+		p := newPoolTest(t, nil, 2,
 			limitful.WithSample(func(ctx context.Context, _ limitful.WorkerSnapshot) (int, error) {
 				sampling = ctx
 				<-returnNow
@@ -457,6 +510,8 @@ func TestStoppingDuringASample(t *testing.T) {
 		p.run()
 		go p.pool.Close()
 		synctest.Wait()
+		p.releaseAll()
+		p.wantWorkers(0) // only the sample is left
 		if sampling.Err() == nil || len(p.result) != 0 {
 			t.Errorf("sampler context %v, %d results", sampling.Err(), len(p.result))
 		}
@@ -554,5 +609,3 @@ func TestWorkerSnapshotIsDetached(t *testing.T) {
 		_ = p.stop()
 	})
 }
-
-type unusedScope struct{ limitful.SynchronizationScope }

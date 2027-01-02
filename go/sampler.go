@@ -12,12 +12,13 @@ import (
 var (
 	errSampling        = errors.New("limitful: the previous sample is still running")
 	errSamplerTimedOut = &Error{Kind: ErrTimedOut, Cause: errors.New("the sampler ran longer than its timeout")}
-	errGoexit          = errors.New("limitful: the function called runtime.Goexit")
 )
 
-// sampler calls a [WorkerSampler] so that nothing it does can hurt its owner:
-// not an error, a panic, a hang or an impossible count.
-type sampler struct {
+// sampleCall calls a [WorkerSampler] so that nothing it does can hurt its
+// owner: not an error, a panic, a hang or an impossible count. It is for an
+// owner with a goroutine that can wait for the answer. A [RateController] has
+// none: its sampler is driven by clock callbacks.
+type sampleCall struct {
 	fn      WorkerSampler
 	clock   Clock
 	timeout time.Duration
@@ -36,7 +37,7 @@ type sampler struct {
 //     cancelled and its result, whenever it comes, is discarded.
 //   - [ErrContractViolation]: the count is negative.
 //   - a [*TaskError]: the function failed or panicked.
-func (s *sampler) sample(ctx context.Context, now WorkerSnapshot) (int, error) {
+func (s *sampleCall) sample(ctx context.Context, now WorkerSnapshot) (int, error) {
 	if ctx.Err() != nil {
 		return 0, context.Cause(ctx)
 	}
@@ -82,4 +83,4 @@ func (s *sampler) sample(ctx context.Context, now WorkerSnapshot) (int, error) {
 }
 
 // wait returns once no call is running. Call it after the last sample.
-func (s *sampler) wait() { s.calls.Wait() }
+func (s *sampleCall) wait() { s.calls.Wait() }

@@ -18,7 +18,7 @@ type ParallelWorkers struct {
 	minWorkers     int
 	maxWorkers     int
 	maxDelta       int
-	sampler        *sampler // nil when the count is fixed
+	sampler        *sampleCall // nil when the count is fixed
 	sampleInterval time.Duration
 	startup        StartupSampling
 	clock          Clock
@@ -52,10 +52,16 @@ const (
 // number.
 //
 // A worker calls work again as soon as it returns, also after an error or a
-// panic, and there is no backoff. So work must set its own pace: block until
-// there is input, or wait before it returns when it has nothing to do or when
-// its source is failing. Each call must end at some point, because stopping
-// waits for it.
+// panic, and there is no backoff. So work must set its own pace, also while
+// its source is empty or failing.
+//
+// Every call must return by itself after a bounded time, even when there is no
+// input: wait briefly for some, then return nil. Nothing tells a running call
+// that its worker is no longer wanted. Until it returns, the worker stays, no
+// new sample is taken, and [ParallelWorkers.Close] waits.
+//
+// A failed call is announced twice: by [WorkerComplete], which every call has,
+// and by [Failed]. An observer that reports failures should act on Failed.
 //
 // The error matches [ErrInvalidConfig]. [WithSampleInterval],
 // [WithSamplerTimeout], [WithStartupSampling] and [WithMaxScalingDelta] are
@@ -86,7 +92,7 @@ func NewParallelWorkers(work func(context.Context) error, maxWorkers int, option
 		if c.has("WithSamplerTimeout") {
 			timeout = c.samplerTimeout
 		}
-		p.sampler = &sampler{fn: c.sample, clock: c.clock, timeout: timeout}
+		p.sampler = &sampleCall{fn: c.sample, clock: c.clock, timeout: timeout}
 	}
 	return p, nil
 }
@@ -120,7 +126,8 @@ func checkWorkers(c *config, work func(context.Context) error, maxWorkers int) e
 // returns, no goroutine of the pool is left.
 //
 // Cancelling ctx stops the pool: it cancels the context of every running call
-// at once. Run then returns ctx.Err() after the last call has returned.
+// and of a running sampler at once. Run then returns ctx.Err() after the last
+// of them has returned.
 // [ParallelWorkers.Close] also stops the pool, but lets the running calls
 // finish, and Run returns nil. If ctx ends while Close waits, the calls are
 // cancelled after all and Run returns ctx.Err().
@@ -149,9 +156,13 @@ func (p *ParallelWorkers) Run(ctx context.Context) error {
 }
 
 // Close stops the pool: no new call starts, and the running calls finish with
-// their contexts intact. It returns when they have. To bound that wait, cancel
-// Run's context. A pool that has not run yet never will. Calling Close again
-// waits for the same end.
+// their contexts intact. It returns when they have, so a call that waits for
+// input without a time limit keeps Close waiting on an idle source. Cancelling
+// Run's context cancels the calls after all. It does not help with a call, or
+// a sampler, that ignores its context: Close waits for those in any case.
+//
+// A pool that has not run yet never will. Calling Close again waits for the
+// same end.
 //
 // Do not call Close from the work function, the sampler or an observer: it
 // would wait for its own caller. Call it on another goroutine instead.

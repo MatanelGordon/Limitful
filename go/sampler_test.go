@@ -9,27 +9,27 @@ import (
 	"time"
 )
 
-func newTestSampler(fn WorkerSampler) *sampler {
-	return &sampler{fn: fn, clock: systemClock{}, timeout: time.Second}
+func newSampleCall(fn WorkerSampler) *sampleCall {
+	return &sampleCall{fn: fn, clock: systemClock{}, timeout: time.Second}
 }
 
-func TestSamplerReturnsTheCountForTheGivenSnapshot(t *testing.T) {
-	s := newTestSampler(func(_ context.Context, now WorkerSnapshot) (int, error) { return now.Workers * 2, nil })
+func TestSampleCallReturnsTheCountForTheGivenSnapshot(t *testing.T) {
+	s := newSampleCall(func(_ context.Context, now WorkerSnapshot) (int, error) { return now.Workers * 2, nil })
 	if n, err := s.sample(t.Context(), WorkerSnapshot{Workers: 3}); n != 6 || err != nil {
 		t.Errorf("got %d, %v", n, err)
 	}
 }
 
 // PW-032: an invalid value is refused instead of being read as a count.
-func TestSamplerRefusesANegativeCount(t *testing.T) {
-	s := newTestSampler(func(context.Context, WorkerSnapshot) (int, error) { return -1, nil })
+func TestSampleCallRefusesANegativeCount(t *testing.T) {
+	s := newSampleCall(func(context.Context, WorkerSnapshot) (int, error) { return -1, nil })
 	if _, err := s.sample(t.Context(), WorkerSnapshot{}); !errors.Is(err, ErrContractViolation) {
 		t.Errorf("got %v", err)
 	}
 }
 
 // PW-033: whatever way the sampler fails, the owner gets an error.
-func TestSamplerFailuresAreTaskErrors(t *testing.T) {
+func TestSampleCallFailuresAreTaskErrors(t *testing.T) {
 	broken := errors.New("broken")
 	for name, test := range map[string]struct {
 		fn      WorkerSampler
@@ -48,7 +48,7 @@ func TestSamplerFailuresAreTaskErrors(t *testing.T) {
 			func(err error) bool { return errors.Is(err, errGoexit) },
 		},
 	} {
-		n, err := newTestSampler(test.fn).sample(t.Context(), WorkerSnapshot{})
+		n, err := newSampleCall(test.fn).sample(t.Context(), WorkerSnapshot{})
 		if _, ok := errors.AsType[*TaskError](err); !ok || !test.matches(err) || n != 0 {
 			t.Errorf("%s: got %d, %v", name, n, err)
 		}
@@ -57,10 +57,10 @@ func TestSamplerFailuresAreTaskErrors(t *testing.T) {
 
 // PW-034, PW-035: a sampler that ignores its context is given up on at the
 // timeout, and no second call starts until the first has really returned.
-func TestSamplerNeverOverlapsAnAbandonedCall(t *testing.T) {
+func TestSampleCallNeverOverlapsAnAbandonedCall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release, calls := make(chan struct{}), 0
-		s := newTestSampler(func(context.Context, WorkerSnapshot) (int, error) {
+		s := newSampleCall(func(context.Context, WorkerSnapshot) (int, error) {
 			calls++
 			<-release
 			return 4, nil
@@ -87,10 +87,10 @@ func TestSamplerNeverOverlapsAnAbandonedCall(t *testing.T) {
 	})
 }
 
-func TestSamplerStopsWithItsOwner(t *testing.T) {
+func TestSampleCallStopsWithItsOwner(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	calls := 0
-	s := newTestSampler(func(ctx context.Context, _ WorkerSnapshot) (int, error) {
+	s := newSampleCall(func(ctx context.Context, _ WorkerSnapshot) (int, error) {
 		calls++
 		cancel()
 		<-ctx.Done()

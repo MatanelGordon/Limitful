@@ -220,6 +220,9 @@ func TestSamplesAreClamped(t *testing.T) {
 		if s := p.pool.Snapshot(); s.DesiredWorkers != 1 {
 			t.Errorf("desired %d, want 1", s.DesiredWorkers)
 		}
+		if e := p.eventsOf(limitful.Sample); len(e) != 2 || e[0].Desired != 3 || e[1].Desired != 1 {
+			t.Errorf("sample events %+v, want the clamped numbers 3 and 1", e)
+		}
 		_ = p.stop()
 	})
 }
