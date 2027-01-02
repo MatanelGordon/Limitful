@@ -146,7 +146,7 @@ import asyncio
 
 from redis.asyncio import Redis
 
-from limitful import RateController, ThroughputController, TokenBucket
+from limitful import RateController, SlidingWindow, ThroughputController
 from limitful.redis import (
     LooseRedisSynchronization,
     RedisHealthcheck,
@@ -182,7 +182,7 @@ async def main() -> None:
             ThroughputController(
                 20_000,
                 60.0,
-                strategy=TokenBucket(capacity=2_000),
+                strategy=SlidingWindow(),
                 max_queued=20_000,
                 synchronization=loose.scope("analytics"),
             ) as analytics,
@@ -201,6 +201,10 @@ synchronizers, then the shared healthcheck (membership removed), and `finally`
 closes the client last.
 
 ### A global rate across instances, from Redis time
+
+**Not built yet.** Shared rate claims do not exist in this version: the code
+below raises `ValueError` when it builds the `ThroughputController`, which takes
+a loose scope only (`LooseRedisSynchronization`, as in the recipe above).
 
 ```python
 import asyncio

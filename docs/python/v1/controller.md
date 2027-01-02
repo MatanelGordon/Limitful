@@ -302,6 +302,14 @@ What `map` does and does not promise:
   normal item outcome: without `capture`, its `QueueFullError` is raised from
   the iterator at that item's position; with `capture=True`, it is
   `Err(QueueFullError(...))` and `map` continues. `map` never retries it.
+- A closed controller ends the feed, also with `capture=True`: the first item
+  refused with `ControllerClosedError` is the last one pulled from `items`. You
+  get the outcomes of what was submitted before it, then one
+  `Err(ControllerClosedError(...))`, and the iteration stops. This holds for an
+  endless `items` too.
+- A `StopAsyncIteration` raised by the mapped function (without `capture`) or by
+  `items` is raised as a `RuntimeError` that chains it, so it cannot end your
+  `async for` early with items silently dropped.
 - With `overflow=Wait(...)`, a full queue makes `map` wait for room instead:
   admission backpressure, bounded by the waiting room and
   `pre_admission_timeout`.

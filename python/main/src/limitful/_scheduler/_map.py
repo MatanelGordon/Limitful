@@ -17,9 +17,9 @@ from functools import partial
 from types import TracebackType
 from typing import Generic, TypeVar, cast
 
-from .._errors import LimitfulError
+from .._errors import ControllerClosedError, LimitfulError
 from .._options import ParsedJobOptions, require_int
-from .._outcomes import Err, Ok, capture
+from .._outcomes import Err, Ok, capture, mark_job_failure
 from ._execution import TaskExecution
 from ._jobs import Finished, Job, JobState
 from ._scheduler import Scheduler
@@ -141,6 +141,11 @@ class _Results(Generic[I, T]):
             self.fill()
         if not self._window:
             self._finished = True
+            if isinstance(self._input_error, StopAsyncIteration):
+                # Raised as it is, it would end the `async for` as if nothing were wrong.
+                raise RuntimeError(
+                    "the input of map raised StopAsyncIteration"
+                ) from self._input_error
             if self._input_error is not None:
                 raise self._input_error
             raise StopAsyncIteration
@@ -161,7 +166,15 @@ class _Results(Generic[I, T]):
             self.stop()
         else:
             self._refill_after(head)
-        return await head.outcome()
+        try:
+            return await head.outcome()
+        except StopAsyncIteration as error:
+            # The same reason: the items after this one would be dropped in silence.
+            failure = RuntimeError("the function of map raised StopAsyncIteration")
+            # Only a job can raise it: a rejection is a LimitfulError.
+            job = cast("Job", head.job)
+            mark_job_failure(failure, source=head.scheduler.source, job_id=job.id)
+            raise failure from error
 
     def _require_inside(self) -> None:
         if self._left:
@@ -222,6 +235,9 @@ class _Results(Generic[I, T]):
         except LimitfulError as rejection:
             self._window.append(_Submitted(scheduler, rejection=rejection))
             self._failed = not self._keep_going
+            if isinstance(rejection, ControllerClosedError):
+                # Every later item would be refused too, without end on an endless input.
+                self._exhausted = True
             return True
         self._window.append(_Submitted(scheduler, job, execution.ended))
         if not self._keep_going:

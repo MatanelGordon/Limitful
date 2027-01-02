@@ -98,7 +98,7 @@ Full contract: [SynchronizationProvider](../../utilities/synchronization-provide
 
 ## Recipes
 
-### Several controllers, one provider, separate scopes
+### Several controllers, one connection, separate scopes
 
 ```python
 import asyncio
@@ -106,7 +106,12 @@ import asyncio
 from redis.asyncio import Redis
 
 from limitful import RateController, SlidingWindow, ThroughputController
-from limitful.redis import RedisPyAdapter, RedisSynchronization
+from limitful.redis import (
+    LooseRedisSynchronization,
+    RedisHealthcheck,
+    RedisPyAdapter,
+    RedisSynchronization,
+)
 
 
 async def charge(payment_id: str) -> None:
@@ -119,22 +124,24 @@ async def refund(payment_id: str) -> None:
 
 async def main() -> None:
     redis = Redis(host="localhost", port=6379)
-    sync = RedisSynchronization(
-        RedisPyAdapter(redis),
-        key_prefix="payments:limitful",
-        heartbeat_every=10.0,
-        stale_after=45.0,
+    adapter = RedisPyAdapter(redis)
+    health = RedisHealthcheck(
+        adapter, key_prefix="payments:limitful", heartbeat_every=10.0, stale_after=45.0
     )
     try:
         async with (
-            sync,  # entered first, closed last: after the controllers release their claims
-            RateController(40, max_queued=1_000, synchronization=sync.scope("charge")) as charges,
+            health,  # entered first, closed last: after the synchronizers
+            RedisSynchronization(adapter, healthcheck=health) as accurate,
+            LooseRedisSynchronization(healthcheck=health) as loose,
+            RateController(
+                40, max_queued=1_000, synchronization=accurate.scope("charge")
+            ) as charges,
             ThroughputController(
                 500,
                 60.0,
                 strategy=SlidingWindow(),
                 max_queued=5_000,
-                synchronization=sync.scope("refund"),
+                synchronization=loose.scope("refund"),  # a loose scope only
             ) as refunds,
         ):
             await charges.run(charge, "pay-1")
@@ -146,8 +153,15 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Sharing a provider never merges scopes: `"charge"` and `"refund"` are separate
-limits.
+Sharing a healthcheck never merges scopes: `"charge"` and `"refund"` are
+separate limits.
+
+**A throughput limit shared exactly is not built.** `ThroughputController` takes
+a loose scope only, and an accurate one raises `ValueError` at construction. Each
+process holds `limit` divided by the live instances, never below one, so the
+total can briefly exceed `limit` while membership changes, and does exceed it
+when there are more instances than `limit`. With a scope it also refuses
+`TokenBucket`, `quota` and `minimum_start_spacing`.
 
 ### Per-tenant scopes without leaking tenant ids
 
