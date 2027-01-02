@@ -204,11 +204,33 @@ class GroupConfig:
         synchronization: SyncScope | None = None,
         clock: Clock | None = None,
     ) -> Self:
-        """At most `limit` credits spent per `per`, paced by `strategy`."""
+        """At most `limit` credits spent per `per`, paced by `strategy`.
+
+        `quota` is a `RefillQuota` or `ResetQuota`; a `ManualQuota` is refused.
+        """
         require_int(limit, "GroupConfig.throughput limit", minimum=1)
         duration_seconds(per, "per")
         _check_pacing(
             strategy=strategy,
+            minimum_start_spacing=minimum_start_spacing,
+            smooth=smooth,
+            quota=quota,
+        )
+        if isinstance(quota, ManualQuota):
+            raise ValueError(
+                "ManualQuota is not supported for a dynamic group: there is no per-group "
+                "adjust_quota to top it up, so its jobs would queue for ever; "
+                "use RefillQuota or ResetQuota"
+            )
+        # Imported here: the scheduler it needs imports this module through `_snapshots`.
+        from .._throughput._meter import build_gate
+
+        # Built and thrown away: a config no child could be built from fails here.
+        build_gate(
+            limit,
+            per,
+            strategy=strategy,
+            now=0.0,
             minimum_start_spacing=minimum_start_spacing,
             smooth=smooth,
             quota=quota,

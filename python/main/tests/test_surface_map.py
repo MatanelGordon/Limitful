@@ -485,9 +485,9 @@ async def test_a_drain_runs_what_was_submitted_and_refuses_the_rest(clock: Manua
     await asyncio.gather(consumer, closing)
 
     assert seen[:2] == [Ok("a"), Ok("b")]
-    assert len(seen) == 4
-    for outcome in seen[2:]:
-        assert isinstance(outcome, Err) and isinstance(outcome.error, ControllerClosedError)
+    # "d" is never pulled: one refusal ends the feed.
+    assert len(seen) == 3
+    assert isinstance(seen[2], Err) and isinstance(seen[2].error, ControllerClosedError)
 
 
 async def test_a_map_entered_after_close_raises_at_the_first_item(
