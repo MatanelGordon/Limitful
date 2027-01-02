@@ -52,6 +52,20 @@ inside the package.
 
 ## Commands
 
+### Flags every command takes
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--profile <name>` | none | Select a [profile](#profiles) (or set `LIMITFUL_PROFILE`) |
+| `-h, --help` | | Show the flags of the command |
+| `--version` | | Print the version |
+
+A flag takes its value as `--flag value` or `--flag=value`. Short flags are
+written one at a time: `-j 4`, never `-j4` or `-jd`. After the command name, `--`
+ends the flags: every token after it up to the first `:::` is part of the command
+to run (even one that starts with `-`), and everything after `:::` is an input.
+A flag that a command does not take is an error that names the command.
+
 ### `limitful each`
 
 Run a command once per input with bounded concurrency.
@@ -83,6 +97,8 @@ limitful each --from urls.txt --rate 10/s -- curl -fsS {}
 | `--sep <text\|words>` | none | Split each input into fields, for `{1}`, `{2}`, … `words` uses xargs quoting rules |
 | `-p, --param <name>=<value>` | none | Set a [parameter](#passing-parameters) for this run (repeatable) |
 | `--dry-run` | off | Print the commands that would run, and run nothing |
+| `--stream` | off | Print output live with an `[input]` prefix instead of buffered |
+| `--shell <name>` | none | Run the command through a shell: `bash`, `sh`, `pwsh`, `powershell`, `cmd` or `auto` (see [Shell-neutral by design](#shell-neutral-by-design)) |
 
 ### Passing parameters
 
@@ -161,7 +177,7 @@ limitful retry --attempts 5 --delay 2s --backoff exponential -- curl -fsS https:
 limitful retry --retry-on 75 -- ./deploy.sh         # only exit code 75 is worth retrying
 ```
 
-It takes `--retry-id <id>`, the [retry flags](#retry) and `--timeout`. It picks its
+It takes `--retry-id <id>`, the [retry flags](#retry), `--timeout` and `--shell`. It picks its
 settings like this: `--retry-id` if given; otherwise the only `[[retry]]` entry if
 there is exactly one; otherwise built-in defaults with **`--attempts` = `3`**,
 because retrying is the whole point of this command. (Several entries and no
@@ -200,7 +216,7 @@ cat ids.txt | limitful batch --max 50 --window 2s -- ./import {files}
 | `--window <dur\|off>` | `200ms` | Quiet time after the last input; when it passes, the batch runs. `off` means only `--max` and end of input start a batch, like `xargs -n` |
 | `--max <n>` | `1000` | Run as soon as this many distinct inputs are waiting |
 
-`batch` also accepts `--timeout`, `--retry-id`, `--sync-id` and the [retry flags](#retry).
+`batch` also accepts `--timeout`, `--retry-id`, `--sync-id`, `--shell` and the [retry flags](#retry).
 
 That is the whole surface. It is intentionally stupid:
 
