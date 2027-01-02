@@ -69,7 +69,6 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
-from ._throughput import QuotaSnapshot
 from ._retry import (
     DeferredRetryQueue,
     RetryContext,
@@ -77,6 +76,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
+from ._throughput import QuotaSnapshot
 from ._time import Clock
 
 try:
