@@ -259,8 +259,10 @@ describe.each(KINDS)("the %s synchronization", (_, create) => {
     await settle();
     expect(scopes.count).toBeGreaterThanOrEqual(750);
     // A sweep runs when the scopes have doubled since the last one.
-    const alive = (await scopes.survivors())["instance"] ?? 0;
-    expect(alive).toBeLessThanOrEqual(200);
+    const { instance = 0 } = await scopes.survivors(
+      (it) => (it["instance"] ?? 0) <= 200,
+    );
+    expect(instance).toBeLessThanOrEqual(200);
     expect(claimsHeld()).toBe(0);
     expect(await watched.survivors()).toEqual({});
     await provider.close();
@@ -307,9 +309,10 @@ describe.each(KINDS)("a long outage of the %s synchronization", (_, create) => {
     expect(requests.count).toBeGreaterThan(2_000);
     // The last 1,024 claims are kept so that a repeated one gets the same
     // answer, and the accurate one also keeps the starts of the last window.
-    expect((await requests.survivors())["request"] ?? 0).toBeLessThanOrEqual(
-      1_100,
+    const { request = 0 } = await requests.survivors(
+      (it) => (it["request"] ?? 0) <= 1_100,
     );
+    expect(request).toBeLessThanOrEqual(1_100);
     befall("none");
     await pass(30_000);
     await controller.close();

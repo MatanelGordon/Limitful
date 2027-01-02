@@ -135,8 +135,10 @@ describe("many short-lived keys on one long-lived instance", () => {
     }
     expect(limits.count).toBeGreaterThanOrEqual(1_500);
     // A sweep runs when the scopes have doubled since the last one.
-    const alive = (await limits.survivors())["instance"] ?? 0;
-    expect(alive).toBeLessThanOrEqual(128);
+    const { instance = 0 } = await limits.survivors(
+      (it) => (it["instance"] ?? 0) <= 128,
+    );
+    expect(instance).toBeLessThanOrEqual(128);
     expect(await watched.survivors()).toEqual({});
     expect(clock.pendingTimers).toBe(0);
     await provider.close();
@@ -385,10 +387,12 @@ describe("the rule of a long-lived throughput controller", () => {
     expect(updated).toBeGreaterThan(100);
     expect(ended).toBe(made);
     expect(clock.pendingTimers).toBe(0);
-    const alive = await watched.survivors();
+    // The rule in force may be the object of the last update.
+    const alive = await watched.survivors(
+      (it) => !it["input"] && !it["value"] && (it["update"] ?? 0) <= 1,
+    );
     expect(alive["input"] ?? 0).toBe(0);
     expect(alive["value"] ?? 0).toBe(0);
-    // The rule in force may be the object of the last update.
     expect(alive["update"] ?? 0).toBeLessThanOrEqual(1);
     await controller.close();
     await provider.close();
