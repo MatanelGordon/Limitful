@@ -10,27 +10,20 @@ use opentelemetry::{KeyValue, metrics::Meter};
 
 use crate::JOBS;
 
-/// The gauges, in the order of [`values`].
-const GAUGES: [(&str, &str); 3] = [
-    ("limitful.in_flight", "Jobs running now"),
-    ("limitful.queued", "Jobs waiting in the queue now"),
+/// What one gauge reads from a controller's snapshot.
+type Reading = fn(&RateSnapshot) -> usize;
+
+const GAUGES: [(&str, &str, Reading); 3] = [
+    ("limitful.in_flight", "Jobs running now", |s| s.in_flight),
+    ("limitful.queued", "Jobs waiting in the queue now", |s| {
+        s.queued
+    }),
     (
         "limitful.effective_concurrency",
         "Jobs allowed in flight now",
+        |s| s.effective_concurrency,
     ),
 ];
-
-/// One value per gauge.
-type Totals = [u64; GAUGES.len()];
-
-/// What one controller adds to each gauge.
-fn values(snapshot: &RateSnapshot) -> [usize; GAUGES.len()] {
-    [
-        snapshot.in_flight,
-        snapshot.queued,
-        snapshot.effective_concurrency,
-    ]
-}
 
 /// The controllers one set observes, and the gauges that report their sums.
 ///
@@ -50,10 +43,6 @@ pub(crate) struct Observed {
 struct State {
     next_id: u64,
     controllers: Vec<(u64, RateController)>,
-    /// The sums at the last reading. `None` when no controller was left.
-    totals: Option<Totals>,
-    /// The gauges that have not reported the last reading yet.
-    unreported: [bool; GAUGES.len()],
 }
 
 impl Observed {
@@ -66,7 +55,7 @@ impl Observed {
     }
 
     /// Adds `limit` to the sums, until the returned subscription is dropped or
-    /// a collection finds the controller closed.
+    /// a gauge finds the controller closed.
     pub(crate) fn observe(self: &Arc<Self>, meter: &Meter, limit: RateController) -> Subscription {
         // The SDK is called with no lock of ours held: it calls the gauges under
         // a lock of its own.
@@ -76,7 +65,7 @@ impl Observed {
         }
         let id = self.track(limit);
         let observed = Arc::clone(self);
-        Subscription::new(move || observed.forget(id))
+        Subscription::new(move || observed.forget(&[id]))
     }
 
     fn track(&self, limit: RateController) -> u64 {
@@ -84,18 +73,19 @@ impl Observed {
         let id = state.next_id;
         state.next_id += 1;
         state.controllers.push((id, limit));
-        state.unreported = [false; GAUGES.len()];
         id
     }
 
-    fn forget(&self, id: u64) {
-        // The handle is dropped after the lock is released: it may be the
+    fn forget(&self, ids: &[u64]) {
+        // The handles are dropped after the lock is released: one may be a
         // controller's last, and dropping that runs the caller's code.
-        let _released = {
+        let _released: Vec<_> = {
             let mut state = self.lock();
-            state.unreported = [false; GAUGES.len()];
-            let at = state.controllers.iter().position(|(each, _)| *each == id);
-            at.map(|at| state.controllers.swap_remove(at))
+            let (released, kept) = std::mem::take(&mut state.controllers)
+                .into_iter()
+                .partition(|(id, _)| ids.contains(id));
+            state.controllers = kept;
+            released
         };
     }
 
@@ -103,7 +93,7 @@ impl Observed {
     /// The no-op meter, which is what there is without an SDK, drops them.
     fn register(self: &Arc<Self>, meter: &Meter) -> bool {
         let kept = Arc::new(());
-        for (gauge, (name, description)) in GAUGES.into_iter().enumerate() {
+        for (name, description, reading) in GAUGES {
             let (observed, kept) = (Arc::clone(self), Arc::clone(&kept));
             // The SDK keeps the callback; what `build` returns is only a marker.
             let _gauge = meter
@@ -113,7 +103,7 @@ impl Observed {
                 .with_callback(move |observer| {
                     // Held for `strong_count` below, which sees a dropped callback.
                     let _ = &kept;
-                    if let Some(value) = observed.report(gauge) {
+                    if let Some(value) = observed.sum(reading) {
                         observer.observe(value, &observed.attributes);
                     }
                 })
@@ -122,28 +112,16 @@ impl Observed {
         Arc::strong_count(&kept) > 1
     }
 
-    /// The value of one gauge, or `None` when no controller is observed.
+    /// One gauge now: the sum of `reading` over the controllers, or `None` when
+    /// none is observed. Controllers that have closed are let go of.
     ///
-    /// A collection asks each gauge once. The first one asked reads the
-    /// controllers, and the others report that same reading, so one export never
-    /// shows a state that did not exist. A gauge that is asked again has begun
-    /// the next collection, and reads again.
-    fn report(&self, gauge: usize) -> Option<u64> {
-        {
-            let mut state = self.lock();
-            if std::mem::take(&mut state.unreported[gauge]) {
-                return state.totals.map(|totals| totals[gauge]);
-            }
-        }
-        self.read(gauge).map(|totals| totals[gauge])
-    }
-
-    /// Reads every controller, lets go of those that have closed, and keeps the
-    /// sums for the gauges other than `asked`.
-    fn read(&self, asked: usize) -> Option<Totals> {
+    /// Each gauge reads for itself. Nothing is kept for the next gauge: the SDK
+    /// does not say where a collection begins, so a kept value could be
+    /// reported by a later collection.
+    fn sum(&self, reading: Reading) -> Option<u64> {
         // The handles are cloned out: no controller is called under the lock.
         let controllers = self.lock().controllers.clone();
-        let mut totals = None;
+        let mut sum = None;
         let mut closed = Vec::new();
         for (id, limit) in &controllers {
             let snapshot = limit.snapshot();
@@ -151,24 +129,13 @@ impl Observed {
                 closed.push(*id);
                 continue;
             }
-            let sums: &mut Totals = totals.get_or_insert_default();
-            for (total, value) in sums.iter_mut().zip(values(&snapshot)) {
-                *total = total.saturating_add(u64::try_from(value).unwrap_or(u64::MAX));
-            }
+            let value = u64::try_from(reading(&snapshot)).unwrap_or(u64::MAX);
+            sum = Some(sum.unwrap_or(0_u64).saturating_add(value));
         }
-        // As in `forget`, the handles are dropped after the lock is released.
-        let _released: Vec<_> = {
-            let mut state = self.lock();
-            state.totals = totals;
-            state.unreported = [true; GAUGES.len()];
-            state.unreported[asked] = false;
-            let (released, kept) = std::mem::take(&mut state.controllers)
-                .into_iter()
-                .partition(|(id, _)| closed.contains(id));
-            state.controllers = kept;
-            released
-        };
-        totals
+        if !closed.is_empty() {
+            self.forget(&closed);
+        }
+        sum
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

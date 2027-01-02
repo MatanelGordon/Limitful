@@ -1,5 +1,5 @@
-//! What the gauges do within one collection and across collections, seen by a
-//! meter that keeps their callbacks and asks them one at a time.
+//! What the gauges report when they are asked, seen by a meter that keeps their
+//! callbacks and asks them one at a time.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{
@@ -99,55 +99,56 @@ fn hold(
     (release, jobs)
 }
 
-// OB-004, review R09-7: the gauges of one collection report one reading, so an
-// export never pairs the jobs in flight of one moment with the queue of another
+// OB-004, review R09-7: every gauge reads the controllers when it is asked. The
+// API has no callback over several instruments and does not say where a
+// collection begins, so a value kept for the next gauge could be reported late
 #[tokio::test]
-async fn the_gauges_of_one_collection_report_one_reading() {
+async fn each_gauge_reads_the_controllers_when_it_is_asked() {
     let (kept, meter) = Keeping::meter();
     let limit = RateController::builder(3).max_queued(5).build().unwrap();
     let _observed = ControllerMetrics::new(&meter).observe_rate(&limit);
     let (_release, _running) = hold(&limit, 3);
-
-    // A collection begins; two more jobs arrive before it has asked every gauge.
     assert_eq!(kept.ask(IN_FLIGHT), Some(3));
-    let (_release_waiting, _waiting) = hold(&limit, 2);
-    assert_eq!(limit.snapshot().queued, 2);
     assert_eq!(kept.ask(QUEUED), Some(0));
-    assert_eq!(kept.ask(EFFECTIVE_CONCURRENCY), Some(3));
 
-    // The next collection reads again, whichever gauge it asks first.
+    let (_release_waiting, _waiting) = hold(&limit, 2);
     assert_eq!(kept.ask(QUEUED), Some(2));
-    assert_eq!(kept.ask(IN_FLIGHT), Some(3));
+    assert_eq!(kept.ask(EFFECTIVE_CONCURRENCY), Some(3));
 }
 
-// A gauge that is asked twice has begun another collection, so nothing stale is
-// reported when the SDK asks only some of the gauges (a view can drop the others)
+// OB-004: two readers that collect at the same moment ask the gauges in turns.
+// Whatever the turns were, the next collection reports the state at its own time
 #[tokio::test]
-async fn a_gauge_asked_again_reads_again() {
+async fn interleaved_collections_leave_nothing_stale() {
     let (kept, meter) = Keeping::meter();
-    let limit = RateController::builder(3).build().unwrap();
+    let limit = RateController::builder(3).max_queued(5).build().unwrap();
     let _observed = ControllerMetrics::new(&meter).observe_rate(&limit);
-    assert_eq!(kept.ask(IN_FLIGHT), Some(0));
+    for gauge in [IN_FLIGHT, QUEUED, EFFECTIVE_CONCURRENCY] {
+        // The same gauge for the first reader, then for the second.
+        assert_eq!(kept.ask(gauge), kept.ask(gauge));
+    }
 
-    let (_release, _running) = hold(&limit, 1);
-    assert_eq!(kept.ask(IN_FLIGHT), Some(1));
+    let (_release, _jobs) = hold(&limit, 5);
+    assert_eq!(
+        [IN_FLIGHT, QUEUED, EFFECTIVE_CONCURRENCY].map(|gauge| kept.ask(gauge)),
+        [Some(3), Some(2), Some(3)]
+    );
 }
 
 // A controller that joins or leaves a set is in the very next value reported
 #[tokio::test]
-async fn a_change_of_controllers_ends_the_reading() {
+async fn a_change_of_controllers_is_in_the_next_value() {
     let (kept, meter) = Keeping::meter();
     let metrics = ControllerMetrics::new(&meter);
     let first = RateController::builder(3).build().unwrap();
     let first_observed = metrics.observe_rate(&first);
-    assert_eq!(kept.ask(IN_FLIGHT), Some(0));
+    assert_eq!(kept.ask(EFFECTIVE_CONCURRENCY), Some(3));
 
     let second = RateController::builder(4).build().unwrap();
     let _second_observed = metrics.observe_rate(&second);
     assert_eq!(kept.ask(EFFECTIVE_CONCURRENCY), Some(7));
 
     drop(first_observed);
-    assert_eq!(kept.ask(QUEUED), Some(0));
     assert_eq!(kept.ask(EFFECTIVE_CONCURRENCY), Some(4));
 }
 

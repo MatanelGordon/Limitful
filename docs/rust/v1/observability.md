@@ -312,8 +312,9 @@ You configure the OpenTelemetry SDK and exporter; the adapter only records.
 Removing it changes no queue, timer, cancellation, or retry behavior.
 
 - **One set, several controllers.** Counters and histograms add up, and each
-  gauge reports the sum over the controllers the set observes, read once per
-  collection. To tell controllers apart, give each its own set with its own
+  gauge reports the sum over the controllers the set observes. Each gauge is
+  read on its own, so the three values of one collection are not one instant.
+  To tell controllers apart, give each its own set with its own
   `attributes`. Sets made by separate `ControllerMetrics::new` calls with equal
   attributes are not added up: clone one set instead.
 - **An observation holds its controller.** `observe_rate` keeps a handle, and a

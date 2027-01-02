@@ -64,10 +64,11 @@
 //!
 //! A view of yours on the SDK's meter provider replaces them.
 //!
-//! The gauges of one set report the sum over the controllers that it observes,
-//! and the three values of one collection come from one reading of them. An
-//! observation holds its controller until it is dropped or the controller has
-//! closed: see [`observe_rate`](ControllerMetrics::observe_rate).
+//! The gauges of one set report the sum over the controllers that it observes.
+//! Each gauge is read on its own, so the three values of one collection are a
+//! moment apart, not one instant. An observation holds its controller until it
+//! is dropped or the controller has closed: see
+//! [`observe_rate`](ControllerMetrics::observe_rate).
 //!
 //! A value of `outcome` or `reason` newer than this crate is reported as `other`.
 //! A job that was cancelled or timed out before it started is counted in
@@ -227,9 +228,11 @@ impl ControllerMetrics {
     /// the SDK collects. They carry this set's [`attributes`](Self::attributes).
     ///
     /// Each gauge reports the sum over every controller that this set and its
-    /// clones observe. The three values of one collection come from one reading
-    /// of the controllers. Only when two readers collect at the same moment can
-    /// one of them get values of two readings.
+    /// clones observe. Each gauge reads the controllers when the SDK asks it, so
+    /// the three values of one collection are read one after the other, not at
+    /// one instant: a job that starts in between can be counted as queued by one
+    /// gauge and as in flight by the next. OpenTelemetry for Rust has no callback
+    /// over several instruments.
     ///
     /// # How long a controller is observed
     ///
