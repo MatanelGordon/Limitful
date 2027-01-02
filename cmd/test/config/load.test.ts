@@ -228,3 +228,67 @@ describe('parseConfigFile: shape errors', () => {
     expect(error.detail).toContain('expected a string');
   });
 });
+
+describe('parseConfigFile: names that exist on every JavaScript object', () => {
+  const NAMES = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__'];
+
+  // Each case puts the odd name where a key is expected; `line` is where that key is.
+  const CONTEXTS: readonly [string, (name: string) => string, number, string][] = [
+    ['the top level', (name) => `timeout = "1s"\n"${name}" = 1`, 2, 'at the top level'],
+    ['a table', (name) => `[rate-controller]\n"${name}" = 1`, 2, 'in [rate-controller]'],
+    ['a profile', (name) => `[profiles.ci]\n"${name}" = 1`, 2, 'in [profiles.ci]'],
+    [
+      'a profile table',
+      (name) => `[profiles.ci.rate-controller]\n"${name}" = 1`,
+      2,
+      'in [profiles.ci.rate-controller]',
+    ],
+    [
+      'a group',
+      (name) => `[rate-controller.groups.video]\nconcurrency = 1\n"${name}" = 1`,
+      3,
+      'in [rate-controller.groups.video]',
+    ],
+    ['a [[retry]] entry', (name) => `[[retry]]\nid = "r"\n"${name}" = 1`, 3, 'in [[retry]]'],
+  ];
+
+  for (const [where, toml, line, label] of CONTEXTS) {
+    it.each(NAMES)(`rejects %s in ${where} as an unknown key at its line`, (name) => {
+      const error = errorOf(toml(name));
+      expect(error.detail).toContain(`unknown key \`${name}\` ${label}`);
+      expect(error.line).toBe(line);
+    });
+  }
+
+  it.each(NAMES)('stores %s as an ordinary name in a free-form table', (name) => {
+    const loaded = load(`[params]\n"${name}" = "x"\n[env]\n"${name}" = "y"`);
+    const paths = loaded.top.map((entry) => entry.path.join('.'));
+    expect(paths).toEqual([`params.${name}`, `env.${name}`]);
+  });
+
+  it.each(NAMES)('accepts %s as a group name', (name) => {
+    const loaded = load(`[rate-controller.groups."${name}"]\nconcurrency = 1`);
+    expect(loaded.top.map((entry) => entry.path.join('.'))).toContain(
+      `rate-controller.groups.${name}.concurrency`,
+    );
+  });
+});
+
+describe('parseConfigFile: anonymous entries of different layers', () => {
+  it('gives a top-level and a profile [[retry]] entry different names', () => {
+    const loaded = load('[[retry]]\nattempts = 2\n[[profiles.ci.retry]]\ndelay = "1s"');
+    const top = loaded.top.find((entry) => entry.path[2] === 'attempts')?.path[1];
+    const inProfile = loaded.profiles.get('ci')?.entries.find((entry) => entry.path[2] === 'delay')
+      ?.path[1];
+    expect(top).toBeDefined();
+    expect(inProfile).toBeDefined();
+    expect(top).not.toBe(inProfile);
+  });
+
+  it('gives anonymous entries of two profiles different names', () => {
+    const loaded = load('[[profiles.a.retry]]\nattempts = 2\n[[profiles.b.retry]]\nattempts = 3');
+    expect(loaded.profiles.get('a')?.entries[0]?.path[1]).not.toBe(
+      loaded.profiles.get('b')?.entries[0]?.path[1],
+    );
+  });
+});

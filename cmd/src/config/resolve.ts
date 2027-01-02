@@ -5,8 +5,12 @@
 
 import { hostname } from 'node:os';
 import { buildConfig } from './build.js';
-import { makeEnvLookup } from './envlookup.js';
-import { environmentEntries, environmentParams, environmentProfile } from './envlayer.js';
+import {
+  environmentEntries,
+  environmentWarnings,
+  environmentParams,
+  environmentProfile,
+} from './envlayer.js';
 import { mergeEntries, type Entry } from './entries.js';
 import { type ConfigWarning } from './errors.js';
 import { expandEntries } from './expand.js';
@@ -109,19 +113,22 @@ export function resolveConfig(options: ResolveOptions): Resolution {
   ]);
   const fromFlags = flagEntries(options.overrides);
   const fromEnv = environmentEntries(env, platform, [...fromFiles, ...fromFlags]);
+  const orphanWarnings = environmentWarnings(env, platform, [...fromFiles, ...fromFlags]);
   const merged = mergeEntries([fromFiles, fromEnv, fromFlags]);
 
   const expanded = expandEntries(merged, { env, platform, cwd, io });
   const built = buildConfig({
     entries: expanded.entries,
-    envFileVars: expanded.envFileVars,
     envFiles: expanded.envFiles,
     envParams: environmentParams(env, platform),
-    realEnv: makeEnvLookup(env, platform),
     ...(profileName !== undefined && profileSource !== undefined
       ? { profile: { name: profileName, source: profileSource } }
       : {}),
     machine: options.machine ?? hostname(),
   });
-  return { ...built, files };
+  return {
+    ...built,
+    warnings: [...orphanWarnings, ...expanded.warnings, ...built.warnings],
+    files,
+  };
 }

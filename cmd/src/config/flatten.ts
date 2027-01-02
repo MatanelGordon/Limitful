@@ -213,7 +213,7 @@ export function flattenTable(
   logical: readonly string[],
 ): Entry[] {
   return Object.entries(raw).flatMap(([key, value]) => {
-    const child = spec.keys[key];
+    const child = Object.hasOwn(spec.keys, key) ? spec.keys[key] : undefined;
     if (child === undefined) return unknownKey(ctx, loc, key, Object.keys(spec.keys));
     return flattenValue(child, value, ctx, [...loc, key], [...logical, key]);
   });

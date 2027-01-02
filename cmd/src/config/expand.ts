@@ -3,7 +3,7 @@
 // never needs the variables it mentions.
 
 import type { Entry } from './entries.js';
-import { ConfigError, type Where } from './errors.js';
+import { ConfigError, makeWarning, type ConfigWarning, type Where } from './errors.js';
 import { parseEnvFile } from './envfile.js';
 import { makeEnvLookup } from './envlookup.js';
 import { pathFor, type Env, type Platform } from './files.js';
@@ -11,19 +11,11 @@ import { expandString, InterpolationError } from './interpolate.js';
 import type { ConfigIo } from './io.js';
 import { entryWhere } from './values.js';
 
-export interface EnvFileVar {
-  readonly name: string;
-  readonly value: string;
-  readonly file: string;
-  readonly line: number;
-}
-
 export interface Expanded {
   readonly entries: readonly Entry[];
-  /** Variables from `env-file`, later files overriding earlier ones. */
-  readonly envFileVars: readonly EnvFileVar[];
-  /** Absolute paths of the loaded env files. */
+  /** Absolute paths of the loaded env files. They feed `${...}` injection and nothing else. */
   readonly envFiles: readonly string[];
+  readonly warnings: readonly ConfigWarning[];
 }
 
 interface ExpandContext {
@@ -66,17 +58,20 @@ function expandValue(entry: Entry, lookup: (name: string) => string | undefined)
   return { ...entry, value: results.map((r) => r.value), raw: value };
 }
 
-/** Expand the `env-file` entry with the real environment only, resolve its paths, and read them. */
+/**
+ * Expand the `env-file` entry with the real environment only, resolve its paths, and read them.
+ * The variables are only ever used for `${...}` injection: they never reach a spawned command.
+ */
 function loadEnvFiles(
   entries: readonly Entry[],
   context: ExpandContext,
-): { entries: Entry[]; vars: EnvFileVar[]; files: string[] } {
+): { entries: Entry[]; vars: ReadonlyMap<string, string>; files: string[] } {
   const p = pathFor(context.platform);
   const realLookup = makeEnvLookup(context.env, context.platform);
-  const vars = new Map<string, EnvFileVar>();
+  const vars = new Map<string, string>();
   const files: string[] = [];
   const result = entries.map((entry) => {
-    if (entry.path.length !== 1 || entry.path[0] !== 'env-file') return entry;
+    if (!isEnvFile(entry)) return entry;
     const expanded = expandValue(entry, realLookup);
     const base = entry.source.kind === 'file' ? p.dirname(entry.source.file) : context.cwd;
     const paths = (expanded.value as readonly string[]).map((raw) => p.resolve(base, raw));
@@ -85,27 +80,62 @@ function loadEnvFiles(
         throw new ConfigError(`env-file not found: ${file}`, entryWhere(entry, 'env-file'));
       }
       files.push(file);
-      const text = context.io.readFile(file);
-      const parsed = parseEnvFile(text, file);
-      const lines = text.split(/\r?\n/);
-      for (const [name, value] of Object.entries(parsed)) {
-        const line =
-          lines.findIndex((l) => new RegExp(`^\\s*(export\\s+)?${name}\\s*=`).test(l)) + 1;
-        vars.set(name, { name, value, file, line });
+      for (const [name, value] of Object.entries(parseEnvFile(context.io.readFile(file), file))) {
+        vars.set(name, value);
       }
     }
     return { ...expanded, value: paths };
   });
-  return { entries: result, vars: [...vars.values()], files };
+  return { entries: result, vars, files };
+}
+
+function isEnvFile(entry: Entry): boolean {
+  return entry.path.length === 1 && entry.path[0] === 'env-file';
+}
+
+function isSync(entry: Entry): boolean {
+  return entry.path[0] === 'sync';
+}
+
+/** The ids that `[rate-controller]` or `[async-accumulator]` attach with `sync-id`. */
+function attachedSyncs(entries: readonly Entry[]): ReadonlySet<string> {
+  const ids = entries
+    .filter(
+      (entry) =>
+        entry.path.length === 2 &&
+        entry.path[1] === 'sync-id' &&
+        (entry.path[0] === 'rate-controller' || entry.path[0] === 'async-accumulator'),
+    )
+    .map((entry) => entry.value);
+  return new Set(ids.filter((id): id is string => typeof id === 'string'));
 }
 
 export function expandEntries(entries: readonly Entry[], context: ExpandContext): Expanded {
   const loaded = loadEnvFiles(entries, context);
   const realLookup = makeEnvLookup(context.env, context.platform);
-  const fileVars = new Map(loaded.vars.map((v) => [v.name, v.value]));
-  const lookup = (name: string): string | undefined => realLookup(name) ?? fileVars.get(name);
-  const expanded = loaded.entries.map((entry) =>
-    entry.path.length === 1 && entry.path[0] === 'env-file' ? entry : expandValue(entry, lookup),
+  const lookup = (name: string): string | undefined => realLookup(name) ?? loaded.vars.get(name);
+  const plain = loaded.entries.map((entry) =>
+    isEnvFile(entry) || isSync(entry) ? entry : expandValue(entry, lookup),
   );
-  return { entries: expanded, envFileVars: loaded.vars, envFiles: loaded.files };
+  // A sync nothing refers to may use variables this machine does not have (it may belong to a
+  // profile or to another PC's setup), so it is expanded when possible and never fails loading.
+  const attached = attachedSyncs(plain);
+  const warnings: ConfigWarning[] = [];
+  const expanded = plain.map((entry) => {
+    if (!isSync(entry)) return entry;
+    if (attached.has(entry.path[1] as string)) return expandValue(entry, lookup);
+    try {
+      return expandValue(entry, lookup);
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      warnings.push(
+        makeWarning(
+          `${error.detail} (left as written: this sync is not used)`,
+          entryWhere(entry, keyOf(entry)),
+        ),
+      );
+      return entry;
+    }
+  });
+  return { entries: expanded, envFiles: loaded.files, warnings };
 }

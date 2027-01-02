@@ -178,14 +178,14 @@ export function buildParamTable(
   path: readonly string[],
   display: string,
 ): Record<string, string> {
-  const params: Record<string, string> = {};
+  const params = new Map<string, string>();
   for (const name of ctx.index.children(path)) {
     const entry = ctx.index.get([...path, name]) as Entry;
     checkParamName(entry, name, `${display}.${name}`);
-    params[name] = asString(entry);
+    params.set(name, asString(entry));
     recordEntry(ctx, `${display}.${name}`, entry);
   }
-  return params;
+  return Object.fromEntries(params);
 }
 
 export function checkParamName(entry: Entry, name: string, key: string): void {

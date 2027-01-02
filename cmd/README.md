@@ -388,6 +388,7 @@ extends = "ci"                     # inherit everything from `ci`, then override
 shell   = "pwsh"
 ```
 
+- A profile that is not selected is only checked for its structure (keys and types), never for its values: its `${...}` references are not expanded and its durations and references are not validated.
 - Single tables (`[rate-controller]`, `[async-accumulator]`) merge key by key.
 - `[[retry]]` and `[[sync]]` entries merge **by `id`**: the same id overrides single
   keys, a new id is added.
@@ -474,7 +475,7 @@ fast they start, and optionally per kind of input.
 
 `[rate-controller.groups.<name>]` gives a kind of input its own limit under the
 overall `concurrency` (the library's
-[GroupedRateController](../docs/utilities/grouped-rate-controller.md)).
+[GroupedRateController](../docs/utilities/grouped-rate-controller.md)). A group name uses letters, digits, `_` and `-` only.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -621,7 +622,7 @@ limitful each --from my-inputs.txt -- ./process {}
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `id` | **required**, unique | Name used by `sync-id` and `--sync-id` |
+| `id` | **required**, unique | Name used by `sync-id` and `--sync-id`. Letters, digits, `_` and `-` only (ids and group names appear in environment variable names) |
 | `backend` | required | `"redis"` (the only backend in v1) |
 | `url` | required | Connection string; use `${...}` |
 | `key` | required | Name of the shared limits. Machines with different keys do not affect each other |
@@ -714,6 +715,10 @@ Rules:
   quotes and an `export` prefix are understood; there is no `${...}` inside the
   file). Real environment variables win over file values, and later files win
   over earlier ones. A listed file that does not exist is a configuration error.
+  The variables are used for `${...}` injection only; they are **not** added to
+  the environment of the commands that run (only `env` is).
+- A `[[sync]]` that nothing refers to is not expanded strictly: an unset variable
+  in it only produces a warning.
 - `limitful config` shows the *reference* (`${LIMITFUL_REDIS_URL}`), never the
   resolved value, so pasting its output into a chat or issue does not leak a secret.
 

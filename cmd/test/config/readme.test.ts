@@ -412,7 +412,8 @@ describe('README: environment injection examples', () => {
       project: EXAMPLE,
       files: { '/p/.env': 'API_TOKEN=from-file\nEXTRA=1\n' },
     });
-    expect(config.env).toEqual({ API_TOKEN: 'from-file', EXTRA: '1', NODE_ENV: 'production' });
+    // EXTRA is in the env-file only: it is for injection, not for spawned commands.
+    expect(config.env).toEqual({ API_TOKEN: 'from-file', NODE_ENV: 'production' });
   });
 
   it('lets the real environment win over the env-file', () => {

@@ -377,3 +377,84 @@ describe('validation: profiles', () => {
     expect(config.rateController.concurrency).toBe(2);
   });
 });
+
+describe('anonymous [[retry]] entries of a file and its profile', () => {
+  it('stay two entries, as the README describes (entries without an id cannot merge)', () => {
+    const { config } = resolve({
+      project: '[[retry]]\nattempts = 2\n[[profiles.ci.retry]]\ndelay = "1s"',
+      profile: 'ci',
+    });
+    expect(config.retries).toHaveLength(2);
+    expect(config.retries.map((retry) => retry.attempts)).toEqual([2, 1]);
+    expect(config.retries[1]?.delayMs).toBe(1000);
+  });
+});
+
+describe('an unused [[sync]] never fails loading because of an unset variable', () => {
+  const CLOUD = '[[sync]]\nid = "cloud"\nbackend = "redis"\nurl = "${CLOUD}"\nkey = "k"';
+
+  it('loads, with the unused-sync warning and a note about the variable', () => {
+    const { config, warnings } = resolve({ project: `\n${CLOUD}` });
+    expect(config.syncs.map((sync) => sync.id)).toEqual(['cloud']);
+    expect(warnings.map((warning) => warning.message).join('\n')).toContain(
+      'sync "cloud" is not used',
+    );
+    expect(warnings.map((warning) => warning.message).join('\n')).toContain('CLOUD');
+    expect(warnings.every((warning) => warning.line !== undefined)).toBe(true);
+  });
+
+  it('expands an unused sync when its variables are set', () => {
+    const { config } = resolve({ project: CLOUD, env: { CLOUD: 'redis://cloud' } });
+    expect(config.syncs[0]?.url).toBe('redis://cloud');
+  });
+
+  it('still fails when a rate-controller attaches it, naming the variable', () => {
+    const error = resolveError({ project: `${CLOUD}\n[rate-controller]\nsync-id = "cloud"` });
+    expect(error.detail).toBe('environment variable CLOUD is not set');
+    expect(error.key).toBe('sync.cloud.url');
+    expect(error.line).toBe(4);
+  });
+
+  it('still fails when an async-accumulator attaches it', () => {
+    const error = resolveError({ project: `${CLOUD}\n[async-accumulator]\nsync-id = "cloud"` });
+    expect(error.detail).toContain('CLOUD');
+  });
+
+  it('does not let an unused sync hide an unset variable in a used one', () => {
+    const lan = '[[sync]]\nid = "lan"\nbackend = "redis"\nurl = "${LAN}"\nkey = "k"';
+    const error = resolveError({ project: `${lan}\n${CLOUD}\n[rate-controller]\nsync-id = "lan"` });
+    expect(error.detail).toContain('LAN');
+  });
+});
+
+describe('environment variables that name something that does not exist', () => {
+  it('warns about a retry entry that is not defined', () => {
+    const { warnings } = resolve({
+      project: '[[retry]]\nid = "patient"',
+      env: { LIMITFUL_RETRY_PATEINT_ATTEMPTS: '3', LIMITFUL_RETRY_PATIENT_ATTEMPTS: '2' },
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.message).toContain('LIMITFUL_RETRY_PATEINT_ATTEMPTS');
+    expect(warnings[0]?.message).toContain('PATEINT');
+  });
+
+  it('warns about a group that is not defined', () => {
+    const { warnings } = resolve({
+      project: '[rate-controller.groups.video]\nmatch = ["*"]\nconcurrency = 1',
+      env: {
+        LIMITFUL_RATE_CONTROLLER_GROUPS_VIDO_CONCURRENCY: '3',
+        LIMITFUL_RATE_CONTROLLER_GROUPS_VIDEO_CONCURRENCY: '2',
+      },
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.message).toContain('LIMITFUL_RATE_CONTROLLER_GROUPS_VIDO_CONCURRENCY');
+  });
+
+  it('does not warn for a multi-word key of an existing entry, or for an empty value', () => {
+    const { warnings } = resolve({
+      project: '[[retry]]\nid = "a"\ndelay = "1s"\nbackoff = "exponential"',
+      env: { LIMITFUL_RETRY_A_MAX_DELAY: '2s', LIMITFUL_RETRY_B_ATTEMPTS: '' },
+    });
+    expect(warnings).toEqual([]);
+  });
+});

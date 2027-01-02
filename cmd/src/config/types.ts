@@ -68,7 +68,7 @@ export interface ResolvedConfig {
   readonly profile?: string;
   readonly timeoutMs?: number;
   readonly shell: ShellName;
-  /** Variables added to every spawned process (after `${...}` injection and env-file). */
+  /** The `[env]` table, added to every spawned process (after `${...}` injection). An env-file is not part of it. */
   readonly env: Readonly<Record<string, string>>;
   /** Named values for `{param}` placeholders, already merged in precedence order. */
   readonly params: Readonly<Record<string, string>>;
@@ -90,7 +90,6 @@ export interface ResolvedConfig {
 export type ValueSource =
   | { readonly kind: 'file'; readonly file: string; readonly line?: number }
   | { readonly kind: 'env'; readonly variable: string }
-  | { readonly kind: 'env-file'; readonly file: string; readonly line?: number }
   | { readonly kind: 'flag' }
   | { readonly kind: 'default' };
 

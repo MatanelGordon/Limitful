@@ -39,4 +39,27 @@ describe('parseEnvFile', () => {
     expect(() => parseEnvFile('1BAD=1', 'x.env')).toThrow(/x\.env:1/);
     expect(() => parseEnvFile('A="unterminated', 'x.env')).toThrow(/x\.env:1/);
   });
+
+  it('never repeats the content of a bad line in its message', () => {
+    for (const text of [
+      'TOKEN s3cr3t',
+      'TOKEN="abc" s3cr3t',
+      'TOKEN="abc',
+      "TOKEN='abc",
+      '1s3cr3t=x',
+    ]) {
+      try {
+        parseEnvFile(text, 'x.env');
+        expect.unreachable();
+      } catch (error) {
+        expect((error as Error).message).toMatch(/^x\.env:1: /);
+        expect((error as Error).message).not.toMatch(/s3cr3t|abc/);
+      }
+    }
+  });
+
+  it('keeps a variable called __proto__ as an ordinary entry', () => {
+    const vars = parseEnvFile('__proto__=x', 'x.env');
+    expect(Object.getOwnPropertyDescriptor(vars, '__proto__')?.value).toBe('x');
+  });
 });

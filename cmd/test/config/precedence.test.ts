@@ -334,3 +334,25 @@ describe('flag overrides', () => {
     expect(config.params).toEqual({ crf: '12' });
   });
 });
+
+describe('names that exist on every JavaScript object', () => {
+  it('keeps a parameter called __proto__ as an ordinary parameter', () => {
+    const { config } = resolve({ project: '[params]\n"__proto__" = "x"\nconstructor = "y"' });
+    expect(Object.hasOwn(config.params, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(config.params, '__proto__')?.value).toBe('x');
+    expect(config.params['constructor']).toBe('y');
+    expect(Object.getPrototypeOf(config.params)).toBe(Object.prototype);
+  });
+
+  it('keeps an env entry called __proto__, and a variable called toString', () => {
+    const { config } = resolve({ project: '[env]\n"__proto__" = "x"\ntoString = "y"' });
+    expect(Object.getOwnPropertyDescriptor(config.env, '__proto__')?.value).toBe('x');
+    expect(Object.getOwnPropertyDescriptor(config.env, 'toString')?.value).toBe('y');
+  });
+
+  it('keeps LIMITFUL_PARAM___PROTO__ as a parameter rather than changing a prototype', () => {
+    const { config } = resolve({ env: { LIMITFUL_PARAM___PROTO__: 'x' } });
+    expect(Object.getOwnPropertyDescriptor(config.params, '__proto__')?.value).toBe('x');
+    expect(Object.getPrototypeOf(config.params)).toBe(Object.prototype);
+  });
+});

@@ -23,8 +23,6 @@ function describeSource(source: ValueSource): string {
   switch (source.kind) {
     case 'file':
       return source.line === undefined ? source.file : `${source.file}:${String(source.line)}`;
-    case 'env-file':
-      return `env-file ${source.file}${source.line === undefined ? '' : `:${String(source.line)}`}`;
     case 'env':
       return `env ${source.variable}`;
     case 'flag':

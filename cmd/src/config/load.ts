@@ -62,7 +62,9 @@ function loadProfile(name: string, raw: unknown, file: string, ctx: LayerContext
   if (!isTable(raw)) {
     throw new ConfigError('expected a table', { ...ctx.whereAt(loc, formatLoc(loc)) });
   }
-  const all = flattenTable(raw, PROFILE_SPEC, ctx, loc, []);
+  // A layer of its own: anonymous entries of a profile must not collide with the top level's.
+  const layer: LayerContext = { ...ctx, layerId: `${file}#profile:${name}` };
+  const all = flattenTable(raw, PROFILE_SPEC, layer, loc, []);
   const extendsEntry = all.find((entry) => entry.path[0] === 'extends');
   const entries = all.filter((entry) => entry.path[0] !== 'extends');
   const line = extendsEntry?.source.kind === 'file' ? extendsEntry.source.line : undefined;

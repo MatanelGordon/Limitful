@@ -43,7 +43,7 @@ function parseSingleQuoted(text: string, file: string, line: number): string {
 function rejectTrailing(after: string, value: string, file: string, line: number): string {
   const rest = after.trim();
   if (rest !== '' && !rest.startsWith('#')) {
-    return fail(file, line, `unexpected text after the closing quote: ${rest}`);
+    return fail(file, line, 'unexpected text after the closing quote');
   }
   return value;
 }
@@ -58,7 +58,7 @@ function parseValue(raw: string, file: string, line: number): string {
 
 /** Parse the text of an env file. `file` is only used in error messages. */
 export function parseEnvFile(text: string, file: string): Record<string, string> {
-  const vars: Record<string, string> = {};
+  const vars = new Map<string, string>();
   const lines = text.split(/\r?\n/);
   lines.forEach((rawLine, index) => {
     const lineNumber = index + 1;
@@ -67,13 +67,17 @@ export function parseEnvFile(text: string, file: string): Record<string, string>
     const body = line.startsWith('export ') ? line.slice(7).trimStart() : line;
     const equals = body.indexOf('=');
     if (equals === -1) {
-      fail(file, lineNumber, `expected KEY=value, got ${JSON.stringify(rawLine)}`);
+      fail(file, lineNumber, 'expected KEY=value');
     }
     const key = body.slice(0, equals).trim();
     if (!KEY.test(key)) {
-      fail(file, lineNumber, `invalid variable name ${JSON.stringify(key)}`);
+      fail(
+        file,
+        lineNumber,
+        'invalid variable name (use letters, digits and _, not starting with a digit)',
+      );
     }
-    vars[key] = parseValue(body.slice(equals + 1), file, lineNumber);
+    vars.set(key, parseValue(body.slice(equals + 1), file, lineNumber));
   });
-  return vars;
+  return Object.fromEntries(vars);
 }

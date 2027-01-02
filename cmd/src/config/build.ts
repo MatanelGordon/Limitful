@@ -3,7 +3,6 @@
 // came from.
 
 import { EntryIndex, type Entry } from './entries.js';
-import type { EnvFileVar } from './expand.js';
 import {
   type BuildContext,
   readOptional,
@@ -47,11 +46,8 @@ import {
 
 export interface BuildInput {
   readonly entries: readonly Entry[];
-  readonly envFileVars: readonly EnvFileVar[];
   readonly envFiles: readonly string[];
   readonly envParams: readonly EnvParam[];
-  /** The real environment, to keep env-file values from shadowing it. */
-  readonly realEnv: (name: string) => string | undefined;
   readonly profile?: { readonly name: string; readonly source: ValueSource };
   /** Default for `machine` (the host name). */
   readonly machine: string;
@@ -214,26 +210,18 @@ function buildAccumulator(
   };
 }
 
-function buildEnv(ctx: BuildContext, input: BuildInput): Record<string, string> {
-  const env: Record<string, string> = {};
-  // Real environment variables win over env-file values, so the latter are left out when the
-  // real environment already has the name: the spawned command inherits it as it is.
-  for (const variable of input.envFileVars) {
-    if (input.realEnv(variable.name) !== undefined) continue;
-    env[variable.name] = variable.value;
-    ctx.sources[`env.${variable.name}`] = {
-      source: { kind: 'env-file', file: variable.file, line: variable.line },
-    };
-  }
+/** The `[env]` table only: what is added to every spawned command. An env-file is not part of it. */
+function buildEnv(ctx: BuildContext): Record<string, string> {
+  const env = new Map<string, string>();
   for (const name of ctx.index.children(['env'])) {
     const entry = ctx.index.get(['env', name]) as Entry;
     if (name === '' || name.includes('=')) {
       fail(entry, `env.${name}`, 'an environment variable name must not be empty or contain "="');
     }
-    env[name] = asString(entry);
+    env.set(name, asString(entry));
     recordEntry(ctx, `env.${name}`, entry);
   }
-  return env;
+  return Object.fromEntries(env);
 }
 
 /** Map `LIMITFUL_PARAM_CRF` to the param it names, keeping the spelling used in the file. */
@@ -242,16 +230,16 @@ function buildEnvParams(
   input: BuildInput,
   known: readonly string[],
 ): Record<string, string> {
-  const envParams: Record<string, string> = {};
+  const envParams = new Map<string, string>();
   for (const { suffix, value, variable } of input.envParams) {
     const name =
       known.find((candidate) => upperSnake(candidate) === suffix) ?? suffix.toLowerCase();
     const carrier: Entry = { path: ['params', name], value, source: { kind: 'env', variable } };
     checkParamName(carrier, name, `params.${name}`);
-    envParams[name] = value;
+    envParams.set(name, value);
     ctx.sources[`params.${name}`] = { source: { kind: 'env', variable } };
   }
-  return envParams;
+  return Object.fromEntries(envParams);
 }
 
 function unusedSyncWarnings(
@@ -297,7 +285,7 @@ export function buildConfig(input: BuildInput): BuildResult {
   const rateController = buildRateController(ctx, retryIds, syncIds);
   const asyncAccumulator = buildAccumulator(ctx, retryIds, syncIds);
 
-  const env = buildEnv(ctx, input);
+  const env = buildEnv(ctx);
   const fileParams = buildParamTable(ctx, ['params'], 'params');
   const groupParamNames = rateController.groups.flatMap((g) => Object.keys(g.params));
   const envParams = buildEnvParams(ctx, input, [...Object.keys(fileParams), ...groupParamNames]);

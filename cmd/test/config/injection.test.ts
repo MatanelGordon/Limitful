@@ -62,14 +62,15 @@ describe('${NAME} injection', () => {
 
   it('fails on a missing variable naming the variable, the key and the line', () => {
     const error = resolveError({
-      project: 'timeout = "1s"\n\n[[sync]]\nid = "lan"\nurl = "${LAN_REDIS_URL}"',
+      project:
+        'timeout = "1s"\n\n[[sync]]\nid = "lan"\nbackend = "redis"\nkey = "k"\nurl = "${LAN_REDIS_URL}"\n[rate-controller]\nsync-id = "lan"',
     });
     expect(error.detail).toBe('environment variable LAN_REDIS_URL is not set');
     expect(error.key).toBe('sync.lan.url');
     expect(error.file).toBe(PROJECT);
-    expect(error.line).toBe(5);
+    expect(error.line).toBe(7);
     expect(error.message).toBe(
-      `${PROJECT}:5: sync.lan.url: environment variable LAN_REDIS_URL is not set`,
+      `${PROJECT}:7: sync.lan.url: environment variable LAN_REDIS_URL is not set`,
     );
   });
 
@@ -137,56 +138,63 @@ describe('${NAME} injection', () => {
 });
 
 describe('env-file', () => {
-  it('reads KEY=value files, with comments and quotes', () => {
+  const USE = (names: string): string =>
+    `\n[params]\n${names
+      .split(' ')
+      .map((n) => `${n.toLowerCase()} = "\${${n}}"`)
+      .join('\n')}`;
+
+  it('reads KEY=value files, with comments and quotes, for injection', () => {
     const { config } = resolve({
-      project: 'env-file = ".env"',
+      project: `env-file = ".env"${USE('A B C')}`,
       files: { '/p/.env': '# c\nA=1\nB="two words"\nC=\'x y\'\n' },
     });
-    expect(config.env).toEqual({ A: '1', B: 'two words', C: 'x y' });
+    expect(config.params).toEqual({ a: '1', b: 'two words', c: 'x y' });
     expect(config.envFiles).toEqual(['/p/.env']);
+  });
+
+  it('never adds env-file variables to the environment of spawned commands', () => {
+    const { config, sources } = resolve({
+      project: 'env-file = ".env"\n[env]\nONLY = "table"',
+      files: { '/p/.env': 'A=1\nSECRET=hunter2' },
+    });
+    expect(config.env).toEqual({ ONLY: 'table' });
+    expect(Object.keys(sources).filter((k) => k.startsWith('env.'))).toEqual(['env.ONLY']);
   });
 
   it('lets later files win over earlier ones', () => {
     const { config } = resolve({
-      project: 'env-file = [".env", ".env.local"]',
+      project: `env-file = [".env", ".env.local"]${USE('A B C')}`,
       files: { '/p/.env': 'A=1\nB=1', '/p/.env.local': 'B=2\nC=3' },
     });
-    expect(config.env).toEqual({ A: '1', B: '2', C: '3' });
+    expect(config.params).toEqual({ a: '1', b: '2', c: '3' });
   });
 
-  it('lets the real environment win over file values, for injection and for spawned commands', () => {
+  it('lets the real environment win over file values', () => {
     const { config } = resolve({
-      project: 'env-file = ".env"\n[params]\nurl = "${URL}"',
+      project: `env-file = ".env"${USE('URL')}`,
       env: { URL: 'real' },
       files: { '/p/.env': 'URL=from-file\nOTHER=1' },
     });
     expect(config.params['url']).toBe('real');
-    expect(config.env).toEqual({ OTHER: '1' });
+    expect(config.env).toEqual({});
   });
 
-  it('makes file values available to injection', () => {
+  it('makes file values available to injection into [env] without copying the rest', () => {
     const { config } = resolve({
-      project: 'env-file = ".env"\n[params]\nurl = "${URL}"',
-      files: { '/p/.env': 'URL=from-file' },
+      project: 'env-file = ".env"\n[env]\nA = "${URL}"',
+      files: { '/p/.env': 'URL=from-file\nOTHER=1' },
     });
-    expect(config.params['url']).toBe('from-file');
-  });
-
-  it('lets an explicit [env] entry win over an env-file value', () => {
-    const { config } = resolve({
-      project: 'env-file = ".env"\n[env]\nA = "table"',
-      files: { '/p/.env': 'A=file' },
-    });
-    expect(config.env['A']).toBe('table');
+    expect(config.env).toEqual({ A: 'from-file' });
   });
 
   it('can use real variables in the path', () => {
     const { config } = resolve({
-      project: 'env-file = "${DIR}/x.env"',
+      project: `env-file = "\${DIR}/x.env"${USE('A')}`,
       env: { DIR: '/elsewhere' },
       files: { '/elsewhere/x.env': 'A=1' },
     });
-    expect(config.env).toEqual({ A: '1' });
+    expect(config.params).toEqual({ a: '1' });
   });
 
   it('fails when a file is missing, at the env-file line', () => {
@@ -205,12 +213,42 @@ describe('env-file', () => {
     expect(error.line).toBe(2);
   });
 
-  it('records where env-file values came from, never the value', () => {
+  it.each(['TOKEN s3cr3t', 'TOKEN="abc" s3cr3t', 'TOKEN="abc', "TOKEN='abc", 's3cr3t'])(
+    'does not echo the content of a malformed line (%s)',
+    (line) => {
+      const error = resolveError({
+        project: 'env-file = ".env"',
+        files: { '/p/.env': `A=1\n${line}` },
+      });
+      expect(error.file).toBe('/p/.env');
+      expect(error.line).toBe(2);
+      expect(error.message).not.toContain('s3cr3t');
+      expect(error.message).not.toContain('abc');
+    },
+  );
+
+  it('does not echo an invalid variable name either', () => {
+    const error = resolveError({
+      project: 'env-file = ".env"',
+      files: { '/p/.env': '1s3cr3t=x' },
+    });
+    expect(error.message).not.toContain('s3cr3t');
+  });
+
+  it('points at the winning (last) definition of a variable inside a file', () => {
+    // Exercised through the env-file loader: a duplicate key reports the last line.
+    const { config } = resolve({
+      project: `env-file = ".env"${USE('A')}`,
+      files: { '/p/.env': 'A=first\nB=2\nexport A=last' },
+    });
+    expect(config.params['a']).toBe('last');
+  });
+
+  it('records the env-file setting itself as a source', () => {
     const { sources } = resolve({
       project: 'env-file = ".env"',
       files: { '/p/.env': '\nA=secret' },
     });
-    expect(sources['env.A']).toEqual({ source: { kind: 'env-file', file: '/p/.env', line: 2 } });
     expect(sources['env-file']?.source).toMatchObject({ kind: 'file', line: 1 });
   });
 });
@@ -218,29 +256,30 @@ describe('env-file', () => {
 describe('relative paths resolve from the file directory', () => {
   it('reads env-file next to the toml file, not from the working directory', () => {
     const { config } = resolve({
-      project: 'env-file = "conf/.env"',
+      project: 'env-file = "conf/.env"\n[params]\na = "${A}"',
       files: { '/p/conf/.env': 'A=1' },
       cwd: '/p/deep/down',
     });
-    expect(config.env).toEqual({ A: '1' });
+    expect(config.params).toEqual({ a: '1' });
   });
 
   it('resolves a per-user file relative to its own directory', () => {
     const { config } = resolve({
-      user: 'env-file = "secrets.env"',
+      user: 'env-file = "secrets.env"\n[params]\na = "${A}"',
       files: { '/home/ana/.config/limitful/secrets.env': 'A=user' },
     });
-    expect(config.env).toEqual({ A: 'user' });
+    expect(config.params).toEqual({ a: 'user' });
     expect(USER).toContain('/home/ana/.config/limitful/');
   });
 
   it('resolves an env-file set by a flag from the working directory', () => {
     const { config } = resolve({
-      overrides: { 'env-file': 'flag.env' },
+      overrides: { 'env-file': 'flag.env', params: { a: 'x' } },
+      project: '[env]\nB = "${A}"',
       files: { '/p/sub/flag.env': 'A=flag' },
       cwd: '/p/sub',
     });
-    expect(config.env).toEqual({ A: 'flag' });
+    expect(config.env).toEqual({ B: 'flag' });
   });
 });
 
@@ -260,7 +299,7 @@ describe('Windows paths with a fake platform', () => {
     });
     expect(files.project).toBe('C:\\proj\\limitful.toml');
     expect(config.envFiles).toEqual(['C:\\proj\\conf\\.env']);
-    expect(config.env).toEqual({ A: '1', B: '1' });
+    expect(config.env).toEqual({ B: '1' });
   });
 
   it('reads the per-user file under %APPDATA%', () => {

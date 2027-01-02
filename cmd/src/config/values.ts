@@ -20,7 +20,6 @@ export function entryWhere(entry: Entry, key: string): Where {
   const { source } = entry;
   switch (source.kind) {
     case 'file':
-    case 'env-file':
       return {
         file: source.file,
         ...(source.line !== undefined ? { line: source.line } : {}),

@@ -9,6 +9,7 @@ import { envNames, makeEnvLookup, upperSnake } from './envlookup.js';
 import type { Env, Platform } from './files.js';
 import { EXISTS, FILE_SPEC, type LeafSpec, type Spec, type TableSpec } from './schema.js';
 import { isAnonymous } from './entries.js';
+import { makeWarning, type ConfigWarning } from './errors.js';
 
 const PREFIX = 'LIMITFUL_';
 
@@ -176,4 +177,45 @@ export function environmentParams(env: Env, platform: Platform): EnvParam[] {
 export function environmentProfile(env: Env, platform: Platform): string | undefined {
   const value = makeEnvLookup(env, platform)(`${PREFIX}PROFILE`);
   return value === undefined || value === '' ? undefined : value;
+}
+
+const ORPHAN_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/^LIMITFUL_RETRY_(.+)_(?:ATTEMPTS|DELAY|BACKOFF|MAX_DELAY|RETRY_ON)$/, '[[retry]] entry'],
+  [
+    /^LIMITFUL_RATE_CONTROLLER_GROUPS_(.+)_(?:MATCH|CONCURRENCY|RETRY_ID)$/,
+    'rate-controller group',
+  ],
+];
+
+/**
+ * Variables that look like they set a key of a retry entry or a group, but name one that does
+ * not exist. They do nothing, which would otherwise be silent (a typo in the id, say).
+ */
+export function environmentWarnings(
+  env: Env,
+  platform: Platform,
+  known: readonly Entry[],
+): ConfigWarning[] {
+  const lookup = makeEnvLookup(env, platform);
+  const accounted = new Set(
+    tableCandidates(FILE_SPEC, [], [], new EntryIndex(known)).map(
+      (candidate) => candidate.variable,
+    ),
+  );
+  return envNames(env, platform)
+    .sort()
+    .flatMap((variable) => {
+      if (accounted.has(variable) || (lookup(variable) ?? '') === '') return [];
+      for (const [pattern, what] of ORPHAN_PATTERNS) {
+        const match = pattern.exec(variable);
+        if (match === null) continue;
+        return [
+          makeWarning(
+            `ignored: no ${what} is named "${match[1] as string}" (names are matched ignoring case, with "-" written as "_")`,
+            { variable },
+          ),
+        ];
+      }
+      return [];
+    });
 }
