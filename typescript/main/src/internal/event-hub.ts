@@ -1,3 +1,5 @@
+import { requireFunction } from "./validate.js";
+
 /** Delivers events synchronously and keeps a throwing listener away from the emitter. */
 export class EventHub<Event> {
   readonly #listeners = new Map<symbol, (event: Event) => void>();
@@ -13,6 +15,7 @@ export class EventHub<Event> {
   }
 
   subscribe(listener: (event: Event) => void): () => void {
+    requireFunction("The listener", listener);
     const id = Symbol("subscription");
     this.#listeners.set(id, listener);
     return () => {

@@ -7,7 +7,11 @@ import {
   type LimitfulError,
   milliseconds,
   type Probe,
+  type ProbeContext,
+  type ProbeFailure,
+  type ProbeOptions,
   type ProbeReadError,
+  type ProbeValue,
   seconds,
 } from "../../src/index.js";
 
@@ -64,6 +68,42 @@ const wrapped = (<T>(read: () => Promise<T>) =>
   createProbe(read, { every: seconds(5) }))(async () => 1);
 expectType<Equal<typeof wrapped, Probe<number>>>();
 
+const neverReads = createProbe(
+  () => {
+    throw new Error("down");
+  },
+  { every: seconds(5) },
+);
+expectType<Equal<typeof neverReads, Probe<never>>>();
+
+// A generic helper may promise a probe of what its function returns.
+const watch = <T>(read: (context: ProbeContext) => Promise<T>): Probe<T> =>
+  createProbe(read, {
+    every: seconds(5),
+    classify: (failure) => ({
+      type: failure.type === "timed-out" ? "ignore" : "throttled",
+    }),
+  });
+expectType<Equal<ReturnType<typeof watch<number>>, Probe<number>>>();
+const watchWith = <T extends object>(
+  read: () => Promise<T>,
+  options: ProbeOptions,
+): Probe<T | null> =>
+  createProbe(async ({ signal }) => (signal.aborted ? null : read()), options);
+use(watchWith);
+
+// It may also take controlled functions apart, as createProbe itself does.
+const watchAny = <Returned>(
+  read: () => Promise<Returned>,
+  options: Omit<ProbeOptions<ProbeFailure<Returned>>, "every">,
+): Probe<ProbeValue<Returned>, ProbeFailure<Returned>> =>
+  createProbe(read, { ...options, every: seconds(5) });
+
+// Options can be shared between probes.
+const shared: ProbeOptions = { every: seconds(5), attempts: 2 };
+const sharing = createProbe(async () => 1, shared);
+expectType<Equal<typeof sharing, Probe<number>>>();
+
 // A value can only be read after checking that there is one.
 const current = health.current();
 // @ts-expect-error There may be no value yet.
@@ -91,6 +131,21 @@ for (const quota of [
     Equal<typeof quota, Probe<number, LimitfulError | ProbeReadError>>
   >();
 }
+
+const helped = watchAny(async () => fetchQuota({ key: "a" }), {});
+expectType<
+  Equal<typeof helped, Probe<number, LimitfulError | ProbeReadError>>
+>();
+const withShared = createProbe(() => fetchQuota({ key: "a" }), shared);
+const withSharedValue = await withShared.refresh().orThrow();
+expectType<Equal<typeof withSharedValue, number>>();
+const sharedForControlled: ProbeOptions<LimitfulError | ProbeReadError> = {
+  every: seconds(5),
+};
+const quota = createProbe(() => fetchQuota({ key: "a" }), sharedForControlled);
+expectType<
+  Equal<typeof quota, Probe<number, LimitfulError | ProbeReadError>>
+>();
 
 // Events narrow by type.
 health.subscribe((event) => {

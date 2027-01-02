@@ -27,7 +27,7 @@ export class ProbeSchedule {
   readonly timers: TimeQueue;
   readonly #members = new Set<Member>();
   readonly #maxReads: number;
-  /** Turns of refreshes that have begun, whose time is running. They go first. */
+  /** Turns of refreshes that had a place before and try again. They go first. */
   readonly #urgent = new Set<Turn>();
   readonly #line = new Set<Turn>();
   #reads = 0;
@@ -52,11 +52,6 @@ export class ProbeSchedule {
 
   leave(member: Member): void {
     this.#members.delete(member);
-  }
-
-  /** False if a new turn has to wait until a read has ended. */
-  get hasRoom(): boolean {
-    return this.#reads + this.#urgent.size + this.#line.size < this.#maxReads;
   }
 
   /** Calls `start` in a later microtask, once there is room for a read. Returns a function that gives the turn up before that. */

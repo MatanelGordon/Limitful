@@ -45,10 +45,12 @@ type Round = {
   readonly errors: object[];
   /** Someone holds the promise. */
   asked: boolean;
-  /** Ends its time, which runs from the moment it gets in line for a place. */
+  /** Ends its time. Undefined until that runs. */
   timer: TimeEntry | undefined;
-  /** Other probes had every place, so its read may have had less time. */
-  hadToWait: boolean;
+  beganAt: number;
+  timeout: number;
+  /** How long it was in line for a place, before all its attempts together. */
+  waited: number;
   timedOut: boolean;
 };
 
@@ -75,11 +77,15 @@ export class ProbeCore implements Member {
   #snapshot: ProbeSnapshot<unknown, object> | undefined;
   #lastAttemptAt: number | undefined;
   #lastFailure: ProbeSnapshot<unknown, object>["lastFailure"];
+  /** The last reported refresh that only waited for a place. */
+  #lastWait: ProbeSnapshot<unknown, object>["lastFailure"];
 
   #active: Round | undefined;
   #next: Round | undefined;
-  /** Set while the probe is in line for a place among the reads. */
+  /** Set while `#next` is in line for a place among the reads. */
   #giveUpTurn: (() => void) | undefined;
+  /** When the probe last got in line. */
+  #inLineSince = 0;
   /** The read function is running, also if its refresh has timed out since. */
   #reading = false;
   #onReadEnded: (() => void) | undefined;
@@ -136,7 +142,7 @@ export class ProbeCore implements Member {
       history: this.#history,
       lastAttemptAt: this.#lastAttemptAt,
       lastFailure: this.#lastFailure,
-      isRefreshing: this.#active !== undefined,
+      isRefreshing: this.#active !== undefined || this.#next !== undefined,
     };
     const last = this.#snapshot;
     const isSame =
@@ -236,7 +242,9 @@ export class ProbeCore implements Member {
       errors: [],
       asked: false,
       timer: undefined,
-      hadToWait: false,
+      beganAt: 0,
+      timeout: 0,
+      waited: 0,
       timedOut: false,
     });
     round.asked ||= asked;
@@ -253,8 +261,10 @@ export class ProbeCore implements Member {
   #lineUp(): void {
     const round = this.#next;
     if (round === undefined || round.timer !== undefined) return;
-    const { clock, timers } = this.#schedule;
-    round.timer = timers.add(clock.now() + this.#timing.timeout, () => {
+    round.beganAt = this.#now();
+    round.timeout = this.#timing.timeout;
+    const endsAt = round.beganAt + round.timeout;
+    round.timer = this.#schedule.timers.add(endsAt, () => {
       if (round === this.#next) {
         this.#endWait(round);
         return;
@@ -262,30 +272,42 @@ export class ProbeCore implements Member {
       round.timedOut = true;
       round.abort.abort(new LimitfulException(refreshTimedOut(round)));
     });
-    if (this.#reading) {
-      // The last read ignored its timeout. Waiting for it is the source's fault.
-      void this.#run(false);
-      return;
-    }
-    round.hadToWait = this.#giveUpTurn !== undefined || !this.#schedule.hasRoom;
-    this.#giveUpTurn ??= this.#schedule.takeTurn(() => {
+    // If the last read ignored its timeout, its end is awaited first.
+    if (!this.#reading) this.#getInLine();
+  }
+
+  /** Waits for a place for `#next`, behind everyone who waits already. */
+  #getInLine(): void {
+    if (this.#giveUpTurn !== undefined) return;
+    this.#inLineSince = this.#now();
+    this.#giveUpTurn = this.#schedule.takeTurn(() => {
       this.#giveUpTurn = undefined;
-      void this.#run(true);
+      const round = this.#next as Round;
+      this.#countWait(round);
+      void this.#run(round);
     });
   }
 
-  /** The time of a refresh is over before any place came free. */
+  /** Call when a refresh leaves the line. The probe may have been there before it. */
+  #countWait(round: Round): void {
+    round.waited += this.#now() - Math.max(this.#inLineSince, round.beganAt);
+  }
+
+  /** The time of a refresh is over before it could read. */
   #endWait(round: Round): void {
+    const isInLine = this.#giveUpTurn !== undefined;
+    if (isInLine) this.#countWait(round);
     this.#next = undefined;
-    this.#fail(
-      round,
-      libraryError({
-        type: "timed-out",
-        stage: "queue-wait",
-        jobId: round.id,
-      }),
-    );
-    if (this.#state === "running" && !this.#page.hidden()) {
+    if (lostItsTimeInLine(round)) {
+      this.#failWait(round);
+    } else {
+      this.#failedRefreshes++;
+      this.#fail(round, refreshTimedOut(round));
+    }
+    if (this.#state === "running" && !isInLine) {
+      this.#restingSince = this.#now();
+      this.#rest();
+    } else if (this.#state === "running" && !this.#page.hidden()) {
       // The probe is still due, so the next refresh takes over its turn.
       this.#request(false);
     } else {
@@ -297,8 +319,7 @@ export class ProbeCore implements Member {
     this.#effects.flush();
   }
 
-  async #run(hasTurn: boolean): Promise<void> {
-    const round = this.#next as Round;
+  async #run(round: Round): Promise<void> {
     this.#next = undefined;
     this.#active = round;
     const { signal } = round.abort;
@@ -310,7 +331,8 @@ export class ProbeCore implements Member {
         this.#failedRefreshes === 0
           ? this.#config.policy
           : this.#config.singleAttempt,
-      start: (_call, attempt) => this.#attempt(round, hasTurn && attempt === 1),
+      // The first attempt has the place for which the refresh was in line.
+      start: (_call, attempt) => this.#attempt(round, attempt === 1),
       cancelsItself: false,
       sleep: (delay) => this.#sleep(delay, signal),
       onEvent: ({ type, attempt, elapsedMs, error, nextDelay }) => {
@@ -334,7 +356,7 @@ export class ProbeCore implements Member {
     const { clock, timers } = this.#schedule;
     const { signal } = round.abort;
     if (!hasTurn) {
-      const gotTurn = await this.#turn(signal);
+      const gotTurn = await this.#turn(round);
       if (signal.aborted) {
         if (gotTurn) this.#schedule.endTurn();
         // The refresh stopped listening when its signal aborted.
@@ -370,14 +392,22 @@ export class ProbeCore implements Member {
       this.#reading = false;
       this.#schedule.endTurn();
       this.#onReadEnded?.();
+      // The next refresh may have been waiting for a read that ignored its timeout.
+      if (this.#active === undefined && this.#next !== undefined) {
+        this.#getInLine();
+      }
       this.#finishClosing();
       this.#effects.flush();
     });
     return Promise.race([reading, overdue.promise]);
   }
 
-  /** Waits for the last read to end and for a place. False if the signal aborted first. */
-  #turn(signal: AbortSignal): Promise<boolean> {
+  /**
+   * Waits for the last read to end and then for a place, ahead of refreshes that
+   * have not begun. False if the refresh was aborted first.
+   */
+  #turn(round: Round): Promise<boolean> {
+    const { signal } = round.abort;
     return new Promise((resolve) => {
       let giveUp: () => void;
       const stop = (): void => {
@@ -386,10 +416,16 @@ export class ProbeCore implements Member {
       };
       const lineUp = (): void => {
         this.#onReadEnded = undefined;
-        giveUp = this.#schedule.takeTurn(() => {
+        this.#inLineSince = this.#now();
+        const leave = this.#schedule.takeTurn(() => {
           signal.removeEventListener("abort", stop);
+          this.#countWait(round);
           resolve(true);
         }, true);
+        giveUp = () => {
+          leave();
+          this.#countWait(round);
+        };
       };
       if (this.#reading) {
         this.#onReadEnded = lineUp;
@@ -427,10 +463,7 @@ export class ProbeCore implements Member {
       this.#publish(result.value);
       round.settle(result);
     } else {
-      // Time lost in line says nothing about the source.
-      if (!(round.timedOut && round.hadToWait && round.errors.length === 0)) {
-        this.#failedRefreshes++;
-      }
+      if (!round.timedOut || !lostItsTimeInLine(round)) this.#failedRefreshes++;
       this.#fail(round, round.timedOut ? refreshTimedOut(round) : result.error);
     }
     this.#restingSince = this.#now();
@@ -443,6 +476,26 @@ export class ProbeCore implements Member {
   #fail(round: Round, error: AnyError): void {
     this.#lastFailure = Object.freeze({ error, failedAt: this.#now() });
     this.#emit({ type: "refresh-failed", refreshId: round.id, error });
+    round.settle(fail(error));
+  }
+
+  /** Tells the caller, and everyone else at most once per interval. */
+  #failWait(round: Round): void {
+    const last = this.#lastWait;
+    const failedAt = this.#now();
+    const error = libraryError({
+      type: "timed-out",
+      stage: "queue-wait",
+      jobId: round.id,
+    });
+    if (last === undefined || failedAt >= last.failedAt + this.#timing.every) {
+      this.#lastWait = Object.freeze({ error, failedAt });
+      // An error of the source says more.
+      if (this.#lastFailure === undefined || this.#lastFailure === last) {
+        this.#lastFailure = this.#lastWait;
+      }
+      this.#emit({ type: "refresh-failed", refreshId: round.id, error });
+    }
     round.settle(fail(error));
   }
 
@@ -529,6 +582,10 @@ export class ProbeCore implements Member {
 
 const cancelled = (jobId: string, stage: "queued" | "executing") =>
   libraryError({ type: "cancelled", stage, reason: "shutdown", jobId });
+
+/** Time lost in line says nothing about the source, if it was the larger part. */
+const lostItsTimeInLine = ({ timeout, waited }: Round): boolean =>
+  waited > timeout / 2;
 
 const refreshTimedOut = (round: Round) =>
   libraryError({
