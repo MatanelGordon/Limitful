@@ -9,8 +9,8 @@ configure the OpenTelemetry SDK and its exporter.
 
 ```toml
 [dependencies]
-limitful = "1"
-limitful-opentelemetry = "1"
+limitful = "0.1"
+limitful-opentelemetry = "0.1"
 opentelemetry = "0.33"
 ```
 

@@ -10,8 +10,8 @@ the listeners. Each facade is a Cargo feature and neither is on by default:
 
 ```toml
 [dependencies]
-limitful = "1"
-limitful-telemetry = { version = "1", features = ["tracing", "metrics"] }
+limitful = "0.1"
+limitful-telemetry = { version = "0.1", features = ["tracing", "metrics"] }
 ```
 
 ```rust
