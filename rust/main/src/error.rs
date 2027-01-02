@@ -88,7 +88,34 @@ pub enum TimeoutStage {
 ///
 /// The enum is `#[non_exhaustive]`, so a `match` needs a catch-all arm.
 /// `Error<E>` implements [`std::error::Error`] when `E` does, so `?` converts
-/// it into `Box<dyn Error>`.
+/// it into `Box<dyn Error>`. A boxed error and `anyhow::Error` do not
+/// implement that trait, so with one of them as `E`, `?` alone does not
+/// compile. Hand your own error back and turn every other outcome into its
+/// message:
+///
+/// ```
+/// use limitful::{Error, RateController};
+///
+/// type BoxError = Box<dyn std::error::Error + Send + Sync>;
+///
+/// async fn fetch(limit: &RateController) -> Result<u32, BoxError> {
+///     let work = async { Ok::<_, BoxError>(7) };
+///     let answer = limit.run(work).await.map_err(|e| match e {
+///         Error::Task(e) => e,
+///         other => other.to_string().into(),
+///     })?;
+///     Ok(answer)
+/// }
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), BoxError> {
+/// # let limit = RateController::builder(1).build()?;
+/// # assert_eq!(fetch(&limit).await?, 7);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// For `anyhow`, the second arm is
+/// `other => anyhow::Error::msg(other.to_string())`.
 ///
 /// A message never repeats what [`source`](std::error::Error::source) returns,
 /// so a report of the whole chain, as `anyhow` prints one, names each cause
