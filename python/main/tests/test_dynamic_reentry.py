@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 
 import pytest
 from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
@@ -23,7 +23,7 @@ FACTORIES = ["default"] + (["eager"] if sys.version_info >= (3, 12) else [])
 
 
 @pytest.fixture(params=FACTORIES)
-async def factory(request: pytest.FixtureRequest) -> "Iterator[str]":
+async def factory(request: pytest.FixtureRequest) -> AsyncIterator[str]:
     loop = asyncio.get_running_loop()
     if request.param == "eager":
         loop.set_task_factory(asyncio.eager_task_factory)  # type: ignore[attr-defined]  # 3.12+
@@ -200,7 +200,9 @@ async def test_group_limits_and_the_ceiling_hold_together() -> None:
         global_concurrency=3,
     )
 
-    await asyncio.gather(*(controller.run(work, g, group=g) for g in "abc" * 10))
+    await asyncio.gather(
+        *(controller.run(work, g, group=g) for g in "a" * 10 + "b" * 10 + "c" * 10)
+    )
 
     assert (peaks["a"], peaks["b"], peaks["c"], total_peak) == (1, 2, 2, 3)
     await controller.aclose()

@@ -153,15 +153,18 @@ class Model:
 
     def create(self, job: Job) -> Group | None:
         if len(self.groups) >= self.setup.max_groups:
-            return self.refuse(job, "capacity")
+            self.refuse(job, "capacity")
+            return None
         generation = self.generations.get(job.key, 0)
         self.generations[job.key] = generation + 1
         if job.key in BAD:
-            return self.refuse(job, "unsupported" if job.key == "tp" else "resolution")
+            self.refuse(job, "unsupported" if job.key == "tp" else "resolution")
+            return None
         if job.key == "closer":
             if self.eager:  # the shutdown runs inside `configure_group`
                 self.close("drain")
-                return self.refuse(job, "closed")
+                self.refuse(job, "closed")
+                return None
             self.close_wanted = "drain"  # it runs after this batch of submissions
         group = self.groups[job.key] = Group(self.setup.policy(job.key, generation), self.now)
         return group
