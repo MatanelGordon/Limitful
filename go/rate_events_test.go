@@ -134,6 +134,52 @@ func TestSubscriptionEndsWithTheController(t *testing.T) {
 	}
 }
 
+// What happens during Close still reaches the subscriptions.
+func TestSubscriptionSeesTheDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRate(t, 1)
+		stream := c.Subscribe(4)
+		running := hold(t.Context(), c)
+		closed := closing(c, limitful.Drain)
+		running.finish(nil)
+		<-closed
+		seen := 0
+		for range stream.Events {
+			seen++
+		}
+		if seen != 1 {
+			t.Errorf("%d events for the job that finished during Close", seen)
+		}
+	})
+}
+
+// The Duration of a job that is cancelled in the queue counts from its entry
+// into the queue, not from its submission.
+func TestQueuedDurationCountsFromTheQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events recorder
+		c := newRate(t, 1, limitful.WithObserver(events.observe), limitful.WithMaxQueued(1),
+			limitful.WithOverflow(limitful.Wait), limitful.WithMaxWaiting(1))
+		defer c.Close(limitful.Drain)
+		running := hold(t.Context(), c)
+		front, leaveFront := context.WithCancel(t.Context())
+		promoted, leavePromoted := context.WithCancel(t.Context())
+		submit(front, c, mustNotRun(t))
+		synctest.Wait()
+		submitWith(promoted, c, limitful.JobOptions{ID: "promoted"}, mustNotRun(t))
+		time.Sleep(time.Second)
+		leaveFront() // the caller outside takes its place
+		time.Sleep(2 * time.Second)
+		leavePromoted()
+		synctest.Wait()
+		done := events.of(limitful.ItemComplete)
+		if len(done) != 2 || done[1].JobID != "promoted" || done[1].Stage != limitful.Queued || done[1].Duration != 2*time.Second {
+			t.Errorf("announced %+v", done)
+		}
+		running.finish(nil)
+	})
+}
+
 // An observer may use the controller: events are never delivered under a lock.
 func TestObserverMayUseTheController(t *testing.T) {
 	var c *limitful.RateController

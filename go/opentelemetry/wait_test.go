@@ -175,3 +175,35 @@ func TestDoChangesNoOutcome(t *testing.T) {
 		t.Errorf("got %v", got)
 	}
 }
+
+func TestNilController(t *testing.T) {
+	sdk := newTelemetry(t)
+	if err := sdk.observer("checkout").Do(t.Context(), nil, nothing); !errors.Is(err, limitful.ErrInvalidConfig) {
+		t.Errorf("got %v", err)
+	}
+	if n := len(sdk.spans.Started()); n != 0 {
+		t.Errorf("%d spans", n)
+	}
+}
+
+// A controller that panics never started the work, so no wait ended in work.
+func TestPanicInTheController(t *testing.T) {
+	sdk := newTelemetry(t)
+	func() {
+		defer func() {
+			if recover() != "broken" {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		_ = sdk.observer("checkout").Do(t.Context(), controllerFunc(func(context.Context, func(context.Context) error) error {
+			panic("broken")
+		}), nothing)
+	}()
+	span := sdk.onlySpan()
+	if got := attributesOf(span); got != "component=checkout,outcome=panicked" || span.Status().Code != codes.Error {
+		t.Errorf("attributes %s, status %v", got, span.Status())
+	}
+	if got := sdk.counts("limitful.queue_wait"); len(got) != 0 {
+		t.Errorf("recorded waits %v", got)
+	}
+}

@@ -2,7 +2,6 @@ package limitful
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -39,7 +38,8 @@ func (o shareJobBy[I]) wrapOption(w *wrapper[I]) {
 // that comes after that starts a new job. The job's context carries no
 // deadline, because the callers may have different ones.
 //
-// While a controller drains, a call can still join a job, which adds no work.
+// Once Close has begun, every new call gets [ErrClosed], even while a job with
+// its key still runs. Calls that joined before that keep waiting for the job.
 //
 // WithShareJobBy needs a controller of this package. With any other
 // Controller, or together with [WithDeduplicateBy], every call returns an
@@ -54,7 +54,7 @@ func share[I, O any](w *wrapper[I], fn func(context.Context, I) (O, error)) func
 	if !own {
 		return func(context.Context, I) (O, error) {
 			var none O
-			return none, invalid("WithShareJobBy", "needs a Limitful controller, and %T is not one", w.controller)
+			return none, foreignController("WithShareJobBy", w.controller)
 		}
 	}
 	s := &sharing[O]{controller: c, jobs: make(map[string]*sharedJob[O])}
@@ -111,7 +111,7 @@ type sharedJob[O any] struct {
 func (s *sharing[O]) attach(ctx context.Context, key string, fn func(context.Context) (O, error)) *sharedJob[O] {
 	s.mu.Lock()
 	if j := s.jobs[key]; j != nil {
-		if _, unsettled := j.stage(); unsettled {
+		if _, unsettled := j.stage(); unsettled && !j.closing() {
 			j.callers++
 			s.mu.Unlock()
 			s.controller.emit(Event{Kind: CallCoalesced, JobID: j.id})
@@ -129,17 +129,22 @@ func (s *sharing[O]) attach(ctx context.Context, key string, fn func(context.Con
 // run submits the job on a goroutine of its own, because every caller may
 // leave before the others.
 func (s *sharing[O]) run(ctx context.Context, j *sharedJob[O], fn func(context.Context) (O, error)) {
-	defer j.cancel(nil)
+	// Deferred, because the key function of a group runs here too, and if it
+	// calls runtime.Goexit, nothing after submit does.
+	j.err = &TaskError{Err: errGoexit}
+	defer func() {
+		s.mu.Lock()
+		s.forget(j)
+		s.mu.Unlock()
+		close(j.done)
+		j.cancel(nil)
+	}()
 	var r result[O]
 	j.value, j.err = r.of(s.controller.submit(ctx, submission{
 		options: JobOptions{ID: j.id},
 		fn:      r.keep(fn),
 		track:   &j.track,
 	}))
-	s.mu.Lock()
-	s.forget(j)
-	s.mu.Unlock()
-	close(j.done)
 }
 
 // forget makes j unavailable to later calls. The lock is held.
@@ -176,8 +181,9 @@ func (s *sharing[O]) wait(ctx context.Context, j *sharedJob[O]) (O, error) {
 	j.cancel(context.Cause(ctx))
 	<-j.done
 	// The engine saw the end of the shared context. This caller's own reason may
-	// be another, such as its deadline.
-	if refusal, ok := j.err.(*Error); ok && refusal.Kind == ErrCancelled && !errors.Is(refusal, ErrClosed) { //nolint:errorlint // only the engine's own error, never a cause
+	// be another, such as its deadline. A bare ErrClosed is a shutdown, which was
+	// faster than this caller.
+	if refusal, ok := j.err.(*Error); ok && refusal.Kind == ErrCancelled && refusal.Cause != ErrClosed { //nolint:errorlint // only the engine's own error, never a cause
 		return none, &Error{Kind: ErrCancelled, Stage: refusal.Stage, JobID: refusal.JobID, Cause: causeOf(ctx)}
 	}
 	return j.value, j.err
@@ -203,4 +209,15 @@ func (j *sharedJob[O]) stage() (Stage, bool) {
 	case jobAbandoned, jobFinished:
 	}
 	return "", false
+}
+
+// closing reports whether the controller that has the job refuses new ones.
+func (j *sharedJob[O]) closing() bool {
+	t := j.track.Load()
+	if t == nil {
+		return false
+	}
+	t.engine.Lock()
+	defer t.engine.Unlock()
+	return t.engine.closing
 }

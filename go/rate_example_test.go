@@ -80,15 +80,15 @@ func ExampleWithDeduplicateBy() {
 	}
 	defer c.Close(limitful.Drain)
 
-	// While a refund of an order is queued, another one fails with
-	// ErrAlreadyQueued.
-	refund := limitful.WrapDo(c, func(_ context.Context, order string) error {
-		fmt.Println("refunding", order)
+	// While a refresh of a page is queued, another one would do the same work
+	// and fails with ErrAlreadyQueued.
+	refresh := limitful.WrapDo(c, func(_ context.Context, page string) error {
+		fmt.Println("refreshing", page)
 		return nil
-	}, limitful.WithDeduplicateBy(func(order string) string { return order }))
-	fmt.Println(refund(context.Background(), "A-17"))
+	}, limitful.WithDeduplicateBy(func(page string) string { return page }))
+	fmt.Println(refresh(context.Background(), "/pricing"))
 	// Output:
-	// refunding A-17
+	// refreshing /pricing
 	// <nil>
 }
 

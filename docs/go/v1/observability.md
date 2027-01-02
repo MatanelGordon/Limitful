@@ -66,17 +66,18 @@ Size the buffer for bursts; a slow receiver loses events, never time in
 event arrives. When every event matters, use
 `WithObserver(func(Event))`: it calls synchronously outside locks, including
 at startup, and never drops. It may run concurrently, so synchronize mutable state.
-Observer panics are isolated and reported to other observers as `Failed`
-without recursive re-emission. Neither mechanism promises a global order.
+An observer's panic is contained and reported to the subscriptions as `Failed`;
+without a subscription nobody hears of it. Neither mechanism promises a global order.
 Neither replaces the caller result except for [deferred retry](retry-decorator.md).
 
 ## Raw fields and slog
 
 `Event` carries `Kind EventKind`, `OccurredAt time.Time`, `Duration time.Duration`,
 `Stage Stage`, `Err error`, `ControllerID`, `JobID`, `TaskName`, `Group`, `WorkerID`, `BatchID`, `Reason`
-(strings), `Size`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
+(strings), `Size`, `Attempts`, `Weight`, `Previous`, `Current`, `Desired` (ints) as
 applicable. Every submission emits exactly one `ItemComplete`, a refusal
-included, with a nil error for success.
+included, with a nil error for success. Only a nil context or function is
+refused without an event. `RetryFinished` carries `Attempts`.
 `CallCoalesced` reports a call that [joined another's job](controller.md#share-one-job-between-identical-calls).
 Worker counts, compensation, capacity and health events are listed on the
 owning pages. `ControllerID` is generated per owner; `TaskName` is the

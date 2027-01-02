@@ -55,6 +55,7 @@ func WithGracefulShutdownPeriod(d time.Duration) ShutdownOption {
 }
 
 // WithClock replaces the system clock for reading time and scheduling wake-ups.
+// [NewProbe] refuses it beside [WithScheduler]: give it to [NewProbeFactory].
 func WithClock(clock Clock) TimedOption {
 	return option{"WithClock", notNil(clock), func(c *config) { c.clock = clock }}
 }
@@ -63,6 +64,11 @@ func WithClock(clock Clock) TimedOption {
 // lock. Calls may be concurrent and a slow observer delays the work it
 // observes. A panic in it is contained and reported to the subscriptions as a
 // [Failed] event. Without a subscription nobody hears of it.
+//
+// Do not leave observe through [runtime.Goexit], which t.FailNow and t.Fatal
+// call. It ends the goroutine that caused the event, which may be one that has
+// called Do or Close, and the other events of that moment are lost. In a test,
+// use t.Error.
 func WithObserver(observe func(Event)) ObservedOption {
 	return option{"WithObserver", notNil(observe), func(c *config) { c.observer = observe }}
 }
@@ -286,7 +292,7 @@ func WithRandom(random func() float64) RetryPolicyOption {
 }
 
 // WithFreshFor sets how long a reading counts as fresh. The default is
-// slightly longer than the refresh interval.
+// three times the refresh interval.
 func WithFreshFor(d time.Duration) ProbeOption {
 	return option{"WithFreshFor", positiveDuration(d), func(c *config) { c.freshFor = d }}
 }
@@ -308,7 +314,8 @@ func WithScheduler(scheduler ProbeScheduler) ProbeOption {
 }
 
 // WithMaxConcurrentRefreshes bounds the refreshes running at once across a
-// factory's probes. Without it every due probe refreshes immediately.
+// factory's probes. Without it every due probe refreshes immediately. A read
+// that ignores its context keeps its place after its timeout, until it returns.
 func WithMaxConcurrentRefreshes(n int) ProbeFactoryOption {
 	return option{"WithMaxConcurrentRefreshes", positive(n), func(c *config) { c.maxRefreshes = n }}
 }

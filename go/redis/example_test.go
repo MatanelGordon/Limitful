@@ -31,7 +31,7 @@ func ExampleRedisSynchronization() {
 			fmt.Println(err)
 		}
 	}()
-	healthcheck, err := lfredis.NewRedisHealthcheck(client, "checkout")
+	healthcheck, err := lfredis.NewRedisHealthcheck(client, "checkout", lfredis.WithBackendTimeout(5*time.Second))
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -68,7 +68,7 @@ func ExampleLooseRedisSynchronization() {
 			fmt.Println(err)
 		}
 	}()
-	healthcheck, err := lfredis.NewRedisHealthcheck(client, "analytics")
+	healthcheck, err := lfredis.NewRedisHealthcheck(client, "analytics", lfredis.WithBackendTimeout(5*time.Second))
 	if err != nil {
 		fmt.Println(err)
 		return

@@ -63,7 +63,7 @@ func engineFor(t testing.TB, g gate, options ...RateOption) *engine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newEngine(new(domain), g, c, newEventHub("test", c.clock, c.observer), "")
+	return newEngine(newDomain(c), g, c, newEventHub("test", c.clock, c.observer), "")
 }
 
 // A gate that knows when the next job becomes eligible gets one wake-up for
@@ -235,16 +235,20 @@ func (*stoppedClock) AfterFunc(time.Duration, func()) func() bool {
 // or a shutdown stopped it before the function was entered. Whoever hears
 // Executing may wait for the function.
 func TestLaunchedFunctionIsAlwaysCalled(t *testing.T) {
-	for name, stop := range map[string]func(*engine, *job){
-		"caller leaves": func(e *engine, j *job) {
+	for _, test := range []struct {
+		name  string
+		stop  func(*engine, *job)
+		cause error // that the function sees
+	}{
+		{"caller leaves", func(e *engine, j *job) {
 			ctx, cancel := context.WithCancel(j.ctx)
 			j.ctx = ctx
 			cancel()
 			e.cancel(j, ctx.Err())
-		},
-		"cancel-pending": func(e *engine, _ *job) { e.shut(CancelPending) },
+		}, context.Canceled},
+		{"cancel-pending", func(e *engine, _ *job) { e.shut(CancelPending) }, ErrClosed},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			e := engineFor(t, &slots{limit: 1})
 			calls := 0
 			var work context.Context
@@ -255,7 +259,7 @@ func TestLaunchedFunctionIsAlwaysCalled(t *testing.T) {
 			}}
 			// Applying the effects later is a goroutine that is slow to start.
 			launch, _ := e.admit(j, nil)
-			stop(e, j)
+			test.stop(e, j)
 			<-j.done
 			refusal, ok := errors.AsType[*Error](j.err)
 			if !ok || refusal.Kind != ErrCancelled || refusal.Stage != Executing {
@@ -267,8 +271,11 @@ func TestLaunchedFunctionIsAlwaysCalled(t *testing.T) {
 			launch.apply()
 			e.shut(Drain)
 			e.wait()
-			if calls != 1 || work.Err() == nil {
-				t.Errorf("%d calls, context error %v", calls, work.Err())
+			if calls != 1 {
+				t.Fatalf("%d calls", calls)
+			}
+			if cause := context.Cause(work); cause != test.cause {
+				t.Errorf("the function saw cause %v, want %v", cause, test.cause)
 			}
 		})
 	}

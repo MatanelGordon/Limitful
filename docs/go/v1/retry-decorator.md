@@ -54,10 +54,7 @@ true for everything also retries a full queue.
 ### Retry only a known dependency error
 
 The caller's deadline covers the whole operation. Admission errors are not
-task errors, so this predicate does not match them. To bound one attempt, give
-the controller `WithExecutionTimeout`. A shorter context that you make inside the
-retried function and pass to a controller counts as a cancellation when it ends,
-and is never retried.
+task errors, so this predicate does not match them.
 
 ```go
 package examples
@@ -78,6 +75,38 @@ func quote(ctx context.Context, c limitful.Controller, read func(context.Context
 			e, ok := err.(*limitful.TaskError)
 			return ok && errors.Is(e, unavailable)
 		}))
+}
+```
+
+### Bound each attempt
+
+Give the controller `WithExecutionTimeout`, and accept `ErrTimedOut` in the
+predicate. Do not use `context.WithTimeout` around the controller's call: the
+controller reports the end of that context as `ErrCancelled`, which is never
+retried. An attempt that timed out may still have had its effect, so the work
+must be idempotent.
+
+```go
+package examples
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+func stockGate() (*limitful.RateController, error) {
+	return limitful.NewRateController(8, limitful.WithMaxQueued(100), limitful.WithExecutionTimeout(2*time.Second))
+}
+
+func stock(ctx context.Context, gate limitful.Controller, read func(context.Context) (int, error), unavailable error) (int, error) {
+	return limitful.Retry(ctx, func(a context.Context) (int, error) {
+		return limitful.Call(a, gate, read)
+	}, limitful.WithShouldRetry(func(err error) bool {
+		return errors.Is(err, limitful.ErrTimedOut) || errors.Is(err, unavailable)
+	}))
 }
 ```
 
@@ -148,8 +177,11 @@ func syncIndex(ctx context.Context, c limitful.Controller, save func(context.Con
 For notification delivery, `Submit(ctx, fn) error` reports acceptance, not
 eventual success. The context bounds acceptance only. Once accepted, the
 queue owns the attempt lifetime; pass immutable payloads, not a live request
-or response writer. Close it with `Drain` before closing a controller its
-functions use. Delayed work is in memory, not durable dead-letter storage.
+or response writer. Delayed work is in memory, not durable dead-letter storage.
+
+The terminal callback gets the outcome of every accepted job. By then the job
+has given up its place, so the callback may submit a follow-up even when the
+queue was full. It must not call `Close`, which waits for it.
 
 ```go
 package examples
@@ -164,7 +196,7 @@ import (
 func notifications(log *slog.Logger) (*limitful.DeferredRetryQueue, error) {
 	return limitful.NewDeferredRetryQueue(func(e limitful.Event) {
 		if e.Err != nil {
-			log.Error("notification failed", "id", e.JobID, "error", e.Err)
+			log.Error("notification failed", "id", e.JobID, "attempts", e.Attempts, "error", e.Err)
 			return
 		}
 		log.Info("notification delivered", "id", e.JobID)
@@ -173,7 +205,10 @@ func notifications(log *slog.Logger) (*limitful.DeferredRetryQueue, error) {
 ```
 
 Return the acceptance result to the HTTP layer. The closure retains only
-the message identifier and the service's sender function.
+the message identifier and the service's sender function. `SubmitWith` gives the
+job an ID of yours, which the callback receives as `JobID`. It accepts only
+`ID`: any other job option returns `ErrInvalidJobOptions`, because it belongs to
+the controller that the job calls.
 
 ```go
 package examples
@@ -187,7 +222,51 @@ import (
 
 func notify(q *limitful.DeferredRetryQueue, r *http.Request, send func(context.Context, string) error) error {
 	id := r.PathValue("order")
-	return q.Submit(r.Context(), func(ctx context.Context) error { return send(ctx, id) })
+	job := limitful.JobOptions{ID: "notify-" + id}
+	return q.SubmitWith(r.Context(), job, func(ctx context.Context) error { return send(ctx, id) })
+}
+```
+
+### Limit what a deferred queue runs at once
+
+Every accepted job starts at once on its own goroutine: `WithMaxQueued` bounds
+the unfinished jobs, not the running ones. Call a controller inside the job to
+limit those. A refusal by a full controller is not retried, so give it a waiting
+room for every job the queue may hold. Close the queue before the controller.
+
+```go
+package examples
+
+import (
+	"context"
+	"errors"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+type mailer struct {
+	gate    *limitful.RateController
+	retries *limitful.DeferredRetryQueue
+}
+
+func newMailer(terminal func(limitful.Event)) (*mailer, error) {
+	const unfinished = 1000
+	gate, gateErr := limitful.NewRateController(8, limitful.WithMaxQueued(100),
+		limitful.WithOverflow(limitful.Wait), limitful.WithMaxWaiting(unfinished))
+	retries, queueErr := limitful.NewDeferredRetryQueue(terminal, limitful.WithMaxQueued(unfinished))
+	if err := errors.Join(gateErr, queueErr); err != nil {
+		return nil, err
+	}
+	return &mailer{gate, retries}, nil
+}
+
+func (m *mailer) send(ctx context.Context, deliver func(context.Context) error) error {
+	return m.retries.Submit(ctx, func(ctx context.Context) error { return m.gate.Do(ctx, deliver) })
+}
+
+func (m *mailer) close() {
+	m.retries.Close(limitful.Drain)
+	m.gate.Close(limitful.Drain)
 }
 ```
 
@@ -200,36 +279,45 @@ func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), opti
 func RetryDo(ctx context.Context, fn func(context.Context) error, options ...RetryOption) error
 
 func NewDeferredRetryQueue(terminal func(Event), options ...DeferredRetryOption) (*DeferredRetryQueue, error)
+
+func (q *DeferredRetryQueue) Submit(ctx context.Context, fn func(context.Context) error) error
+
+func (q *DeferredRetryQueue) SubmitWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error
 ```
 
-`terminal` is required: it receives one `RetryFinished` event per accepted job.
+`terminal` is required: it receives one `RetryFinished` event per accepted job,
+with `JobID`, `Attempts` and `Err`.
 
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `WithAttempts` | `int` | 3 | Total budget, including the first call; zero or negative returns `ErrInvalidConfig` before the first call |
 | `WithDelay` | `time.Duration` | 100 ms | The same wait before every retry |
 | `WithBackoff` | `Backoff`, a `func(Attempt) time.Duration` | none | Computes the wait. Together with `WithDelay` it is refused with `ErrInvalidConfig` |
-| `ExponentialBackoff(base, maximum)` | `time.Duration` arguments | — | A `Backoff` doubling from base to the cap; it adds no jitter ([open](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay)) |
+| `ExponentialBackoff(base, maximum)` | `time.Duration` arguments | — | A `Backoff` doubling from base up to maximum; zero or less for maximum means no limit. It adds no jitter ([open](../../decisions.md#d-249-retry-with-no-arguments-uses-a-fixed-default-delay)) |
 | `WithShouldRetry` | `func(error) bool` | [the table above](#what-is-retried) | Never asked about a cancellation |
 | `WithOnAttempt` | `func(Attempt)` | none | `Number int`, `Err error` after each failed attempt |
-| `WithRetryPriority` | `RetryPriority` | `RetryPriorityNone`: a retry queues like new work | Or `RetryPriorityFull`, `RetryPriorityProbabilistic(p)`; full may starve new work. [Exact arbitration is open](../../utilities/retry-decorator.md#open-items) |
+| `WithRetryPriority` | `RetryPriority` | `RetryPriorityNone`: a retry queues like new work | Or `RetryPriorityFull`, `RetryPriorityProbabilistic(p)`: retries go ahead of the jobs queued in the controller you call, except that every eighth start goes to the oldest job |
 | `WithRandom`, `WithClock` | `func() float64`, `Clock` | system | Draw in [0,1) for probabilistic priority only; timer source |
 | Deferred `WithMaxQueued` | `int` | 1024 | Unfinished jobs, running ones included; one more `Submit` returns `ErrQueueFull` |
 
 ## Errors and outcomes
 
+Once your context has ended, a failure is always the first row, whoever noticed
+the end first. The rows about your function's error apply only while it is live.
+
 | Result | When |
 | --- | --- |
+| `*Error` with `ErrCancelled` | Your context is done. The cause matches the context's and every attempt's error; the stage is `Queued` if the function never ran, `Executing` otherwise |
 | The attempt's own error, unchanged | The [table above](#what-is-retried) says never, or the **first** attempt failed in a way that is not retried |
 | `*RetryExhaustedError` | The last allowed attempt failed, or a **later** one failed in a way that is not retried |
-| `*Error` with `ErrCancelled` | Your context is done. The cause matches the context's and every attempt's error; the stage is `Queued` if the function never ran, `Executing` otherwise |
 | `*TaskError` with a `*PanicError` | The function panicked |
 | `*Error` with `ErrContractViolation` | A function given as an option panicked |
 | `*Error` with `ErrInvalidConfig` | An option is invalid; nothing ran |
 
 `RetryExhaustedError` has `Attempts int`, `Last() error` and `Unwrap() []error`
 with **every** attempt's error in order. So `errors.Is(err, someCause)` matches
-any attempt, not necessarily the last.
+any attempt, not necessarily the last. An error returned unchanged does not
+carry the earlier attempts' errors; `WithOnAttempt` sees them all.
 
 ```go
 package examples
@@ -262,8 +350,9 @@ context's deadline covers all attempts and waits together.
 
 The deferred queue's attempts do not inherit the submitting handler's
 cancellation, only its context values. `Close(Drain)` runs the remaining
-attempts after their usual delays. `Close(CancelPending)` ends waiting jobs and
-cancels the contexts of running ones. Both wait for the terminal callbacks.
+attempts after their usual delays. `Close(CancelPending)` ends waiting jobs,
+including those whose first attempt has not begun, and cancels the contexts of
+running ones. Both wait for the terminal callbacks.
 
 ## Composition
 

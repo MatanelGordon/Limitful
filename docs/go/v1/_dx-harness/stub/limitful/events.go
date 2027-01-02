@@ -48,6 +48,7 @@ type Event struct {
 	BatchID      string
 	Reason       string
 	Size         int
+	Attempts     int
 	Weight       int
 	Previous     int
 	Current      int

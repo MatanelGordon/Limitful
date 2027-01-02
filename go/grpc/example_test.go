@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
 	lfgrpc "github.com/MatanelGordon/Limitful/go/grpc"
@@ -102,6 +103,82 @@ func Example_clientStream() {
 	})
 	fmt.Println(greetings, err)
 	// Output: [hello gopher] <nil>
+}
+
+// A stream handler that only waits in Recv does not notice when its time is up
+// or the gate shuts down. Receive on a goroutine of its own instead, and watch
+// the stream's context beside it. gRPC ends that Recv once the handler returns.
+func ExampleStreamServerInterceptor() {
+	streams, err := limitful.NewRateController(8, limitful.WithExecutionTimeout(time.Hour))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	client, stop, err := dial(service{stream: echoUntilStopped}, []grpc.ServerOption{
+		grpc.StreamInterceptor(lfgrpc.StreamServerInterceptor(streams)),
+	})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer stop()
+
+	stream, err := client.FullDuplexCall(context.Background())
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	if err := stream.Send(&pb.StreamingOutputCallRequest{Payload: payload("gopher")}); err != nil {
+		fmt.Println(err)
+		return
+	}
+	reply, err := stream.Recv()
+	fmt.Println(string(reply.GetPayload().GetBody()), err)
+
+	// The client stays connected and silent, and still cannot hold this up.
+	streams.Close(limitful.CancelPending)
+	_, err = stream.Recv()
+	fmt.Println(status.Code(err))
+	// Output:
+	// gopher <nil>
+	// Unavailable
+}
+
+// echoUntilStopped sends every request back until the client is done or the
+// job's context ends.
+func echoUntilStopped(stream pb.TestService_FullDuplexCallServer) error {
+	ctx := stream.Context()
+	requests := make(chan *pb.StreamingOutputCallRequest)
+	ended := make(chan error, 1)
+	go func() {
+		for {
+			req, err := stream.Recv()
+			if err != nil {
+				ended <- err
+				return
+			}
+			select {
+			case requests <- req:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case req := <-requests:
+			if err := stream.Send(&pb.StreamingOutputCallResponse{Payload: req.Payload}); err != nil {
+				return err
+			}
+		case err := <-ended:
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
 }
 
 // hello greets whoever the request names.

@@ -165,13 +165,12 @@ func TestSlowSampleTimesOutAndNeverOverlaps(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var events recorder
 		var m meter
+		var cause error
 		release := make(chan struct{})
 		c := newRate(t, 3, limitful.WithObserver(events.observe),
 			limitful.WithSample(func(ctx context.Context, _ limitful.WorkerSnapshot) (int, error) {
 				m.during(func() { <-release })
-				if ctx.Err() == nil {
-					return 3, nil
-				}
+				cause = context.Cause(ctx)
 				return 1, nil
 			}))
 		wantNil(t, c.Do(t.Context(), nothing))
@@ -184,6 +183,9 @@ func TestSlowSampleTimesOutAndNeverOverlaps(t *testing.T) {
 		}
 		close(release)
 		synctest.Wait()
+		if cause != limitful.ErrTimedOut {
+			t.Errorf("the slow sample saw cause %v", cause)
+		}
 		if got := c.Snapshot().Effective; got != 3 {
 			t.Errorf("a late answer moved the limit to %d", got)
 		}

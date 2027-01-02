@@ -19,10 +19,12 @@ func (e *engine) run(j *job) {
 	err := errGoexit
 	// Deferred, because runtime.Goexit skips everything else.
 	defer func() { e.finish(j, err) }()
-	if e.credits != nil && !e.hub.silent() {
-		e.hub.emit(Event{
-			Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
-		})
+	if e.adaptation != nil {
+		// Deferred on its own, because the classifier may call Goexit too.
+		defer func() {
+			outcome, _ := j.outcome(err)
+			e.adaptation.finished(j.since, outcome)
+		}()
 	}
 	if timeout := e.config.executionTimeout; timeout > 0 {
 		stop := e.config.clock.AfterFunc(timeout, func() { cancel(ErrTimedOut) })
@@ -31,28 +33,31 @@ func (e *engine) run(j *job) {
 	err = protect(func() error { return j.fn(j.work) })
 }
 
+// outcome returns what the caller gets for a function that returned err, and
+// whether err is discarded for it. The caller's cancellation wins over whatever
+// the function returned, even when the function noticed it first.
+func (j *job) outcome(err error) (outcome error, discarded bool) {
+	switch {
+	case j.ctx.Err() != nil:
+		return &Error{Kind: ErrCancelled, Stage: Executing, Cause: causeOf(j.ctx)}, true
+	case err == nil:
+		return nil, false
+	case errors.Is(context.Cause(j.work), ErrTimedOut):
+		return &Error{Kind: ErrTimedOut, Stage: Execution, Cause: err}, false
+	}
+	return &TaskError{Err: err}, false
+}
+
 // finish gives back the capacity of a job whose function returned err, and
 // settles the job unless its caller has already left.
 func (e *engine) finish(j *job, err error) {
-	// The caller's cancellation wins over whatever the function returned, even
-	// when the function noticed it first.
-	var outcome error
-	discarded := j.ctx.Err() != nil
-	switch {
-	case discarded:
-		outcome = &Error{Kind: ErrCancelled, Stage: Executing, Cause: causeOf(j.ctx)}
-	case err == nil:
-	case errors.Is(context.Cause(j.work), ErrTimedOut):
-		outcome = &Error{Kind: ErrTimedOut, Stage: Execution, Cause: err}
-	default:
-		outcome = &TaskError{Err: err}
-	}
-
+	outcome, discarded := j.outcome(err)
 	var fx effects
 	e.Lock()
 	now := e.config.clock.Now()
 	ran := now.Sub(j.since)
 	e.running.remove(j)
+	e.load.InFlight--
 	e.gate.release(now, j.cost)
 	if j.state == jobAbandoned {
 		j.state, discarded = jobFinished, true
@@ -71,28 +76,36 @@ func (e *engine) finish(j *job, err error) {
 	}
 }
 
-// deliver announces the outcome of a settled job and then releases its caller.
-func (j *job) deliver() {
-	var stage Stage
+// sign puts the job's ID on its refusal, if it has one.
+func (j *job) sign() {
 	if refusal, ok := j.err.(*Error); ok { //nolint:errorlint // only the engine's own error, never a cause
 		refusal.JobID = j.id()
-		stage = refusal.Stage
 	}
-	if !j.engine.hub.silent() {
-		j.engine.hub.emit(Event{
-			Kind: ItemComplete, JobID: j.id(), TaskName: j.task, Group: j.engine.group,
-			Duration: j.spent, Stage: stage, Err: j.err,
-		})
-	}
-	close(j.done)
 }
 
-// silent reports whether nobody listens, so that no event has to be built.
-func (h *eventHub) silent() bool {
-	if h.observer != nil {
-		return false
+// announce reports the outcome of a settled job. Its caller is released only
+// afterwards.
+func (j *job) announce() {
+	e := j.engine
+	if e.hub.silent() {
+		return
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.subs) == 0
+	var stage Stage
+	if refusal, ok := j.err.(*Error); ok { //nolint:errorlint // only the engine's own error, never a cause
+		stage = refusal.Stage
+	}
+	e.hub.emit(Event{
+		Kind: ItemComplete, JobID: j.id(), TaskName: j.task, Group: e.group, Duration: j.spent, Stage: stage, Err: j.err,
+	})
+}
+
+// announceSpent reports what the start of j took from a [creditGate].
+func (j *job) announceSpent() {
+	e := j.engine
+	if e.credits == nil || e.hub.silent() {
+		return
+	}
+	e.hub.emit(Event{
+		Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
+	})
 }

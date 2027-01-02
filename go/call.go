@@ -189,6 +189,10 @@ func ownController(c Controller) (submitter, bool) {
 	switch c := c.(type) {
 	case *RateController:
 		return c, true
+	case *ThroughputController:
+		return c, true
+	case *GroupGate:
+		return c, true
 	case *named:
 		_, own := ownController(c.controller)
 		return c, own
@@ -204,7 +208,19 @@ func submitTo(ctx context.Context, c Controller, s submission) error {
 	if c, ok := c.(JobController); ok && s.key == (dedupKey{}) {
 		return c.DoWith(ctx, s.options, s.fn)
 	}
-	return invalid("WithDeduplicateBy", "needs a Limitful controller, and %T is not one", c)
+	return foreignController("WithDeduplicateBy", c)
+}
+
+// foreignController refuses an option that only a controller of this package
+// can honor. It names the controller behind any [Named] views.
+func foreignController(option string, c Controller) error {
+	for {
+		view, ok := c.(*named)
+		if !ok {
+			return invalid(option, "needs a Limitful controller, and %T is not one", c)
+		}
+		c = view.controller
+	}
 }
 
 // Named returns a view of c whose jobs carry name as [Event] TaskName, so that

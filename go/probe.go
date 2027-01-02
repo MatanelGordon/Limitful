@@ -75,9 +75,14 @@ type ProbeSample[T any] struct {
 //
 // The context given to read ends after the refresh timeout, which is every
 // unless [WithRefreshTimeout] is given, and when the probe closes. Its
-// [context.Cause] is [ErrTimedOut] or [ErrClosed]. The probe waits for a read
-// that ignores its context; a reading that still arrives after the timeout
-// counts. A read that fails or panics keeps the last successful reading.
+// [context.Cause] is [ErrTimedOut] or [ErrClosed]. A read that fails or panics
+// keeps the last successful reading.
+//
+// The probe waits for a read that ignores its context, without a limit: it
+// starts no other read, publishes nothing, and keeps its place under
+// [WithMaxConcurrentRefreshes] until that read returns. The [Failed] event at
+// the timeout and the age of the reading show it. A reading that still arrives
+// after the timeout counts.
 //
 // A reading counts as fresh for three intervals unless [WithFreshFor] is given.
 //
@@ -128,8 +133,8 @@ func NewProbe[T any](read func(context.Context) (T, error), every time.Duration,
 	return p, nil
 }
 
-// defaultFreshFor leaves room for one failed refresh that runs into its
-// timeout.
+// defaultFreshFor lets a reading outlast one refresh that fails quickly. One
+// that fails only at its timeout uses up the whole allowance.
 func defaultFreshFor(every time.Duration) time.Duration {
 	if every > math.MaxInt64/3 {
 		return math.MaxInt64
@@ -183,7 +188,9 @@ func (p *Probe[T]) Changed() <-chan struct{} { return p.state.Load().replaced }
 
 // Subscribe returns a new stream of the probe's events with room for buffer
 // unread ones; more are dropped and counted. [Refreshed] reports every
-// refresh, and [Failed] also each failed one. Close ends the stream.
+// refresh, and [Failed] also each failed one. A refresh that runs out of time
+// emits Failed at that moment, before its read has returned, and not again
+// afterwards. Close ends the stream.
 func (p *Probe[T]) Subscribe(buffer int) *Subscription { return p.events.subscribe(buffer) }
 
 // Close stops the refreshes, cancels the context of a running read and returns
@@ -204,16 +211,31 @@ var errReadGoexit = errors.New("the function called runtime.Goexit")
 
 // refresh runs one measurement to its end and publishes it.
 func (p *Probe[T]) refresh() {
-	ctx, cancel := context.WithCancelCause(p.task.ctx)
 	startedAt := p.clock.Now()
-	stopTimeout := p.clock.AfterFunc(p.timeout, func() { cancel(ErrTimedOut) })
+	ctx, cancel := context.WithCancelCause(p.task.ctx)
+	reported := make(chan struct{})
+	stopTimeout := p.clock.AfterFunc(p.timeout, func() {
+		cancel(ErrTimedOut)
+		if errors.Is(context.Cause(ctx), ErrTimedOut) { // or else the refresh has ended
+			defer close(reported)
+			p.emitFailed(startedAt, &Error{Kind: ErrTimedOut, Stage: Execution})
+		}
+	})
+	if p.task.ctx.Err() != nil { // closed since the scheduler started this refresh
+		stopTimeout()
+		cancel(nil)
+		return
+	}
 	var value T
 	err := errReadGoexit
 	defer func() { // deferred for a read that ends its goroutine
 		stopTimeout()
-		cause := context.Cause(ctx)
-		cancel(nil)
-		p.finish(startedAt, value, refreshError(cause, err), cause)
+		cancel(nil) // from here on the timeout comes too late
+		timedOut := errors.Is(context.Cause(ctx), ErrTimedOut)
+		if timedOut {
+			<-reported
+		}
+		p.finish(startedAt, value, err, timedOut)
 	}()
 	err = protect(func() (err error) {
 		value, err = p.read(ctx)
@@ -221,35 +243,33 @@ func (p *Probe[T]) refresh() {
 	})
 }
 
-// refreshError classifies what read returned, given the cause that ended its
-// context, or nil.
-func refreshError(cause, err error) error {
-	switch {
-	case errors.Is(cause, ErrClosed) && err == nil:
-		return &Error{Kind: ErrCancelled, Stage: Executing, Cause: ErrClosed}
-	case errors.Is(cause, ErrClosed):
-		return &Error{Kind: ErrCancelled, Stage: Executing, Cause: fmt.Errorf("%w: %w", ErrClosed, err)}
-	case err == nil:
-		return nil
-	case errors.Is(cause, ErrTimedOut):
-		return &Error{Kind: ErrTimedOut, Stage: Execution, Cause: err}
-	}
-	return &TaskError{Err: err}
-}
-
-// finish publishes the outcome of a refresh, unless the probe is closing, and
-// then reports it.
-func (p *Probe[T]) finish(startedAt time.Time, value T, err, cause error) {
+// finish publishes what read returned and then reports it. Once the probe is
+// closing it only reports.
+func (p *Probe[T]) finish(startedAt time.Time, value T, err error, timedOut bool) {
 	now := p.clock.Now()
-	closing := errors.Is(cause, ErrClosed)
+	closing := p.task.ctx.Err() != nil
+	switch {
+	case closing && err == nil:
+		err = &Error{Kind: ErrCancelled, Stage: Executing, Cause: ErrClosed}
+	case closing:
+		err = &Error{Kind: ErrCancelled, Stage: Executing, Cause: fmt.Errorf("%w: %w", ErrClosed, err)}
+	case err != nil && timedOut:
+		err = &Error{Kind: ErrTimedOut, Stage: Execution, Cause: err}
+	case err != nil:
+		err = &TaskError{Err: err}
+	}
 	if !closing {
 		p.publish(startedAt, now, value, err)
 	}
-	duration := now.Sub(startedAt)
-	p.events.emit(Event{Kind: Refreshed, OccurredAt: now, Duration: duration, Err: err})
-	if err != nil && !closing {
-		p.events.emit(Event{Kind: Failed, OccurredAt: now, Duration: duration, Err: err})
+	p.events.emit(Event{Kind: Refreshed, OccurredAt: now, Duration: now.Sub(startedAt), Err: err})
+	if err != nil && !closing && !timedOut { // the timeout has reported itself
+		p.emitFailed(startedAt, err)
 	}
+}
+
+func (p *Probe[T]) emitFailed(startedAt time.Time, err error) {
+	now := p.clock.Now()
+	p.events.emit(Event{Kind: Failed, OccurredAt: now, Duration: now.Sub(startedAt), Reason: "refresh", Err: err})
 }
 
 // publish replaces the state in one step and wakes the readers of the old one.
@@ -264,7 +284,7 @@ func (p *Probe[T]) publish(startedAt, now time.Time, value T, err error) {
 		next.snapshot.Generation++
 		kept := old.history[max(0, len(old.history)+1-p.historyCapacity):]
 		sample := ProbeSample[T]{Value: value, SampledAt: now, Generation: next.snapshot.Generation}
-		next.history = append(slices.Clone(kept), sample)
+		next.history = slices.Concat(kept, []ProbeSample[T]{sample})
 	}
 	p.state.Store(next)
 	close(old.replaced)

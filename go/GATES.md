@@ -11,15 +11,15 @@ Run from `go/` on a machine with a C compiler (the race detector needs one). Eac
 - [ ] Every test passes under the race detector, in random order
       CHECK: for m in . redis grpc opentelemetry prometheus; do (cd "$m" && go test -race -shuffle=on ./...) || exit 1; done
 - [ ] Every module covers at least 80% of its statements
-      CHECK: for m in . redis grpc opentelemetry prometheus; do (cd "$m" && go test -coverprofile=/tmp/cover.out ./... >/dev/null && go tool cover -func=/tmp/cover.out | awk '/^total:/ {sub("%","",$3); exit !($3 >= 80)}') || exit 1; done
+      CHECK: for m in . redis grpc opentelemetry prometheus; do (cd "$m" && go test -coverprofile=/tmp/cover.out ./... >/dev/null && go tool cover -func=/tmp/cover.out | awk '/^total:/ {sub("%","",$3); exit !($3 + 0 >= 80)}') || exit 1; done
 - [ ] The core module depends only on the standard library
       CHECK: ! grep -qE '^(require|replace)' go.mod
 - [ ] Every example in the documentation compiles against the real modules
       CHECK: ../docs/go/v1/_dx-harness/check.sh
 - [ ] Every Ready case of the shared matrix that applies to Go is named in a test, or listed as left out
       CHECK: ./scripts/case-ids.sh
-- [ ] No test sleeps on real time or is skipped
-      CHECK: ! grep -rnE 'time\.Sleep|t\.Skip' --include='*_test.go' .
+- [ ] No test is skipped, and only tests in virtual time (testing/synctest) sleep
+      CHECK: ! grep -rn 't\.Skip' --include='*_test.go' . && test -z "$(grep -rl 'time\.Sleep' --include='*_test.go' . | xargs -r grep -L 'testing/synctest')"
 - [ ] No placeholder is left in library sources
       CHECK: ! grep -rnEi 'todo|fixme|unimplemented|not supported yet' --include='*.go' .
 - [ ] The README describes the library, not a scaffold

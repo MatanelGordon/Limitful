@@ -47,7 +47,12 @@ type collector struct {
 // then a closed owner reads as idle.
 //
 // Concurrent scrapes call queue concurrently. Snapshot methods allow that, also
-// during Close. If queue panics, the scrape reports a [*limitful.PanicError].
+// during Close.
+//
+// If queue panics, the scrape fails with a [*limitful.PanicError]. By default the
+// HTTP handler of promhttp then answers every scrape of the registry with an
+// error and no metrics at all. Set its ErrorHandling to promhttp.ContinueOnError
+// to keep serving the other collectors.
 //
 // The error matches [limitful.ErrInvalidConfig] when name is empty or not valid
 // UTF-8, or queue is nil.
