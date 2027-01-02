@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import process from "node:process";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
-import { buildForChildren, packageFolder, runChild } from "./support/child.js";
+import { buildFolder, buildForChildren, runChild } from "./support/child.js";
 
 const isWindows = process.platform === "win32";
 
@@ -91,7 +91,8 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
   // npm passes on the SIGINT that the terminal has sent to the process as well
   it("drains when one press arrives twice", async () => {
     const { ended } = runChild(`
-      const work = controller.wrap(async () => {
+      const work = controller.wrap(async (_, { signal }) => {
+        signal.addEventListener("abort", () => console.log("aborted"));
         await new Promise((resolve) => setTimeout(resolve, 50));
         console.log("done");
       });
@@ -234,7 +235,7 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       ["SIGINT", 130],
     ])("gives a shell the status of %s", async (signal, status) => {
       const script = `
-        import { closeOnSignals } from "./build/index.js";
+        import { closeOnSignals } from "@limitful/node";
         closeOnSignals([], { gracePeriod: 1000, onError: console.error });
         process.kill(process.pid, "${signal}");
         setInterval(() => {}, 1000);
@@ -247,7 +248,7 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
           process.execPath,
           script,
         ],
-        { cwd: packageFolder },
+        { cwd: buildFolder },
       );
       expect(stdout).toContain(`status ${status}`);
     });
