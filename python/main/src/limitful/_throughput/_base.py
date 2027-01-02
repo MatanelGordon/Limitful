@@ -14,6 +14,8 @@ from typing import Generic, NamedTuple, Protocol, TypeVar
 from .._scheduler import Blocked, Request
 
 NS = 1_000_000_000
+# Far beyond the time tolerance on any clock: a period near it would limit nothing.
+MIN_PERIOD = 1e-6
 T = TypeVar("T")
 
 
@@ -52,6 +54,13 @@ def nanoseconds(value: float, name: str) -> int:
     if ns < 1:
         raise ValueError(f"{name} must be at least one nanosecond, got {value!r}")
     return ns
+
+
+def period_ns(value: float, name: str) -> int:
+    """A validated period in nanoseconds, refused if it is within the time tolerance."""
+    if value < MIN_PERIOD:
+        raise ValueError(f"{name} must be at least {MIN_PERIOD:g} s, got {value!r}")
+    return nanoseconds(value, name)
 
 
 def ceil_div(value: int, divisor: int) -> int:

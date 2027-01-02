@@ -61,6 +61,7 @@ class ThroughputReading:
     limit: int
     per: float
     strategy: Strategy
+    limit_in_force: int
     available_credits: int
     next_eligible_in: float | None
     quota: QuotaSnapshot | None
@@ -109,6 +110,8 @@ class ThroughputGate(TimeGate):
     ) -> None:
         super().__init__()
         self._strategy = strategy
+        # What a live bucket was started with; a later change cannot apply it.
+        self._initial_tokens = strategy.initial_tokens if isinstance(strategy, TokenBucket) else None
         self._pace = pace
         self._pacing = pacing
         self._quota = quota
@@ -117,6 +120,15 @@ class ThroughputGate(TimeGate):
     def limit(self) -> int:
         """The configured credits per period."""
         return self._pace.limit
+
+    def limit_in_force(self, now: float) -> int:
+        """The limit that applies at `now`.
+
+        It differs from `limit` while a change to a fixed window waits for the
+        next boundary.
+        """
+        pace = self._pace
+        return pace.limit_in_force(now) if isinstance(pace, FixedWindowGate) else pace.limit
 
     @property
     def per(self) -> float:
@@ -137,7 +149,10 @@ class ThroughputGate(TimeGate):
     def refusal(self, cost: int) -> str | None:
         """Why `cost` can never start, for the error a submission raises; else `None`."""
         if self._quota is not None and cost > self._quota.max_cost == self.max_cost:
-            ceiling = f"the quota capacity {self.max_cost}"
+            if self._quota.resets:
+                ceiling = f"ResetQuota(credits={self.max_cost}), all that a reset brings"
+            else:
+                ceiling = f"the quota capacity {self.max_cost}"
         elif cost > self.max_cost:
             if isinstance(self._strategy, TokenBucket):
                 ceiling = f"TokenBucket(capacity={self.max_cost})"
@@ -180,6 +195,7 @@ class ThroughputGate(TimeGate):
         """The values for a controller snapshot."""
         return ThroughputReading(
             limit=self.limit,
+            limit_in_force=self.limit_in_force(now),
             per=self.per,
             strategy=self.strategy,
             available_credits=self.available_credits(now),
@@ -200,7 +216,7 @@ class ThroughputGate(TimeGate):
         limit: int | None = None,
         per: float | timedelta | None = None,
         strategy: Strategy | None = None,
-        largest_queued_cost: int = 0,
+        largest_queued_cost: int,
     ) -> None:
         """Change the pace. Everything is validated before anything changes.
 
@@ -217,9 +233,16 @@ class ThroughputGate(TimeGate):
             raise ValueError(
                 f"a queued job of cost {largest_queued_cost} could never start after this update"
             )
+        same_type = type(new_strategy) is type(self._strategy)
+        initial = new_strategy.initial_tokens if isinstance(new_strategy, TokenBucket) else None
+        if same_type and initial is not None and initial != self._initial_tokens:
+            raise ValueError(
+                f"initial_tokens={initial} cannot apply to a bucket that is already running"
+            )
         pace = self._pace
-        if type(new_strategy) is not type(self._strategy):
+        if not same_type:
             self._pace = self._replacement(now, new_strategy, new_limit, new_per)
+            self._initial_tokens = initial
         elif isinstance(pace, TokenBucketGate) and isinstance(new_strategy, TokenBucket):
             pace.update(now, limit=new_limit, per=new_per, capacity=new_strategy.capacity)
         else:

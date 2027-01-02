@@ -4,7 +4,7 @@ import copy
 from collections import deque
 from dataclasses import dataclass
 
-from ._base import At, Plan, Ticket, TimeGate, nanoseconds, reached, seconds, stamp
+from ._base import At, Plan, Ticket, TimeGate, period_ns, reached, seconds, stamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +35,7 @@ class FixedWindowGate(TimeGate):
     def __init__(self, limit: int, per: float, *, now: float) -> None:
         super().__init__()
         self._limit = limit
-        self._per = nanoseconds(per, "per")
+        self._per = period_ns(per, "per")
         self._anchor = stamp(now)
         self._staged: _Staged | None = None
         # The window of the last spend; `used` belongs to it and to no other.
@@ -51,6 +51,10 @@ class FixedWindowGate(TimeGate):
     def per(self) -> float:
         """The configured window length in seconds, a staged change included."""
         return seconds(self._staged.per if self._staged else self._per)
+
+    def limit_in_force(self, now: float) -> int:
+        """The limit of the window running at `now`, before any staged change."""
+        return self._window(reached(now))[2]
 
     @property
     def max_cost(self) -> int:
@@ -103,7 +107,7 @@ class FixedWindowGate(TimeGate):
 
     def update(self, now: float, *, limit: int, per: float) -> None:
         """Take effect at the end of the running window; that window is not rewritten."""
-        period = nanoseconds(per, "per")
+        period = period_ns(per, "per")
         present = reached(now)
         self._settle_staged(present)
         start, length, _ = self._window(present)
@@ -143,7 +147,7 @@ class SlidingWindowGate(TimeGate):
     def __init__(self, limit: int, per: float) -> None:
         super().__init__()
         self._limit = limit
-        self._per = nanoseconds(per, "per")
+        self._per = period_ns(per, "per")
         # In the order the starts leave the window, which after `per` was
         # shortened is not the order they were made.
         self._log: deque[_Start] = deque()
@@ -223,7 +227,7 @@ class SlidingWindowGate(TimeGate):
 
         A start never leaves earlier than it would have before the change.
         """
-        period = nanoseconds(per, "per")
+        period = period_ns(per, "per")
         self._prune(reached(now))
         self._limit = limit
         self._per = period
