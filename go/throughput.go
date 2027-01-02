@@ -58,7 +58,7 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 	}
 	hub := newEventHub(nextID("throughput"), c.clock, c.observer)
 	return &ThroughputController{
-		engine:  newEngine(new(domain), gate, c, hub, ""),
+		engine:  newEngine(newDomain(c), gate, c, hub, ""),
 		credits: gate,
 		limit:   limit,
 		hub:     hub,

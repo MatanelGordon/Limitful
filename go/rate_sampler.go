@@ -20,6 +20,7 @@ type sampler struct {
 	maximum  int
 	desired  int // what the last valid sample asked for, from one to maximum
 	adjusted bool
+	stopped  bool
 	stopTick func() bool
 	cancel   context.CancelCauseFunc // of the running sample, or nil
 	overdue  bool                    // the running sample was cancelled by a tick
@@ -37,7 +38,7 @@ func (s *sampler) begin() { s.first.Do(s.tick) }
 func (s *sampler) tick() {
 	e := s.engine
 	e.Lock()
-	if e.closing {
+	if s.stopped {
 		e.Unlock()
 		return
 	}
@@ -62,11 +63,10 @@ func (s *sampler) tick() {
 	s.failed(&Error{Kind: ErrTimedOut})
 }
 
-// stop ends the sampling. The engine is closing, so no tick starts another
-// sample; the engine's wait covers the one that may be running.
+// stop ends the sampling for good. The owner's shutdown waits for a sample that
+// is still running. The engine's lock is held.
 func (s *sampler) stop() {
-	s.engine.Lock()
-	defer s.engine.Unlock()
+	s.stopped = true
 	if s.stopTick != nil {
 		s.stopTick()
 	}
@@ -108,22 +108,24 @@ func (s *sampler) apply(ctx context.Context, desired int, err error) {
 		return
 	}
 	desired = min(max(desired, 1), s.maximum)
-	previous, delta := s.slots.limit, e.config.maxScalingDelta
-	current := previous + min(max(desired-previous, -delta), delta)
-	s.desired, s.slots.limit = desired, current
-	s.adjusted = s.adjusted || current != previous
+	previous, delta := s.slots.inForce(), e.config.maxScalingDelta
+	step := min(max(desired-s.slots.limit, -delta), delta)
+	s.desired = desired
+	s.slots.limit += step
+	s.adjusted = s.adjusted || step != 0
+	current := s.slots.inForce()
 	queued := e.queue.len
 	e.pump(e.config.clock.Now(), &fx)
 	e.Unlock()
 	fx.apply()
-	e.hub.emit(Event{Kind: Sample, Size: queued, Current: current, Desired: desired})
+	e.hub.emit(Event{Kind: Sample, Group: e.group, Size: queued, Current: current, Desired: desired})
 	if current != previous {
-		e.hub.emit(Event{Kind: WorkerAmountChange, Previous: previous, Current: current, Desired: desired})
+		e.hub.emit(Event{Kind: WorkerAmountChange, Group: e.group, Previous: previous, Current: current, Desired: desired})
 	}
 }
 
 func (s *sampler) failed(err error) {
-	s.engine.hub.emit(Event{Kind: Failed, Reason: "sampler", Err: err})
+	s.engine.hub.emit(Event{Kind: Failed, Group: s.engine.group, Reason: "sampler", Err: err})
 }
 
 // snapshot describes the limit. The engine's lock is held.
@@ -132,11 +134,10 @@ func (s *sampler) snapshot() WorkerSnapshot {
 		CapacitySnapshot: CapacitySnapshot{
 			Nominal: s.maximum, Effective: s.slots.limit, Minimum: 1, Maximum: s.maximum,
 		},
-		Workers:        s.slots.limit,
 		DesiredWorkers: s.desired,
 	}
 	if s.adjusted {
 		snapshot.Reason = "sample"
 	}
-	return snapshot
+	return s.slots.adapt(snapshot)
 }

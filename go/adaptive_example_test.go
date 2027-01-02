@@ -31,3 +31,20 @@ func ExampleAdaptiveCapacityFunc() {
 	// {6 pressure}
 	// {12 normal}
 }
+
+// Read the warnings once, after construction. The limit of 8 holds.
+func ExampleRateController_Warnings() {
+	c, err := limitful.NewRateController(8, limitful.WithAdaptive(limitful.DefaultOverclockPolicy(10)))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer c.Close(limitful.Drain)
+	for _, w := range c.Warnings() {
+		fmt.Println(w)
+	}
+	fmt.Println(c.Snapshot().Effective)
+	// Output:
+	// DefaultOverclockPolicy: nominal 10 is not below the limit 8, so there is no room to overclock: the limit stays 8
+	// 8
+}

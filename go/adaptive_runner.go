@@ -68,11 +68,12 @@ type adaptiveWindow struct {
 	blind      bool // an outcome could not be classified
 }
 
-// errExited is the failure of a function that left through runtime.Goexit.
-var errExited = errors.New("limitful: the function called runtime.Goexit")
-
-// checkAdaptive refuses options that do nothing without a policy.
+// checkAdaptive refuses options that do nothing without a policy, and a policy
+// on a shared limit: instances that overclock on their own would multiply it.
 func (c *config) checkAdaptive() error {
+	if c.adaptive != nil && c.scope != nil {
+		return invalid("WithAdaptive", "cannot be combined with WithSynchronization")
+	}
 	for _, name := range []string{"WithClassify", "WithSafety"} {
 		if c.has(name) && c.adaptive == nil {
 			return invalid(name, "needs WithAdaptive")
@@ -160,7 +161,7 @@ func (a *adaptation) finished(startedAt time.Time, err error) {
 	if closed {
 		return
 	}
-	class, failure := TransientFailure, errExited
+	class, failure := TransientFailure, errGoexit
 	defer func() { a.count(startedAt, class, failure) }()
 	class, failure = a.classOf(err)
 }
@@ -257,14 +258,14 @@ func (a *adaptation) evaluate() {
 	defer func() { a.rearm(v.busy) }()
 	defer func() { a.conclude(v) }()
 	if a.safety != nil {
-		v.safetyErr = errExited
+		v.safetyErr = errGoexit
 		v.safetyErr = protect(func() error { v.safe, v.fresh = a.safety(); return nil })
 		if v.safetyErr != nil {
 			v.safe, v.fresh = false, false
 		}
 		o.Safe, o.Fresh = v.safe, v.fresh
 	}
-	v.policyErr = errExited
+	v.policyErr = errGoexit
 	v.policyErr = protect(func() error { v.proposal = a.policy.Propose(o); return nil })
 }
 
