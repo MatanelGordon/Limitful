@@ -148,3 +148,79 @@ async def test_a_job_waiting_for_its_claim_can_be_cancelled_by_close(clock: Manu
             await task
     assert bench.started == []
     assert sorted(scope.released) == sorted(scope.claimed())
+
+
+# SP-019: under the share of the ceiling, the group that has waited gets the free slot.
+async def test_an_outage_does_not_starve_a_group_under_the_ceiling_share(
+    clock: ManualClock,
+) -> None:
+    scope = _scope(live=2)  # this instance's part of the ceiling is one
+    scope.state = "degraded"
+    scope.error = ConnectionError("down")
+    started: list[str] = []
+
+    async def job(name: str) -> None:
+        started.append(name)
+        await clock.sleep_until(clock.now() + 0.3)
+
+    async with GroupedRateController(
+        groups={"a": Group(concurrency=4), "b": Group(concurrency=4)},
+        global_concurrency=2,
+        synchronization=scope,
+        clock=clock,
+    ) as controller:
+        tasks = [asyncio.create_task(controller.run(job, "a", group="a"))]
+        await settle()
+        tasks.append(asyncio.create_task(controller.run(job, "b", group="b")))
+        await settle()
+        tasks += [asyncio.create_task(controller.run(job, "a", group="a")) for _ in range(20)]
+        for _ in range(12):
+            await clock.advance(0.1)
+            await settle()
+        first = started[:3]
+        for task in tasks:
+            task.cancel()  # a failed assertion must not leave a drain that never ends
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert "b" in first, started
+    assert clock.pending_timers == 0
+
+
+class _SlowRelease:
+    """A scope whose release takes a few loop turns to reach the backend."""
+
+    def __init__(self, inner: object) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+    async def release(self, claim: object) -> None:
+        for _ in range(3):
+            await asyncio.sleep(0)
+        await self.inner.release(claim)  # type: ignore[attr-defined]
+
+
+# SP-012: a claim does not overtake the release that makes room for it.
+async def test_a_slow_release_does_not_starve_another_group() -> None:
+    order: list[str] = []
+
+    async def job(name: str) -> None:
+        order.append(name)
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    async with (
+        InMemorySynchronization() as provider,
+        GroupedRateController(
+            groups={"a": Group(concurrency=5), "b": Group(concurrency=5)},
+            global_concurrency=1,
+            synchronization=_SlowRelease(provider.scope("s")),  # type: ignore[arg-type]
+        ) as controller,
+    ):
+        tasks = [asyncio.create_task(controller.run(job, "a", group="a"))]
+        await asyncio.sleep(0)
+        tasks.append(asyncio.create_task(controller.run(job, "b", group="b")))
+        await asyncio.sleep(0)
+        tasks += [asyncio.create_task(controller.run(job, "a", group="a")) for _ in range(29)]
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    assert order.index("b") <= 3, order

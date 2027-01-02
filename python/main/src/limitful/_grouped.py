@@ -46,7 +46,7 @@ from ._scheduler import (
 )
 from ._snapshots import GroupedSnapshot, RateControllerSnapshot, SyncStatus
 from ._synchronization import GROUPED_CAPABILITIES, SynchronizationScope, require_capabilities
-from ._synchronization._driver import ClaimDriver
+from ._synchronization._driver import ClaimDriver, Siblings
 from ._time import Clock
 
 T = TypeVar("T")
@@ -107,6 +107,7 @@ class GroupedRateController(ControllerResource):
                 synchronization, GROUPED_CAPABILITIES, utility="GroupedRateController"
             )
             # One driver per group: a group the scope refuses must not stall the others.
+            siblings = Siblings()
             claims = {
                 key: ClaimDriver(
                     synchronization,
@@ -114,6 +115,7 @@ class GroupedRateController(ControllerResource):
                     group=key,
                     global_limit=global_concurrency,
                     running=self._running_under_ceiling,
+                    siblings=siblings,
                 )
                 for key, group in declared.items()
             }

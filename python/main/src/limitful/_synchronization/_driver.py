@@ -43,6 +43,17 @@ _TURNS_AFTER_RELEASE = 3
 _BACKOFF = 1.0
 
 
+class Siblings:
+    """What the drivers of one controller share: each other, and the releases still out.
+
+    A slot that any of them gives back may be the one another waits for.
+    """
+
+    def __init__(self) -> None:
+        self.drivers: list[ClaimDriver] = []
+        self.releasing: set[asyncio.Task[None]] = set()
+
+
 class ClaimDriver:
     """Claim before each launch, release once, and run on a local share in an outage.
 
@@ -58,7 +69,9 @@ class ClaimDriver:
         group: str | None = None,
         global_limit: int | None = None,
         running: Callable[[], int] | None = None,
+        siblings: Siblings | None = None,
     ) -> None:
+        self._siblings = Siblings() if siblings is None else siblings
         self._scope = scope
         self._limit = limit
         self._group = group
@@ -78,7 +91,7 @@ class ClaimDriver:
         self._unreconciled: list[GrantedClaim] = []
         # Claims and releases. Nothing here cancels them.
         self._tasks: set[asyncio.Task[None]] = set()
-        self._releasing: set[asyncio.Task[None]] = set()
+        self._releasing = self._siblings.releasing  # awaited before any sibling claims
         self._released = False
         self._watcher: asyncio.Task[None] | None = None
         self._degraded_since: float | None = None
@@ -92,6 +105,7 @@ class ClaimDriver:
         self._clock = dispatcher.clock
         self._hub = hub
         self._source = source
+        self._siblings.drivers.append(self)
         queue.starter = self._start
 
     # -- the gate ---------------------------------------------------------------
@@ -104,8 +118,13 @@ class ClaimDriver:
 
     def release(self, request: Request) -> None:
         self._give_back(request)
-        if self._blocked and self._locally:
-            self._open()  # the local share has room again; the caller pumps
+        # A local share has room again, maybe the ceiling's, which the siblings
+        # wait for too. All are looked at by the caller's pump, so the one that
+        # waited longest goes first and not the one that has just ended a job.
+        for driver in self._siblings.drivers:
+            if driver._blocked and driver._locally:
+                driver._open()
+                self._dispatcher.touch(driver._queue)
 
     def cancel(self, request: Request) -> None:
         self._give_back(request)
