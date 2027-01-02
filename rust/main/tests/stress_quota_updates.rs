@@ -9,6 +9,11 @@
 //!   first one counts what the sliding window before it let start.
 //! - A token bucket never starts more than it held and refilled.
 //! - A timed quota: no interval starts more than it was reset to.
+//!
+//! And one bound the other way, so that starts are not held back for nothing: a
+//! fixed window with far more room than anything before it could have used
+//! opens with most of that room. Half of the seeds send such windows, with a
+//! quota that never gets in their way.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -111,6 +116,12 @@ fn rule(dice: &mut Dice) -> Rule {
     }
 }
 
+/// The highest limit and capacity of every other rule.
+const MOST: u32 = 12;
+
+/// A limit far above what the rules before it can have let start.
+const ROOMY: u32 = 100_000;
+
 /// A rule to send: any at all, or one that stresses what the controller has
 /// to remember, made from the newest one.
 fn next_rule(dice: &mut Dice, newest: Rule) -> Rule {
@@ -141,6 +152,8 @@ struct Book {
     starts: Vec<(Duration, u32)>,
     /// The rule sent last.
     newest: Rule,
+    /// Whether roomy fixed windows are sent.
+    roomy: bool,
     /// The rule in force at the latest look, and since when.
     rule: Rule,
     since: Duration,
@@ -171,8 +184,19 @@ impl Book {
         self.level_at = self.level_at.max(now);
     }
 
+    /// A roomy window opens with room left. Whatever is assumed about the rules
+    /// before it is a few of their limits, or of what they let start.
+    fn opens_with_room(&self, available: u32, rule: Rule) {
+        let started: u32 = self.starts.iter().map(|(_, cost)| cost).sum();
+        let least = rule.limit - 4 * (started + 3 * MOST);
+        self.require(
+            available >= least,
+            &format!("only {available} of {rule:?} are free, {started} ever started"),
+        );
+    }
+
     /// Notes which rule is in force at `now`.
-    fn look(&mut self, now: Duration, rule: Rule) {
+    fn look(&mut self, now: Duration, rule: Rule, available: u32) {
         self.refill(now);
         if rule == self.rule {
             return;
@@ -189,6 +213,9 @@ impl Book {
                 };
             }
             _ => self.level = 0.0,
+        }
+        if rule.limit >= ROOMY {
+            self.opens_with_room(available, rule);
         }
         self.before = Some(self.rule);
         self.rule = rule;
@@ -343,7 +370,8 @@ impl Round {
         for &(at, cost) in before {
             self.book.start(at - self.book.zero, cost);
         }
-        self.book.look(now, in_force(&self.pace));
+        let available = self.pace.snapshot().credits_available;
+        self.book.look(now, in_force(&self.pace), available);
         for &(at, cost) in after.iter().filter(|&&(_, cost)| cost > 0) {
             self.book.start(at - self.book.zero, cost);
         }
@@ -362,13 +390,19 @@ impl Round {
     }
 
     async fn update(&mut self, dice: &mut Dice) {
-        let next = next_rule(dice, self.book.newest);
+        let mut next = next_rule(dice, self.book.newest);
+        next.limit = next.limit.min(MOST);
+        if self.book.roomy && dice.one_in(4) {
+            next.strategy = FIXED;
+            next.limit = ROOMY + number(dice, 0, 9);
+        }
         let mut update = ThroughputUpdate::new(next.limit, next.per, next.strategy);
         if dice.one_in(8) {
             let pacing = [Pacing::Burst, Pacing::Smooth][usize::from(dice.one_in(2))];
             update = update.pacing(pacing);
         }
         let credits = dice.one_in(6).then(|| number(dice, 9, 40));
+        let credits = credits.map(|credits| if self.book.roomy { 10 * ROOMY } else { credits });
         if let Some(credits) = credits {
             update = update.quota(Quota::Reset {
                 capacity: credits,
@@ -422,7 +456,9 @@ async fn play(seed: u64) {
     let clock = Hand(Arc::new(Mutex::new((Instant::now(), Vec::new()))));
     let first = rule(&mut dice);
     let every = MS * number(&mut dice, 20, 400);
+    let roomy = dice.one_in(2);
     let credits = number(&mut dice, 9, 60);
+    let credits = if roomy { 10 * ROOMY } else { credits };
     let zero = clock.now();
     let pace = ThroughputController::builder(first.limit, first.per, first.strategy)
         .quota(Quota::Reset {
@@ -459,6 +495,7 @@ async fn play(seed: u64) {
         zero,
         starts: Vec::new(),
         newest: first,
+        roomy,
         rule: first,
         since: Duration::ZERO,
         before: None,

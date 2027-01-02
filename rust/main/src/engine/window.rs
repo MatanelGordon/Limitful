@@ -170,8 +170,11 @@ impl Window {
     /// [`UNKNOWN`] for the time of any rule before: nobody remembers what that
     /// one let start.
     ///
-    /// Counts go in as they are, never cut to the new limit: a limit raised
-    /// later reads them again.
+    /// Counts go into a sliding window as they are, never cut to the new limit:
+    /// a limit raised later reads them again. A fixed window reads a count only
+    /// against its own limit, which nothing raises while it is in force, and an
+    /// assumed count stands there for one full window at most: blocking for a
+    /// whole long period on a number that nobody saw helps no one.
     pub(super) fn hand_over(
         &self,
         (old, reign): (Rule, Reign),
@@ -217,11 +220,16 @@ impl Window {
                 let windows = ruled(*start).as_nanos().div_ceil(nanos_of(old.per));
                 let before = clamp(windows.saturating_mul(u128::from(old.limit)));
                 next.carry(new, before, *start);
-                next.carry(new, *used, now);
+                next.hand_in(new, *used, now);
             }
             Self::Sliding(log) => {
+                let most = if new.is_sliding() {
+                    UNKNOWN
+                } else {
+                    log.most_at_once(old)
+                };
                 for &(at, cost) in &log.entries {
-                    next.carry(new, cost, at);
+                    next.carry(new, cost.min(most), at);
                 }
             }
             Self::Bucket(bucket) => {
@@ -236,11 +244,23 @@ impl Window {
                     _ => old.max_cost(),
                 };
                 let added = (span.as_nanos() * u128::from(old.limit)).div_ceil(nanos_of(old.per));
-                let most = held.saturating_add(clamp(added));
-                next.carry(new, most.saturating_sub(bucket.tokens(old)), now);
+                // Cut to fit only at the end: the sum may pass the largest number
+                // while what is gone from it does not.
+                let most = added.saturating_add(u128::from(held));
+                let spent = most.saturating_sub(u128::from(bucket.tokens(old)));
+                next.carry(new, clamp(spent), now);
             }
         }
         next
+    }
+
+    /// [`carry`](Self::carry) for what a fixed window before has counted in its
+    /// current span: starts that were seen, and a sliding window notes how many.
+    fn hand_in(&mut self, rule: Rule, cost: u32, at: Instant) {
+        if let Self::Sliding(log) = self {
+            log.handed = cost;
+        }
+        self.carry(rule, cost, at);
     }
 
     /// Counts a start made under the old rule against a window that opens later.
@@ -278,6 +298,8 @@ pub(super) struct Log {
     /// Starts before this moment were made under another strategy, and the log
     /// did not see them all. `None` means it saw every start.
     era: Option<Instant>,
+    /// The starts that a fixed window before had counted when it handed over.
+    handed: u32,
 }
 
 impl Log {
@@ -290,7 +312,16 @@ impl Log {
             lost: None,
             widest: None,
             era: None,
+            handed: 0,
         }
+    }
+
+    /// The most that one entry can hold of starts that were seen: a full window
+    /// of the loosest rule read from this log, or what was handed to it. An entry
+    /// with more is an assumption.
+    fn most_at_once(&self, rule: Rule) -> u32 {
+        let widest = self.widest.map_or(0, |widest| widest.limit);
+        rule.limit.max(widest).max(self.handed)
     }
 
     fn push(&mut self, at: Instant, cost: u32) {

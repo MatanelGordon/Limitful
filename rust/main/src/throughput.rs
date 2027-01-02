@@ -367,8 +367,9 @@ impl ThroughputController {
     /// while it was in force, and nothing before the controller was built.
     /// Where a rule before that one was in force, nobody knows how much started:
     /// nothing starts until that time is one new period old, also if a further
-    /// update raises the limit meanwhile. Sending the same change again does not
-    /// put that moment off.
+    /// update raises the limit meanwhile. A fixed window that takes over from a
+    /// sliding one counts such a number as one full window of the sliding rules
+    /// at most. Sending the same change again does not put that moment off.
     ///
     /// The generation counts accepted updates, so it goes up at once. The
     /// snapshot's `limit`, `per` and `strategy` are the rule in force, which is

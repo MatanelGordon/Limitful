@@ -224,3 +224,80 @@ async fn an_unknown_rule_stays_unknown_when_the_limit_is_raised() {
     clock.jump(SECOND);
     assert_eq!(start_now(&pace, 200), 98);
 }
+
+// TC-017 is blocked; Rust's documented staging: a fixed window that takes over
+// from a sliding one counts an assumed number as one full limit at most, so a
+// controller that never started a job is not held back for a day
+#[tokio::test]
+async fn a_fixed_window_counts_an_assumption_as_one_limit_at_most() {
+    let hour = SECOND * 3600;
+    let clock = StepClock::new();
+    let pace = per_second(1000, FIXED)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    clock.jump(hour);
+    update(&pace, 1000, hour, SLIDING).await;
+    clock.jump(SECOND * 2);
+    update(&pace, 100_000, hour * 24, FIXED).await; // in force one hour on
+    clock.jump(hour);
+    assert_eq!(pace.snapshot().credits_available, 99_000);
+}
+
+// TC-017 is blocked; Rust's documented staging: the same for a number that
+// nobody knows, from a rule before the last switch
+#[tokio::test]
+async fn a_fixed_window_is_not_blocked_by_an_unknown_rule() {
+    let hour = SECOND * 3600;
+    let clock = StepClock::new();
+    let pace = per_second(1000, FIXED)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    update(&pace, 2000, SECOND, FIXED).await;
+    clock.jump(SECOND * 2);
+    update(&pace, 10, hour, SLIDING).await;
+    clock.jump(SECOND * 2);
+    update(&pace, 100_000, hour * 24, FIXED).await;
+    clock.jump(hour);
+    // What is assumed counts, as one limit of the sliding window each.
+    let available = pace.snapshot().credits_available;
+    assert!((99_900..100_000).contains(&available), "{available}");
+}
+
+// TC-017 is blocked; Rust's documented staging: the count a bucket hands over
+// does not get lost in a capacity that is close to the largest number
+#[tokio::test]
+async fn a_huge_bucket_hands_over_what_it_let_start() {
+    let clock = StepClock::new();
+    let bucket = ThroughputStrategy::token_bucket(u32::MAX, Start::Full);
+    let pace = per_second(u32::MAX, bucket)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    assert_eq!(start_now(&pace, 30), 30);
+    clock.jump(SECOND);
+    update(&pace, 3, SECOND * 3600, SLIDING).await;
+    clock.jump(SECOND * 2);
+    assert_eq!(pace.snapshot().credits_available, 0, "30 starts 3 s ago");
+}
+
+// TC-017 is blocked; Rust's documented staging: what a token bucket may have let
+// start is a bound nobody saw reached, so a fixed window counts it as one limit
+// of the sliding window at most
+#[tokio::test]
+async fn a_fixed_window_is_not_blocked_by_what_a_bucket_may_have_let_start() {
+    let hour = SECOND * 3600;
+    let clock = StepClock::new();
+    let bucket = ThroughputStrategy::token_bucket(1000, Start::Full);
+    let pace = per_second(1000, bucket)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    clock.jump(hour);
+    update(&pace, 1000, hour, SLIDING).await;
+    clock.jump(SECOND * 2);
+    update(&pace, 100_000, hour * 24, FIXED).await;
+    clock.jump(hour);
+    assert_eq!(pace.snapshot().credits_available, 99_000);
+}
