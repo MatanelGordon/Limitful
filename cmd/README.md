@@ -27,14 +27,15 @@ npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 
 ## Scope
 
-Two jobs, nothing else.
+Three commands, nothing else.
 
 | Command | Job | Limitful utility behind it |
 | --- | --- | --- |
 | `each` | Run one command per input, never more than `N` at once | [RateController](../docs/utilities/rate-controller.md) (+ optional [ThroughputController](../docs/utilities/throughput-controller.md)) |
 | `batch` | Collect inputs (changed files or lines), then run **one** command for the whole batch | A deliberately simple [AsyncAccumulator](../docs/utilities/async-accumulator.md) |
+| `retry` | Run **one** command again when it fails | [RetryDecorator](../docs/utilities/retry-decorator.md) |
 
-A single command is just `each` with one input. There is no third verb.
+There is no fourth verb.
 
 ## Install
 
@@ -79,6 +80,34 @@ Output of each command is **buffered and printed whole** when it finishes, so
 parallel jobs never interleave lines. Use `--stream` to print live with a
 `[input]` prefix instead.
 
+### `limitful retry`
+
+Run one command and run it again if it fails. Drop it in front of anything
+flaky, in a script or by hand.
+
+```sh
+limitful retry -- npm ci
+limitful retry --attempts 5 --delay 2s --backoff exponential -- curl -fsS https://example.com/health
+limitful retry --retry-on 75 -- ./deploy.sh         # only exit code 75 is worth retrying
+```
+
+It takes the [retry flags](#retries) and `--timeout`, with one difference:
+**`--attempts` defaults to `3`** here, because retrying is the whole point of the
+command. `each` and `batch` keep `1`.
+
+It is a transparent wrapper, so it can sit inside other scripts:
+
+- Output of the command streams live; stdin is passed through. Nothing is buffered.
+- The exit code is **the command's own**: `0` on the first success, otherwise the
+  last attempt's code. Scripts that check `$?` / `$LASTEXITCODE` / `%ERRORLEVEL%`
+  behave as if they had run the command directly.
+- Tool-level problems (bad flag, bad `limitful.toml`, missing variable) exit `125`
+  instead of `2`, so they cannot be mistaken for a code from your command.
+- Each failed attempt prints one line to stderr (`limitful: attempt 1/3 failed
+  (exit 1), retrying in 2s`); stdout stays clean for piping.
+- Ctrl+C stops the command, cancels any pending delay, and is never retried.
+- No concurrency limit, no `[sync]`, no `{}` placeholder. For those, use `each`.
+
 ### `limitful batch`
 
 Collect inputs, wait until they stop arriving, then run the command **once** for
@@ -119,7 +148,8 @@ That is the whole surface. It is intentionally stupid:
 
 ## Retries
 
-Both commands can retry a failed command. This is the library's
+All three commands can retry a failed command; `limitful retry` is the
+shortest way to use it on a single command. This is the library's
 [RetryDecorator](../docs/utilities/retry-decorator.md), and it keeps its vocabulary:
 the budget is **attempts**, which includes the first run
 ([D-010](../docs/decisions.md#d-010-the-retry-budget-is-named-attempts-and-includes-the-initial-execution)).
@@ -245,21 +275,21 @@ limitful batch --profile build          # everything comes from the profile
 | --- | --- | --- | --- |
 | `concurrency` | integer ≥ 1 | `each` | `4` |
 | `rate` | string `"<n>/s"` or `"<n>/m"` | `each` | unset |
-| `attempts` | integer ≥ 1 | both | `1` |
-| `delay` | duration string | both | unset |
-| `backoff` | `"fixed"` or `"exponential"` | both | `"fixed"` |
-| `max_delay` | duration string | both | unset |
-| `retry_on` | array of integers | both | any non-zero |
-| `timeout` | duration string | both | unset |
+| `attempts` | integer ≥ 1 | all | `1` (`retry`: `3`) |
+| `delay` | duration string | all | unset |
+| `backoff` | `"fixed"` or `"exponential"` | all | `"fixed"` |
+| `max_delay` | duration string | all | unset |
+| `retry_on` | array of integers | all | any non-zero |
+| `timeout` | duration string | all | unset |
 | `keep_going` | boolean | `each` | `false` |
 | `shell` | `"none"`, `"auto"`, `"bash"`, `"sh"`, `"pwsh"`, `"powershell"`, `"cmd"` | `each` | `"none"` |
 | `stream` | boolean | `each` | `false` |
 | `watch` | array of globs | `batch` | unset |
 | `window` | duration string | `batch` | `"200ms"` |
 | `max` | integer ≥ 1 | `batch` | `1000` |
-| `command` | array of strings | both | unset |
-| `env_file` | string or array of paths | both | unset |
-| `env` | table of strings | both | unset |
+| `command` | array of strings | all | unset |
+| `env_file` | string or array of paths | all | unset |
+| `env` | table of strings | all | unset |
 | `sync` | table, see [below](#several-machines-one-limit) | `each` | unset (no coordination) |
 | `extends` | profile name | profiles only | unset |
 
@@ -399,7 +429,7 @@ Highest wins:
 | Code | Meaning |
 | --- | --- |
 | `0` | Every command succeeded |
-| `1` | At least one command failed after all its attempts (the first failing command's own code is printed in the summary) |
+| `1` | At least one command failed after all its attempts (`each`, `batch`; `retry` returns the command's own code, see above) (the first failing command's own code is printed in the summary) |
 | `2` | Usage or configuration error; nothing was run |
 | `130` | Interrupted (Ctrl+C) |
 
