@@ -46,7 +46,7 @@ fn reaching(configure: impl Fn(Key, &Tenants) + Send + Sync + 'static) -> Tenant
     let reach: Arc<OnceLock<Tenants>> = Arc::default();
     let inside = Arc::clone(&reach);
     let tenants = DynamicGroupController::builder(move |key: &Key| {
-        configure(*key, inside.get().unwrap());
+        configure(key, inside.get().unwrap());
         GroupPolicy::rate(1).max_queued(1)
     })
     .idle_time_to_live(TTL)
@@ -129,7 +129,7 @@ async fn a_shared_call_after_close_asks_nobody() {
     for options in [JobOptions::new(), in_a_second()] {
         assert_eq!(shared(&tenants, "b", options).await, Err(Error::Closed));
     }
-    assert!(asked.all().is_empty());
+    assert_eq!(asked.all(), [""; 0]);
 }
 
 // DGC-034, D-230: a query creates nothing. It asks once for a key that could

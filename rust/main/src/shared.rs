@@ -176,7 +176,7 @@ where
         // Without a deadline no clock is needed, and none is asked for: a
         // dynamic group would have to be made to know its clock.
         let clock = match deadline {
-            Some(_) => Some(self.admission.timeline(&caller_id, &self.name)?),
+            Some(_) => Some(self.admission.timeline(&caller_id, self.name.as_ref())?),
             None => None,
         };
         let mut start_by = deadline

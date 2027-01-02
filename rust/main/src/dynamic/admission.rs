@@ -148,7 +148,7 @@ impl<K: DynamicKey> Admission for Seat<K> {
     fn timeline(
         &self,
         job_id: &JobId,
-        task_name: &Option<Arc<str>>,
+        task_name: Option<&Arc<str>>,
     ) -> Result<Arc<dyn Clock>, Refusal> {
         if let Some(engine) = self.owner.engine_of(&self.key) {
             return Ok(Arc::clone(engine.clock()));
@@ -156,7 +156,7 @@ impl<K: DynamicKey> Admission for Seat<K> {
         match self.owner.resolve(&self.key) {
             Ok(engine) => Ok(Arc::clone(engine.clock())),
             Err(refusal) => {
-                let (job_id, task_name) = (job_id.clone(), task_name.clone());
+                let (job_id, task_name) = (job_id.clone(), task_name.cloned());
                 Err(self.owner.refuse(&self.key, job_id, task_name, refusal))
             }
         }

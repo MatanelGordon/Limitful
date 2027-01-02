@@ -115,7 +115,7 @@ pub(crate) trait Admission: Send + Sync {
     fn timeline(
         &self,
         _job_id: &JobId,
-        _task_name: &Option<Arc<str>>,
+        _task_name: Option<&Arc<str>>,
     ) -> Result<Arc<dyn Clock>, Refusal> {
         Ok(self.clock())
     }

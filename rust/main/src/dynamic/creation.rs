@@ -207,9 +207,10 @@ impl<K: DynamicKey> Owner<K> {
         // inside its own `configure_group`: such a thread does not wait.
         let nested = Configuring::is_under_way();
         if let Some(other) = creation.creating.get(key) {
-            return match nested {
-                true => Step::Nested,
-                false => Step::Wait(Arc::clone(&other.pending)),
+            return if nested {
+                Step::Nested
+            } else {
+                Step::Wait(Arc::clone(&other.pending))
             };
         }
         let mut stands_on = None;
