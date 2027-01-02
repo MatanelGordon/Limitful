@@ -1,0 +1,91 @@
+"""The scheduler engine behind every controller. Read this before building on it.
+
+Parts
+-----
+- `Dispatcher` (one per controller): the clock, the timers, the shared gates and
+  the pump. It starts the jobs of every `Scheduler` attached to it.
+- `Scheduler` (one per queue): the bounded queue, the waiting room, the stage
+  timeouts and each job's lifecycle. Events carry its `source` and `group`.
+- `ControllerResource`: drain, cancel-pending and `graceful_shutdown_period`
+  over all the schedulers a controller owns.
+- `QueueController`: `wrap`, the advisory queries and submission for a
+  controller with one queue.
+
+Job states
+----------
+    SUBMITTED -> WAITING -> QUEUED -> RESERVED -> RUNNING -> FINISHED
+                           RESERVED -> QUEUED        (`unreserve`)
+Every state but FINISHED may also go straight there; RUNNING only when the work
+has really ended. A job the library cancels while running stays RUNNING, holding
+its capacity, until then. Its callers are answered at once.
+
+Gates
+-----
+A `Gate` is one limit. `check` is pure and answers `None` (granted) or
+`Blocked(until)`; `commit` takes the capacity; `release` runs when the work has
+ended; `cancel` undoes a commit that never launched; `earliest_start` gives a
+certain lower bound, or `None`. To add a limit, write a gate and pass it in
+`gates=`. `Blocked(until=t)` makes the dispatcher arm one wake-up timer for the
+earliest such time. After changing a gate from outside (a new limit), call
+`Dispatcher.pump()`.
+
+The pump
+--------
+Synchronous, never nested, run after every state change. Among the schedulers'
+head jobs that their own gates grant, it takes the one queued longest, then asks
+the shared gates. If they refuse, it stops: a costlier head is never skipped.
+Then it admits waiting callers into free places and repeats.
+
+Sharing a gate
+--------------
+Give the shared gate to one `Dispatcher(clock, gates=[shared])` and attach every
+`Scheduler` to that dispatcher, each with its own `gates=`. Remove an idle one
+with `Dispatcher.detach`.
+
+Starting is two steps
+---------------------
+By default a reserved job launches at once. A `Scheduler(starter=...)` receives
+it instead and calls `launch` or `unreserve` later, for a claim that must be
+awaited. Timeouts, cancellation and shutdown still apply while it is RESERVED,
+and `launch` then returns False.
+
+Other seams
+-----------
+`Execution` is how a job's work runs (`TaskExecution` is the owned task; work in
+the caller's own task sets `cancellable_by_shutdown = False`). `Scheduler.submit`
+takes `on_dequeue` and `Scheduler.refuse` rejects, both for deduplication.
+`Scheduler.join` counts callers and cancels only when the last one leaves, for
+call coalescing.
+"""
+
+from ._dispatcher import Dispatcher
+from ._execution import TaskExecution
+from ._gates import Blocked, ConcurrencyGate, Gate, Request
+from ._jobs import CancelReason, Execution, Finished, Job, JobState
+from ._lifecycle import ControllerResource
+from ._scheduler import Query, Scheduler
+from ._settings import QueueSettings, queue_settings
+from ._surface import Decorator, QueueController, require_function, task_name_of
+
+__all__ = [
+    "Blocked",
+    "CancelReason",
+    "ConcurrencyGate",
+    "ControllerResource",
+    "Decorator",
+    "Dispatcher",
+    "Execution",
+    "Finished",
+    "Gate",
+    "Job",
+    "JobState",
+    "Query",
+    "QueueController",
+    "QueueSettings",
+    "Request",
+    "Scheduler",
+    "TaskExecution",
+    "queue_settings",
+    "require_function",
+    "task_name_of",
+]
