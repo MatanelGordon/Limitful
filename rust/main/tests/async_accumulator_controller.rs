@@ -519,7 +519,7 @@ async fn an_emptied_queue_withdraws_the_wait_at_the_controller() {
     assert_eq!(limit.snapshot().queued, 0, "nothing is left to admit");
     acc.close(Shutdown::Drain);
     within(acc.closed(), "the drain of an empty accumulator").await;
-    assert!(probe.seen.all().is_empty());
+    assert!(probe.seen.all().is_empty(), "no batch was called");
 }
 
 // RAA-1, D-180: a withdrawn wait spends no credit of a throughput controller
