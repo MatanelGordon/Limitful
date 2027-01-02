@@ -98,6 +98,16 @@ const SHAPES = [
 ] as const;
 type Shape = (typeof SHAPES)[number];
 
+/** A shape without a controller, or a queue, has none to close. */
+const reentriesOf = (shape: Shape): string[] =>
+  Object.keys(REENTRIES).filter(
+    (it) =>
+      (!it.startsWith("closes the controller") ||
+        shape.endsWith("controller")) &&
+      (!it.startsWith("closes the retry queue") ||
+        shape.startsWith("a retry queue")),
+  );
+
 /** Runs ten calls of one shape with one function of the user misbehaving. */
 async function run(shape: Shape, name: Name, fault: string): Promise<void> {
   const note = `${shape}: ${name} ${fault}`;
@@ -121,6 +131,7 @@ async function run(shape: Shape, name: Name, fault: string): Promise<void> {
   };
 
   let isActing = false;
+  let called = 0;
   /** The user's version of one of the functions, if it is the one at fault. */
   const user =
     <Args extends unknown[]>(
@@ -129,6 +140,7 @@ async function run(shape: Shape, name: Name, fault: string): Promise<void> {
     ): ((...args: Args) => unknown) =>
     (...args) => {
       if (which !== name || !world.isArmed || isActing) return real(...args);
+      called++;
       const reentry = REENTRIES[fault];
       if (reentry === undefined) {
         return { ...FAULTS, ...VOID_FAULTS }[fault]?.();
@@ -273,10 +285,11 @@ async function run(shape: Shape, name: Name, fault: string): Promise<void> {
   }
   await clock.advance(60_000);
   expect(clock.pendingTimers, `${note}: a timer is left`).toBe(0);
+  expect(called, `${note}: the fault was never called`).toBeGreaterThan(0);
 }
 
 describe.each(SHAPES)("%s, an abort listener of a task", (shape) => {
-  it.each(Object.keys(REENTRIES))("that %s", async (fault) => {
+  it.each(reentriesOf(shape))("that %s", async (fault) => {
     await run(shape, "abort listener", fault);
   });
 });
@@ -297,7 +310,7 @@ describe.each(SHAPES)("%s", (shape) => {
     const isVoid = /^on|listener/.test(name);
     const faults = [
       ...Object.keys(isVoid ? VOID_FAULTS : FAULTS),
-      ...Object.keys(REENTRIES),
+      ...reentriesOf(shape),
     ];
     it.each(faults)("that %s", async (fault) => {
       await run(shape, name, fault);

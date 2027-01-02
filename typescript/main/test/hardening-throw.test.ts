@@ -30,6 +30,11 @@ afterEach(async () => {
   expect((await watch.stop()).map(String), "would crash Node").toEqual([]);
 });
 
+/** A row whose fault never happens tests nothing. */
+const expectCalled = (called: number, fault: string): void => {
+  expect(called, `${fault}: the fault was never called`).toBeGreaterThan(0);
+};
+
 const boom = (): never => {
   throw new Error("boom");
 };
@@ -196,14 +201,16 @@ describe.each(KINDS)("$name", (kind) => {
     const harness = new Harness(kind);
     const aborts = new Map<string, AbortController>();
     let isArmed = true;
-    const run: AnyCall = harness.controller.wrap((value, { jobId }) =>
-      isArmed && value.id % 2 === 1
-        ? taskFaults[fault]?.({ harness, run, aborts, jobId }, value)
-        : harness.tasks.run(value),
-    );
+    let called = 0;
+    const run: AnyCall = harness.controller.wrap((value, { jobId }) => {
+      if (!isArmed || value.id % 2 === 0) return harness.tasks.run(value);
+      called++;
+      return taskFaults[fault]?.({ harness, run, aborts, jobId }, value);
+    });
     scenario(harness, run, aborts);
     await harness.drive();
     isArmed = false;
+    expectCalled(called, fault);
     await harness.verify(run, `${kind.name}: task ${fault}`);
   });
 
@@ -237,13 +244,17 @@ describe.each(KINDS)("$name", (kind) => {
   it.each(GARBAGE)("a wrapResult task that returns $name", async (garbage) => {
     const harness = new Harness(kind);
     let isArmed = true;
+    let called = 0;
     const run = harness.controller.wrapResult(async (value) => {
       const done = await harness.tasks.run(value).catch(() => "failed");
-      return isArmed ? garbage.value : { ok: true, value: done };
+      if (!isArmed) return { ok: true, value: done };
+      called++;
+      return garbage.value;
     });
     scenario(harness, run, new Map());
     await harness.drive();
     isArmed = false;
+    expectCalled(called, garbage.name);
     await harness.verify(run, `${kind.name}: wrapResult ${garbage.name}`);
   });
 
@@ -265,7 +276,11 @@ describe.each(KINDS)("$name", (kind) => {
     fault: string,
     select: (value: Input) => string,
   ) {
-    const state = { isArmed: true, run: undefined as AnyCall | undefined };
+    const state = {
+      isArmed: true,
+      run: undefined as AnyCall | undefined,
+      called: 0,
+    };
     let isActing = false;
     return {
       state,
@@ -274,6 +289,7 @@ describe.each(KINDS)("$name", (kind) => {
           return select(value);
         }
         isActing = true;
+        state.called++;
         try {
           const returned = selectorFaults[fault]?.({
             harness,
@@ -299,6 +315,7 @@ describe.each(KINDS)("$name", (kind) => {
       scenario(harness, run, new Map());
       await harness.drive();
       key.state.isArmed = false;
+      expectCalled(key.state.called, fault);
       // A shared job does not get an event for each caller that leaves it.
       await harness.verify(run, `${kind.name}: ${option} ${fault}`);
     });
@@ -318,6 +335,7 @@ describe.each(KINDS)("$name", (kind) => {
         );
         await harness.drive();
         key.state.isArmed = false;
+        expectCalled(key.state.called, fault);
         await harness.drive();
         harness.checkCalls(`${kind.name}: map, ${option} ${fault}`);
         harness.checkLimits(`${kind.name}: map, ${option} ${fault}`);
@@ -337,6 +355,7 @@ describe.each(KINDS)("$name", (kind) => {
       scenario(harness, run, new Map());
       await harness.drive();
       group.state.isArmed = false;
+      expectCalled(group.state.called, fault);
       await harness.verify(run, `${kind.name}: groupBy ${fault}`);
     });
 
@@ -358,6 +377,7 @@ describe.each(KINDS)("$name", (kind) => {
         );
         await harness.drive();
         group.state.isArmed = false;
+        expectCalled(group.state.called, fault);
         await harness.drive();
         harness.checkCalls(`${kind.name}: map, groupBy ${fault}`);
         harness.checkLimits(`${kind.name}: map, groupBy ${fault}`);
@@ -367,16 +387,20 @@ describe.each(KINDS)("$name", (kind) => {
   });
 
   // The first items go through, so the fault comes while earlier ones run.
-  it.each(["deduplicateBy", "groupBy"])(
+  it.each(kind.hasGroupBy ? ["deduplicateBy", "groupBy"] : ["deduplicateBy"])(
     "a %s that gives something unprintable halfway through a map loses no item",
     async (which) => {
       const isGroupBy = which === "groupBy";
+      let called = 0;
       const harness = new Harness(
         kind,
         isGroupBy
           ? {
-              groupBy: ({ id, tenant }) =>
-                id > 20 ? Object.create(null) : tenant,
+              groupBy: ({ id, tenant }) => {
+                if (id <= 20) return tenant;
+                called++;
+                return Object.create(null);
+              },
             }
           : {},
       );
@@ -385,13 +409,17 @@ describe.each(KINDS)("$name", (kind) => {
         isGroupBy
           ? {}
           : {
-              deduplicateBy: ({ id }: Input) =>
-                id > 20 ? throwBare() : `key-${id}`,
+              deduplicateBy: ({ id }: Input) => {
+                if (id <= 20) return `key-${id}`;
+                called++;
+                return throwBare();
+              },
             },
       );
       const inputs = Array.from({ length: 40 }, (_, at) => input(at + 1));
       harness.calls.push(...run.map(inputs).map(track));
       await harness.drive();
+      expectCalled(called, which);
       harness.checkCalls(`${kind.name}: ${which} halfway`);
       await harness.close(`${kind.name}: ${which} halfway`);
     },
@@ -417,10 +445,12 @@ describe.each(KINDS)("$name", (kind) => {
     it.each(Object.keys(faults))("that %s", async (fault) => {
       const state = { isArmed: true, run: undefined as AnyCall | undefined };
       let isActing = false;
+      let called = 0;
       const harness: Harness = new Harness(kind, {
         configure: (make) => (key) => {
           if (!state.isArmed || isActing) return make(key);
           isActing = true;
+          called++;
           try {
             const returned = faults[fault]?.({
               harness,
@@ -439,6 +469,7 @@ describe.each(KINDS)("$name", (kind) => {
       scenario(harness, run, new Map());
       await harness.drive();
       state.isArmed = false;
+      expectCalled(called, fault);
       await harness.verify(run, `${kind.name}: configureGroup ${fault}`);
     });
   });
@@ -448,11 +479,17 @@ describe.each(KINDS)("$name", (kind) => {
     ["rejects", () => Promise.reject(new Error("hook"))],
     ["returns a thenable that rejects", () => Promise.reject(Symbol("x"))],
   ])("an onListenerError that %s", async (_, hook) => {
-    const harness = new Harness(kind, { options: { onListenerError: hook } });
+    let called = 0;
+    const onListenerError = () => {
+      called++;
+      return hook();
+    };
+    const harness = new Harness(kind, { options: { onListenerError } });
     const run = harness.controller.wrap(harness.tasks.run);
     harness.controller.subscribe(boom);
     scenario(harness, run, new Map());
     await finish(harness, run, `${kind.name}: onListenerError`);
+    expectCalled(called, "onListenerError");
   });
 
   it.each([
@@ -464,10 +501,20 @@ describe.each(KINDS)("$name", (kind) => {
       },
     ],
   ])("an onWarning that %s", async (how, hook) => {
+    let called = 0;
+    const overflow = { type: "wait", maxWaiting: "unbounded" };
+    const group = { concurrency: 1, maxQueued: 5, overflow };
     const extra: Extra = {
       options: {
-        onWarning: hook,
-        overflow: { type: "wait", maxWaiting: "unbounded" },
+        onWarning: () => {
+          called++;
+          return hook();
+        },
+        overflow,
+        // A grouped controller reads the overflow of each group.
+        ...(kind.name.endsWith("grouped")
+          ? { groups: { a: group, b: group } }
+          : {}),
       },
       configure: (make) => (key) => ({
         ...make(key),
@@ -480,11 +527,13 @@ describe.each(KINDS)("$name", (kind) => {
     } catch (error) {
       // A creation that warns tells its caller, and leaves nothing running.
       expect([how, error]).toEqual(["throws", new Error("warning")]);
+      expectCalled(called, how);
       return;
     }
     const run = harness.controller.wrap(harness.tasks.run);
     scenario(harness, run, new Map());
     await settle();
     await finish(harness, run, `${kind.name}: onWarning ${how}`);
+    expectCalled(called, how);
   });
 });

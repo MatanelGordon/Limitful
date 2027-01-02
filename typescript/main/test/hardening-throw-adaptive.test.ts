@@ -85,13 +85,28 @@ const ADAPTIVE = KINDS.filter((kind) =>
   ].includes(kind.name),
 );
 
+/** The calls back into the library that this function can really make. */
+function reentriesOf(
+  kind: (typeof ADAPTIVE)[number],
+  name: (typeof FUNCTIONS)[number],
+): string[] {
+  // A dynamic controller checks the policy again for each group it creates.
+  // The others check it before there is a controller to call.
+  if (name === "check" && !kind.name.startsWith("dynamic")) return [];
+  const canUpdate = new Harness(kind).controller.update !== undefined;
+  return Object.keys(REENTRIES).filter(
+    (it) => canUpdate || it !== "updates the limit",
+  );
+}
+
 describe.each(ADAPTIVE)("$name", (kind) => {
   describe.each(FUNCTIONS)("%s", (name) => {
-    const faults = [...Object.keys(FAULTS), ...Object.keys(REENTRIES)];
+    const faults = [...Object.keys(FAULTS), ...reentriesOf(kind, name)];
     it.each(faults)("that %s", async (fault) => {
       const note = `${kind.name}: ${name} ${fault}`;
       const world = { isArmed: true } as World;
       let isActing = false;
+      let called = 0;
       const user =
         <Args extends unknown[]>(
           which: (typeof FUNCTIONS)[number],
@@ -103,10 +118,17 @@ describe.each(ADAPTIVE)("$name", (kind) => {
           }
           const reentry = REENTRIES[fault];
           // `check` runs while the controller is being created.
-          if (reentry === undefined) return FAULTS[fault]?.();
+          if (reentry === undefined) {
+            called++;
+            return FAULTS[fault]?.();
+          }
           isActing = true;
           try {
-            if (world.harness !== undefined) reentry(world);
+            // Until there is a controller, there is nothing to call back.
+            if (world.harness !== undefined) {
+              called++;
+              reentry(world);
+            }
             return real(...args);
           } finally {
             isActing = false;
@@ -141,6 +163,9 @@ describe.each(ADAPTIVE)("$name", (kind) => {
       } catch (error) {
         // Only the check of a policy runs at creation, and its failure is told.
         expect([name, error !== undefined], note).toEqual(["check", true]);
+        expect(called, `${note}: the fault was never called`).toBeGreaterThan(
+          0,
+        );
         return;
       }
       const { harness } = world;
@@ -159,21 +184,24 @@ describe.each(ADAPTIVE)("$name", (kind) => {
       // A policy may have left the capacity low. It never gets above the limit.
       await harness.clock.advance(5_000);
       await harness.verify(world.run, note);
+      expect(called, `${note}: the fault was never called`).toBeGreaterThan(0);
     });
   });
 });
 
 describe.each(ADAPTIVE)("$name with the overclock policy", (kind) => {
-  it.each([...Object.keys(REENTRIES), "throws"])(
+  it.each([...reentriesOf(kind, "safety"), "throws"])(
     "has a safety source that %s",
     async (fault) => {
       const world = { isArmed: true } as World;
+      let called = 0;
       const adaptive = createDefaultOverclockPolicy({
         nominal: 1,
         every: milliseconds(200),
         enterAfter: milliseconds(200),
         safety: () => {
           if (world.isArmed && world.harness !== undefined) {
+            called++;
             if (fault === "throws") boom();
             REENTRIES[fault]?.(world);
           }
@@ -191,6 +219,7 @@ describe.each(ADAPTIVE)("$name with the overclock policy", (kind) => {
       await harness.drive();
       world.isArmed = false;
       await harness.verify(world.run, `${kind.name}: overclock, ${fault}`);
+      expect(called, `${fault}: the fault was never called`).toBeGreaterThan(0);
     },
   );
 });

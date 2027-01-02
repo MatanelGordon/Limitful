@@ -27,6 +27,11 @@ afterEach(async () => {
   expect((await watch.stop()).map(String), "would crash Node").toEqual([]);
 });
 
+/** A row whose fault never happens tests nothing. */
+const expectCalled = (called: number, fault: string): void => {
+  expect(called, `${fault}: the fault was never called`).toBeGreaterThan(0);
+};
+
 const boom = (): never => {
   throw new Error("boom");
 };
@@ -47,8 +52,12 @@ const REENTRIES: Readonly<Record<string, Reentry>> = {
 };
 
 /** A box, because a user function may run before the harness exists. */
-type Box = { harness: AccumulatorHarness; isArmed: boolean };
-const box = (): Box => ({ isArmed: true }) as Box;
+type Box = {
+  harness: AccumulatorHarness;
+  isArmed: boolean;
+  called: number;
+};
+const box = (): Box => ({ isArmed: true, called: 0 }) as Box;
 
 /** Aborts the shared signal while batches run, so that compensation has work. */
 async function abortMidway(harness: AccumulatorHarness): Promise<void> {
@@ -94,14 +103,18 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
           ...controlled(),
           compensate: boom,
         });
-        harness.accumulator.subscribe((event: AccumulatorEvent) =>
-          event.type === type
-            ? (LISTENER_FAULTS[fault]?.(harness) as undefined)
-            : undefined,
-        );
+        let called = 0;
+        harness.accumulator.subscribe((event: AccumulatorEvent) => {
+          if (event.type !== type) return undefined;
+          called++;
+          return LISTENER_FAULTS[fault]?.(harness) as undefined;
+        });
         harness.submitAll();
+        // More than can wait, so that some are refused.
+        for (const id of [15, 16]) harness.submit(id);
         await abortMidway(harness);
         await harness.verify(`${fault} on ${type}`);
+        expectCalled(called, `${fault} on ${type}`);
       }
     },
   );
@@ -137,24 +150,31 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
 
   it.each(Object.keys(batchFaults))("a batch that %s", async (fault) => {
     const state = box();
-    state.harness = new AccumulatorHarness(controlled(), () =>
-      state.isArmed ? batchFaults[fault]?.(state.harness) : undefined,
-    );
+    let called = 0;
+    state.harness = new AccumulatorHarness(controlled(), () => {
+      if (!state.isArmed) return undefined;
+      called++;
+      return batchFaults[fault]?.(state.harness);
+    });
     state.harness.submitAll();
     await state.harness.drive();
     state.isArmed = false;
     await state.harness.verify(`batch ${fault}`);
+    expectCalled(called, fault);
   });
 
   it.each(Object.keys(REENTRIES))("a batch that %s", async (fault) => {
+    let called = 0;
     const harness: AccumulatorHarness = new AccumulatorHarness(
       controlled(),
       () => {
+        called++;
         REENTRIES[fault]?.(harness);
       },
     );
     harness.submitAll();
     await harness.verify(`batch ${fault}`);
+    expectCalled(called, fault);
   });
 
   it.each(Object.keys(REENTRIES))(
@@ -191,6 +211,7 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
     let isActing = false;
     return (...args) => {
       if (!state.isArmed || isActing || calls++ % 2 === 1) return real(...args);
+      state.called++;
       const reentry = REENTRIES[fault];
       if (reentry === undefined) return faults[fault]?.();
       isActing = true;
@@ -226,6 +247,7 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
     await state.harness.drive();
     state.isArmed = false;
     await state.harness.verify(`weight ${fault}`);
+    expectCalled(state.called, fault);
   });
 
   describe.each(["inputKey", "outputKey", "errorKey"] as const)(
@@ -250,6 +272,7 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
         await state.harness.drive();
         state.isArmed = false;
         await state.harness.verify(`${name} ${fault}`);
+        expectCalled(state.called, fault);
       });
     },
   );
@@ -286,13 +309,18 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
     ["throws", boom],
     ["rejects", () => Promise.reject(new Error("hook"))],
   ])("an onListenerError that %s", async (how, hook) => {
+    let called = 0;
     const harness = new AccumulatorHarness({
       ...controlled(),
-      onListenerError: hook,
+      onListenerError: () => {
+        called++;
+        return hook();
+      },
     });
     harness.accumulator.subscribe(boom);
     harness.submitAll();
     await harness.verify(`onListenerError ${how}`);
+    expectCalled(called, how);
   });
 
   it.each([
@@ -300,19 +328,25 @@ describe.each(CONTROLLED)("an accumulator %s", (_, controlled) => {
     ["rejects", () => Promise.reject(new Error("warning"))],
   ])("an onWarning that %s", async (how, hook) => {
     let harness: AccumulatorHarness;
+    let called = 0;
     try {
       harness = new AccumulatorHarness({
         ...controlled(),
-        onWarning: hook,
+        onWarning: () => {
+          called++;
+          return hook();
+        },
         overflow: { type: "wait", maxWaiting: "unbounded" },
         accumulationInterval: milliseconds(100),
       });
     } catch (error) {
       expect([how, error]).toEqual(["throws", new Error("boom")]);
+      expectCalled(called, how);
       return;
     }
     harness.submitAll();
     await harness.verify(`onWarning ${how}`);
+    expectCalled(called, how);
   });
 });
 
@@ -359,9 +393,16 @@ describe("a controller of the user's own making", () => {
   };
 
   it.each(Object.entries(controllers))("one that %s", async (fault, make) => {
+    let called = 0;
     const harness: AccumulatorHarness = new AccumulatorHarness({
       controller: {
-        wrap: ((task: Task) => make(task, () => harness)) as never,
+        wrap: ((task: Task) => {
+          const wrapped = make(task, () => harness);
+          return (...args: Parameters<Wrapped>) => {
+            called++;
+            return wrapped(...args);
+          };
+        }) as never,
       },
     });
     harness.submitAll();
@@ -374,15 +415,22 @@ describe("a controller of the user's own making", () => {
     expect([snapshot.queued, snapshot.inFlightBatches]).toEqual([0, 0]);
     expect(harness.peak).toBeLessThanOrEqual(2);
     await harness.close(`controller ${fault}`);
+    expectCalled(called, fault);
   });
 
   it("one whose wrap is async and rejects", async () => {
+    let called = 0;
+    const wrap = () => {
+      called++;
+      return Promise.reject(new Error("wrap"));
+    };
     const harness = new AccumulatorHarness({
-      controller: { wrap: (() => Promise.reject(new Error("wrap"))) as never },
+      controller: { wrap: wrap as never },
     });
     harness.submitAll();
     await harness.drive();
     harness.checkCalls("controller with an async wrap");
     await harness.close("controller with an async wrap");
+    expectCalled(called, "async wrap");
   });
 });

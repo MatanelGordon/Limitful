@@ -100,6 +100,7 @@ async function run(name: Name, fault: string, event?: string): Promise<void> {
   const scheduler = createProbeScheduler({ clock, maxConcurrentRefreshes: 1 });
   const world: World = { scheduler, probes: [], calls: [], isArmed: true };
   let isActing = false;
+  let called = 0;
   const user =
     <Args extends unknown[]>(
       which: Name,
@@ -107,6 +108,7 @@ async function run(name: Name, fault: string, event?: string): Promise<void> {
     ): ((...args: Args) => unknown) =>
     (...args) => {
       if (which !== name || !world.isArmed || isActing) return real(...args);
+      called++;
       const reentry = REENTRIES[fault];
       if (reentry === undefined) {
         return { ...RETURNS, ...VOID_FAULTS }[fault]?.();
@@ -194,7 +196,8 @@ async function run(name: Name, fault: string, event?: string): Promise<void> {
     }
   };
   const isSettled = () => world.calls.every((it) => it.settled > 0);
-  world.isArmed = false;
+  // Only closing emits `closed`.
+  world.isArmed = event === "closed";
   await drive(isSettled);
   expect(
     world.calls.map((it) => it.settled),
@@ -224,6 +227,7 @@ async function run(name: Name, fault: string, event?: string): Promise<void> {
   }
   await clock.advance(60_000);
   expect(clock.pendingTimers, `${note}: a timer is left`).toBe(0);
+  expect(called, `${note}: the fault was never called`).toBeGreaterThan(0);
   if (event !== undefined && fault === "throws") {
     expect([...seen], `${note}: never emitted`).toContain(event);
   }
