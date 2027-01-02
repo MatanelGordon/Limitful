@@ -6,6 +6,7 @@ a copy to project the queue ahead, so an estimate cannot disagree with `check`.
 """
 
 import math
+import operator
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from fractions import Fraction
@@ -143,12 +144,70 @@ def settle(plan: Plan, cost: int, at: At) -> At | None:
     return None
 
 
+class _Walk:
+    """The queue ahead as already walked, kept for the next query to extend.
+
+    Without it every submission with a deadline walks the whole queue again.
+    Every decision after the first start is taken at a projected time, so the
+    walk does not depend on when it was asked until that start arrives.
+    """
+
+    __slots__ = ("ahead", "first", "plan", "since", "start", "stuck")
+
+    def __init__(self, plan: Plan, present: At) -> None:
+        self.plan = plan
+        self.since = present.stamp
+        self.start = present
+        self.first: int | None = None  # when the head of the queue moves
+        self.ahead: list[Request] = []
+        self.stuck = False  # a job ahead can never start, whatever the time
+
+    def serves(self, present: At, ahead: Sequence[Request]) -> bool:
+        """Whether a fresh walk at `present` would begin with exactly this one."""
+        walked = self.ahead
+        if len(ahead) < len(walked) or not all(map(operator.is_, walked, ahead)):
+            return False
+        if present.stamp <= self.since:
+            return present.stamp == self.since
+        if self.first is None:
+            return self.stuck  # the head itself can never start
+        return present.reached < self.first
+
+    def add(self, job: Request) -> None:
+        """Walk one more job."""
+        self.ahead.append(job)
+        if self.stuck:
+            return
+        settled = settle(self.plan, job.cost, self.start)
+        if job.start_by is not None:
+            leaves = At.of(stamp(job.start_by))
+            if settled is None or settled.reached >= leaves.stamp:
+                # It holds the head of the queue until then, and spends nothing.
+                self._move(max(self.start, leaves))
+                return
+        if settled is None:
+            self.stuck = True
+            return
+        self._move(settled)
+        self.plan.spend(job.cost, settled)
+
+    def _move(self, start: At) -> None:
+        self.start = start
+        if self.first is None:
+            self.first = start.stamp
+
+
 class TimeGate(ABC):
     """The gate protocol over `ready_at` and `spend`."""
 
     def __init__(self) -> None:
         # By identity: a request need not be hashable. Holding it keeps the id ours.
         self._held: dict[int, tuple[Request, Ticket]] = {}
+        self._walk: _Walk | None = None
+
+    def _changed(self) -> None:
+        """Call after anything that changes what `ready_at` or `spend` would do."""
+        self._walk = None
 
     @property
     @abstractmethod
@@ -182,38 +241,36 @@ class TimeGate(ABC):
         """Spend the cost that `check` has just granted."""
         ticket = self.spend(request.cost, At.of(stamp(now)))
         self._held[id(request)] = (request, ticket)
+        self._changed()
 
     def release(self, request: Request) -> None:
         """The work ended; a time credit does not come back."""
         held = self._held.pop(id(request), None)
         if held is not None:
             held[1].seal()
+            self._changed()
 
     def cancel(self, request: Request) -> None:
         """The job never launched; give back what has not been replaced since."""
         held = self._held.pop(id(request), None)
         if held is not None:
             held[1].undo()
+            self._changed()
 
     def earliest_start(
         self, request: Request, ahead: Sequence[Request], now: float
     ) -> float | None:
         """When `request` could start if `ahead` all start first, as soon as allowed."""
-        plan = self.plan()
-        start = present = At.of(stamp(now))
-        for job in ahead:
-            settled = settle(plan, job.cost, start)
-            if job.start_by is not None:
-                leaves = At.of(stamp(job.start_by))
-                if settled is None or settled.reached >= leaves.stamp:
-                    # It holds the head of the queue until then, and spends nothing.
-                    start = max(start, leaves)
-                    continue
-            if settled is None:
-                return None
-            start = settled
-            plan.spend(job.cost, start)
-        settled = settle(plan, request.cost, start)
+        present = At.of(stamp(now))
+        walk = self._walk
+        if walk is None or not walk.serves(present, ahead):
+            walk = _Walk(self.plan(), present)
+        for job in ahead[len(walk.ahead) :]:
+            walk.add(job)
+        self._walk = walk if walk.ahead else None
+        if walk.stuck:
+            return None
+        settled = settle(walk.plan, request.cost, walk.start if walk.ahead else present)
         if settled is None:
             return None
         return now if settled == present else seconds(settled.stamp)

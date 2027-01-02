@@ -209,6 +209,7 @@ class ThroughputGate(TimeGate):
         """Change the quota balance and return it. `ValueError` without a quota."""
         if self._quota is None:
             raise ValueError("adjust_quota needs a controller built with quota=")
+        self._changed()
         return self._quota.adjust(delta, now=now)
 
     def update(
@@ -226,6 +227,7 @@ class ThroughputGate(TimeGate):
         and keep what was already spent. No change creates credit. Pass the
         largest queued cost so that a change cannot strand a queued job.
         """
+        self._changed()
         if limit is None and per is None and strategy is None:
             return
         new_limit = self.limit if limit is None else require_int(limit, "limit", minimum=1)

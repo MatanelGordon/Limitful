@@ -103,6 +103,7 @@ class TokenBucketGate(TimeGate):
 
     def update(self, now: float, *, limit: int, per: float, capacity: int | None = None) -> None:
         """Refill at the old rate up to now, then change. No token is created."""
+        self._changed()
         period = period_ns(per, "per")
         level = self._level(stamp(now))
         units = level.units * period // self._per

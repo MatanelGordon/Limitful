@@ -131,6 +131,7 @@ class FixedWindowGate(TimeGate):
 
     def update(self, now: float, *, limit: int, per: float) -> None:
         """Take effect at the end of the running window; that window is not rewritten."""
+        self._changed()
         period = period_ns(per, "per")
         present = reached(now)
         self._settle_staged(present)
@@ -251,6 +252,7 @@ class SlidingWindowGate(TimeGate):
 
         A start never leaves earlier than it would have before the change.
         """
+        self._changed()
         period = period_ns(per, "per")
         self._prune(reached(now))
         self._limit = limit
