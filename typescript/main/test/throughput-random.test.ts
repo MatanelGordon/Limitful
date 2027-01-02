@@ -49,6 +49,10 @@ class MeterModel {
   readonly #keepsStrategy: boolean;
   #now = 0;
   #rule: ThroughputRule;
+  /** The limit in force, which adaptation may hold below the one of the rule. */
+  #limit: number;
+  /** How fast a bucket has refilled, by the time from which it did. */
+  #speeds: { readonly from: number; readonly perMs: number }[] = [];
   #meter: ThroughputMeter;
   #generation = 0;
   #updatedAt = 0;
@@ -64,15 +68,18 @@ class MeterModel {
     this.#random = randomFrom(seed);
     this.#keepsStrategy = seed % 2 === 0;
     this.#rule = randomRule(this.#random);
+    this.#limit = this.#rule.limit;
+    this.#speeds = [{ from: -Infinity, perMs: this.#limit / this.#rule.per }];
     this.#meter = new ThroughputMeter(this.#rule, 0);
   }
 
   step(): void {
-    const action = this.#random(10);
+    const action = this.#random(11);
     if (action < 4) this.#now += pick(this.#random, [1, 20, 50, 130, 400, 999]);
     else if (action < 7) this.#start();
     else if (action < 8) this.#refund();
-    else this.#update();
+    else if (action < 10) this.#update();
+    else this.#adapt();
     expect(this.#meter.available(this.#now)).toBeLessThanOrEqual(
       this.#mostAvailable() + ROUNDING,
     );
@@ -80,7 +87,8 @@ class MeterModel {
 
   /** After a long pause, nothing may be held back any more. */
   rest(): void {
-    const { limit, per, strategy } = this.#rule;
+    const { per, strategy } = this.#rule;
+    const limit = this.#limit;
     const most = strategy.type === "token-bucket" ? strategy.capacity : limit;
     this.#now += per * Math.ceil(Math.max(1, most / limit));
     expect(this.#meter.available(this.#now)).toBe(most);
@@ -89,8 +97,14 @@ class MeterModel {
   #start(): void {
     const cost = 1 + this.#random(Math.min(3, this.#meter.maxCost));
     if (this.#meter.eligibleAt(cost, this.#now) > this.#now) return;
-    expect(cost).toBeLessThanOrEqual(this.#mostAvailable() + ROUNDING);
-    const before = this.#last;
+    const most = this.#mostAvailable();
+    // A job that costs more than a lowered limit runs on its own.
+    const isAlone = cost > this.#limit && most === this.#limit;
+    if (!isAlone) expect(cost).toBeLessThanOrEqual(most + ROUNDING);
+    if (this.#rule.smooth && this.#last !== undefined) {
+      // Only a start that was late by less than 1 ms is caught up.
+      expect(this.#now).toBeGreaterThan(this.#last.at + this.#pace - 1);
+    }
     const isOpen = this.#random(3) === 0;
     this.#meter.spend(cost, this.#now);
     if (!isOpen) this.#meter.confirm(cost, this.#now);
@@ -101,13 +115,34 @@ class MeterModel {
       generation: this.#generation,
     };
     this.#starts.push(this.#last);
-    if (this.#rule.smooth && before !== undefined) {
-      const { limit, per } = this.#rule;
-      // Only a start that was late by less than 1 ms is caught up.
-      expect(this.#now - before.at).toBeGreaterThan(
-        (before.cost * per) / limit - 1,
-      );
+  }
+
+  /** The distance that pacing keeps after the last start. */
+  get #pace(): number {
+    return ((this.#last?.cost ?? 0) * this.#rule.per) / this.#limit;
+  }
+
+  /** Whatever changes, the next start waits no more than one period, or for its pace. */
+  #expectNoDelay(eligibleAt = -Infinity): void {
+    const last = this.#last?.at ?? -Infinity;
+    expect(this.#meter.eligibleAt(1, this.#now)).toBeLessThanOrEqual(
+      Math.max(eligibleAt, this.#now + this.#rule.per, last + this.#pace) +
+        ROUNDING,
+    );
+  }
+
+  /** Adaptation moves the limit. Up to `free`, what it adds can be spent at once. */
+  #adapt(): void {
+    const now = this.#now;
+    const available = this.#meter.available(now);
+    const free = pick(this.#random, [undefined, this.#rule.limit]);
+    this.#limit = 1 + this.#random(this.#rule.limit);
+    this.#meter.setLimit(this.#limit, now, free);
+    this.#speeds.push({ from: now, perMs: this.#limit / this.#rule.per });
+    if (free === undefined) {
+      expect(this.#meter.available(now)).toBeLessThanOrEqual(available);
     }
+    this.#expectNoDelay();
   }
 
   #refund(): void {
@@ -127,16 +162,19 @@ class MeterModel {
     const now = this.#now;
     const available = this.#meter.available(now);
     const eligibleAt = this.#meter.eligibleAt(1, now);
-    this.#meter = this.#meter.replaceRule(next, now);
+    // Now and then adaptation keeps the limit below the new one.
+    const limit =
+      this.#random(3) === 0 ? 1 + this.#random(next.limit) : next.limit;
+    this.#meter = this.#meter.replaceRule(next, now, limit);
     this.#rule = next;
+    this.#limit = limit;
+    this.#speeds = [{ from: -Infinity, perMs: limit / next.per }];
     this.#updatedAt = now;
     this.#generation++;
 
     // An update adds no credits, and costs no more than one period.
     expect(this.#meter.available(now)).toBeLessThanOrEqual(available);
-    expect(this.#meter.eligibleAt(1, now)).toBeLessThanOrEqual(
-      Math.max(eligibleAt, now + next.per) + ROUNDING,
-    );
+    this.#expectNoDelay(eligibleAt);
     if (next.strategy.type === "fixed-window") {
       this.#anchor =
         before.strategy.type === "fixed-window"
@@ -154,7 +192,8 @@ class MeterModel {
 
   /** What the rule allows now, from every start on record. */
   #mostAvailable(): number {
-    const { limit, per, strategy } = this.#rule;
+    const { per, strategy } = this.#rule;
+    const limit = this.#limit;
     const since = (at: number): number =>
       costOf(this.#starts.filter((start) => start.at >= at));
     switch (strategy.type) {
@@ -164,7 +203,7 @@ class MeterModel {
       case "fixed-window":
         return Math.max(0, limit - since(this.#windowStart(per)));
       case "token-bucket":
-        return this.#mostTokens(strategy.capacity, limit / per);
+        return this.#mostTokens(strategy.capacity);
     }
   }
 
@@ -174,7 +213,7 @@ class MeterModel {
    * with no tokens, and not with a debt, so only what has come back since the
    * update can be spent on top of them.
    */
-  #mostTokens(capacity: number, perMs: number): number {
+  #mostTokens(capacity: number): number {
     const counted = this.#starts.filter(
       ({ generation }) => generation >= this.#countsFrom,
     );
@@ -184,11 +223,19 @@ class MeterModel {
       const from = isOld(first) ? this.#updatedAt : first.at;
       const atUpdate = Math.max(
         costOf(starts.filter(isOld)),
-        capacity + (from - first.at) * perMs,
+        capacity + this.#refilled(first.at, from),
       );
-      const allowed = atUpdate + (this.#now - from) * perMs;
+      const allowed = atUpdate + this.#refilled(from, this.#now);
       return Math.min(most, allowed - costOf(starts));
     }, capacity);
+  }
+
+  #refilled(from: number, to: number): number {
+    return this.#speeds.reduce((sum, speed, index) => {
+      const end = Math.min(to, this.#speeds[index + 1]?.from ?? Infinity);
+      const ms = end - Math.max(from, speed.from);
+      return sum + Math.max(0, ms) * speed.perMs;
+    }, 0);
   }
 }
 

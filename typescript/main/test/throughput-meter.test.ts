@@ -279,6 +279,15 @@ describe("smooth pacing of a meter", () => {
     expect(meter.eligibleAt(1, 20)).toBe(120);
   });
 
+  it("counts the distance to the last start by the limit as it is now", () => {
+    const meter = smooth(10);
+    meter.spend(2, 0);
+    meter.setLimit(100, 10);
+    expect(meter.eligibleAt(1, 10)).toBe(20);
+    meter.setLimit(1, 15);
+    expect(meter.eligibleAt(1, 15)).toBe(2_000);
+  });
+
   it.each([10, 700, 10_000])(
     "is fresh once a new meter of %d per second allows no more",
     (limit) => {

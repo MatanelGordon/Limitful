@@ -10,6 +10,7 @@ type Carried = Readonly<{
   strategy: StrategyMeter;
   quota: QuotaLedger | undefined;
   lastStart: number;
+  pacedFrom: number;
   lastCost: number;
 }>;
 
@@ -26,8 +27,9 @@ export class ThroughputMeter {
   #strategy: StrategyMeter;
   #quota: QuotaLedger | undefined;
   #lastStart = -Infinity;
+  /** The time the last start counts as for the pace. */
+  #pacedFrom = -Infinity;
   #lastCost = 0;
-  #pacedUntil = -Infinity;
 
   constructor(
     rule: ThroughputRule,
@@ -49,9 +51,8 @@ export class ThroughputMeter {
           new QuotaLedger(rule.quota, now));
     if (carried !== undefined) {
       this.#lastStart = carried.lastStart;
+      this.#pacedFrom = carried.pacedFrom;
       this.#lastCost = carried.lastCost;
-      // The last start is paced as if the new rule had been in force.
-      if (rule.smooth) this.#pacedUntil = this.#nextPaceAfter(this.#lastStart);
     }
   }
 
@@ -82,10 +83,15 @@ export class ThroughputMeter {
     this.#strategy.spend(cost, now);
     this.#quota?.spend(cost, now);
     this.#lastStart = now;
+    this.#pacedFrom = this.#paceFrom(cost, now);
     this.#lastCost = cost;
-    if (this.rule.smooth) {
-      this.#pacedUntil = this.#nextPaceAfter(this.#paceFrom(now));
-    }
+  }
+
+  /** Worked out from the limit as it is now, so a change of it counts at once. */
+  get #pacedUntil(): number {
+    return this.rule.smooth
+      ? this.#pacedFrom + this.#paceOf(this.#lastCost)
+      : -Infinity;
   }
 
   /**
@@ -94,16 +100,11 @@ export class ThroughputMeter {
    * is not caught up. But if several starts fit in a step, those of one step
    * may follow at once, or there could never be more than one per timer.
    */
-  #paceFrom(now: number): number {
+  #paceFrom(cost: number, now: number): number {
+    if (!this.rule.smooth) return now;
     const late = now - this.#pacedUntil;
     if (late >= 0 && late < TIMER_STEP) return this.#pacedUntil;
-    return late > 0 && this.#paceOf(this.#lastCost) < TIMER_STEP
-      ? now - TIMER_STEP
-      : now;
-  }
-
-  #nextPaceAfter(at: number): number {
-    return at + this.#paceOf(this.#lastCost);
+    return late > 0 && this.#paceOf(cost) < TIMER_STEP ? now - TIMER_STEP : now;
   }
 
   #paceOf(cost: number): number {
@@ -177,6 +178,7 @@ export class ThroughputMeter {
       strategy: this.#strategy,
       quota: this.#quota,
       lastStart: this.#lastStart,
+      pacedFrom: this.#pacedFrom,
       lastCost: this.#lastCost,
     });
   }
@@ -189,7 +191,7 @@ export class ThroughputMeter {
     copy.#quota = this.#quota?.clone();
     copy.#lastStart = this.#lastStart;
     copy.#lastCost = this.#lastCost;
-    copy.#pacedUntil = this.#pacedUntil;
+    copy.#pacedFrom = this.#pacedFrom;
     return copy;
   }
 }
