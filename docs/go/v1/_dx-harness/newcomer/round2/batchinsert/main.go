@@ -62,12 +62,8 @@ func insertBatch(db *sql.DB) func(context.Context, []pageView) ([]limitful.Outco
 	}
 }
 
-// newStore configures the accumulator. Batch size, interval and queue bound
-// are required (GO-004). FRICTION: with the waiting room that is eight
-// settings before the first row, and no page suggests ratios between
-// MaxBatchSize, MaxQueued, MaxWaiting and the producer count. FRICTION:
-// WithObserver is not in the accumulator's options table; I guessed it works
-// because README § Events says every owner has one.
+// newStore configures the accumulator. Only batch size and interval are
+// required (GO-004); everything below them overrides a default.
 func newStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[pageView, int64], error) {
 	return limitful.NewAsyncAccumulator(insertBatch(db), 500, 50*time.Millisecond,
 		limitful.WithMaxQueued(4000),
@@ -75,6 +71,7 @@ func newStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[pageView
 		limitful.WithPreAdmissionTimeout(500*time.Millisecond),
 		limitful.WithMaxConcurrentBatches(2),
 		limitful.WithBatchExecutionTimeout(10*time.Second),
+		limitful.WithGracefulShutdownPeriod(20*time.Second), // the host kills after 30 s
 		limitful.WithObserver(func(e limitful.Event) {
 			if e.Kind == limitful.ItemComplete && e.Err != nil {
 				log.Debug("row not inserted", "stage", e.Stage, "error", e.Err)
@@ -131,8 +128,23 @@ func main() {
 	// batch; Done() after Close would be redundant (controller.md).
 	defer store.Close(limitful.Drain)
 
-	stop, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// channels.md § Shut down on a process signal: the first signal drains, a
+	// second Ctrl+C cancels what is left.
+	stop, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-signals
+		cancel()
+		for s := range signals {
+			if s == os.Interrupt {
+				signal.Stop(signals) // a third press ends the process
+				store.Close(limitful.CancelPending)
+				return
+			}
+		}
+	}()
 
 	var producers sync.WaitGroup
 	for t := range 64 {

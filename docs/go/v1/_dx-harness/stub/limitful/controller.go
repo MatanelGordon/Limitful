@@ -1,5 +1,6 @@
 // Package limitful is a type-only stub of the API documented in docs/go/v1.
 // Every body panics; the harness only type-checks documentation examples.
+// Names and signatures that exist in go/ are copied from there.
 package limitful
 
 import (
@@ -15,7 +16,7 @@ type Controller interface {
 
 type JobController interface {
 	Controller
-	DoWith(context.Context, JobOptions, func(context.Context) error) error
+	DoWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error
 }
 
 func CallWith[T any](ctx context.Context, c JobController, job JobOptions, fn func(context.Context) (T, error)) (T, error) {
@@ -38,18 +39,20 @@ func Call[T any](ctx context.Context, c Controller, fn func(context.Context) (T,
 	panic("unimplemented")
 }
 
-// WrapOption configures Wrap. controller.md documents WithDeduplicateBy
-// as the only option ("WithDeduplicateBy on Wrap | func(I) string").
+// WrapOption configures Wrap and WrapDo (controller.md).
 type WrapOption[I any] interface {
 	wrapOption(I)
 }
 
-type dedupOption[I any] struct{}
-
-func (dedupOption[I]) wrapOption(I) {}
-
 // WithDeduplicateBy rejects queued duplicates of the same key with ErrAlreadyQueued.
 func WithDeduplicateBy[I any](key func(I) string) WrapOption[I] {
+	panic("unimplemented")
+}
+
+// WithShareJobBy lets concurrent calls with the same key share one job
+// (controller.md § Share one job, D-244, D-251). A wrapper that also has
+// WithDeduplicateBy returns ErrInvalidConfig from every call.
+func WithShareJobBy[I any](key func(I) string) WrapOption[I] {
 	panic("unimplemented")
 }
 
@@ -88,6 +91,8 @@ const (
 	CancelPending
 )
 
+func (m ShutdownMode) String() string { panic("unimplemented") }
+
 // Overflow is the outer overflow policy for WithOverflow.
 type Overflow int
 
@@ -96,6 +101,8 @@ const (
 	Wait
 	UnboundedWait
 )
+
+func (o Overflow) String() string { panic("unimplemented") }
 
 // Clock is the public time seam (testing.md § Own the time source).
 type Clock interface {

@@ -40,16 +40,21 @@ func (c OutcomeClass) String() string {
 // Observation is what a controller shows its [AdaptiveCapacityPolicy] at each
 // evaluation.
 type Observation struct {
-	// Nominal is the normal limit, Effective the limit in force, and Minimum
-	// and Maximum the bounds every proposal is clamped to.
+	// Nominal is the normal limit: the value given to [DefaultOverclockPolicy],
+	// or the controller's own number with any other policy. Effective is the
+	// limit in force, and Minimum and Maximum are the bounds every proposal is
+	// clamped to.
 	Nominal, Effective, Minimum, Maximum int
 	// Queued is the current backlog. Throttled and Overloaded count outcomes
-	// of those classes during Interval.
+	// of those classes during Interval. Jobs that started before the last
+	// reduction are left out, so that one burst lowers the limit once.
 	Queued, Throttled, Overloaded int
-	// Utilization is the used share of Effective, from 0 to 1. Throughput is
-	// completions per second.
+	// Utilization is the used share of Effective now, from 0 to 1. Throughput
+	// is the number of jobs completed per second, without cancelled ones and
+	// outcomes classified as [CallerError] or [Ignore].
 	Utilization, Throughput float64
-	// Interval is the time the counts cover.
+	// Interval is the time the counts cover. It is zero, and so is Throughput,
+	// if the clock was set back during it.
 	Interval time.Duration
 	// Safe and Fresh are the result of the [WithSafety] function. Both are
 	// true without one.
@@ -80,6 +85,12 @@ func (w ConfigWarning) String() string { return w.Setting + ": " + w.Message }
 // controller observed. The controller's own number stays the hard ceiling: it
 // clamps every proposal. Both methods must be pure and fast, and may be called
 // concurrently.
+//
+// The controller asks once per second while it has work. It follows a lower
+// target at once, and a higher one only after ten evaluations in a row have
+// asked for more. A policy that panics counts as one that asks for Nominal.
+// While the [WithSafety] reading is unsafe or stale, or an outcome could not be
+// classified, no target above Nominal is followed.
 type AdaptiveCapacityPolicy interface {
 	// Propose returns the limit the policy wants now.
 	Propose(Observation) CapacityProposal
