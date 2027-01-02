@@ -1,11 +1,14 @@
 """Group keys: from `group=` and `group_by` to a static group or a dynamic key."""
 
+import ast
 import asyncio
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+import limitful._groups
 from limitful import Group, GroupResolutionError, UnmatchedGroupError
 from limitful._groups import (
     dynamic_key,
@@ -186,3 +189,18 @@ def test_an_explicit_group_is_checked_too() -> None:
     with pytest.raises(GroupResolutionError) as caught:
         dynamic_key("", source="tenants")
     assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_every_resolution_error_built_here_has_its_own_message() -> None:
+    # The default message of `GroupResolutionError` prints the group, and a
+    # dynamic key is often a credential.
+    built: list[tuple[str, int, list[str | None]]] = []
+    for module in Path(limitful._groups.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            if getattr(node.func, "id", getattr(node.func, "attr", None)) == "GroupResolutionError":
+                built.append((module.name, node.lineno, [word.arg for word in node.keywords]))
+
+    assert built, "the scan found nothing, so it checks nothing"
+    assert [site for site in built if "message" not in site[2]] == []
