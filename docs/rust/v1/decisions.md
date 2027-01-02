@@ -958,8 +958,13 @@ variants a `JobRejected` event reports (`QueueFull`, `WaitingRoomFull`,
 timed out or was cancelled before it started is not a rejection, and
 [controller.md](./controller.md#errors-and-outcomes) tabulates which variants
 mean the work started and which are worth retrying. It implements `Display`, `Clone`
-when `E: Clone`, and `std::error::Error` (with `source()` = the task error)
-when `E: std::error::Error`. Of the two contract spellings, `Closed` and
+when `E: Clone`, and `std::error::Error` when `E: std::error::Error`. A
+message never repeats what `source()` returns: `Task(E)` shows the task
+error's own message and passes on the task error's `source()`, while
+`BatchFailed` and `RetryExhausted` show only their own message and return
+their cause from `source()` (changed after the foundations review, R02-16;
+before it `Task` printed "the task failed: " plus the cause and also returned
+the cause from `source()`, so a chain report named it twice). Of the two contract spellings, `Closed` and
 `Task(E)` are used. Configuration errors are the separate `ConfigError`
 ([RS-004](#rs-004-how-are-utilities-constructed-and-validated)). A panic in
 inline work unwinds into the caller as it would without Limitful — taking
@@ -970,8 +975,9 @@ work is resumed only in the task that awaits its `JobHandle`.
 ### Why
 
 - **Your error stays typed and reachable.** `Error::Task(E)` holds the value
-  your future returned, so `match` reaches `GatewayError::Declined` directly and
-  `source()` points at it — exactly the "wrapped cause" D-185 requires.
+  your future returned, so `match` reaches `GatewayError::Declined` directly —
+  exactly the "wrapped cause" D-185 requires. Its message and `source()` are
+  the task error's own.
   Database pools (`PoolError<E>`) and other Rust libraries that run your work
   report errors the same way.
 - **One vocabulary everywhere.** Every utility and adapter returns the same

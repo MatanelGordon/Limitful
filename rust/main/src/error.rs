@@ -27,6 +27,13 @@ pub enum TimeoutStage {
 /// Why a job has no value.
 ///
 /// `E` is your own error type. It arrives unchanged in [`Error::Task`].
+///
+/// A message never repeats what [`source`](std::error::Error::source) returns,
+/// so a report of the whole chain, as `anyhow` prints one, names each cause
+/// once. [`Error::Task`] shows your error's own message and passes on your
+/// error's source. A variant that wraps a cause, such as
+/// [`Error::BatchFailed`], says only what it adds and returns the cause from
+/// `source`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error<E> {
@@ -92,7 +99,8 @@ pub enum Error<E> {
         /// One error per attempt, oldest first.
         errors: Vec<Error<E>>,
     },
-    /// Your work returned an error.
+    /// Your work returned an error. Its message and its source are those of
+    /// your error.
     Task(E),
 }
 
@@ -124,6 +132,44 @@ impl<E> Error<E> {
             | Self::RetryExhausted { .. }
             | Self::Task(_) => false,
         }
+    }
+
+    /// The same error again, unless it holds a task error by value: `E` need
+    /// not be `Clone`.
+    fn duplicate(&self) -> Option<Self> {
+        Some(match self {
+            Self::QueueFull => Self::QueueFull,
+            Self::WaitingRoomFull => Self::WaitingRoomFull,
+            Self::DeadlineUnreachable => Self::DeadlineUnreachable,
+            Self::TimedOut { stage } => Self::TimedOut { stage: *stage },
+            Self::Cancelled { stage } => Self::Cancelled { stage: *stage },
+            Self::AlreadyQueued { key } => Self::AlreadyQueued { key: key.clone() },
+            Self::InvalidJobOptions { reason } => Self::InvalidJobOptions {
+                reason: reason.clone(),
+            },
+            Self::ContractViolation { reason } => Self::ContractViolation {
+                reason: reason.clone(),
+            },
+            Self::Closed => Self::Closed,
+            Self::UnmatchedGroup { group } => Self::UnmatchedGroup {
+                group: group.clone(),
+            },
+            Self::GroupCapacityReached { max_active_groups } => Self::GroupCapacityReached {
+                max_active_groups: *max_active_groups,
+            },
+            Self::InvalidGroupConfiguration { group, reason } => Self::InvalidGroupConfiguration {
+                group: group.clone(),
+                reason: reason.clone(),
+            },
+            Self::BatchFailed { batch_id, error } => Self::BatchFailed {
+                batch_id: batch_id.clone(),
+                error: Arc::clone(error),
+            },
+            Self::RetryExhausted { errors } => Self::RetryExhausted {
+                errors: errors.iter().map(Self::duplicate).collect::<Option<_>>()?,
+            },
+            Self::Task(_) => return None,
+        })
     }
 
     /// Converts the task error, sharing what is already shared.
@@ -173,20 +219,31 @@ impl Refusal {
 impl<E> Error<Error<E>> {
     /// Removes one level after nesting two controllers.
     ///
-    /// The inner error wins. A batch error shared by several callers cannot be
-    /// moved out of its `Arc`; it becomes a [`Error::ContractViolation`] only if
-    /// it is still shared, which nesting two controllers never produces.
+    /// The inner error wins. That also holds for a whole-batch failure whose
+    /// own error is an `Error`, as when a batch function calls a controller:
+    /// every caller of the batch holds the same `Arc`, and each of them gets
+    /// the same cause out of it. A refusal, a timeout or a cancellation comes
+    /// out as itself, and an inner [`Error::BatchFailed`] keeps its batch and
+    /// its shared error.
+    ///
+    /// One cause cannot be handed to every caller: your own `E` held by value
+    /// (an inner [`Error::Task`], or the attempts of an inner
+    /// [`Error::RetryExhausted`]), because `E` need not be `Clone`. The last
+    /// caller to hold the batch error gets it. A caller that flattens while
+    /// others still hold it gets an [`Error::ContractViolation`] that names the
+    /// batch; match the [`Error::BatchFailed`] before flattening to read the
+    /// cause through its `Arc`.
     #[must_use]
     pub fn flatten(self) -> Error<E> {
         self.map_task(&mut |error| match error {
             TaskError::Own(inner) => inner,
             TaskError::Batch { batch_id, error } => match Arc::try_unwrap(error) {
                 Ok(inner) => inner,
-                Err(_) => Error::ContractViolation {
+                Err(shared) => shared.duplicate().unwrap_or_else(|| Error::ContractViolation {
                     reason: format!(
-                        "the error of batch {batch_id} is shared and cannot be flattened"
+                        "the error of batch {batch_id} holds a task error that other callers still share, so it cannot be flattened"
                     ),
-                },
+                }),
             },
         })
     }
@@ -221,15 +278,11 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::InvalidGroupConfiguration { group, reason } => {
                 write!(f, "invalid configuration for group {group:?}: {reason}")
             }
-            Self::BatchFailed { batch_id, error } => write!(f, "batch {batch_id} failed: {error}"),
-            Self::RetryExhausted { errors } => {
-                write!(f, "all {} attempts failed", errors.len())?;
-                match errors.last() {
-                    Some(last) => write!(f, "; the last: {last}"),
-                    None => Ok(()),
-                }
-            }
-            Self::Task(error) => write!(f, "the task failed: {error}"),
+            // The three below keep a cause, which `source` returns: it is not
+            // repeated here.
+            Self::BatchFailed { batch_id, .. } => write!(f, "batch {batch_id} failed"),
+            Self::RetryExhausted { errors } => write!(f, "all {} attempts failed", errors.len()),
+            Self::Task(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -237,7 +290,8 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 impl<E: StdError + 'static> StdError for Error<E> {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Task(error) => Some(error),
+            // The message is the task error's own, so its source follows it.
+            Self::Task(error) => error.source(),
             Self::BatchFailed { error, .. } => Some(error.as_ref()),
             Self::RetryExhausted { errors } => {
                 errors.last().map(|last| last as &(dyn StdError + 'static))

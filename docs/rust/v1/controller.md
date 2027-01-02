@@ -574,8 +574,14 @@ pub fn describe(error: &Error<PaymentError>) -> String {
 pub struct PaymentError;
 ```
 
-`Error<E>` implements `std::error::Error` (with `source()` = your error) when
-`E` does, so `?` converts it into `anyhow::Error` or `Box<dyn Error>`.
+`Error<E>` implements `std::error::Error` when `E` does, so `?` converts it
+into `anyhow::Error` or `Box<dyn Error>`. A message never repeats what
+`source()` returns, so a report of the whole chain (`{:#}` with `anyhow`)
+names each cause once: `Error::Task(e)` prints `e`'s own message and passes on
+`e`'s source, while `BatchFailed` and `RetryExhausted` print only what they add
+("batch b1 failed", "all 3 attempts failed") and return the batch error, or
+the last attempt's error, from `source()`. Your own error stays typed in
+`Error::Task(e)`; match it there rather than searching the chain for it.
 Configuration mistakes are a separate `ConfigError`, returned from `build()`.
 A panic in inline work unwinds through `run` into your task, exactly as it
 would without Limitful; the controller still releases the slot and reports
@@ -828,7 +834,13 @@ every queued or running job holds a handle ([RS-008](./decisions.md#rs-008-how-d
 ## Compose two controllers
 
 Nesting is composition, and the nesting order is the admission order. Each
-layer adds one `Error` level; `Error::flatten` removes it.
+layer adds one `Error` level; `Error::flatten` removes it, and the inner error
+wins. A whole-batch failure whose own error is an `Error` (a batch function
+that called a controller) flattens to the same cause for every caller of the
+batch. The one exception is your own `E` held by value inside it, which cannot
+be copied: the last caller to hold the batch error gets it, and a caller that
+flattens earlier gets a `ContractViolation` naming the batch. Match
+`BatchFailed` before flattening when you need that cause.
 
 ```rust
 use limitful::{ConfigError, Error, RateController, ThroughputController, ThroughputStrategy};

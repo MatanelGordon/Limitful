@@ -259,7 +259,8 @@ async fn a_cancelled_twin_does_not_block_its_key() {
     ahead.await.unwrap();
 }
 
-// ER-001, ER-004, ER-005: a task failure is a value that keeps its cause
+// ER-001, ER-004, ER-005: a task failure is a value that keeps its cause, typed
+// and unchanged, and speaks with that cause's own message
 #[tokio::test]
 async fn a_task_failure_exposes_its_cause() {
     let limit = one_slot();
@@ -268,11 +269,16 @@ async fn a_task_failure_exposes_its_cause() {
         .await;
     let error = outcome.unwrap_err();
     assert!(!error.is_rejection());
-    assert_eq!(error.source().unwrap().to_string(), "disk");
-    assert_eq!(error.to_string(), "the task failed: disk");
+    assert_eq!(error.to_string(), "disk");
+    let Error::Task(cause) = &error else {
+        panic!("not a task failure: {error:?}");
+    };
+    assert_eq!(cause.kind(), std::io::ErrorKind::Other);
+    // The message is the cause's own, so the chain goes on behind the cause.
+    assert!(error.source().is_none());
 }
 
-// ER-003: nesting two controllers adds one level, and `flatten` removes it
+// RS-005: nesting two controllers adds one level, and `flatten` removes it
 #[tokio::test]
 async fn nested_errors_flatten() {
     let (outer, inner) = (one_slot(), one_slot());
