@@ -240,6 +240,10 @@ impl<K: DynamicKey> Owner<K> {
         label: String,
         pending: Arc<Pending>,
     ) -> Result<Arc<Engine>, Refusal> {
+        // `begin` may have announced the controller's start, and this thread is
+        // the only one to deliver it, however this ends. Declared first, so it
+        // delivers after the room is given back.
+        let _delivery = self.config.hub.delivery();
         // Gives the room back and wakes the waiting threads however this ends,
         // a panic in `configure_group` included.
         let reservation = Reservation {
@@ -270,7 +274,6 @@ impl<K: DynamicKey> Owner<K> {
             Added::Closed(_unused) => Err(Error::Closed),
             Added::Full(_unused) => Err(self.full()),
         };
-        self.config.hub.deliver();
         outcome
     }
 

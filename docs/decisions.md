@@ -765,6 +765,35 @@ edited.
 **Open.** How each binding delivers a warning, and the names of the check and of
 the nominal setter. Binding docs and the shared spec: not yet edited.
 
+### D-268 Rust calls listeners on the thread that committed the event
+
+**Status:** Accepted · **Source:** Owner decision (2027-01-02), on a review
+finding of Rust v1: a slow listener under load held one caller for as long as
+the load lasted, and the delivery queue had no bound.
+
+**Decision.** In the Rust binding each thread calls the listeners itself for the
+events of its own commits, after it has released every lock. There is no shared
+delivery queue, no thread that delivers for another, and no taking of turns.
+
+- What a listener's own calls into the same utility cause is delivered after
+  that listener returns, on the same thread, so there is no recursion.
+- A job is woken only after the listeners were told that it started.
+- `closed()` resolves only once every event committed before the end has been
+  delivered.
+- No event is dropped, outcome-only events such as `CompensationFailed`
+  included, and a panicking listener stays isolated.
+
+**Consequences.** Listeners of one utility may run on several threads at once,
+and events can arrive out of order, also two events of one job. A listener must
+tolerate both. This differs from TypeScript, where listener calls never overlap
+and follow commit order. A slow listener holds only the callers whose events it
+is given, and no queue grows behind it. A listener that blocks until its own
+call's effect on the same utility has happened (a job it let start, `closed()`)
+can wait for ever, because that effect waits for the listener to return.
+
+**Open.** Events that a listener's calls cause in another utility are delivered
+inside that call.
+
 ## Accumulators
 
 ### D-040 AsyncAccumulator invokes one true batch function per batch

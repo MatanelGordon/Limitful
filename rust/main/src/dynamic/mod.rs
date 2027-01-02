@@ -318,7 +318,8 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// Attaches a listener until the returned [`Subscription`] is dropped. It
     /// sees the events of every group, each naming its group.
     ///
-    /// Listeners run one at a time, in commit order, with no lock held.
+    /// Each thread calls the listeners for what it did, with no lock held, so
+    /// calls may overlap and events may arrive out of order.
     pub fn subscribe(
         &self,
         listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,

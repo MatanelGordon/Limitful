@@ -88,9 +88,9 @@ fn a_panic_payload_that_panics_when_dropped_is_isolated() {
     assert_eq!(hub.panics(), 2);
 }
 
-// OB-003: whatever unwinds out of a delivery, the hub delivers again
+// OB-003: an event whose destructor panics costs the others nothing
 #[test]
-fn a_delivery_that_unwinds_leaves_the_hub_usable() {
+fn a_panic_of_an_events_destructor_is_isolated() {
     struct Fragile(bool);
     impl Drop for Fragile {
         fn drop(&mut self) {
@@ -109,10 +109,8 @@ fn a_delivery_that_unwinds_leaves_the_hub_usable() {
     .detach();
     hub.push(|| Fragile(true));
     hub.push(|| Fragile(false));
-    assert!(catch_unwind(AssertUnwindSafe(|| hub.deliver())).is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
     hub.deliver();
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the hub stayed busy");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 // OB-001: a listener detached during an event is not called for that event

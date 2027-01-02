@@ -572,18 +572,22 @@ impl Engine {
             effects.timers = state.timers.arm(due, &self.me);
             result
         };
+        // This thread delivers what it committed, however it leaves from here.
+        let _delivery = self.hub.delivery();
         for timer in effects.timers {
             timer.go();
         }
+        // Behind this commit's events: a job hears that it may run only after
+        // the listeners heard that it started.
         for waker in effects.wakers {
-            shielded(|| waker.wake());
+            self.hub.after(move || shielded(|| waker.wake()));
         }
         if effects.closing {
             shielded(|| self.closing.notify_waiters());
         }
         if let Some(closer) = effects.closed {
-            // Behind the last event, so that `closed` resolves only once the
-            // listeners have seen everything, whichever thread delivers.
+            // Behind every event so far, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers it.
             self.hub.push_then(move || {
                 let _ = closer.complete(());
             });
@@ -592,7 +596,6 @@ impl Engine {
         if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
             ceiling.wake();
         }
-        self.hub.deliver();
         (result, effects.more)
     }
 

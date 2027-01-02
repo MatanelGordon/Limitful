@@ -287,8 +287,9 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     /// Attaches a listener for the accumulator's whole life. Each call adds
     /// one: the listeners given earlier stay.
     ///
-    /// Listeners run one at a time, in commit order, with no lock held, on the
-    /// task that caused the event: keep them cheap. Call it once per listener:
+    /// Each thread calls the listeners for what it did, with no lock held, so
+    /// calls may overlap and events may arrive out of order. The task that
+    /// caused an event calls them: keep them cheap. Call it once per listener:
     /// each call adds one, and they are called in the order they were added.
     pub fn on_event(self, listener: impl Fn(&AccumulatorEvent) + Send + Sync + 'static) -> Self {
         self.with(|config| config.listeners.push(Arc::new(listener)))

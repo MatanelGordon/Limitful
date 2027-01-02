@@ -3,7 +3,7 @@
 use std::{
     any::Any,
     cell::Cell,
-    collections::VecDeque,
+    collections::{BTreeSet, HashMap, VecDeque},
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -397,27 +397,57 @@ impl fmt::Debug for Subscription {
 
 pub(crate) type Listener<V> = Arc<dyn Fn(&V) + Send + Sync>;
 
-thread_local! {
-    /// The address of the hub whose listeners this thread is not to call for
-    /// now. Zero for none.
-    static HELD: Cell<usize> = const { Cell::new(0) };
+/// A number for the calling thread, never zero and never used twice. Its
+/// thread-local has nothing to destroy, so it also works while a thread is
+/// being torn down.
+fn this_thread() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static NUMBER: Cell<u64> = const { Cell::new(0) };
+    }
+    NUMBER.with(|number| {
+        if number.get() == 0 {
+            number.set(NEXT.fetch_add(1, Ordering::Relaxed));
+        }
+        number.get()
+    })
 }
 
 /// Until it is dropped, [`Hub::deliver`] on this thread leaves the events of
 /// its hub queued.
-pub(crate) struct Hold(usize);
+pub(crate) struct Hold<'a, V>(Option<&'a Hub<V>>);
 
-impl Drop for Hold {
+impl<V> Drop for Hold<'_, V> {
     fn drop(&mut self) {
-        let _ = HELD.try_with(|held| held.set(self.0));
+        let Some(hub) = self.0 else { return };
+        let mine = this_thread();
+        let mut state = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lane) = state.lanes.get_mut(&mine) {
+            lane.holds -= 1;
+            if lane.holds == 0 && !lane.delivering && lane.queue.is_empty() {
+                state.lanes.remove(&mine);
+            }
+        }
     }
 }
 
-/// Delivers one utility's events in commit order, one listener call at a time.
+/// Delivers when it is dropped, so that a way out that nobody thought of, a
+/// panic included, does not leave this thread's events undelivered.
+pub(crate) struct Delivery<'a, V: Send + 'static>(&'a Hub<V>);
+
+impl<V: Send + 'static> Drop for Delivery<'_, V> {
+    fn drop(&mut self) {
+        self.0.deliver();
+    }
+}
+
+/// Delivers one utility's events, each on the thread that committed it.
 ///
-/// Events are queued while the change that caused them is being committed, and
-/// delivered once every lock is released. Whoever finds the hub idle delivers;
-/// a thread that finds it busy leaves its events to the one already delivering.
+/// An event is queued for the committing thread while the change that caused
+/// it is being committed, and that thread calls the listeners once every lock
+/// is released. Nobody else delivers it, so listeners may run on several
+/// threads at once. What a listener's own calls cause is queued behind, and
+/// delivered after it returns.
 pub(crate) struct Hub<V> {
     listening: AtomicUsize,
     panics: AtomicU64,
@@ -427,8 +457,37 @@ pub(crate) struct Hub<V> {
 struct HubState<V> {
     next_id: u64,
     listeners: Vec<Attached<V>>,
-    pending: VecDeque<Pending<V>>,
+    /// What each thread has still to deliver. A thread with nothing queued,
+    /// held or under way has no entry.
+    lanes: HashMap<u64, Lane<V>>,
+    next_event: u64,
+    /// The events that are queued or being delivered, by number.
+    undelivered: BTreeSet<u64>,
+    /// What waits for every event numbered below its first field.
+    thens: VecDeque<(u64, Then)>,
+}
+
+struct Lane<V> {
+    queue: VecDeque<Queued<V>>,
     delivering: bool,
+    holds: usize,
+}
+
+impl<V> Default for Lane<V> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            delivering: false,
+            holds: 0,
+        }
+    }
+}
+
+type Then = Box<dyn FnOnce() + Send>;
+
+enum Queued<V> {
+    Event(u64, V),
+    After(Then),
 }
 
 struct Attached<V> {
@@ -447,12 +506,6 @@ impl<V> Clone for Attached<V> {
             listener: Arc::clone(&self.listener),
         }
     }
-}
-
-enum Pending<V> {
-    Event(V),
-    /// Runs once everything queued before it has been delivered.
-    Then(Box<dyn FnOnce() + Send>),
 }
 
 impl<V: Send + 'static> Hub<V> {
@@ -476,8 +529,10 @@ impl<V: Send + 'static> Hub<V> {
             state: Mutex::new(HubState {
                 next_id,
                 listeners,
-                pending: VecDeque::new(),
-                delivering: false,
+                lanes: HashMap::new(),
+                next_event: 0,
+                undelivered: BTreeSet::new(),
+                thens: VecDeque::new(),
             }),
         })
     }
@@ -522,83 +577,130 @@ impl<V: Send + 'static> Hub<V> {
         };
     }
 
-    /// Queues an event. Nothing is built when nobody listens.
+    /// Queues an event for this thread, which owes it a
+    /// [`deliver`](Self::deliver). Nothing is built when nobody listens.
     pub(crate) fn push(&self, event: impl FnOnce() -> V) {
         if self.listening.load(Ordering::Acquire) > 0 {
             let event = event();
-            self.lock().pending.push_back(Pending::Event(event));
+            let mine = this_thread();
+            let mut state = self.lock();
+            let number = state.next_event;
+            state.next_event += 1;
+            state.undelivered.insert(number);
+            let lane = state.lanes.entry(mine).or_default();
+            lane.queue.push_back(Queued::Event(number, event));
         }
+    }
+
+    /// Runs `then` once this thread has delivered what it has queued: at once
+    /// if that is nothing. A job is woken this way, so that the listeners hear
+    /// of its start first.
+    pub(crate) fn after(&self, then: impl FnOnce() + Send + 'static) {
+        let mine = this_thread();
+        let mut state = self.lock();
+        if let Some(lane) = state.lanes.get_mut(&mine) {
+            lane.queue.push_back(Queued::After(Box::new(then)));
+            return;
+        }
+        drop(state);
+        then();
     }
 
     /// Keeps this thread from calling the listeners, for a step that others
     /// wait for. Deliver once the guard is gone: listeners are the caller's
     /// code and may take any time.
-    pub(crate) fn hold(&self) -> Hold {
-        let mine = std::ptr::from_ref(self).addr();
-        Hold(HELD.try_with(|held| held.replace(mine)).unwrap_or(0))
+    pub(crate) fn hold(&self) -> Hold<'_, V> {
+        if self.listening.load(Ordering::Acquire) == 0 {
+            return Hold(None);
+        }
+        let mine = this_thread();
+        self.lock().lanes.entry(mine).or_default().holds += 1;
+        Hold(Some(self))
     }
 
-    fn is_held(&self) -> bool {
-        let mine = std::ptr::from_ref(self).addr();
-        HELD.try_with(|held| held.get() == mine).unwrap_or(false)
+    /// A [`deliver`](Self::deliver) that happens when the guard is dropped.
+    pub(crate) fn delivery(&self) -> Delivery<'_, V> {
+        Delivery(self)
     }
 
-    /// Queues `then` behind every event queued so far. It runs, with no lock
-    /// held, on whichever thread delivers those events, after the last of them.
+    /// Has `then` wait for every event committed so far, by any thread. It runs,
+    /// with no lock held, on the thread that delivers the last of them, or at
+    /// the next [`deliver`](Self::deliver) if there is none.
     pub(crate) fn push_then(&self, then: impl FnOnce() + Send + 'static) {
-        self.lock().pending.push_back(Pending::Then(Box::new(then)));
+        let mut state = self.lock();
+        let barrier = state.next_event;
+        state.thens.push_back((barrier, Box::new(then)));
     }
 
-    /// Calls the listeners for everything queued. Call it with no lock held.
+    /// Calls the listeners for everything this thread has queued. Call it with
+    /// no lock held. Inside one of this hub's listeners it leaves the events to
+    /// the call that is already delivering, so there is no recursion.
     pub(crate) fn deliver(&self) {
-        if self.is_held() {
-            return;
+        self.run_ready();
+        let mine = this_thread();
+        match self.lock().lanes.get_mut(&mine) {
+            Some(lane) if !lane.delivering && lane.holds == 0 => lane.delivering = true,
+            _ => return,
         }
-        {
-            let mut state = self.lock();
-            if state.delivering || state.pending.is_empty() {
-                return;
-            }
-            state.delivering = true;
-        }
-        // Nothing below should unwind, but a hub left busy would never deliver
-        // again: whatever is still queued then waits for the next call.
-        let busy = Busy(self);
+        // Nothing below unwinds: whatever is the caller's code is caught.
         loop {
-            let (event, listeners) = {
+            let (next, listeners) = {
                 let mut state = self.lock();
-                match state.pending.pop_front() {
-                    Some(Pending::Event(event)) => (event, state.listeners.clone()),
-                    Some(Pending::Then(then)) => {
-                        drop(state);
-                        then();
-                        continue;
-                    }
-                    None => {
-                        state.delivering = false;
-                        std::mem::forget(busy);
-                        return;
-                    }
-                }
+                let lane = state.lanes.get_mut(&mine);
+                let Some(next) = lane.and_then(|lane| lane.queue.pop_front()) else {
+                    state.lanes.remove(&mine);
+                    return;
+                };
+                (next, state.listeners.clone())
             };
-            for Attached { live, listener, .. } in listeners {
+            match next {
+                Queued::After(then) => {
+                    drop(listeners);
+                    shielded(then);
+                }
+                Queued::Event(number, event) => {
+                    self.call(&event, listeners);
+                    self.lock().undelivered.remove(&number);
+                    shielded(move || drop(event));
+                    self.run_ready();
+                }
+            }
+        }
+    }
+
+    fn call(&self, event: &V, listeners: Vec<Attached<V>>) {
+        for Attached { live, listener, .. } in listeners {
+            // A listener that detached itself is dropped here, and what it
+            // captured is the caller's code too: that may panic as well.
+            let called = catch_unwind(AssertUnwindSafe(move || {
                 // Detached since the list was copied, perhaps by a listener
                 // called for this very event.
-                if !live.load(Ordering::Acquire) {
-                    continue;
-                }
-                let event = &event;
-                // A listener that detached itself is dropped here, and what it
-                // captured is the caller's code too: that may panic as well.
-                let called = catch_unwind(AssertUnwindSafe(move || {
+                if live.load(Ordering::Acquire) {
                     listener(event);
-                    drop(listener);
-                }));
-                if let Err(payload) = called {
-                    self.panics.fetch_add(1, Ordering::Relaxed);
-                    drop_quietly(payload);
                 }
+                drop(listener);
+            }));
+            if let Err(payload) = called {
+                self.panics.fetch_add(1, Ordering::Relaxed);
+                drop_quietly(payload);
             }
+        }
+    }
+
+    /// Runs what no longer waits for an event.
+    fn run_ready(&self) {
+        loop {
+            let then = {
+                let mut state = self.lock();
+                let first = state.undelivered.first().copied();
+                let ready = state
+                    .thens
+                    .front()
+                    .is_some_and(|(barrier, _)| first.is_none_or(|first| first >= *barrier));
+                ready.then(|| state.thens.pop_front()).flatten()
+            };
+            let Some((_, then)) = then else { return };
+            shielded(then);
         }
     }
 
@@ -612,12 +714,10 @@ impl<V: Send + 'static> Hub<V> {
     }
 }
 
-/// Marks the hub idle again when a delivery unwinds.
-struct Busy<'a, V: Send + 'static>(&'a Hub<V>);
-
-impl<V: Send + 'static> Drop for Busy<'_, V> {
-    fn drop(&mut self) {
-        self.0.lock().delivering = false;
+/// Runs what may call the caller's code, and ends a panic of it here.
+fn shielded(run: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(run)) {
+        drop_quietly(payload);
     }
 }
 

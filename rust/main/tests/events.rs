@@ -487,25 +487,17 @@ fn closed_waits_for_the_last_events() {
     assert_eq!(seen.all(), ["finished", "closed"]);
 }
 
-// OB-001, OB-010's order half: on several threads listener calls never overlap,
-// every job reports queued, started, finished in that order, time never goes
-// back, and the running count rebuilt from the events stays within the ceiling
+// OB-001, D-268: every thread delivers what it committed, so listener calls may
+// overlap and no order across threads is promised; by the time `closed`
+// resolves every event has been delivered, each exactly once
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn threads_see_events_one_at_a_time_and_in_commit_order() {
+async fn closed_resolves_once_every_thread_delivered_its_events() {
     const JOBS: usize = 2_000;
-    let inside = Arc::new(AtomicUsize::new(0));
-    let overlaps = Arc::new(AtomicUsize::new(0));
     let log = Log::<ControllerEvent>::default();
-    let (entered, overlapped, sink) = (Arc::clone(&inside), Arc::clone(&overlaps), log.clone());
+    let sink = log.clone();
     let limit = RateController::builder(4)
         .max_queued(JOBS)
-        .on_event(move |event| {
-            if entered.fetch_add(1, Ordering::SeqCst) != 0 {
-                overlapped.fetch_add(1, Ordering::SeqCst);
-            }
-            sink.push(event.clone());
-            entered.fetch_sub(1, Ordering::SeqCst);
-        })
+        .on_event(move |event| sink.push(event.clone()))
         .build()
         .unwrap();
     let jobs: Vec<_> = (0..JOBS)
@@ -524,31 +516,169 @@ async fn threads_see_events_one_at_a_time_and_in_commit_order() {
         .await
         .unwrap();
 
-    let all = log.all();
-    assert_eq!(kind(all.last().unwrap()), "state", "closed() came first");
-    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
-    let mut stage: HashMap<String, u8> = HashMap::new();
-    let (mut running, mut last) = (0_i32, None);
-    for event in all {
-        let next = match kind(&event) {
-            "queued" => 1,
-            "started" => 2,
-            "finished" => 3,
-            _ => continue,
-        };
-        running += i32::from(next == 2) - i32::from(next == 3);
-        assert!((0..=4).contains(&running));
-        assert!(last.is_none_or(|last| last <= event.occurred_at()));
-        last = Some(event.occurred_at());
-        let (ControllerEvent::JobQueued { job_id, .. }
-        | ControllerEvent::JobStarted { job_id, .. }
-        | ControllerEvent::JobFinished { job_id, .. }) = event
-        else {
-            unreachable!()
-        };
-        let old = stage.insert(job_id.to_string(), next).unwrap_or(0);
-        assert!(old < next && (next != 3 || old == 2), "{old} -> {next}");
+    let mut seen: HashMap<(&str, String), usize> = HashMap::new();
+    for event in log.all() {
+        let name = kind(&event);
+        if let ControllerEvent::JobStarted { job_id, .. }
+        | ControllerEvent::JobFinished { job_id, .. } = event
+        {
+            *seen.entry((name, job_id.to_string())).or_default() += 1;
+        }
     }
-    assert_eq!(stage.len(), JOBS);
-    assert!(stage.values().all(|stage| *stage == 3));
+    assert_eq!(seen.len(), JOBS * 2);
+    assert!(seen.values().all(|times| *times == 1));
+    let states = log
+        .all()
+        .iter()
+        .filter(|each| kind(each) == "state")
+        .count();
+    assert_eq!(states, 3, "running, draining, closed");
+}
+
+// OB-001, D-268: a listener that is slow holds the caller whose event it is
+// given, and nobody else: nothing waits in a queue for it
+#[test]
+fn a_slow_listener_holds_only_the_caller_that_committed_the_event() {
+    let limit = RateController::builder(4).build().unwrap();
+    let seen = Log::default();
+    let (entered, was_entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (sink, released) = (seen.clone(), Mutex::new(released));
+    limit
+        .subscribe(move |event| {
+            if let ControllerEvent::JobFinished { job_id, .. } = event {
+                if job_id.to_string() == "slow" {
+                    entered.send(()).unwrap();
+                    let released = released.lock().unwrap();
+                    released.recv_timeout(PATIENCE).unwrap();
+                }
+                sink.push(job_id.to_string());
+            }
+        })
+        .detach();
+    let other = limit.clone();
+    let slow = std::thread::spawn(move || {
+        let options = JobOptions::new().id("slow");
+        futures::executor::block_on(other.run_with(options, ok()))
+    });
+    was_entered.recv_timeout(PATIENCE).unwrap();
+    for _ in 0..100 {
+        let options = JobOptions::new().id("quick");
+        futures::executor::block_on(limit.run_with(options, ok())).unwrap();
+    }
+    assert_eq!(seen.all().len(), 100, "events waited for the slow listener");
+    release.send(()).unwrap();
+    slow.join().unwrap().unwrap();
+    assert_eq!(seen.all().len(), 101);
+}
+
+// OB-001, D-268: what a listener's own calls cause is delivered after it
+// returns, so a listener that calls back does not recurse
+#[tokio::test]
+async fn a_listener_that_calls_back_is_not_entered_again() {
+    const CALLS: usize = 10_000;
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&limit).await;
+    let depth = Arc::new(AtomicUsize::new(0));
+    let deepest = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let (inside, most, count) = (depth, Arc::clone(&deepest), Arc::clone(&refused));
+    let again = limit.clone();
+    limit
+        .subscribe(move |event| {
+            if !matches!(event, ControllerEvent::JobRejected { .. }) {
+                return;
+            }
+            most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            if count.fetch_add(1, Ordering::SeqCst) < CALLS {
+                let mut call = std::pin::pin!(again.run(ok()));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(call.as_mut().poll(&mut cx).is_ready(), "refused at once");
+            }
+            inside.fetch_sub(1, Ordering::SeqCst);
+        })
+        .detach();
+    let mut first = std::pin::pin!(limit.run(ok()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(refused.load(Ordering::SeqCst), CALLS + 1);
+    assert_eq!(deepest.load(Ordering::SeqCst), 1);
+    held.finish(()).await;
+}
+
+// LC-005, D-268: `closed` also waits for an event that another thread
+// committed before the end and has not delivered yet
+#[test]
+fn closed_waits_for_an_earlier_event_of_another_thread() {
+    let limit = one_slot();
+    let (entered, was_entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    limit
+        .subscribe(move |event| {
+            if matches!(event, ControllerEvent::JobFinished { .. }) {
+                entered.send(()).unwrap();
+                let released = released.lock().unwrap();
+                released.recv_timeout(PATIENCE).unwrap();
+            }
+        })
+        .detach();
+    let other = limit.clone();
+    let slow = std::thread::spawn(move || futures::executor::block_on(other.run(ok())));
+    was_entered.recv_timeout(PATIENCE).unwrap();
+    // Nothing is in flight, so this thread commits the end and delivers it.
+    limit.close(Shutdown::Drain);
+    assert_eq!(limit.snapshot().state, ControllerState::Closed);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut closed = std::pin::pin!(limit.closed());
+    assert!(closed.as_mut().poll(&mut cx).is_pending());
+    release.send(()).unwrap();
+    slow.join().unwrap().unwrap();
+    assert!(closed.as_mut().poll(&mut cx).is_ready());
+}
+
+// D-268: a job is woken only after the listeners were told that it started
+#[test]
+fn a_job_is_woken_after_its_start_was_announced() {
+    struct Woken {
+        announced: Arc<AtomicBool>,
+        told_first: Mutex<Option<bool>>,
+    }
+    impl futures::task::ArcWake for Woken {
+        fn wake_by_ref(this: &Arc<Self>) {
+            let announced = this.announced.load(Ordering::SeqCst);
+            this.told_first.lock().unwrap().get_or_insert(announced);
+        }
+    }
+    let limit = RateController::builder(1).max_queued(1).build().unwrap();
+    let announced = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&announced);
+    limit
+        .subscribe(move |event| {
+            if let ControllerEvent::JobStarted { job_id, .. } = event {
+                if job_id.to_string() == "second" {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+        .detach();
+    let (open, gate) = oneshot::channel::<()>();
+    let mut first = std::pin::pin!(limit.run(async move {
+        let _ = gate.await;
+        Ok::<_, Infallible>(())
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let woken = Arc::new(Woken {
+        announced,
+        told_first: Mutex::new(None),
+    });
+    let waker = futures::task::waker(Arc::clone(&woken));
+    let options = JobOptions::new().id("second");
+    let mut second = std::pin::pin!(limit.run_with(options, ok()));
+    let mut second_cx = Context::from_waker(&waker);
+    assert!(second.as_mut().poll(&mut second_cx).is_pending());
+    open.send(()).unwrap();
+    assert!(first.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(*woken.told_first.lock().unwrap(), Some(true));
 }

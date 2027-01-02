@@ -188,8 +188,8 @@ impl<K: DynamicKey> Owner<K> {
         };
         drop(groups);
         if let Some(closer) = closer {
-            // Behind the last event, so that `closed()` resolves only once the
-            // listeners have seen everything, whichever thread delivers.
+            // Behind every event so far, so that `closed()` resolves only once
+            // the listeners have seen everything, whichever thread delivers it.
             self.config.hub.push_then(move || {
                 let _ = closer.complete(());
             });

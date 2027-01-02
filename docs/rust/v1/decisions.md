@@ -2005,15 +2005,17 @@ closures registered with `on_event(..)` on the builder (sees every event from
 the first) or `subscribe(..)` at runtime, which returns an RAII
 `Subscription`.
 
-Delivery is serialized per utility. Each commit appends its events to the
-utility's delivery queue while the change is committed (so queue order is
-commit order); after releasing every internal lock, the committing thread
-drains the queue unless another thread is already draining it, in which case
-that thread delivers these events too. Listeners of one utility never run
-concurrently, see events in commit order, and may call back into the utility
-(`snapshot`, `run`, `close`) without deadlock: their own events are queued and
-delivered after they return, never recursively. Each listener call is wrapped
-in `catch_unwind`; with `panic = "unwind"` a panicking listener is counted in
+Each thread delivers what it committed
+([D-268](../../decisions.md#d-268-rust-calls-listeners-on-the-thread-that-committed-the-event)):
+the events of a commit are queued for the committing thread, which calls the
+listeners after releasing every internal lock. There is no shared delivery
+queue, so listeners of one utility may run on several threads at once, and no
+order across threads is promised. A listener may call back into the utility
+(`snapshot`, `run`, `close`): no lock is held, and the events of its own call
+are delivered after it returns, never recursively. A job is woken after its
+start was announced, and `closed()` resolves after every earlier event was
+delivered. Each listener call is wrapped in `catch_unwind`; with
+`panic = "unwind"` a panicking listener is counted in
 `snapshot().listener_panics` and never affects the job or other listeners
 (with `panic = "abort"` it aborts, like any panic).
 
@@ -2030,13 +2032,12 @@ shows the explicit bounded-channel bridge and its loss accounting. `tracing`,
 
 ### Why
 
-- **Nothing can be lost.** A callback runs right after the state change. Events
-  committed while another thread is delivering wait in that thread's queue,
-  which has no bound. A channel or a stream needs a buffer between the
-  commit and the reader: bounded, it drops events when the reader is slow
-  (broadcast reports them as `Lagged`); unbounded, it grows. For
-  `DeferredRetryQueue`, whose `Finished` event *is* the outcome, a dropped
-  event is a lost result.
+- **Nothing can be lost.** A callback runs right after the state change, on the
+  thread that made it, so no event waits behind another thread's listener. A
+  channel or a stream needs a buffer between the commit and the reader:
+  bounded, it drops events when the reader is slow (broadcast reports them as
+  `Lagged`); unbounded, it grows. For `DeferredRetryQueue`, whose `Finished`
+  event *is* the outcome, a dropped event is a lost result.
 - **One direction is free, the other is impossible.** Turning callbacks into a
   channel takes ten lines and counts what it drops
   ([observability.md](./observability.md#forward-events-to-an-async-consumer));
@@ -2048,13 +2049,11 @@ shows the explicit bounded-channel bridge and its loss accounting. `tracing`,
 
 ### Consequences
 
-- Listeners must be cheap and must not block; a slow listener delays every
-  later event of its utility. The docs say "hand off to a channel or a task
-  for slow work".
-- An event may be delivered by a thread other than the one whose call
-  committed it, when another thread is mid-delivery; on a `current_thread`
-  runtime the committing call always delivers its own events before
-  returning.
+- Listeners must be cheap and must not block; a slow listener holds up the
+  callers whose events it is given. The docs say "hand off to a channel or a
+  task for slow work".
+- Listeners must tolerate being called on several threads at once, and events
+  out of order. TypeScript promises both the opposite.
 
 ### What would change this decision
 

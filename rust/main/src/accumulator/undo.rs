@@ -66,6 +66,8 @@ where
             job_ids,
             error,
         });
+        // The thread that queued it delivers it, and nobody else would.
+        inner.hub.deliver();
     }
 }
 
