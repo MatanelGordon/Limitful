@@ -36,10 +36,10 @@ func newTenantGate(plans func(string) plan, reg prometheus.Registerer, log *slog
 		// both "4 at once" and "600 per minute" needs two controllers and
 		// nested gates that "do not acquire atomically".
 		if p.PerMinute > 0 {
-			return limitful.ThroughputGroup(p.PerMinute, time.Minute, limitful.SlidingWindow(), 32,
+			return limitful.ThroughputGroup(p.PerMinute, time.Minute, limitful.SlidingWindow(), limitful.MaxQueued(32),
 				limitful.WithExecutionTimeout(5*time.Second))
 		}
-		return limitful.ConcurrencyGroup(p.Concurrency, 32,
+		return limitful.ConcurrencyGroup(p.Concurrency, limitful.MaxQueued(32),
 			limitful.WithQueueWaitTimeout(time.Second), limitful.WithExecutionTimeout(5*time.Second))
 	}
 	key := func(tenant string) string { return tenant }
@@ -60,16 +60,26 @@ func throttle(gate *limitful.DynamicGroupController[string, string], next http.H
 			http.Error(w, "missing tenant", http.StatusBadRequest)
 			return
 		}
-		started := false
+		finished := make(chan struct{})
 		err := gate.For(tenant).Do(r.Context(), func(work context.Context) error {
-			started = true
-			// FRICTION: work drops client-disconnect cancellation, so a
-			// long handler keeps its tenant slot after the client leaves.
+			defer close(finished)
 			next.ServeHTTP(w, r.WithContext(work))
 			return nil
 		})
-		if err == nil || started {
+		if err == nil {
 			return
+		}
+		if _, ok := errors.AsType[*limitful.PanicError](err); ok {
+			panic(http.ErrAbortHandler) // next may have written already
+		}
+		if e, ok := err.(*limitful.Error); ok {
+			switch e.Stage {
+			case limitful.Executing:
+				<-finished // the client left and next still uses w
+				return
+			case limitful.Execution:
+				return // next ran; never write twice
+			}
 		}
 		switch {
 		case errors.Is(err, limitful.ErrQueueFull), errors.Is(err, limitful.ErrWaitingRoomFull),

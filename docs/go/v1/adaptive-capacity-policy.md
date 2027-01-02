@@ -2,33 +2,59 @@
 
 ## Quick start
 
-Adaptation is off until requested. This pure policy asks a rate controller
-to reduce its target when a caller has classified a throttle response.
+Adaptation is off until requested. With a policy attached, **the number you
+give a controller is its hard ceiling**, and the policy chooses the limit in
+force below it ([D-266](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings)).
+This gate normally allows 100 uploads per minute and up to 120 under sustained
+demand.
 
 ```go
 package examples
 
 import (
+	"log/slog"
+	"time"
+
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-func protect(s limitful.Observation) limitful.CapacityProposal {
-	if s.Throttled > 0 {
-		return limitful.CapacityProposal{Target: max(1, s.Nominal/2), Reason: "pressure"}
+func uploads(log *slog.Logger) (*limitful.ThroughputController, error) {
+	c, err := limitful.NewThroughputController(120, time.Minute, limitful.SlidingWindow(),
+		limitful.WithMaxQueued(200), limitful.WithAdaptive(limitful.DefaultOverclockPolicy(100)))
+	if err != nil {
+		return nil, err
 	}
-	return limitful.CapacityProposal{Target: s.Nominal, Reason: "normal"}
+	for _, w := range c.Warnings() {
+		log.Warn("upload gate settings", "setting", w.Setting, "problem", w.Message)
+	}
+	return c, nil
 }
 ```
 
+`DefaultOverclockPolicy(nominal)` states only the normal value. It rises to the
+ceiling after sustained utilization, throughput and real demand; one busy
+sample is not enough.
+
 ## How it behaves
 
-`AdaptiveCapacityPolicy` is `func(Observation) CapacityProposal`. The
-[controller validates and clamps](../../utilities/adaptive-capacity-policy.md)
-every result outside scheduling locks. Rate never exceeds N; workers never
-exceed owner or worker bounds. Only throughput can exceed nominal, with
-explicit consent and an absolute maximum. Quota and other gates still win.
+`AdaptiveCapacityPolicy` is an interface with two methods, both pure:
 
-The policy receives one consistent sample, not a live statistics handle:
+| Method | Called | Returns |
+| --- | --- | --- |
+| `Propose(Observation) CapacityProposal` | At each evaluation | The limit the policy wants now |
+| `Check(ceiling int) []ConfigWarning` | Once, by the constructor | Settings that make no sense for this ceiling |
+
+The [controller validates and clamps](../../utilities/adaptive-capacity-policy.md)
+every proposal outside scheduling locks, so no policy can raise the ceiling.
+Quota and other gates still win.
+
+A setup that can run but makes no sense is a warning, not an error: with a
+nominal of 120 and a ceiling of 100 there is no room to overclock, and the gate
+runs at 100. `Warnings() []ConfigWarning` on rate and throughput controllers
+returns what the check found. Limitful does not log it, so read it at startup.
+`ParallelWorkers` does not accept a policy yet.
+
+`Propose` receives one consistent sample, not a live statistics handle:
 
 | `Observation` fields | Type and unit |
 | --- | --- |
@@ -38,7 +64,9 @@ The policy receives one consistent sample, not a live statistics handle:
 | `Interval` | `time.Duration`, sample length |
 | `Safe`, `Fresh` | `bool`, cached safety and validity flags |
 
-Return `CapacityProposal{Target: int, Reason: string}` in the owner's units.
+`Nominal` is the value given to `DefaultOverclockPolicy`, and the controller's
+own number with any other policy. Return
+`CapacityProposal{Target: int, Reason: string}` in the owner's units.
 
 ## Recipes
 
@@ -72,10 +100,11 @@ func classify(quota, invalid error) func(error) limitful.OutcomeClass {
 }
 ```
 
-### Inject an application policy
+### Write a policy as a function
 
-Supply the two functions independently. The classifier records meaning;
-the policy proposes a target. Neither changes what the caller receives.
+`AdaptiveCapacityFunc` adapts a function that has nothing to warn about. The
+classifier records what a failure means; the policy proposes a limit. Neither
+changes what the caller receives.
 
 ```go
 package examples
@@ -84,31 +113,53 @@ import (
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-func payments(policy limitful.AdaptiveCapacityPolicy, classify func(error) limitful.OutcomeClass) (*limitful.RateController, error) {
+func payments(classify func(error) limitful.OutcomeClass) (*limitful.RateController, error) {
+	protect := limitful.AdaptiveCapacityFunc(func(o limitful.Observation) limitful.CapacityProposal {
+		if o.Throttled > 0 {
+			return limitful.CapacityProposal{Target: max(o.Minimum, o.Effective/2), Reason: "pressure"}
+		}
+		return limitful.CapacityProposal{Target: o.Nominal, Reason: "normal"}
+	})
 	return limitful.NewRateController(12, limitful.WithMaxQueued(240),
-		limitful.WithAdaptive(policy), limitful.WithClassify(classify))
+		limitful.WithAdaptive(protect), limitful.WithClassify(classify))
 }
 ```
 
-### Allow bounded throughput headroom
+### Write a policy that checks its own settings
 
-Opt in twice: choose the preset and authorize at most 120 credits instead
-of 100. The preset jumps to the maximum only after sustained utilization,
-throughput and real demand. A single busy sample is insufficient.
+Implement the interface when the policy has numbers that can contradict the
+controller's. `Setting` names what to fix; `Message` says what happens instead.
 
 ```go
 package examples
 
 import (
-	"time"
+	"fmt"
 
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-func uploads() (*limitful.ThroughputController, error) {
-	return limitful.NewThroughputController(100, time.Minute, limitful.SlidingWindow(),
-		limitful.WithMaxQueued(200), limitful.WithAdaptive(limitful.DefaultOverclockPolicy()),
-		limitful.WithOverclock(120))
+// nightly allows more work while the shop is closed.
+type nightly struct {
+	day    int
+	closed func() bool
+}
+
+func (p nightly) Propose(o limitful.Observation) limitful.CapacityProposal {
+	if p.closed() {
+		return limitful.CapacityProposal{Target: o.Maximum, Reason: "night"}
+	}
+	return limitful.CapacityProposal{Target: p.day, Reason: "day"}
+}
+
+func (p nightly) Check(ceiling int) []limitful.ConfigWarning {
+	if p.day < ceiling {
+		return nil
+	}
+	return []limitful.ConfigWarning{{
+		Setting: "nightly.day",
+		Message: fmt.Sprintf("%d is not below the limit %d, so nights are no faster", p.day, ceiling),
+	}}
 }
 ```
 
@@ -116,11 +167,10 @@ func uploads() (*limitful.ThroughputController, error) {
 
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `WithAdaptive` | `AdaptiveCapacityPolicy` | absent | Pure proposal over normalized input |
+| `WithAdaptive` | `AdaptiveCapacityPolicy` | absent | The controller's own number stays the hard ceiling |
+| `DefaultOverclockPolicy` | `nominal int` | — | The shipped policy; jumps from nominal to the ceiling and back |
 | `WithClassify` | `func(error) OutcomeClass` | no inferred pressure | `Success`, `Throttled`, `Overloaded`, `TransientFailure`, `CallerError`, `Ignore` |
-| `WithOverclock` | `int` | disabled | Throughput-only explicit absolute maximum |
 | `WithSafety` | `func() (safe, fresh bool)` | absent | Cached safe and fresh flags, never remote I/O |
-| Preset ramp | preset behavior | jump to maximum | No implicit overclock |
 | Dwell, cooldown, stale limits and thresholds | durations and ratios | [Undecided](../../utilities/adaptive-capacity-policy.md#open-items) | Distinct enter/exit boundaries, hysteresis |
 
 ## Errors and outcomes
@@ -154,7 +204,7 @@ work or resets queue deadlines.
 
 Use `WithSafety(safety(p))` with a [Probe](probe.md). A retry predicate may
 use the same domain classification, but a retryable blip need not lower
-capacity. Keep [Retry](retry-decorator.md) outside the controlled call.
+capacity.
 Here stale health prevents an increase even when there is plenty of demand.
 
 ```go
@@ -167,9 +217,8 @@ import (
 )
 
 func guarded(p *limitful.Probe[bool]) (*limitful.ThroughputController, error) {
-	return limitful.NewThroughputController(100, time.Minute, limitful.SlidingWindow(),
-		limitful.WithMaxQueued(200), limitful.WithAdaptive(limitful.DefaultOverclockPolicy()),
-		limitful.WithOverclock(120),
+	return limitful.NewThroughputController(120, time.Minute, limitful.SlidingWindow(),
+		limitful.WithMaxQueued(200), limitful.WithAdaptive(limitful.DefaultOverclockPolicy(100)),
 		limitful.WithSafety(func() (bool, bool) {
 			s := p.Snapshot()
 			return s.HasValue && s.Value, s.HasValue && s.IsFresh
@@ -201,9 +250,9 @@ import (
 
 func TestHardCeiling(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, err := limitful.NewRateController(1, limitful.WithMaxQueued(1), limitful.WithAdaptive(func(limitful.Observation) limitful.CapacityProposal {
+		c, err := limitful.NewRateController(1, limitful.WithMaxQueued(1), limitful.WithAdaptive(limitful.AdaptiveCapacityFunc(func(limitful.Observation) limitful.CapacityProposal {
 			return limitful.CapacityProposal{Target: 20, Reason: "demand"}
-		}))
+		})))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,4 +274,4 @@ func TestHardCeiling(t *testing.T) {
 
 | TypeScript | C# | Go |
 | --- | --- | --- |
-| Proposal union | Function injection convention | [Pure function and value proposal](decisions.md#go-018-how-much-of-effect-translates) |
+| Proposal union | Function injection convention | [Interface with a check, or an adapted function](../../decisions.md#d-266-the-controllers-number-is-the-ceiling-and-policies-report-warnings) |
