@@ -71,6 +71,11 @@ for ten. A short burst (1,000 rows drain in 10 s) never qualifies.
   has dwell, expiry and cooldown. A minimum hold time between ordinary
   adjustments is `Undecided`
   ([open item](../../utilities/adaptive-capacity-policy.md#open-items)).
+- **A live change of the limit does not overrule the policy.** The effective
+  limit is what the policy last asked for, within the new ceiling, or the
+  nominal value if it has asked for nothing since it last returned to nominal.
+  So a ceiling that dips and comes back gives the policy's own value again, not
+  the ceiling. After shutdown starts, a change never raises the limit.
 - **A setup that can run but makes no sense is a warning, not an error.** The
   controller's constructor calls `policy.check(ceiling)` and reports each
   message it returns as a `LimitfulWarning`. A nominal value at or above the
@@ -106,7 +111,7 @@ release may change them.
 | Safety veto | A `safety` reading above 0.8 |
 | Dependency pressure | A `throttled` or `overloaded` outcome ends or blocks the overclock; the preset never goes below nominal |
 | Missed samples | Samples more than 1.5 intervals apart restart the dwell |
-| Longest overclock | Ends at the last sample that fits in `max_duration`, so it is never overrun but can end up to one interval early. A `max_duration` under one interval lasts one interval, with a warning |
+| Longest overclock | Ends at the last sample that fits in `max_duration`: it can end up to one interval early, and overrun at most by the lateness of one sample. A `max_duration` under one interval lasts one interval, with a warning |
 | Cooldown | `cooldown`, counted from when the overclock ended |
 
 An overclock also ends when the controller is found idle at a sampling tick.
@@ -117,13 +122,13 @@ An overclock also ends when the controller is found idle at a sampling tick.
 
 ```python
 import asyncio
+from dataclasses import dataclass
 
 import httpx
 
 from limitful import (
     AdaptiveSample,
     CapacityProposal,
-    Keep,
     Nominal,
     OutcomeClass,
     RateController,
@@ -142,22 +147,34 @@ def classify(error: Exception) -> OutcomeClass:
     return "transient-failure"
 
 
-def back_off(calm_samples: int, sample: AdaptiveSample) -> tuple[int, CapacityProposal]:
+@dataclass(frozen=True)
+class Backoff:
+    target: int | None = None  # the reduced limit held; None: the configured one
+    calm: int = 0
+
+
+def back_off(state: Backoff, sample: AdaptiveSample) -> tuple[Backoff, CapacityProposal]:
     pressure = sample.outcomes.get("throttled", 0) + sample.outcomes.get("overloaded", 0)
     if pressure:
-        return 0, SetCapacity(max(sample.minimum, sample.effective // 2), "downstream-throttled")
-    if calm_samples >= 10 and sample.effective < sample.nominal:
-        return 0, SetCapacity(sample.effective + 1, "recovering")
-    if sample.effective == sample.nominal:
-        return calm_samples, Nominal("steady")
-    return calm_samples + 1, Keep("waiting-for-calm")
+        target = max(sample.minimum, sample.effective // 2)
+        return Backoff(target), SetCapacity(target, "downstream-throttled")
+    if state.target is None:
+        return state, Nominal("steady")
+    if state.target >= sample.nominal:
+        # A ceiling holds the limit down: calm here says nothing about more.
+        return Backoff(state.target), SetCapacity(state.target, "held-by-ceiling")
+    if state.calm < 9:
+        return Backoff(state.target, state.calm + 1), SetCapacity(state.target, "waiting-for-calm")
+    if state.target + 1 >= sample.nominal:
+        return Backoff(), Nominal("recovered")
+    return Backoff(state.target + 1), SetCapacity(state.target + 1, "recovering")
 
 
 async def main() -> None:
     search = RateController(
         32,  # the ceiling; with no nominal value the controller also starts here
         max_queued=1_000,
-        adaptive=adaptive_policy(back_off, initial=0, evaluate_every=1.0),
+        adaptive=adaptive_policy(back_off, initial=Backoff(), evaluate_every=1.0),
         classify=classify,
     )
     async with httpx.AsyncClient() as http, search:
@@ -173,7 +190,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Halve quickly, recover by one per ten calm samples: fast down, slow up.
+Halve quickly, recover by one per ten calm samples: fast down, slow up. The
+policy remembers its own reduced target, so a lowered ceiling that meets it does
+not look like recovery.
 
 ### Overclock with a safety veto from a Probe
 
@@ -294,6 +313,9 @@ A policy satisfies the `AdaptiveCapacityPolicy` protocol with five members:
 | `evaluate_every` | Sampling interval |
 | `initial_state()` | The first state |
 | `__call__(state, sample)` | Returns `(state, proposal)` |
+
+When you write one: `Nominal` means "the configured limit is right", so do not
+return it only because the current limit equals the ceiling.
 
 ## Errors and outcomes
 
