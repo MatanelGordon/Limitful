@@ -255,15 +255,45 @@ describe("very many open releases in all groups together", () => {
     expect(good.held).toBe(0);
   });
 
-  // SP-018: a slot that is surely taken matters more than one that may be
-  it("gives up releases of claims without an answer first", async () => {
+  // SP-018: large groups make room, not a small one that has waited longer
+  it("keeps the releases of a small group after an outage", async () => {
+    const { broken, fill, leave, repair } = setupMany(20);
+    await leave("small", 2);
+    await fill();
+    await repair();
+    expect(broken[0]?.held).toBe(0);
+  });
+
+  // SP-018: a release of a claim without an answer is repeated too
+  it("repeats the release of a small group whose claim failed", async () => {
     const { clock, fill, good, run } = setupMany(20);
+    await fill();
+    const claim = good.claim;
+    // The backend grants, but its answer is lost.
+    good.claim = async (request, options) => {
+      await claim(request, options);
+      throw new Error("timeout");
+    };
     good.onRelease = down;
     await run(call(0, "good")).orThrow();
-    await fill("dead");
+    good.claim = claim;
     good.onRelease = undefined;
     await clock.advance(10_000);
+    expect(good.releases.length).toBeGreaterThan(1);
     expect(good.held).toBe(0);
+  });
+
+  // SP-018: a slot that is surely taken matters more than one that may be
+  it("gives up claims without an answer first within a scope", async () => {
+    const { broken, leave, repair } = setupMany(20);
+    // One release of a granted claim, older than all others of its scope.
+    await leave("mixed", 1);
+    const mixed = broken[0];
+    if (mixed !== undefined) mixed.onClaim = down;
+    await leave("mixed", 999);
+    for (let key = 0; key < 4; key++) await leave(`full${key}`, 900);
+    await repair();
+    expect(mixed?.held).toBe(0);
   });
 
   // SP-018: the open releases stay bounded, also when keys come and go
@@ -282,6 +312,8 @@ describe("very many open releases in all groups together", () => {
       String(it.error).includes("Gave up"),
     );
     expect(givenUp).toHaveLength(6_000 - 4_096);
+    // A group that has nothing open any more does not stay degraded.
+    expect(ofType("synchronization-recovered")).toHaveLength(6_000 - 4_096);
     // A group with nothing left to give back is gone.
     await clock.advance(5 * TTL);
     expect(broken.filter((it) => it.listeners > 0)).toHaveLength(4_096);
