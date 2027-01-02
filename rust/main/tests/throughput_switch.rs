@@ -215,7 +215,7 @@ async fn an_unknown_rule_stays_unknown_when_the_limit_is_raised() {
         0,
         "nobody knows how many ran before 4 s"
     );
-    clock.jump(SECOND * 19 - MS);
+    clock.jump((SECOND * 19).saturating_sub(MS));
     assert_eq!(start_now(&pace, 200), 0);
     // 20 s after the one-a-second rule took over. The limit of 2 that the last
     // update replaced holds for one more of its periods.

@@ -776,7 +776,7 @@ async fn a_look_at_the_controller_is_not_undone_by_an_older_reading() {
             }
         });
         assert_eq!(start_now(&pace, 1), 1);
-        clock.clock.jump(period - MS);
+        clock.clock.jump(period.saturating_sub(MS));
         let read_earlier = clock.now();
         clock.clock.jump(MS * 500);
         look(&pace);

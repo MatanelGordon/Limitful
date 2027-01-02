@@ -36,7 +36,10 @@ const FIXED: ThroughputStrategy = ThroughputStrategy::FixedWindow;
 /// A clock moved by hand. `ManualClock` yields many times at every step, which
 /// is too slow for the millions of steps made here.
 #[derive(Clone)]
-struct Hand(Arc<Mutex<(Instant, Vec<(Instant, Waker)>)>>);
+struct Hand(Arc<Mutex<Time>>);
+
+/// The time, and who waits for a later one.
+type Time = (Instant, Vec<(Instant, Waker)>);
 
 impl Hand {
     /// Moves time and lets the tasks run that waited for no more than that.
@@ -225,7 +228,7 @@ impl Book {
     fn trailing(&self, at: Duration, rule: Rule) {
         let recent = self.starts.iter().rev();
         let spent: u32 = recent
-            .take_while(|(each, _)| at - *each < rule.per)
+            .take_while(|(each, _)| at.saturating_sub(*each) < rule.per)
             .map(|(_, cost)| cost)
             .sum();
         self.require(
@@ -235,7 +238,7 @@ impl Book {
     }
 
     fn window(&self, at: Duration, rule: Rule) {
-        let number = |at: Duration| (at - self.since).as_nanos() / rule.per.as_nanos();
+        let number = |at: Duration| at.saturating_sub(self.since).as_nanos() / rule.per.as_nanos();
         let mine: u32 = self
             .own
             .iter()
@@ -254,7 +257,7 @@ impl Book {
             let reach = rule.per.min(before.per);
             let recent = self.starts.iter().rev();
             let spent: u32 = recent
-                .take_while(|(each, _)| *each >= self.since || self.since - *each < reach)
+                .take_while(|(each, _)| self.since.saturating_sub(*each) < reach)
                 .map(|(_, cost)| cost)
                 .sum();
             self.require(
