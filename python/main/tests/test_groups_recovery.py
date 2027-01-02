@@ -108,6 +108,25 @@ def test_repeated_refusals_reach_every_group() -> None:
     assert harness.table.next_expiry() == 1.0 + TTL
 
 
+def test_below_the_limit_nothing_looks_for_a_missed_end_and_no_timer_runs() -> None:
+    # The package docstring tells a controller not to rely on the look-again.
+    harness = Harness(max_active_groups=100)
+    child = harness.start("stuck", 0.0)
+    child.work = 0  # it ended, and nobody told the table
+    before = child.idle_reads
+
+    for number in range(20):
+        harness.start(str(number), TTL * number)
+
+    assert child.idle_reads == before
+    assert harness.table.next_expiry() is None
+
+    harness.finish("0", 200.0)  # another group now waits to expire: the timer runs
+    harness.table.expire(200.0 + TTL)
+
+    assert harness.table.next_expiry() == 200.0 + TTL + TTL  # and that sweep found it
+
+
 # --- closing while a group is being made -------------------------------------
 
 
