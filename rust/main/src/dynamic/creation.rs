@@ -1,39 +1,65 @@
-//! One creation of a child at a time for each key, without a lock around the
-//! caller's `configure_group`.
+//! Creating the child of a key: one creation at a time for each key, with no
+//! lock around the caller's `configure_group`, and nothing evicted before a
+//! usable policy exists.
 
 use std::{
+    cell::Cell,
     sync::{Arc, Condvar, Mutex, PoisonError},
-    thread::{self, ThreadId},
 };
 
-use super::registry::{Owner, Registry};
-use crate::DynamicKey;
+use tokio::time::Instant;
+
+use super::{
+    policy::{Blueprint, GroupPolicy},
+    registry::{Creating, Creation, Group, Owner},
+};
+use crate::{
+    ControllerEvent, ControllerState, DynamicKey, Error,
+    engine::{Engine, Parent},
+    error::Refusal,
+};
+
+thread_local! {
+    /// How many `configure_group` calls this thread is inside.
+    static CONFIGURING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Marks this thread as inside `configure_group` until it is dropped, a panic
+/// in that call included.
+struct Configuring;
+
+impl Configuring {
+    fn begin() -> Self {
+        let _ = CONFIGURING.try_with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+
+    /// Whether this thread is inside a `configure_group` call of any dynamic
+    /// controller.
+    fn is_under_way() -> bool {
+        CONFIGURING
+            .try_with(|depth| depth.get() > 0)
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for Configuring {
+    fn drop(&mut self) {
+        let _ = CONFIGURING.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// A child that one thread is creating, for the other threads that want the
 /// same key: they wait for it instead of asking `configure_group` again.
+#[derive(Default)]
 pub(super) struct Pending {
-    by: ThreadId,
     done: Mutex<bool>,
     changed: Condvar,
 }
 
 impl Pending {
-    pub(super) fn new() -> Self {
-        Self {
-            by: thread::current().id(),
-            done: Mutex::new(false),
-            changed: Condvar::new(),
-        }
-    }
-
-    /// Whether this thread is the one creating the child. Waiting would then
-    /// never end: `configure_group` submitted work for its own key.
-    pub(super) fn is_mine(&self) -> bool {
-        self.by == thread::current().id()
-    }
-
     /// Blocks until the creation has ended, whichever way.
-    pub(super) fn wait(&self) {
+    fn wait(&self) {
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         while !*done {
             done = self
@@ -49,32 +75,278 @@ impl Pending {
     }
 }
 
-/// The group slot held while a child is created.
+/// What is held while a child is created: a group slot, or the claim on an
+/// idle group's place.
 ///
-/// Dropping it gives the slot back, unless the child took it, and wakes the
+/// Dropping it gives that back, unless the child took it, and wakes the
 /// threads waiting for the key. That holds for a panic in `configure_group` too.
-pub(super) struct Reservation<'a, K: DynamicKey> {
-    pub(super) owner: &'a Owner<K>,
-    pub(super) key: &'a K,
-    pub(super) pending: Arc<Pending>,
+struct Reservation<'a, K: DynamicKey> {
+    owner: &'a Owner<K>,
+    key: &'a K,
+    pending: Arc<Pending>,
 }
 
 impl<K: DynamicKey> Reservation<'_, K> {
-    /// Gives the slot back. Does nothing the second time.
-    pub(super) fn release(&self, registry: &mut Registry<K>) {
-        let mine = registry
-            .creating
-            .get(self.key)
-            .is_some_and(|pending| Arc::ptr_eq(pending, &self.pending));
-        if mine {
-            registry.creating.remove(self.key);
+    /// Gives the slot or the claim back. Does nothing the second time.
+    fn release(&self, creation: &mut Creation<K>) {
+        let held = creation.creating.get(self.key);
+        if held.is_some_and(|mine| Arc::ptr_eq(&mine.pending, &self.pending)) {
+            let mine = creation.creating.remove(self.key);
+            if let Some(candidate) = mine.and_then(|mine| mine.stands_on) {
+                creation.claimed.remove(&candidate);
+            }
         }
     }
 }
 
 impl<K: DynamicKey> Drop for Reservation<'_, K> {
     fn drop(&mut self) {
-        self.release(&mut self.owner.write());
+        self.release(&mut self.owner.creation());
         self.pending.finish();
+    }
+}
+
+/// What the first locked step of finding a child decided.
+enum Step {
+    Live(Arc<Engine>),
+    /// Another thread is creating the child.
+    Wait(Arc<Pending>),
+    /// This thread creates it, and room is held for it.
+    Create(Arc<Pending>),
+    Full {
+        active_groups: usize,
+    },
+    Closed,
+}
+
+/// What became of a child that was ready to be added.
+enum Added {
+    /// It is live. An idle group that made room for it is dropped by the caller.
+    Live(Option<Group>),
+    /// Shutdown began while the caller's code ran.
+    Closed(Group),
+    /// The idle group it counted on got work meanwhile, and no other is idle.
+    /// With the number of groups that exist.
+    Full(Group, usize),
+}
+
+impl<K: DynamicKey> Owner<K> {
+    /// The child that takes work for `key`, created now if the key has none.
+    ///
+    /// The caller must be ready for the child to have been evicted in the
+    /// meantime, and ask again.
+    pub(super) fn resolve(&self, key: &K) -> Result<Arc<Engine>, Refusal> {
+        loop {
+            if let Some(found) = self.find(key) {
+                return found;
+            }
+            let now = self.config.clock.now();
+            let outcome = match self.begin(key, now) {
+                // A creation delivers its events once the child exists: a
+                // listener that submits work for this key must not find it
+                // half made.
+                Step::Create(pending) => return self.create(key, pending),
+                Step::Live(engine) => Ok(engine),
+                Step::Closed => Err(Error::Closed),
+                Step::Full { active_groups } => Err(self.full(key, now, active_groups)),
+                // The thread that creates the child may itself be waiting for
+                // this one, inside its own `configure_group`.
+                Step::Wait(_) if Configuring::is_under_way() => {
+                    Err(Error::InvalidGroupConfiguration {
+                        group: key.to_string(),
+                        reason: "`configure_group` submitted work for a key that is being \
+                                 configured: its own, or one that another thread is configuring"
+                            .into(),
+                    })
+                }
+                Step::Wait(pending) => {
+                    self.config.hub.deliver();
+                    pending.wait();
+                    continue;
+                }
+            };
+            self.config.hub.deliver();
+            return outcome;
+        }
+    }
+
+    /// Asks the caller's `configure_group` for the policy of `key`, with no
+    /// lock held.
+    pub(super) fn ask(&self, key: &K) -> GroupPolicy {
+        let _configuring = Configuring::begin();
+        (self.config.configure)(key)
+    }
+
+    /// Finds the child of `key`, or holds room for a new one: a free group
+    /// slot, or else the place of an idle group, which stays until the new
+    /// child exists.
+    fn begin(&self, key: &K, now: Instant) -> Step {
+        let mut guard = self.creation();
+        let creation = &mut *guard;
+        let (phase, found, groups) = {
+            let live = self.live();
+            let found = live.groups.get(key);
+            let found = found.map(|group| Arc::clone(&group.engine));
+            (live.phase, found, live.groups.len())
+        };
+        match phase {
+            ControllerState::Created => self.enter(ControllerState::Running, now),
+            ControllerState::Running => {}
+            ControllerState::Draining | ControllerState::Cancelling | ControllerState::Closed => {
+                return Step::Closed;
+            }
+        }
+        if let Some(engine) = found {
+            return Step::Live(engine);
+        }
+        if let Some(other) = creation.creating.get(key) {
+            return Step::Wait(Arc::clone(&other.pending));
+        }
+        let mut stands_on = None;
+        if creation.used(groups) >= self.config.max_active_groups {
+            stands_on = self.evictable(creation, now);
+            if stands_on.is_none() {
+                creation.refusals += 1;
+                return Step::Full {
+                    active_groups: groups,
+                };
+            }
+        }
+        let pending = Arc::new(Pending::default());
+        creation.claimed.extend(stands_on.clone());
+        let creating = Creating {
+            pending: Arc::clone(&pending),
+            stands_on,
+        };
+        creation.creating.insert(key.clone(), creating);
+        Step::Create(pending)
+    }
+
+    /// Asks `configure_group` and adds the child, with no lock held while the
+    /// caller's code runs.
+    fn create(&self, key: &K, pending: Arc<Pending>) -> Result<Arc<Engine>, Refusal> {
+        // Gives the room back and wakes the waiting threads however this ends,
+        // a panic in `configure_group` included.
+        let reservation = Reservation {
+            owner: self,
+            key,
+            pending,
+        };
+        let label = key.to_string();
+        let policy = self.ask(key);
+        let blueprint = match policy.blueprint() {
+            Ok(Some(blueprint)) => blueprint,
+            Ok(None) => return Err(Error::UnmatchedGroup { group: label }),
+            Err(invalid) => {
+                return Err(Error::InvalidGroupConfiguration {
+                    group: label,
+                    reason: invalid.to_string(),
+                });
+            }
+        };
+        let group = self.child(label.into(), &blueprint);
+        let engine = Arc::clone(&group.engine);
+        let now = self.config.clock.now();
+        let added = self.add(&reservation, group, policy, now);
+        drop(reservation);
+        // Whatever is left over is dropped here, outside the locks, with
+        // whatever its policy owned.
+        let outcome = match added {
+            Added::Live(_evicted) => Ok(engine),
+            Added::Closed(_unused) => Err(Error::Closed),
+            Added::Full(_unused, active_groups) => Err(self.full(key, now, active_groups)),
+        };
+        self.config.hub.deliver();
+        outcome
+    }
+
+    /// Adds a created child in place of its reservation. This is where an idle
+    /// group makes room, if no slot is free: not before.
+    fn add(
+        &self,
+        reservation: &Reservation<'_, K>,
+        group: Group,
+        policy: GroupPolicy,
+        now: Instant,
+    ) -> Added {
+        let mut guard = self.creation();
+        let creation = &mut *guard;
+        reservation.release(creation);
+        let (phase, groups) = {
+            let live = self.live();
+            (live.phase, live.groups.len())
+        };
+        if phase != ControllerState::Running {
+            return Added::Closed(group);
+        }
+        let mut evicted = None;
+        if creation.used(groups) >= self.config.max_active_groups {
+            evicted = self.evict_one(creation, now);
+            if evicted.is_none() {
+                creation.refusals += 1;
+                return Added::Full(group, groups);
+            }
+        }
+        match group.concurrency {
+            Some(concurrency) => creation.rate_slots += concurrency as u128,
+            None => creation.throughput_groups += 1,
+        }
+        let config = &self.config;
+        let label = Arc::clone(&group.label);
+        // Announced before the child can be found, so before anything it does.
+        config.hub.push(|| ControllerEvent::GroupCreated {
+            controller_id: Arc::clone(&config.name),
+            occurred_at: now,
+            group: label.to_string(),
+            policy,
+        });
+        let live_groups = {
+            let mut live = self.live_mut();
+            live.groups.insert(reservation.key.clone(), group);
+            live.groups.len()
+        };
+        creation.high_water_mark = creation.high_water_mark.max(live_groups);
+        Added::Live(evicted)
+    }
+
+    /// Announces that `key` found every group in use, and returns the refusal.
+    fn full(&self, key: &K, now: Instant, active_groups: usize) -> Refusal {
+        let config = &self.config;
+        config.hub.push(|| ControllerEvent::GroupCapacityReached {
+            controller_id: Arc::clone(&config.name),
+            occurred_at: now,
+            group: key.to_string(),
+            active_groups,
+        });
+        Error::GroupCapacityReached {
+            max_active_groups: config.max_active_groups,
+        }
+    }
+
+    fn child(&self, label: Arc<str>, blueprint: &Blueprint) -> Group {
+        let config = &self.config;
+        let own_clock = blueprint.clock.clone();
+        let owner = self.me.clone();
+        let parent = Parent {
+            clock: own_clock.as_ref().map(|_| Arc::clone(&config.clock)),
+            closed: Box::new(move || {
+                if let Some(owner) = owner.upgrade() {
+                    owner.child_closed();
+                }
+            }),
+            cancelling: Arc::clone(&self.cancelling),
+        };
+        let mut settings = blueprint
+            .queue
+            .settings(Arc::clone(&config.name), Some(Arc::clone(&label)));
+        settings.parent = Some(parent);
+        let clock = own_clock.unwrap_or_else(|| Arc::clone(&config.clock));
+        let gate = blueprint.gate(clock.now());
+        let (hub, ceiling) = (Arc::clone(&config.hub), config.ceiling.clone());
+        Group {
+            engine: Engine::new(settings, gate, clock, hub, ceiling, None),
+            label,
+            concurrency: blueprint.concurrency,
+        }
     }
 }

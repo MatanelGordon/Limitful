@@ -490,10 +490,10 @@ impl Inventory {
 | `max_batch_size` | `usize` | none | `build()` does not compile unless this or `weigh_by` is set ([D-254](../../decisions.md#d-254-rust-checks-required-options-at-compile-time)). With `weigh_by` alone, batches close on weight, not count | Items per batch |
 | `weigh_by` | `(Fn(&I) -> u32, u32, OverMaxPolicy)` | none: batches close on size and time only | Unweighted | Weight function, budget per batch, and over-max policy, given together ([weighted batching](./weighted-async-accumulator.md)) |
 | `accumulation_interval` | `Duration` | none | `build()` does not compile without it | Window after the first item |
-| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound. Zero is refused by `build()`, unlike a controller's |
 | `max_concurrent_batches` | `usize` | 1, the spec's candidate: the spec itself leaves the default `Undecided` | One batch at a time, the most conservative choice | Batching slots: batches running at once. Zero is refused by `build()` |
 | `overflow` | `Overflow` | `Reject` | `QueueFull` at once | Queue-full behavior |
-| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | No time limit before a batch | Stage timeouts before a batch |
+| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | No time limit before a batch | Stage timeouts before a batch. `pre_admission_timeout` is a `ConfigError` with `Overflow::Reject`, under which nobody waits |
 | `item_execution_timeout` | `Duration` | not configured | A caller waits for its batch | Settles one caller; never stops the batch |
 | `batch_execution_timeout` | `Duration` | not configured | Callers wait for the batch function | Settles every pending caller; the batch function keeps running and keeps its slot |
 | `correlation` | `Correlation` | `positional()` | Positional | `positional_lenient()` fails only the missing tail; `keyed(input_key, output_key)` |

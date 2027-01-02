@@ -14,7 +14,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! limitful-telemetry = { version = "1", features = ["tracing", "metrics"] }
+//! limitful-telemetry = { version = "0.1", features = ["tracing", "metrics"] }
 //! ```
 //!
 //! A listener is an ordinary closure: pass it to a controller's `on_event`

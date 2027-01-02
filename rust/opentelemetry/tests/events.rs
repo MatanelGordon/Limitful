@@ -255,12 +255,14 @@ fn other_events_record_nothing() {
         ControllerEvent::CreditsSpent {
             controller_id: id(),
             occurred_at: now,
+            group: None,
             cost: 1,
             remaining: None,
         },
         ControllerEvent::EligibilityDelayed {
             controller_id: id(),
             occurred_at: now,
+            group: None,
             until: now,
         },
         ControllerEvent::QuotaAdjusted {
@@ -373,14 +375,42 @@ fn listeners_of_one_set_share_its_instruments() {
     );
 }
 
-// OB-002: with no SDK installed, the API's no-op meter makes everything a no-op
+// OB-002: with no SDK installed the meter is a no-op, and a controller with the
+// listener and the gauges attached behaves as one without them
 #[tokio::test]
-async fn without_an_sdk_nothing_happens() {
+async fn without_an_sdk_the_controller_works_as_without_the_adapter() {
     let meter = opentelemetry::global::meter("limitful-tests");
     let metrics = ControllerMetrics::new(&meter).allow_task_names(["charge"]);
     metrics.listener()(&started(Some("charge"), Duration::ZERO));
-    let limit = RateController::builder(1).build().unwrap();
-    drop(metrics.observe_rate(&limit));
+
+    let outcomes = |limit: RateController| async move {
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let busy = limit.spawn(async move {
+            held.await.ok();
+            Ok::<_, Infallible>(1)
+        });
+        let refused = limit.run(async { Ok::<_, Infallible>(2) }).await;
+        release.send(()).unwrap();
+        let ran = busy.await;
+        let after = limit.run(async { Ok::<_, Infallible>(3) }).await;
+        let snapshot = limit.snapshot();
+        (
+            (refused, ran, after),
+            (snapshot.in_flight, snapshot.queued, snapshot.totals),
+            // Core catches a listener's panic and counts it here.
+            snapshot.listener_panics,
+        )
+    };
+    let builder = || RateController::builder(1).max_queued(0);
+    let plain = builder().build().unwrap();
+    let observed = builder().on_event(metrics.listener()).build().unwrap();
+    let gauges = metrics.observe_rate(&observed);
+
+    let with_adapter = outcomes(observed).await;
+    assert_eq!(with_adapter, outcomes(plain).await);
+    assert_eq!(with_adapter.0.0, Err(limitful::Error::QueueFull));
+    assert_eq!(with_adapter.2, 0);
+    drop(gauges);
 }
 
 // The listener fits `on_event` and `subscribe`; the set can be shared between threads

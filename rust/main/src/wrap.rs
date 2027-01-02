@@ -140,17 +140,35 @@ where
     Fut: Future<Output = Result<T, E>>,
 {
     /// Calls the function as one job. See [`RateController::run`](crate::RateController::run).
+    ///
+    /// # Errors
+    ///
+    /// The future resolves to what the controller's `run` resolves to. After
+    /// [`deduplicate_by`](Self::deduplicate_by) it also resolves to
+    /// [`Error::AlreadyQueued`](crate::Error::AlreadyQueued) while a job with
+    /// the same key is queued.
     pub fn call(&self, input: I) -> Run<Fut> {
         self.call_with(input, JobOptions::new())
     }
 
     /// [`call`](Self::call) with job options.
+    ///
+    /// # Errors
+    ///
+    /// Like [`call`](Self::call). Options the controller cannot honor resolve
+    /// to [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions), and a
+    /// deadline that cannot be met to
+    /// [`Error::DeadlineUnreachable`](crate::Error::DeadlineUnreachable).
     pub fn call_with(&self, input: I, options: JobOptions) -> Run<Fut> {
         let request = self.request(&input, options);
         Run::new(Arc::clone(&self.admission), request, (self.f)(input))
     }
 
     /// Calls the function as a task of its own.
+    ///
+    /// # Errors
+    ///
+    /// The [`JobHandle`] resolves to what [`call`](Self::call) resolves to.
     ///
     /// # Panics
     ///
@@ -165,6 +183,11 @@ where
     }
 
     /// [`spawn`](Self::spawn) with job options.
+    ///
+    /// # Errors
+    ///
+    /// The [`JobHandle`] resolves to what [`call_with`](Self::call_with)
+    /// resolves to.
     ///
     /// # Panics
     ///
