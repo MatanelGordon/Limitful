@@ -468,6 +468,31 @@ func TestJobLeavesDuringItsClaim(t *testing.T) {
 	}
 }
 
+// Until the scope has a late grant back, it would deny the next job.
+func TestLateGrantIsReturnedBeforeTheNextClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scope := newManualScope()
+		slow := make(chan struct{})
+		scope.giveBack = func() error { <-slow; return nil }
+		c := newRate(t, 1, limitful.WithSynchronization(scope))
+		ctx, cancel := context.WithCancel(t.Context())
+		gone := submit(ctx, c, mustNotRun(t))
+		q := <-scope.questions
+		next := submit(t.Context(), c, nothing)
+		cancel()
+		wantRefusal(t, settled(t, gone), limitful.ErrCancelled, limitful.Queued)
+		q.grant()
+		if n := scope.open(); n != 0 {
+			t.Errorf("%d claims before the scope has the late grant back", n)
+		}
+		close(slow)
+		(<-scope.questions).grant()
+		wantNil(t, settled(t, next))
+		c.Close(limitful.Drain)
+		scope.wantBack(t, 1, 1)
+	})
+}
+
 // stoppedTimers is a clock whose timers are late.
 type stoppedTimers struct{}
 

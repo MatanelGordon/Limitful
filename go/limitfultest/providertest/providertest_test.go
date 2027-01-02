@@ -2,6 +2,7 @@ package providertest_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -116,4 +117,68 @@ func TestOnlyAnAccurateProviderCallsItsBackendForAJob(t *testing.T) {
 			}
 		})
 	}
+}
+
+// SP-018, SP-030, D-199: controllers go on with their parts of a limit while the
+// backend is lost, and share the whole limit again when it is back.
+func TestControllersGoOnDuringAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 4
+		clock := limitfultest.NewManualClock(start)
+		b := &backend{clock: clock, store: inMemory(t, clock)}
+		defer b.store.Close()
+		var controllers []*limitful.RateController
+		for range 2 {
+			provider := b.open(t, false)
+			defer provider.Close()
+			c, err := limitful.NewRateController(limit, limitful.WithSynchronization(provider.Scope("orders")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			controllers = append(controllers, c)
+		}
+		var done sync.WaitGroup
+		release := make(chan struct{})
+		// fill gives every controller more jobs than it may run.
+		fill := func() {
+			for _, c := range controllers {
+				for range limit + 1 {
+					done.Go(func() {
+						if err := c.Do(t.Context(), func(context.Context) error { <-release; return nil }); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+			}
+			synctest.Wait()
+		}
+		finish := func() {
+			close(release)
+			done.Wait()
+			release = make(chan struct{})
+		}
+		running := func() [2]int {
+			synctest.Wait()
+			return [2]int{controllers[0].Snapshot().InFlight, controllers[1].Snapshot().InFlight}
+		}
+
+		b.outage(t, true)
+		fill()
+		if got := running(); got != [2]int{limit / 2, limit / 2} {
+			t.Errorf("%v jobs run during the outage, want half of %d each", got, limit)
+		}
+		b.outage(t, false)
+		if got := running(); got != [2]int{limit / 2, limit / 2} {
+			t.Errorf("%v jobs run after the recovery, want the same as before", got)
+		}
+		finish()
+		fill()
+		if got := running(); got[0]+got[1] != limit {
+			t.Errorf("%v jobs run with the backend, want %d together", got, limit)
+		}
+		finish()
+		for _, c := range controllers {
+			c.Close(limitful.Drain)
+		}
+	})
 }
