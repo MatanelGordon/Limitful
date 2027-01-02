@@ -166,6 +166,7 @@ class _AccurateScope(RedisScope):
         member = claim_member(membership.instance_id, claim_id)
         keys = claim_keys(membership.key_prefix, self.name, request.group)
         held = Held(request.group, 1, member, keys)
+        answer: Answer = "unsent"
         if membership.health == "healthy" and await provider.calls.take():
             # Things may have changed while this claim waited for its turn.
             decided = None if provider.is_closed else self._decided(request, claim_id)
@@ -180,16 +181,20 @@ class _AccurateScope(RedisScope):
                     return self._deny_for_now(claim_id)
                 # Without an answer, Redis may or may not have taken it.
                 held.written = answer != "unsent"
-                if answer == "granted":
-                    # A recovery may have capped this instance while the call was out.
-                    if claim_id not in self.ledger and not self._within_guard(request):
-                        self._discard(claim_id, held)
-                        return self._deny_for_now(claim_id)
-                    self.hold(claim_id, held)
-                    return GrantedClaim(identity=request.identity)
         # A closing provider refuses the calls that wait, and grants nothing itself.
         provider.require_open()
-        if self.ledger.fits(request, self._share):
+        # The same identity, asked twice at once, may have been answered already.
+        if claim_id in self.ledger:
+            return GrantedClaim(identity=request.identity)
+        # Health may have changed while the call was out, so the reply is judged by
+        # what holds now: a recovery may allow no job to be added, and while Redis
+        # is away even a grant is a new start, which has to fit the local share.
+        healthy = membership.health == "healthy"
+        if healthy and not self._within_guard(request):
+            if held.written:
+                self._discard(claim_id, held)
+            return self._deny_for_now(claim_id)
+        if (healthy and answer == "granted") or self.ledger.fits(request, self._share):
             self.hold(claim_id, held)
             return GrantedClaim(identity=request.identity)
         if held.written:
