@@ -171,6 +171,7 @@ export class Scheduler {
   reconfigure(apply: () => void, event: () => EventBody): void {
     this.#change(() => {
       apply();
+      this.#order.forgetHorizon();
       this.#reporter.emit(event);
     });
   }
@@ -399,6 +400,7 @@ export class Scheduler {
     if (this.#claims !== undefined) return undefined;
     // A call without a place in the queue has no place to count from.
     if (!lane.hasRoom || lane.waiting.length > 0) return undefined;
+    if (this.#order.isBeyondHorizon(lane, band, giveUpAt)) return undefined;
     const now = this.now;
     // Only the ceiling makes it certain that a deadline cannot be met.
     const trial = this.#options.gate.trial?.(now, giveUpAt < Infinity);
@@ -618,6 +620,7 @@ export class Scheduler {
 
   #leaveQueue(job: Job, lane: Lane): void {
     lane.queued--;
+    this.#order.forgetHorizon();
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
     this.timers.remove(job.timer);
     job.timer = undefined;

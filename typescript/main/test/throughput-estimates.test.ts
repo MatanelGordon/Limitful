@@ -123,6 +123,65 @@ describe("estimates count what is ahead", () => {
     }
   });
 
+  // D-115: what is out of reach stays so until a job ahead leaves or the rule changes
+  it("does not look ahead again for every call behind a long queue", async () => {
+    const { clock, controller, run, submit } = setup({
+      limit: 1,
+      maxQueued: 100_000,
+      strategy: FIXED,
+    });
+    const startDeadline = startWithin(seconds(50_000));
+    submit(2_000);
+    const asked = vi.spyOn(ThroughputMeter.prototype, "eligibleAt");
+    /** How often the meter was asked about the start of a job. */
+    const steps = (act: () => void): number => {
+      asked.mockClear();
+      act();
+      return asked.mock.calls.length;
+    };
+    try {
+      const submitAll = (): void => {
+        for (let id = 0; id < 100; id++) {
+          void run(item(id), { startDeadline, priority: -(id % 3) });
+        }
+      };
+      const estimate = (): void => {
+        expect(controller.estimateStart()).toEqual({ type: "unknown" });
+      };
+      // One look ahead, and a few questions for each call.
+      expect(steps(submitAll)).toBeLessThan(1_700);
+      expect(steps(submitAll)).toBeLessThan(700);
+      expect(steps(estimate)).toBeLessThan(5);
+      // A higher priority has fewer jobs ahead, so that is a new question.
+      expect(controller.estimateStart({ priority: 1 })).toMatchObject({
+        type: "at",
+      });
+      // What can be proven still is.
+      expect(
+        await run(item(1), { startDeadline: startWithin(seconds(1_000)) }),
+      ).toMatchObject({ error: { type: "deadline-unreachable" } });
+      await clock.advance(1_000);
+      expect(steps(estimate)).toBeGreaterThan(1_000);
+      await controller
+        .update({ limit: 2, per: seconds(1), strategy: FIXED })
+        .orThrow();
+      expect(steps(estimate)).toBeGreaterThan(1_000);
+    } finally {
+      asked.mockRestore();
+    }
+  });
+
+  it("knows the start again once enough jobs have left", async () => {
+    const { clock, controller, submit } = setup({
+      limit: 1,
+      maxQueued: 100_000,
+    });
+    submit(1_030);
+    expect(controller.estimateStart()).toEqual({ type: "unknown" });
+    await clock.advance(10_000);
+    expect(controller.estimateStart()).toMatchObject({ startsIn: 1_020_000 });
+  });
+
   it("knows the start of the last job that fits in a queue of the default size", () => {
     const { controller, submit } = setup({ limit: 1 });
     submit(1_024);

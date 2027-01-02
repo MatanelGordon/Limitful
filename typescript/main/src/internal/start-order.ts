@@ -19,6 +19,8 @@ const MOST_REHEARSED = 1_024;
 export class StartOrder {
   readonly #sharesLimit: boolean;
   #startsSinceFair = 0;
+  /** Where the last rehearsal stopped because too many jobs were ahead. */
+  #horizon: Readonly<{ lane: Lane; band: number; at: number }> | undefined;
 
   constructor(sharesLimit: boolean) {
     this.#sharesLimit = sharesLimit;
@@ -72,6 +74,22 @@ export class StartOrder {
   }
 
   /**
+   * Whether an earlier rehearsal showed that too many jobs are ahead to tell.
+   * A job that came later can only add to them.
+   */
+  isBeyondHorizon(lane: Lane, band: number, giveUpAt: number): boolean {
+    const horizon = this.#horizon;
+    return (
+      horizon?.lane === lane && band <= horizon.band && giveUpAt > horizon.at
+    );
+  }
+
+  /** To be called when a job leaves its queue, or the gate changes. */
+  forgetHorizon(): void {
+    this.#horizon = undefined;
+  }
+
+  /**
    * When a new job with this band and cost would start in a lane, if every job
    * ahead of it keeps its place. Jobs that expire first are left out. May stop
    * early and return a time at or after `giveUpAt` once that is certain.
@@ -106,6 +124,7 @@ export class StartOrder {
         turn += stepOf(fair);
       }
     }
+    this.#horizon = { lane, band: call.band, at };
     return undefined;
   }
 
