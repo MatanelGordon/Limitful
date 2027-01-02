@@ -177,6 +177,37 @@ async def test_a_share_raised_during_the_backoff_starts_the_queue(clock: ManualC
         await asyncio.gather(*tasks)
 
 
+# A query takes the new share without starting anything: the watcher must still start it.
+@pytest.mark.parametrize("query", [None, "snapshot", "can_start_now", "estimated_start_at"])
+async def test_a_query_during_the_backoff_does_not_strand_the_queue(
+    clock: ManualClock, query: str | None
+) -> None:
+    class Split(FakeScope):
+        own = 0
+
+        def local_share(self, limit: int) -> int:
+            return self.own
+
+    scope = Split(mode="loose", live=2)
+    starts = Starts(clock)
+    controller = _controller(scope, 10, 60.0, clock)
+    task = asyncio.create_task(controller.run(starts.job, "a"))
+    try:
+        await settle()
+        scope.signal()  # changes nothing: the watcher backs off
+        await settle()
+        scope.own, scope.live = 5, 1  # the peer leaves during the back-off
+        scope.signal()
+        if query is not None:
+            getattr(controller, query)()  # a metrics scrape, say
+            assert starts.names == []  # no job starts inside a query
+        await clock.advance(60.0)
+        assert starts.names == ["a"]
+    finally:
+        await controller.aclose(mode="cancel-pending")
+        await asyncio.gather(task, return_exceptions=True)
+
+
 # SP-027: the snapshot says when this instance has no share at all.
 async def test_a_rate_controller_reports_a_share_of_zero(clock: ManualClock) -> None:
     server = FakeRedisAdapter(clock=clock)
