@@ -216,7 +216,7 @@ func directory(fetch func(context.Context, []string) (map[string]int, error)) (*
 | `WithController` | `Controller` | none | Borrowed batch gate |
 | `BatchOptions.Compensate` | `func(context.Context, Compensation[I,O]) error` | none | Once per affected batch |
 | `WithClock` | `Clock` | system | Window time |
-| `WithSynchronization` | | | Refused with `ErrInvalidConfig`, because items cannot move between instances. To share a limit on batches, pass a synchronized controller to `WithController` |
+| `WithSynchronization` | | | Does not compile, because items cannot move between instances. To share a limit on batches, pass a synchronized controller to `WithController` |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
 
 ## Errors and outcomes

@@ -387,3 +387,19 @@ func TestAdaptedGroupConfiguration(t *testing.T) {
 		}
 	}
 }
+
+// A group without a policy arms no timer and starts no evaluation.
+func TestGroupsWithoutAPolicyArmNoTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		static := newGrouped(t, []limitful.Group[string]{limitful.NewGroup("a", 1, input("a"))}, limitful.WithClock(clock))
+		dynamic := newTenants(t, slotsFor(1), time.Second, 1, limitful.WithClock(clock))
+		wantNil(t, static.For("a").Do(t.Context(), nothing))
+		wantNil(t, dynamic.For("a").Do(t.Context(), nothing))
+		if got := clock.Pending(); got != 0 {
+			t.Errorf("%d timers are armed", got)
+		}
+		static.Close(limitful.Drain)
+		dynamic.Close(limitful.Drain)
+	})
+}

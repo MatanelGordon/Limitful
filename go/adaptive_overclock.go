@@ -37,7 +37,9 @@ const (
 // nominal value of a policy that wraps this one, and takes its own number. It
 // then starts there instead of at nominal and has no time limit or cooldown
 // for an overclock, so this policy never asks for one: at every evaluation it
-// asks for nominal, for the reason "wrapped". The numbers in this comment hold for now and may change.
+// asks for nominal, for the reason "wrapped".
+//
+// The numbers in this comment hold for now and may change.
 func DefaultOverclockPolicy(nominal int) AdaptiveCapacityPolicy {
 	return overclockPolicy{nominal: nominal}
 }
