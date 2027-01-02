@@ -45,9 +45,20 @@ async fn main() -> anyhow::Result<()> {
 - `builder(limit, per, strategy)`: `limit` credits per `per`, spent by the
   selected strategy — `FixedWindow`, `SlidingWindow`, or `TokenBucket`
   ([D-178](../../decisions.md#d-178-throughputcontroller-ships-caller-selected-throughput-strategies)).
+- `SlidingWindow` remembers up to 4,096 distinct start moments per period
+  exactly. A busier window remembers each further start up to `per / 4096`
+  late, so a later job may wait that much longer than the exact rule asks. No
+  job ever starts early.
 - A job spends its `cost` (default 1) **at launch**, atomically, and the credit
   is never refunded — the side effect may already have happened
   ([D-165](../../decisions.md#d-165-throughputcontroller-spends-time-credits-atomically-at-launch)).
+- Limitful counts a start when it **grants** it. The work of `run` begins when
+  its future is next polled, which is normally at once. A caller that does not
+  poll its futures for a while (a `buffer_unordered` stream whose consumer is
+  busy between items) lets jobs that were granted one by one begin together
+  later. When the downstream limit must hold at the moment the work begins, use
+  `spawn`, or drive the stream from a task of its own
+  ([streams](./integrations.md#streams)).
 - One timer for the earliest eligibility; credit math is lazy. A late timer
   delays a start; it never creates a catch-up burst
   ([D-166](../../decisions.md#d-166-throughputcontroller-uses-one-bounded-event-driven-scheduler)).
@@ -320,25 +331,31 @@ pub async fn apply_new_limit(pace: &ThroughputController, per_second: u32) -> Re
 configuration generation, or `StaleGeneration { current }`, `Invalid { option,
 reason }`, or `Closed`, each of which leaves every setting unchanged.
 `ThroughputUpdate::new(limit, per, strategy)` replaces the rate; the optional
-`pacing`, `minimum_start_spacing`, `quota` (or `without_quota()`), and
-`max_queued` replace those settings when set and keep the current ones when
-not. Validation happens first, then one atomic swap; the update wakes the
-scheduler immediately, but the new rules are **staged**, so no job becomes
-eligible earlier than both the old committed starts and the new rules allow:
+`pacing`, `minimum_start_spacing` (or `without_minimum_start_spacing()`),
+`quota` (or `without_quota()`), and `max_queued` replace those settings when
+set and keep the current ones when not. Validation happens first, then one
+atomic swap; the update wakes the scheduler immediately, but the new rules are
+**staged**, so no job becomes eligible earlier than both the old committed
+starts and the new rules allow. The generation counts accepted updates, so it
+goes up at once; the snapshot's `limit`, `per`, and `strategy` show the rule in
+force, which is the old one until a staged change lands:
 
 | What changed | When the new rule applies |
 | --- | --- |
 | `FixedWindow` limit or period | From the next window boundary. The current window keeps its allowance and committed count |
-| `SlidingWindow` limit or period | From the update, against the trailing window that still contains every committed start. Until one old period has passed, a start must satisfy the old limit too, so a raise never acts retroactively |
+| `SlidingWindow` limit or period | From the update, against the trailing window that still contains every committed start. Until one old period has passed, a start must satisfy the old limit too, so a raise never acts retroactively. A longer period reaches back past what the old window still remembers: there it assumes the limits so far were used in full (a full new window when the controller used another strategy then), so the first starts after the change can come later than the real history asks, never earlier |
 | `TokenBucket` rate or capacity | From the update. The current token count is kept (clamped to a smaller capacity), whatever `start` the new strategy names; refill continues at the new rate with no credit for time already elapsed |
-| Strategy switch | As a window change: from the next boundary of the old strategy, never with a fresh full allowance |
-| `pacing`, `minimum_start_spacing` | The next start is spaced by the stricter of the old and new spacing from the last committed start; later starts use the new spacing |
+| Strategy switch | As a window change: from the next boundary of the old strategy, never with a fresh full allowance. A sliding window's boundary is the moment the last limit it still enforces runs out. Sending the same switch again before it lands does not put it off |
+| `pacing`, `minimum_start_spacing` | The next start is spaced by the stricter of the old and new spacing from the last committed start; later starts use the new spacing. A zero spacing is `Invalid`; `without_minimum_start_spacing()` removes it |
 | `quota` | Replenishment rules and anchor from the next quota boundary; a smaller capacity clamps the balance at once |
 | `max_queued` | At once. A smaller bound evicts nothing; new submissions fail until the depth falls below it |
 
 An update never revokes a committed start, never creates retroactive credit,
-and never evicts queued work. How paced debt reconciles with a changed period
-in every case is still open
+and never evicts queued work. An update after which a queued job could no
+longer start by waiting is refused with `Invalid`, naming `limit`, `strategy`,
+or `quota`: the job costs more than the new limit, bucket, or quota ever holds,
+or more than a `Quota::Reset` resets to. How paced debt reconciles with a
+changed period in every case is still open
 ([question 14](../../utilities/throughput-controller.md#unresolved-design-questions));
 the table is this proposal's conservative reading of the spec's "staged for the
 next window" rule.
@@ -398,8 +415,8 @@ pub async fn search(
 | `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops running work |
 | `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
-| `pacing` | `Pacing` | `Pacing::Burst` (smoothing disabled) | `Smooth` spaces starts at `per / limit` |
-| `minimum_start_spacing` | `Duration` | disabled | Minimum gap between two starts |
+| `pacing` | `Pacing` | `Pacing::Burst` (smoothing disabled) | `Smooth` spaces starts at `per / limit`, counted from the real start and rounded up to the timer: a whole millisecond with tokio, so at most one start per millisecond (600 per second runs at 500) |
+| `minimum_start_spacing` | `Duration` | disabled | Minimum gap between two starts, rounded up to the timer like `Smooth`. `0` is a `ConfigError::Invalid` |
 | `quota` | `Quota` | disabled | `Manual`, `Refill`, or `Reset` stored allowance ([table](#a-daily-sms-quota-with-steady-pacing)) |
 | `clock` | `impl Clock` | `TokioClock` | Monotonic time source |
 | `name`, `on_event` | — | generated, none | Identity; listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |

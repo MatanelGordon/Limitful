@@ -7,8 +7,9 @@ use tokio::time::Instant;
 use super::{credits::nanos, gate::Readiness};
 use crate::throughput::{Start, ThroughputStrategy};
 
-/// Distinct start moments a sliding window remembers exactly. Beyond this, old
-/// neighbors are merged into the later of the two, which can only delay a start.
+/// Distinct start moments a sliding window remembers exactly. A busier window
+/// remembers each further start one step late at most, a step being its period
+/// divided by this. That can only delay the starts after it.
 const MAX_ENTRIES: usize = 4096;
 
 /// A limit, its period and its strategy.
@@ -42,6 +43,13 @@ impl Rule {
         let total = self.per.as_nanos().saturating_mul(u128::from(credits));
         nanos(total.div_ceil(u128::from(self.limit.max(1))))
     }
+
+    /// The most credits a sliding window lets start in a span of this length,
+    /// both ends included: its limit in each period begun.
+    fn most_within(self, span: Duration) -> u32 {
+        let periods = span.as_nanos() / self.per.as_nanos().max(1) + 1;
+        u32::try_from(periods.saturating_mul(u128::from(self.limit))).unwrap_or(u32::MAX)
+    }
 }
 
 /// What a strategy remembers about past starts.
@@ -63,7 +71,7 @@ impl Window {
                 start: now,
                 used: 0,
             },
-            ThroughputStrategy::SlidingWindow => Self::Sliding(Log::default()),
+            ThroughputStrategy::SlidingWindow => Self::Sliding(Log::new(rule.per)),
             ThroughputStrategy::TokenBucket { capacity, start } => Self::Bucket(Bucket {
                 level: u128::from(start.tokens(capacity)) * rule.per.as_nanos(),
                 at: now,
@@ -124,13 +132,16 @@ impl Window {
     /// what this one remembers, so a switch is never a fresh allowance.
     pub(super) fn hand_over(&self, old: Rule, new: Rule, at: Instant, now: Instant) -> Self {
         let mut next = Self::open(new, at);
-        if let Self::Bucket(bucket) = &mut next {
-            bucket.level = 0;
+        match &mut next {
+            Self::Bucket(bucket) => bucket.level = 0,
+            // What started before it opens did so under another strategy.
+            Self::Sliding(log) => log.era = Some(at),
+            Self::Fixed { .. } => {}
         }
         match self {
             Self::Fixed { used, .. } => next.carry(new, *used, now),
             Self::Sliding(log) => {
-                for &(at, cost) in &log.0 {
+                for &(at, cost) in &log.entries {
                     next.carry(new, cost, at);
                 }
             }
@@ -158,62 +169,131 @@ impl Window {
     }
 }
 
-/// Starts in order, as (moment, credits).
-#[derive(Debug, Clone, Default)]
-pub(super) struct Log(VecDeque<(Instant, u32)>);
+/// Starts in order, as (moment, credits). It holds a few thousand entries at
+/// most, however many jobs start.
+#[derive(Debug, Clone)]
+pub(super) struct Log {
+    entries: VecDeque<(Instant, u32)>,
+    /// The credits of all entries.
+    total: u64,
+    /// The longest period the log is read with. Nothing younger is forgotten.
+    span: Duration,
+    /// The first start, from which the steps of a busy window are counted.
+    origin: Option<Instant>,
+    /// The latest start that was forgotten.
+    lost: Option<Instant>,
+    /// The loosest that the rules replaced so far have been together: their
+    /// highest limit and their shortest period.
+    widest: Option<Rule>,
+    /// Starts before this moment were made under another strategy, and the log
+    /// did not see them all. `None` means it saw every start.
+    era: Option<Instant>,
+}
 
 impl Log {
+    fn new(span: Duration) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total: 0,
+            span,
+            origin: None,
+            lost: None,
+            widest: None,
+            era: None,
+        }
+    }
+
     fn push(&mut self, at: Instant, cost: u32) {
         if cost == 0 {
             return;
         }
-        if let Some((last, spent)) = self.0.back_mut() {
-            if *last >= at {
-                *spent = spent.saturating_add(cost);
-                return;
+        let origin = *self.origin.get_or_insert(at);
+        if self.entries.len() < MAX_ENTRIES {
+            self.add(at, cost);
+        } else {
+            self.add(step_after(origin, at, self.step()), cost);
+        }
+    }
+
+    /// Counts credits at this moment, or at the last entry's if that is later.
+    fn add(&mut self, at: Instant, cost: u32) {
+        match self.entries.back_mut() {
+            Some((last, spent)) if *last >= at => {
+                let sum = spent.saturating_add(cost);
+                self.total += u64::from(sum - *spent);
+                *spent = sum;
+            }
+            _ => {
+                self.entries.push_back((at, cost));
+                self.total += u64::from(cost);
             }
         }
-        if self.0.len() >= MAX_ENTRIES {
-            self.halve();
-        }
-        self.0.push_back((at, cost));
     }
 
-    /// Merges neighbors, keeping the later moment of each pair.
-    fn halve(&mut self) {
-        let entries = std::mem::take(&mut self.0);
-        let mut entries = entries.into_iter();
-        while let Some((at, cost)) = entries.next() {
-            self.0.push_back(match entries.next() {
-                Some((later, more)) => (later, cost.saturating_add(more)),
-                None => (at, cost),
-            });
-        }
+    /// How far apart a busy window keeps the moments it remembers.
+    fn step(&self) -> Duration {
+        nanos(self.span.as_nanos().div_ceil(MAX_ENTRIES as u128).max(1))
     }
 
+    /// Forgets the starts that are `longest` old, the longest period in use.
     fn forget(&mut self, longest: Duration, now: Instant) {
-        while let Some(&(at, _)) = self.0.front() {
+        let grew = longest > self.span;
+        self.span = longest;
+        if grew {
+            self.coarsen();
+        }
+        while let Some(&(at, cost)) = self.entries.front() {
             if now.saturating_duration_since(at) < longest {
                 break;
             }
-            self.0.pop_front();
+            self.entries.pop_front();
+            self.total -= u64::from(cost);
+            self.lost = self.lost.max(Some(at));
         }
     }
 
-    /// Credits spent less than `per` ago.
+    /// Moves every start of a busy window to the end of its step, once the steps
+    /// have grown: a longer period must not keep more entries than a shorter one.
+    fn coarsen(&mut self) {
+        let Some(origin) = self.origin.filter(|_| self.entries.len() >= MAX_ENTRIES) else {
+            return;
+        };
+        let step = self.step();
+        self.total = 0;
+        for (at, cost) in std::mem::take(&mut self.entries) {
+            self.add(step_after(origin, at, step), cost);
+        }
+    }
+
+    /// Credits spent less than `per` ago. `forget` ran for this moment.
     fn spent(&self, per: Duration, now: Instant) -> u32 {
-        self.0
-            .iter()
-            .rev()
-            .take_while(|(at, _)| now.saturating_duration_since(*at) < per)
-            .fold(0, |sum, (_, cost)| sum.saturating_add(*cost))
+        let spent = if per >= self.span {
+            self.total
+        } else {
+            let recent = self.entries.iter().rev();
+            recent
+                .take_while(|(at, _)| now.saturating_duration_since(*at) < per)
+                .fold(0, |sum, (_, cost)| sum + u64::from(*cost))
+        };
+        u32::try_from(spent).unwrap_or(u32::MAX)
     }
 
     /// When enough old starts have left the window to fit `cost`.
     fn room_at(&self, rule: Rule, cost: u32, now: Instant) -> Option<Instant> {
         let allowed = u64::from(rule.limit.saturating_sub(cost));
+        if rule.per >= self.span {
+            // Every entry counts: the oldest ones leave first.
+            let mut spent = self.total;
+            for &(at, each) in &self.entries {
+                spent -= u64::from(each);
+                if spent <= allowed {
+                    return at.checked_add(rule.per);
+                }
+            }
+            return Some(now);
+        }
         let mut spent = 0_u64;
-        for &(at, each) in self.0.iter().rev() {
+        for &(at, each) in self.entries.iter().rev() {
             if now.saturating_duration_since(at) >= rule.per {
                 break;
             }
@@ -224,6 +304,43 @@ impl Log {
         }
         Some(now)
     }
+
+    /// Makes way for a rule that replaces `old` now. If its period is longer, its
+    /// window reaches back to starts that are forgotten: it counts the most that
+    /// the rules so far allowed there, and a full window where it cannot know.
+    pub(super) fn reach_back(&mut self, old: Rule, new: Rule, now: Instant) {
+        let widest = self.widest.map_or(old, |seen| Rule {
+            limit: seen.limit.max(old.limit),
+            per: seen.per.min(old.per),
+            ..old
+        });
+        self.widest = Some(widest);
+        let Some(lost) = self.lost.filter(|_| new.per > self.span) else {
+            return;
+        };
+        let unseen = new.per.saturating_sub(now.saturating_duration_since(lost));
+        if unseen.is_zero() {
+            return;
+        }
+        let known = match self.era {
+            Some(era) => (now.checked_sub(new.per) >= Some(era)).then_some(unseen),
+            // Nothing started before the first start.
+            None => Some(self.origin.map_or(unseen, |first| {
+                unseen.min(lost.saturating_duration_since(first))
+            })),
+        };
+        let assumed = known.map_or(new.limit, |span| widest.most_within(span).min(new.limit));
+        self.entries.push_front((lost, assumed));
+        self.total += u64::from(assumed);
+    }
+}
+
+/// The end of the step that `at` falls into, counted from `origin`. Never before `at`.
+fn step_after(origin: Instant, at: Instant, step: Duration) -> Instant {
+    let since = at.saturating_duration_since(origin).as_nanos();
+    let steps = since.div_ceil(step.as_nanos().max(1));
+    let rounded = origin.checked_add(nanos(steps.saturating_mul(step.as_nanos())));
+    rounded.map_or(at, |rounded| rounded.max(at))
 }
 
 /// A token bucket.
@@ -273,5 +390,103 @@ impl Start {
             Self::Full => capacity,
             Self::Tokens(tokens) => tokens.min(capacity),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn sliding(limit: u32, per: Duration) -> Rule {
+        Rule {
+            limit,
+            per,
+            strategy: ThroughputStrategy::SlidingWindow,
+        }
+    }
+
+    fn entries(window: &Window) -> usize {
+        match window {
+            Window::Sliding(log) => log.entries.len(),
+            Window::Fixed { .. } | Window::Bucket(_) => 0,
+        }
+    }
+
+    /// Starts a job that costs one credit, if the window allows it now.
+    fn start(window: &mut Window, rule: Rule, now: Instant) -> Readiness {
+        window.roll(rule, rule.per, now);
+        let ready = window.readiness(rule, 1, now);
+        if ready == Readiness::Ready {
+            window.spend(rule, 1, now);
+        }
+        ready
+    }
+
+    // TC-002: a window with far more starts than the log keeps apart serves demand
+    // equal to its limit, lets nothing start early, and stays small
+    #[test]
+    fn a_busy_log_keeps_its_rate_and_stays_small() {
+        let zero = Instant::now();
+        let rule = sliding(60_000, MS * 60_000);
+        let mut window = Window::open(rule, zero);
+        let mut starts = Vec::new();
+        for ms in 0..150_000 {
+            let now = zero + MS * ms;
+            if start(&mut window, rule, now) == Readiness::Ready {
+                starts.push(now);
+            }
+            assert!(entries(&window) <= 2 * MAX_ENTRIES + 1);
+        }
+        assert!(starts.len() >= 149_950, "{} of 150000", starts.len());
+        for (early, late) in starts.iter().zip(&starts[60_000..]) {
+            assert!(
+                *late - *early >= rule.per,
+                "more than the limit in a period"
+            );
+        }
+    }
+
+    // TC-002: in a busy window a start waits less than one step longer than the
+    // exact rule asks, and never shorter
+    #[test]
+    fn a_busy_log_delays_a_start_by_less_than_a_step() {
+        let zero = Instant::now();
+        let rule = sliding(10_000, MS * 10_000);
+        let step = rule.per / 4096 + Duration::from_nanos(1);
+        let mut window = Window::open(rule, zero);
+        let (mut now, mut starts, mut dice) = (zero, Vec::new(), 7_u64);
+        while starts.len() < 40_000 {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            now += Duration::from_micros(dice % 700);
+            if let Readiness::At(at) = start(&mut window, rule, now) {
+                // The exact rule: the start 10,000 starts ago is one period old.
+                let exact = starts[starts.len() - 10_000] + rule.per;
+                assert!(at >= exact && at - exact < step, "{:?}", at - exact);
+                now = at;
+                assert_eq!(start(&mut window, rule, now), Readiness::Ready);
+            }
+            starts.push(now);
+        }
+        assert!(entries(&window) > MAX_ENTRIES, "the window was busy");
+    }
+
+    // A period that grows makes a busy log coarser, not longer, and loses no start
+    #[test]
+    fn a_longer_period_coarsens_a_busy_log() {
+        let zero = Instant::now();
+        let rule = sliding(1_000_000, MS * 1_000);
+        let mut window = Window::open(rule, zero);
+        for n in 0..9_000 {
+            start(&mut window, rule, zero + Duration::from_micros(100) * n);
+        }
+        assert!(entries(&window) > MAX_ENTRIES);
+        let (longer, now) = (sliding(1_000_000, MS * 10_000), zero + MS * 900);
+        window.roll(longer, longer.per, now);
+        assert!(entries(&window) <= MAX_ENTRIES);
+        assert_eq!(window.available(longer, now), 1_000_000 - 9_000);
     }
 }

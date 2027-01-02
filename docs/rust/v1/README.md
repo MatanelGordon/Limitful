@@ -112,6 +112,13 @@ throughput is not a concurrency bound. Combine both when you need both
 ([controller.md](./controller.md#compose-two-controllers)). A bare ceiling with
 no queue, timeouts, or events is just a `tokio::sync::Semaphore`.
 
+Limitful counts a start when it grants it, and the work of `run` begins when
+its future is next polled. A `buffer_unordered` stream whose consumer is busy
+between items does not poll, so jobs a `ThroughputController` granted one by
+one begin together later. When the downstream limit must hold at the moment the
+work begins, use `spawn`, or drive the stream from a task of its own
+([streams](./integrations.md#streams)).
+
 ## What ships in v1
 
 Limitful's value in Rust is admission: a bounded queue with timeouts by stage,
