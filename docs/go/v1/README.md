@@ -104,9 +104,9 @@ func run() error {
 - `Do` waits for a slot, then runs your function and returns its error. The
   ninth request waits; when the queue is full, `Do` returns `ErrQueueFull` at
   once (overflow rejects by default).
-- Pass the function's own `ctx` to the database. When the client disconnects,
-  `Do` returns at once and that `ctx` is cancelled, so the function may still
-  be running for a moment: after an error, do not read variables it writes.
+- Pass the function's own `ctx` to the database: it is cancelled when the client
+  disconnects. `Do` does not wait for the function then, so after an error do
+  not read variables the function writes ([runtime model](#runtime-model)).
 - `Call[T]` is the same for functions that return a value, and hands it over
   safely; `Wrap` binds a function once and returns one with the same signature.
 
@@ -294,11 +294,9 @@ budget; once it passes, the next attempt fails fast with
 
 ## Runtime model
 
-- **The work runs on a goroutine of its own.** `Do` and `Call` block until the
-  outcome is known; `Submit` blocks until its batch replies. Normally that is
-  when the function returns. The exception is a caller who leaves or a
-  shutdown that stops waiting: `Do` then returns while the function may still
-  be running ([GO-009](decisions.md#go-009-which-runtime-and-language-floor)).
+- **The work runs on a goroutine of its own**
+  ([GO-009](decisions.md#go-009-which-runtime-and-language-floor)). `Do` and
+  `Call` block until the outcome is known; `Submit` blocks until its batch replies.
 - **Concurrency is yours.** A loop of `Do` calls is serial. Overlap comes
   from goroutines you start: one per HTTP request, an `errgroup`, or
   [`limitful.Map`](channels.md#fan-out-over-many-inputs) for many inputs.
@@ -310,12 +308,13 @@ budget; once it passes, the next attempt fails fast with
     `ErrCancelled` at stage `Queued`.
   - *Running:* the work's context is cancelled and `Do` returns `ErrCancelled`
     at stage `Executing`, both at once. The caller's deadline does the same.
-    The slot stays taken until the function returns. A `WithExecutionTimeout`
-    also cancels the context, but `Do` waits for the function.
-- **Two things follow.** After an error, do not read variables the function
-  was writing; `Call` returns values safely. And a function that uses a
-  `ResponseWriter`, a stream or anything else you must give back has to be
-  [waited for](controller.md#wait-for-the-function-when-it-uses-something-you-must-give-back)
+    The function may run on, and keeps its slot until it returns. A
+    `WithExecutionTimeout` also cancels the context, but `Do` waits for the
+    function.
+- **After an error, the function may still be running.** Do not read variables
+  it writes; `Call` returns values safely. If it uses a `ResponseWriter`, a
+  stream or anything else you must give back,
+  [wait for it](controller.md#wait-for-the-function-when-it-uses-something-you-must-give-back)
   before you return.
 - **Nothing runs before first use** except where the name says so: a
   `Probe` starts measuring in `NewProbe`, and `ParallelWorkers` starts in
@@ -365,8 +364,10 @@ whose `Stage` says where it happened. Your function's own failure is a
 `*limitful.TaskError` wrapping it. Exhausted retries are a
 `*limitful.RetryExhaustedError` holding every attempt. `ErrClosed` is its own
 category, a rejection like `ErrQueueFull`; a job that shutdown stopped is
-`ErrCancelled` with `ErrClosed` as its cause, so test `ErrClosed`
-first when mapping statuses. Check the source before the cause ([GO-005](decisions.md#go-005-what-crosses-the-error-boundary)).
+`ErrCancelled` with `ErrClosed` as its cause, so test `ErrClosed` before
+`ErrCancelled`. Test for `*TaskError` first: your function's failure may wrap
+any error, including one that looks like a refusal
+([GO-005](decisions.md#go-005-what-crosses-the-error-boundary)).
 
 ```go
 package examples
@@ -440,14 +441,15 @@ func price(ctx context.Context, c limitful.JobController, db *sql.DB, sku string
 
 The creator closes; borrowers never do. `Close(limitful.Drain)` runs the
 backlog; `Close(limitful.CancelPending)` cancels queued jobs and the contexts
-of running ones. `WithGracefulShutdownPeriod(d)` bounds the first and softens
-the second: running work gets `d` to finish, then its context is cancelled and
-so is whatever a drain left in the queue ([shutdown table](controller.md#shutdown)).
+of running ones. With `WithGracefulShutdownPeriod(d)`, a drain stops waiting
+after `d` and cancels what is left, queued or running; a cancel-pending close
+gives running work `d` before it cancels it ([shutdown table](controller.md#shutdown)).
 `Close` blocks until every function has returned and is idempotent; a later
 `Close(CancelPending)` escalates a drain, never the reverse.
 `Done()` is closed at the same moment for observers. New calls after close
 fail with `ErrClosed`. Stop producers first, close controllers next, release
-their dependencies last ([GO-008](decisions.md#go-008-how-does-shutdown-join)).
+their dependencies last ([GO-008](decisions.md#go-008-how-does-shutdown-join),
+[SIGTERM and Ctrl+C recipe](channels.md#shut-down-on-a-process-signal)).
 
 ```go
 package examples

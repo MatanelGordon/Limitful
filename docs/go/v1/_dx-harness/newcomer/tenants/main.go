@@ -72,14 +72,12 @@ func throttle(gate *limitful.DynamicGroupController[string, string], next http.H
 		if _, ok := errors.AsType[*limitful.PanicError](err); ok {
 			panic(http.ErrAbortHandler) // next may have written already
 		}
-		if e, ok := err.(*limitful.Error); ok {
-			switch e.Stage {
-			case limitful.Executing:
-				<-finished // the client left and next still uses w
-				return
-			case limitful.Execution:
-				return // next ran; never write twice
-			}
+		e, refused := err.(*limitful.Error)
+		if refused && e.Stage == limitful.Executing {
+			<-finished // the client left and next still uses w
+		}
+		if !refused || e.Stage == limitful.Executing || e.Stage == limitful.Execution {
+			return // next ran; never write twice
 		}
 		switch {
 		case errors.Is(err, limitful.ErrQueueFull), errors.Is(err, limitful.ErrWaitingRoomFull),
