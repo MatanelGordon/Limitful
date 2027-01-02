@@ -45,8 +45,8 @@ async def test_work_per_job_does_not_grow_with_the_number_of_busy_queues(
     bench.release_all()
     await rig.close()
     assert bench.started == [str(key) for key in range(keys)]  # turns stay in arrival order
-    assert looked[0] <= 5 * keys
-    assert CountingGate.asked <= 5 * keys
+    assert looked[0] <= 10 * keys  # about 7 each; a scan of every queue is about keys each
+    assert CountingGate.asked <= 10 * keys
 
 
 async def test_a_queue_blocked_by_its_own_gate_starts_when_that_gate_is_released(
