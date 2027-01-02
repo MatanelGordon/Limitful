@@ -66,6 +66,11 @@ type job struct {
 	stopExpiry func() bool
 	prev, next *job // neighbours in the one list that holds the job
 
+	// Set once under the lock, for the events of a creditGate.
+	delayed bool
+	delay   time.Duration // until the job was going to be eligible, or zero
+	left    int           // credits after this job's start
+
 	// work is the function's context. Only the goroutine that runs it uses it.
 	work context.Context
 

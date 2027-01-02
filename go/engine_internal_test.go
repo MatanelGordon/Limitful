@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -101,6 +103,81 @@ func TestOneWakeUpServesTheWholeQueue(t *testing.T) {
 		}
 		if n := armed.Load(); n != 0 {
 			t.Errorf("%d timers left", n)
+		}
+	})
+}
+
+// prepaid is a timetable that says what it knows about its credits.
+type prepaid struct {
+	timetable
+	balance int
+}
+
+func (g *prepaid) take(now time.Time, cost int) {
+	g.timetable.take(now, cost)
+	g.balance -= cost
+}
+
+func (g *prepaid) earliest(time.Time, int) time.Time { return g.next }
+func (g *prepaid) left(time.Time) int                { return g.balance }
+
+// Each start announces what it spent before its function runs, and a job that
+// the rate holds back is announced once, however often it is looked at.
+func TestCreditEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []Event
+		e := engineFor(t, &prepaid{timetable: timetable{every: time.Second}, balance: 10}, WithObserver(func(e Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			seen = append(seen, e)
+		}))
+		work := func(context.Context) error { return nil }
+		for i, cost := range []int{2, 3, 1} {
+			e.submit(t.Context(), submission{task: "t", fn: work, options: JobOptions{ID: strconv.Itoa(i), Cost: &cost}})
+			synctest.Wait()
+		}
+		e.shut(Drain)
+		e.wait()
+		var got []string
+		for _, e := range seen {
+			if e.TaskName != "t" {
+				t.Errorf("no task name in %+v", e)
+			}
+			got = append(got, fmt.Sprint(e.JobID, " ", e.Kind, " ", e.Duration, " ", e.Size, " ", e.Current))
+		}
+		want := []string{
+			"0 credits-spent 0s 2 8", "0 item-complete 0s 0 0",
+			"1 eligibility-delayed 2s 0 0", "1 credits-spent 0s 3 5", "1 item-complete 0s 0 0",
+			"2 eligibility-delayed 3s 0 0", "2 credits-spent 0s 1 4", "2 item-complete 0s 0 0",
+		}
+		slices.Sort(got) // what one start causes for two jobs has no order
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("got %q", got)
+		}
+	})
+}
+
+// A deadline before the earliest possible start is refused at submission, and
+// one at that very time is met.
+func TestDeadlineBeforeTheEarliestStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := engineFor(t, &prepaid{timetable: timetable{every: time.Second}})
+		ran := 0
+		work := func(context.Context) error { ran++; return nil }
+		e.submit(t.Context(), submission{fn: work})
+		eligible := time.Now().Add(time.Second)
+		early := e.submit(t.Context(), submission{fn: work, options: JobOptions{Deadline: eligible.Add(-1)}})
+		exact := e.submit(t.Context(), submission{fn: work, options: JobOptions{Deadline: eligible}})
+		<-early.done
+		if refusal, ok := errors.AsType[*Error](early.err); !ok || refusal.Kind != ErrDeadlineUnreachable {
+			t.Errorf("got %v", early.err)
+		}
+		e.shut(Drain)
+		e.wait()
+		if exact.err != nil || ran != 2 {
+			t.Errorf("%d ran, outcome %v", ran, exact.err)
 		}
 	})
 }
