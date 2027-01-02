@@ -6,13 +6,12 @@ that time changes, so a scheduler with nothing to do has no task at all.
 """
 
 import asyncio
-import contextvars
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Generic, TypeVar
 
-from .._options import require_int, set_current_job
+from .._options import context_without_job, require_int
 from .._resource import CloseMode, Resource
 from .._time import Clock
 
@@ -50,17 +49,6 @@ class Entry(Generic[R]):
         # Resolves when the requested or running read ends; shared by its callers.
         self.flight: asyncio.Future[Report] | None = None
         self.task: asyncio.Task[R] | None = None
-
-
-def _job_free_context() -> contextvars.Context:
-    """The present context without its job.
-
-    A probe's reads and timers belong to no job, even when a job's `refresh` or
-    `aclose` is what created them.
-    """
-    context = contextvars.copy_context()
-    context.run(set_current_job, None)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # None clears it
-    return context
 
 
 class Core:
@@ -122,7 +110,8 @@ class Core:
         ):
             entry = next(iter(self._ready))
             del self._ready[entry]
-            context = _job_free_context()
+            # A probe's reads and timers belong to no job, whoever caused them.
+            context = context_without_job()
             task = asyncio.get_running_loop().create_task(entry.start(), context=context)
             entry.task = task
             self._running.add(task)
@@ -157,7 +146,7 @@ class Core:
             self._retired.add(armed)
             armed.cancel()
         if earliest is not None:
-            context = _job_free_context()
+            context = context_without_job()
             sleep = self.clock.sleep_until(earliest)
             task = asyncio.get_running_loop().create_task(sleep, context=context)
             self._timer = (earliest, task)

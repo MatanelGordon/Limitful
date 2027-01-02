@@ -7,6 +7,7 @@ import pytest
 from _probe_helpers import Reader, other_tasks
 
 from limitful import (
+    ControllerClosedError,
     JobCancelledError,
     JobInfo,
     Probe,
@@ -109,45 +110,46 @@ async def test_a_timer_armed_by_aclose_inside_a_job_carries_no_job(clock: Manual
     assert seen == [None, None, None]
 
 
-# A second entry must not start a second refresh schedule: one timer, one read
-# per interval. (That it also starts no extra read at once is the base class's
-# rule, which arrives with the foundation fix.)
-async def test_a_nested_async_with_keeps_one_schedule(clock: ManualClock) -> None:
-    reader = Reader()
-    reader.hold()
-    probe = Probe(reader, every=5.0, refresh_timeout=100.0, clock=clock)
-
-    async with probe:
-        await settle()
-        async with probe:
-            reader.release()
-            await settle()
-            assert reader.calls == 1
-            assert clock.pending_timers == 1
-            for expected in (2, 3, 4):
-                await clock.advance(5.0)
-                assert reader.calls == expected
-                assert clock.pending_timers == 1
-
-    assert clock.pending_timers == 0
-    assert other_tasks() == set()
-
-
-@pytest.mark.parametrize("entries", [2, 3])
-async def test_repeated_entry_never_multiplies_reads_per_interval(
-    entries: int, clock: ManualClock
+# A second or nested entry starts nothing: no extra read, no second schedule.
+async def test_a_nested_async_with_does_not_start_a_second_refresh_loop(
+    clock: ManualClock,
 ) -> None:
     reader = Reader()
     probe = Probe(reader, every=5.0, clock=clock)
+
+    async with probe:
+        await clock.advance(3.0)
+        async with probe:
+            await settle()
+            assert reader.calls == 1
+            assert clock.pending_timers == 1
+            await clock.advance(2.0)
+            assert reader.calls == 2
+            await clock.advance(5.0)
+            assert reader.calls == 3
+            assert clock.pending_timers == 1
+
+        # Leaving ANY block closes the probe, the inner one included.
+        with pytest.raises(ControllerClosedError):
+            await probe.refresh()
+        assert clock.pending_timers == 0
+        await clock.advance(30.0)
+        assert reader.calls == 3
+
+    assert other_tasks() == set()
+
+
+async def test_entering_again_between_reads_reads_nothing_at_once(clock: ManualClock) -> None:
+    reader = Reader()
+    probe = Probe(reader, every=5.0, clock=clock)
     try:
-        for _ in range(entries):
+        for _ in range(3):
             await probe.__aenter__()
-        await settle()
-        before = reader.calls
+            await clock.advance(1.0)
 
-        await clock.advance(20.0)
-
-        assert reader.calls - before == 4
+        assert reader.calls == 1
         assert clock.pending_timers == 1
+        await clock.advance(20.0)
+        assert reader.calls == 5
     finally:
         await probe.aclose()

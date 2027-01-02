@@ -1,7 +1,6 @@
 """`Probe`: the state of one periodically read value."""
 
 import asyncio
-import copy
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
@@ -9,7 +8,7 @@ from typing import Any, Generic, TypeVar
 
 from .._errors import ControllerClosedError, JobCancelledError, LimitfulError
 from .._events import ProbeFailed, ProbeRefreshed
-from .._outcomes import mark_job_failure
+from .._outcomes import mark_job_failure, outcome_copy
 from .._resource import CloseMode, Resource
 from .._time import Clock, duration_seconds, optional_seconds
 from ._read import Failure, Success, bounded_read
@@ -17,7 +16,6 @@ from ._scheduler import Entry, ProbeScheduler, Report, core_of
 from ._values import ProbeSnapshot, ProbeValue
 
 T = TypeVar("T")
-E = TypeVar("E", bound=LimitfulError)
 
 # The neutral contract asks for "slightly longer than every" and names no number.
 _FRESH_FACTOR = 1.5
@@ -34,18 +32,6 @@ class _Sample(Generic[T]):
 class _Ended(Generic[T]):
     started_at: float
     result: Success[T] | Failure
-
-
-def outcome_copy(error: E) -> E:
-    """An unmarked equal of `error`, so each caller owns the outcome it is given.
-
-    A controller that runs `refresh` as its job marks what comes out of it; on a
-    shared instance that mark would reach every other caller's `capture`.
-    """
-    duplicate = copy.copy(error)
-    duplicate.__cause__ = error.__cause__
-    duplicate.__dict__.pop("_limitful_job_failure", None)
-    return duplicate
 
 
 def _resolve(flight: "asyncio.Future[Report] | None", report: Report) -> None:
@@ -89,7 +75,7 @@ class Probe(Resource, Generic[T]):
         self._fresh_for = interval * _FRESH_FACTOR if fresh is None else fresh
         self._timeout = interval if timeout is None else timeout
         self._core = core
-        self._entry: Entry[_Ended[T]] = Entry(
+        self._slot: Entry[_Ended[T]] = Entry(
             start=self._start_read,
             finished=self._read_finished,
             close=self._close_with_scheduler,
@@ -110,7 +96,7 @@ class Probe(Resource, Generic[T]):
         """
         self._bind_loop()
         self._require_open()
-        flight = self._core.request(self._entry)
+        flight = self._core.request(self._slot)
         self._core.pump()
         # Not `shield`: waiting must neither cancel the shared read nor report on it.
         await asyncio.wait((flight,))
@@ -123,6 +109,7 @@ class Probe(Resource, Generic[T]):
         if report.from_read:
             mark_job_failure(error, source=self.name, job_id=None)
         elif isinstance(error, LimitfulError):
+            # One instance per caller: an outer controller marks what it is given.
             raise outcome_copy(error)
         raise error
 
@@ -147,7 +134,7 @@ class Probe(Resource, Generic[T]):
             last_attempt_at=self._last_attempt_at,
             last_failure=self._last_failure,
             consecutive_failures=self._consecutive_failures,
-            refreshing=self._entry.task is not None,
+            refreshing=self._slot.task is not None,
         )
 
     def _require_open(self) -> None:
@@ -157,7 +144,7 @@ class Probe(Resource, Generic[T]):
     async def _on_enter(self) -> None:
         self._require_open()
         self._started = True
-        self._core.request(self._entry)
+        self._core.request(self._slot)
         self._core.pump()
 
     def _start_read(self) -> "Coroutine[Any, Any, _Ended[T]]":
@@ -179,7 +166,7 @@ class Probe(Resource, Generic[T]):
         return _Ended(started, result)
 
     def _read_finished(self, task: "asyncio.Task[_Ended[T]]") -> bool:
-        flight, self._entry.flight = self._entry.flight, None
+        flight, self._slot.flight = self._slot.flight, None
         if task.cancelled():
             # Closed, or the loop is being torn down: then nothing new may start.
             _resolve(flight, Report(closed=True))
@@ -192,9 +179,9 @@ class Probe(Resource, Generic[T]):
                 self._record_failure(result.error)
             return True
         if self._started:
-            self._core.schedule(self._entry, self._every)
+            self._core.schedule(self._slot, self._every)
         else:
-            self._core.forget(self._entry)
+            self._core.forget(self._slot)
         if isinstance(result, Failure):
             _resolve(flight, Report(result.error, from_read=result.from_read))
             self._record_failure(result.error)
@@ -226,14 +213,14 @@ class Probe(Resource, Generic[T]):
 
     def _begin_close(self, mode: CloseMode) -> None:
         self._started = False
-        flight, self._entry.flight = self._entry.flight, None
+        flight, self._slot.flight = self._slot.flight, None
         _resolve(flight, Report(closed=True))
-        self._core.remove(self._entry)
+        self._core.remove(self._slot)
 
     def _escalate_close(self) -> None:
         """Nothing to do: a drain already cancelled the read."""
 
     async def _wait_closed(self) -> None:
-        while (task := self._entry.task) is not None:
+        while (task := self._slot.task) is not None:
             await asyncio.wait((task,))
         await self._core.settle_timers()
