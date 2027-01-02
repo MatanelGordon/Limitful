@@ -29,12 +29,16 @@ you get:
 | Field | Meaning |
 | --- | --- |
 | `value` | What the last successful read returned |
-| `isFresh` | False once the value is as old as `freshFor` |
+| `isFresh` | False once the value is as old as `freshFor`. Time in which the computer slept counts too |
 | `sampledAt` | When that read ended, in the milliseconds of the probe's clock |
 | `generation` | 1 for the first value, and one higher for each later one |
 
 A failed read never removes the last good value. Look at `isFresh` if an old value
 is a problem.
+
+`current()` and `snapshot()` return the same object until something in it changes. In
+React, you can therefore pass them on:
+`useSyncExternalStore(health.subscribe, health.current)`.
 
 ## When it reads
 
@@ -69,9 +73,10 @@ const quota = createProbe(readVendorQuota, {
 });
 ```
 
-- `timeout` limits a whole refresh, with all attempts and waits. `attemptTimeout`
-  limits each attempt. An attempt that takes too long is repeated like a failed
-  one.
+- `timeout` limits a whole refresh: all attempts, the waits between them and a wait
+  for a place in a [scheduler](#many-probes).
+- `attemptTimeout` limits each attempt. An attempt that takes too long is repeated
+  like a failed one, unless `classify` says otherwise.
 - After a refresh has failed, the source counts as down. Each later refresh then
   makes **one** attempt, until a read succeeds.
 - `maxEvery` also slows the refreshes down while the source is down. The interval
@@ -95,6 +100,7 @@ the call, the attempt is not repeated unless `classify` says so.
 | --- | --- |
 | `retry-exhausted` | No attempt succeeded. `errors` holds the error of each |
 | `timed-out`, stage `refresh` | `timeout` passed. `errors` holds the attempts that ended before |
+| `timed-out`, stage `queue-wait` | `timeout` passed before the [scheduler](#many-probes) had a place. Nothing was read |
 | The failure itself | The first attempt failed and may not be repeated |
 | `retry-policy-threw` | `classify` or `backoff` threw or returned something unusable |
 | `cancelled` | The probe was closed |
@@ -119,11 +125,11 @@ Nobody has to call `refresh()` to hear about failures. Use the
 | `classify` | as for [`withRetry`](./retry-decorator.md#what-is-retried), and a timed-out attempt is repeated | Says what a failure means |
 | `maxEvery` | none | The longest interval while the source is down |
 | `jitter` | 0 | The random share added to an interval, from 0 to 1 |
-| `historyCapacity` | 1 | How many values `snapshot().history` keeps |
+| `historyCapacity` | 1 | How many values `snapshot().history` keeps. Meant for tens or hundreds |
 | `scheduler` | none | See [many probes](#many-probes) |
 | `clock` | the system clock | The time source, for tests. Not together with `scheduler` |
 | `random` | `Math.random` | The random source |
-| `onListenerError` | none | Receives errors thrown by listeners and by `random` |
+| `onListenerError` | none | Receives errors thrown by listeners, and by `random` for `jitter` |
 
 ## Events and snapshot
 
@@ -143,7 +149,7 @@ health.subscribe((event) => {
 | `initialized` | The first value arrived. Once per probe |
 | `updated` | A later value arrived, also if it is the same |
 | `attempt-failed` | One attempt failed. `nextDelay` is the wait before the next one |
-| `refresh-failed` | A whole refresh failed |
+| `refresh-failed` | A whole refresh failed, also if it only waited for a place |
 | `stale` | The value is now as old as `freshFor` |
 | `closed` | The probe has closed |
 
@@ -167,10 +173,15 @@ await scheduler.close().orThrow();
 ```
 
 - Each probe keeps its own interval, value and events.
-- At most `maxConcurrentRefreshes` reads run at once. Without it there is no
+- At most `maxConcurrentRefreshes` reads run at once. The default, `Infinity`, is no
   limit. A probe that waits between two attempts does not count.
+- A read that timed out counts until your function has really ended. Pass the
+  `signal` on, or one hung read can hold up the other probes.
+- A probe that finds no place within its `timeout` reports `refresh-failed` and keeps
+  its turn. That does not count as a failure of its source.
 - `close()` closes all its probes. `drain`, the default, first finishes running
-  refreshes and those a caller waits for. `cancel-pending` cancels them.
+  refreshes and those a caller waits for. `cancel-pending` cancels them. Both wait
+  for every read to end.
 - The `clock` belongs to the scheduler. Pass it to `createProbeScheduler`.
 
 ## In browsers and in Node.js
@@ -179,13 +190,42 @@ In a browser, a hidden tab does not refresh. If a refresh came due meanwhile, th
 probe reads once when the tab is visible again. It also reads when the network is
 back. The first read and your own `refresh()` calls run in a hidden tab too.
 
-In Node.js, the timers of a probe do not keep the process alive. A script that
-only awaits `probe.refresh()` can therefore end during the wait before a retry.
+In Node.js, the timers of a probe do not keep the process alive. A server does, so
+this matters only for a script with nothing else to do. If a read fails there, Node
+exits during the wait for the next attempt, with code 13 if a top-level `await` was
+waiting. Keep a timer running until you have the result:
+
+```ts
+const health = createProbe(({ signal }) => vendor.readHealth({ signal }), {
+  every: seconds(5),
+});
+
+const keepAlive = setInterval(() => {}, 1_000);
+const result = await health.refresh();
+clearInterval(keepAlive);
+if (result.ok) showHealth(result.value);
+```
+
+## Types
+
+`createProbe` finds the types from your function. To write a helper around it, use
+these. `Returned` is what your function returns, awaited:
+
+| Type | Meaning |
+| --- | --- |
+| `Probe<Value, Failure>` | The probe |
+| `ProbeValue<Returned>` | The type of the stored value |
+| `ProbeFailure<Returned>` | The errors of one attempt |
+| `ProbeClosedError` | The `controller-closed` error of a closed probe |
 
 ## Close
 
 `close()` stops refreshing, aborts a running read and resolves when that has ended.
-The last value stays readable. `close({ signal })` lets you stop waiting.
+The last value stays readable. `close({ signal })` lets you stop waiting, for example
+if your function ignores its signal.
+
+Never await `probe.close()` inside the read function. Each would wait for the other
+forever.
 
 ## Use the value in a controller
 
