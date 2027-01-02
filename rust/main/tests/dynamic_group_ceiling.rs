@@ -349,6 +349,55 @@ fn a_panicking_clock_does_not_stop_the_ceiling() {
     assert_eq!(tenants.group("a").snapshot().in_flight, 1);
 }
 
+// DGC-018, D-186, with QA-003: a job refused because its group's queue is full
+// does not cost the group its place in the line for the ceiling: the queued job
+// still gets the next free slot
+#[test]
+fn a_refused_job_does_not_cost_its_group_the_next_slot() {
+    let tenants = DynamicGroupController::builder(|_: &Key| GroupPolicy::rate(2).max_queued(1))
+        .idle_time_to_live(TTL)
+        .max_active_groups(4)
+        .global_concurrency(1)
+        .build()
+        .unwrap();
+    let mut running: Job = Box::pin(tenants.run("a", forever()));
+    assert!((&mut running).now_or_never().is_none());
+    let mut queued: Job = Box::pin(tenants.run("b", ok()));
+    assert!((&mut queued).now_or_never().is_none());
+    let refused = tenants.run("b", ok()).now_or_never();
+    assert_eq!(refused, Some(Err(Error::QueueFull)));
+
+    drop(running);
+    assert_eq!(tenants.group("b").snapshot().in_flight, 1);
+    assert_eq!(queued.now_or_never(), Some(Ok(())));
+}
+
+// DGC-018, D-186: a job refused by a queue of no length was the one its group
+// waited with, and it leaves the line: the next group is not held up behind it
+#[test]
+fn a_refused_job_leaves_the_line_for_the_ceiling() {
+    let tenants = DynamicGroupController::builder(|key: &Key| {
+        GroupPolicy::rate(1).max_queued(usize::from(*key != "none"))
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(4)
+    .global_concurrency(1)
+    .build()
+    .unwrap();
+    let mut running: Job = Box::pin(tenants.run("a", forever()));
+    assert!((&mut running).now_or_never().is_none());
+    let refused = tenants.run("none", ok()).now_or_never();
+    assert_eq!(refused, Some(Err(Error::QueueFull)));
+    let mut younger: Job = Box::pin(tenants.run("b", ok()));
+    assert!((&mut younger).now_or_never().is_none());
+    assert!(!tenants.group("c").can_start_now(&JobOptions::new()));
+
+    drop(running);
+    assert_eq!(tenants.group("b").snapshot().in_flight, 1);
+    assert_eq!(younger.now_or_never(), Some(Ok(())));
+    assert!(tenants.group("c").can_start_now(&JobOptions::new()));
+}
+
 // DGC-018, D-186: a job that is turned away by the ceiling at the moment another
 // thread gives a slot back is started all the same. The two threads race on
 // purpose, many times: the slot must never be missed between them.

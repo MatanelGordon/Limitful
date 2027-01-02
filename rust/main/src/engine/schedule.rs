@@ -92,7 +92,11 @@ impl Engine {
         };
         if let Some(refusal) = full {
             state.jobs.remove(&seq);
-            self.settle_registration(state, effects, None);
+            // Only if this job is the one the engine waits with at the shared
+            // ceiling. A queued head keeps its place in that line.
+            if state.registered == Some(seq) {
+                self.settle_registration(state, effects, None);
+            }
             let (id, name) = (ticket.job_id.clone(), ticket.task_name.clone());
             return Err(self.reject(state, id, name, refusal));
         }

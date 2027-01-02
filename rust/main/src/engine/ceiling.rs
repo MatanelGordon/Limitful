@@ -165,3 +165,54 @@ impl Drop for Waking<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{ManualClock, builder::QueueOptions, engine::Gate, events::Hub};
+
+    /// An engine with no job, to stand for a group.
+    fn idle_engine(ceiling: &Arc<Ceiling>) -> Arc<Engine> {
+        let settings = QueueOptions::new(1).settings("owner".into(), Some("group".into()));
+        let gate = Gate::Slots {
+            limit: 1,
+            effective: 1,
+        };
+        let (clock, ceiling) = (Arc::new(ManualClock::new()), Some(Arc::clone(ceiling)));
+        Engine::new(settings, gate, clock, Hub::new(None), ceiling, None)
+    }
+
+    // DGC-018, D-186: a job that gets no slot is waiting from that same step on.
+    // A slot given back right after it, before the job's engine does anything
+    // else, finds the job first in line.
+    #[test]
+    fn a_refused_job_waits_from_the_same_step() {
+        let ceiling = Arc::new(Ceiling::new(1));
+        let engine = Arc::downgrade(&idle_engine(&ceiling));
+        assert!(ceiling.acquire_or_register(1, &engine));
+        assert!(!ceiling.acquire_or_register(2, &engine));
+
+        ceiling.release();
+        assert!(!ceiling.has_room(3), "a younger job would overtake it");
+        assert!(ceiling.acquire_or_register(2, &engine));
+        assert!(!ceiling.has_room(3), "and the slot is taken again");
+    }
+
+    // DGC-018: an engine that is offered a slot and neither takes it nor says
+    // that it waits on is not asked for ever: the next in line gets the slot
+    #[test]
+    fn an_engine_that_does_not_answer_is_passed_over() {
+        let ceiling = Arc::new(Ceiling::new(1));
+        let silent = idle_engine(&ceiling);
+        assert!(ceiling.acquire_or_register(1, &Arc::downgrade(&silent)));
+        // The engine holds no job 2: resuming it changes nothing.
+        assert!(!ceiling.acquire_or_register(2, &Arc::downgrade(&silent)));
+        assert!(!ceiling.acquire_or_register(3, &Weak::new()));
+
+        ceiling.release();
+        ceiling.wake();
+        assert!(ceiling.has_room(4), "nobody is left in line");
+    }
+}
