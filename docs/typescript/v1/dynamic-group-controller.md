@@ -126,9 +126,13 @@ by their first call.
 ## The limit across all groups
 
 With `globalConcurrency`, free slots go to the queued call with the highest
-priority, and among equals to the one that has waited longest. Every eighth slot
-goes to the call that has waited longest, so no group starves. A full group does
+priority, and among equals to the one that has waited longest. A full group does
 not hold up the others.
+
+So that low priorities still progress, every eighth slot goes to the call that has
+waited longest among those that are next in their groups. Each group picks its next
+call by its own order. So the call that has waited longest of all can see many more
+than seven others start first: 63 in one test.
 
 It counts the tasks of this process, also if groups share their limits with other
 processes. A call also holds a slot while its synchronization scope decides, so a slow
