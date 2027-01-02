@@ -68,6 +68,7 @@ from ._options import (
     current_job,
 )
 from ._outcomes import Err, Ok, capture
+from ._probe import Probe, ProbeScheduler, ProbeSnapshot, ProbeValue
 from ._protocols import Controller
 from ._time import Clock
 
@@ -115,8 +116,12 @@ __all__ = [
     "OutcomeClass",
     "OverweightItemError",
     "PeerEvicted",
+    "Probe",
     "ProbeFailed",
     "ProbeRefreshed",
+    "ProbeScheduler",
+    "ProbeSnapshot",
+    "ProbeValue",
     "QueueFullError",
     "RateJobOptions",
     "RefillQuota",
