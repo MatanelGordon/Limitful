@@ -5,7 +5,12 @@ from typing import Any
 
 import pytest
 
-from limitful import ControllerClosedError, JobCancelledError, LimitfulEvent, StateChanged
+from limitful import (
+    ControllerClosedError,
+    JobCancelledError,
+    LimitfulEvent,
+    StateChanged,
+)
 from limitful._resource import CloseMode, Resource
 from limitful.testing import EventRecorder, ManualClock, settle
 
@@ -110,7 +115,7 @@ def test_construction_needs_no_loop() -> None:
         pass
 
 
-# LC-001: drain runs everything queued, then returns.
+# LC-001 (base lifecycle only): a drain returns once queued and running work has ended.
 async def test_drain_waits_for_queued_and_running_work(recorder: EventRecorder) -> None:
     resource = FakeResource()
     resource.subscribe(recorder)
@@ -128,7 +133,8 @@ async def test_drain_waits_for_queued_and_running_work(recorder: EventRecorder) 
     assert _states(recorder) == [("running", "draining"), ("draining", "closed")]
 
 
-# LC-002: cancel-pending cancels queued work and waits for running work.
+# LC-002 (base lifecycle only): cancel-pending reaches the hook, which cancels queued work, and
+# the base waits for the rest. Under D-248 a controller also stops running work.
 async def test_cancel_pending(recorder: EventRecorder) -> None:
     resource = FakeResource()
     resource.subscribe(recorder)
@@ -146,7 +152,7 @@ async def test_cancel_pending(recorder: EventRecorder) -> None:
     assert _states(recorder) == [("running", "cancelling"), ("cancelling", "closed")]
 
 
-# LC-004: both modes refuse new work at once.
+# LC-004 (base lifecycle only): both modes refuse new work at once.
 @pytest.mark.parametrize("mode", ["drain", "cancel-pending"])
 async def test_no_new_work_once_closing(mode: CloseMode) -> None:
     resource = FakeResource()
@@ -163,7 +169,8 @@ async def test_no_new_work_once_closing(mode: CloseMode) -> None:
         resource.submit()
 
 
-# LC-010: cancel-pending during a drain cancels what is still queued; running work finishes.
+# LC-010 (base lifecycle only): cancel-pending during a drain runs the escalation hook, which
+# cancels what is still queued. What happens to running work is the controller's (D-248).
 async def test_cancel_pending_escalates_a_drain(recorder: EventRecorder) -> None:
     resource = FakeResource()
     resource.subscribe(recorder)
@@ -188,7 +195,7 @@ async def test_cancel_pending_escalates_a_drain(recorder: EventRecorder) -> None
     ]
 
 
-# LC-011: a drain after cancel-pending restores nothing.
+# LC-011 (base lifecycle only): a drain after cancel-pending restores nothing.
 async def test_drain_after_cancel_pending_changes_nothing(recorder: EventRecorder) -> None:
     resource = FakeResource()
     resource.subscribe(recorder)
