@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -268,7 +269,8 @@ func TestShareLastCallerLeavesRunningWork(t *testing.T) {
 		c := newRate(t, 2)
 		defer c.Close(limitful.Drain)
 		l := share(c)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		// The cause that a job of another controller sees when that one shuts down.
+		ctx, cancel := context.WithTimeoutCause(t.Context(), time.Second, limitful.ErrClosed)
 		defer cancel()
 		abandoned := l.start(ctx, "a")
 		work := <-l.entered
@@ -280,7 +282,7 @@ func TestShareLastCallerLeavesRunningWork(t *testing.T) {
 		if !errors.Is(a.err, context.DeadlineExceeded) || errors.Is(a.err, context.Canceled) {
 			t.Errorf("got %v, want the caller's own deadline", a.err)
 		}
-		if work.Err() == nil || !errors.Is(context.Cause(work), context.DeadlineExceeded) {
+		if work.Err() == nil || !errors.Is(context.Cause(work), limitful.ErrClosed) {
 			t.Errorf("the work goes on for nobody: %v", context.Cause(work))
 		}
 
@@ -395,7 +397,7 @@ func TestShareShutdownCancels(t *testing.T) {
 				}
 			}
 		}
-		// The function still runs, but its outcome is out: nobody can join it.
+		// The function still runs, but the controller takes no new calls.
 		_, err := l.call(t.Context(), "a")
 		wantRefusal(t, err, limitful.ErrClosed, "")
 		l.release <- answer{}
@@ -403,18 +405,19 @@ func TestShareShutdownCancels(t *testing.T) {
 	})
 }
 
-// A drain finishes shared jobs for everyone. A call may still join one, since
-// that adds no work, but starts nothing new.
+// A drain finishes a shared job for the calls that joined before it began.
+// Later calls are refused, even one that could still join.
 func TestShareShutdownDrains(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newRate(t, 1)
 		l := share(c)
-		first := l.start(t.Context(), "a")
+		first, second := l.start(t.Context(), "a"), l.start(t.Context(), "a")
 		go c.Close(limitful.Drain)
 		synctest.Wait()
-		second := l.start(t.Context(), "a")
-		_, err := l.call(t.Context(), "b")
-		wantRefusal(t, err, limitful.ErrClosed, "")
+		for _, key := range []string{"a", "b"} {
+			_, err := l.call(t.Context(), key)
+			wantRefusal(t, err, limitful.ErrClosed, "")
+		}
 		l.release <- answer{value: "x"}
 		wantAnswer(t, first, "x")
 		wantAnswer(t, second, "x")
@@ -488,9 +491,162 @@ func TestShareInvalid(t *testing.T) {
 		t.Error("a refused call ran anyway")
 	}
 
+	// The error names the controller at fault, not the view of it.
+	view := limitful.Named(limitful.Named(gate, "x"), "y")
+	for _, option := range []limitful.WrapOption[int]{byNumber, limitful.WithDeduplicateBy(strconv.Itoa)} {
+		_, err := limitful.Wrap(view, double, option)(t.Context(), 3)
+		if err == nil || !strings.Contains(err.Error(), "foreign") {
+			t.Errorf("got %v", err)
+		}
+	}
+
 	_, err := limitful.Wrap(c, double, limitful.WithShareJobBy(func(int) string { panic("key") }))(t.Context(), 3)
 	wantRefusal(t, err, limitful.ErrContractViolation, "")
 	if p, ok := errors.AsType[*limitful.PanicError](err); !ok || p.Value != "key" {
 		t.Errorf("got %v", err)
 	}
+}
+
+// JO-031: calls that come together share one job, also those that arrive before
+// it has reached the controller. The function waits for all of them to join.
+func TestShareBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const callers, bursts = 6, 300
+		joined := make(chan struct{}, callers)
+		c := newRate(t, callers, limitful.WithObserver(func(e limitful.Event) {
+			if e.Kind == limitful.CallCoalesced {
+				joined <- struct{}{}
+			}
+		}))
+		defer c.Close(limitful.Drain)
+		get := limitful.WrapDo(c, func(context.Context, int) error {
+			for range callers - 1 {
+				<-joined
+			}
+			return nil
+		}, limitful.WithShareJobBy(strconv.Itoa))
+		for range bursts {
+			begin := make(chan struct{})
+			var burst sync.WaitGroup
+			for range callers {
+				burst.Go(func() {
+					<-begin
+					wantNil(t, get(t.Context(), 1))
+				})
+			}
+			synctest.Wait()
+			close(begin)
+			burst.Wait()
+		}
+	})
+}
+
+// A job that ends leaves the one that followed it open for others to join.
+func TestShareEndedJobKeepsItsSuccessor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var l *lookup
+		var called atomic.Bool
+		second := make(chan answer, 1)
+		c := newRate(t, 4, limitful.WithObserver(func(e limitful.Event) {
+			if e.Kind == limitful.ItemComplete && called.CompareAndSwap(false, true) {
+				go func() {
+					value, err := l.call(t.Context(), "a")
+					second <- answer{value, err}
+				}()
+				synctest.Wait() // the successor runs before the first job is forgotten
+			}
+		}))
+		defer c.Close(limitful.Drain)
+		l = share(c)
+		first := l.start(t.Context(), "a")
+		<-l.entered
+		l.release <- answer{value: "one"}
+		wantAnswer(t, first, "one")
+		<-l.entered
+		third := l.start(t.Context(), "a")
+		if n := l.runs.Load(); n != 2 {
+			t.Fatalf("%d executions, want 2: the third call must join the second job", n)
+		}
+		l.release <- answer{value: "two"}
+		wantAnswer(t, second, "two")
+		wantAnswer(t, third, "two")
+	})
+}
+
+// A caller whose context ends after the job was settled, but before it has
+// heard, gets the outcome like everyone else.
+func TestShareLeavingTooLate(t *testing.T) {
+	for name, settle := range map[string]func(*limitful.RateController, *lookup){
+		"finished":  func(_ *limitful.RateController, l *lookup) { l.release <- answer{value: "x"} },
+		"abandoned": func(c *limitful.RateController, _ *lookup) { go c.Close(limitful.CancelPending) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c := newRate(t, 1, limitful.WithObserver(func(e limitful.Event) {
+					if e.Kind == limitful.ItemComplete {
+						cancel()
+						synctest.Wait() // both callers have noticed
+					}
+				}))
+				l := share(c)
+				callers := []<-chan answer{l.start(ctx, "a"), l.start(ctx, "a")}
+				settle(c, l)
+				for _, caller := range callers {
+					a := <-caller
+					if name == "finished" && (a.value != "x" || a.err != nil) {
+						t.Errorf("got %q, %v", a.value, a.err)
+					}
+					if name == "abandoned" && !errors.Is(a.err, limitful.ErrClosed) {
+						t.Errorf("got %v, want the shutdown as its cause", a.err)
+					}
+				}
+				if name == "abandoned" {
+					l.release <- answer{}
+				}
+				c.Close(limitful.Drain)
+			})
+		})
+	}
+}
+
+// slowCause is a context that lets the test act while its cause is read.
+type slowCause struct {
+	context.Context
+	before func()
+}
+
+func (c slowCause) Value(key any) any {
+	if c.Err() != nil {
+		c.before()
+	}
+	return c.Context.Value(key)
+}
+
+// A shutdown that gets to the job before its last caller has cancelled it is
+// the reason that caller hears.
+func TestShareShutdownBeatsTheLastCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRate(t, 1)
+		l := share(c)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var once atomic.Bool
+		caller := l.start(slowCause{ctx, func() {
+			if once.CompareAndSwap(false, true) {
+				go c.Close(limitful.CancelPending)
+				synctest.Wait()
+			}
+		}}, "a")
+		<-l.entered
+		cancel()
+		err := (<-caller).err
+		wantRefusal(t, err, limitful.ErrCancelled, limitful.Executing)
+		if !errors.Is(err, limitful.ErrClosed) {
+			t.Errorf("got %v, want the shutdown as its cause", err)
+		}
+		l.release <- answer{}
+		<-c.Done()
+	})
 }

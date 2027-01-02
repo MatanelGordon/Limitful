@@ -191,6 +191,32 @@ func TestMapBreakDoesNotWaitForAStubbornFunction(t *testing.T) {
 	})
 }
 
+// Leaving through runtime.Goexit, as t.FailNow does, cleans up like a break.
+func TestMapLoopBodyExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRate(t, 5)
+		defer c.Close(limitful.Drain)
+		fn := func(ctx context.Context, n int) (int, error) {
+			if n == 0 {
+				return 0, nil
+			}
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range limitful.Map(t.Context(), c, 5, counted(50, new(atomic.Int64)), fn) {
+				runtime.Goexit()
+			}
+		}()
+		<-done
+		if n := c.Snapshot().Queued; n != 0 {
+			t.Errorf("%d queued", n)
+		}
+	})
+}
+
 // A panic in the loop body cleans up like a break and reaches the caller.
 func TestMapLoopBodyPanics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -341,10 +367,11 @@ func TestMapInputsMisbehaveAfterBreak(t *testing.T) {
 }
 
 // The loop does not end while the sequence is in use. One that blocks is let
-// go by a context of its own, and what it returns then is not run.
+// go by its context, and what it returns then is not even submitted.
 func TestMapInputsBlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := newRate(t, 2)
+		var events recorder
+		c := newRate(t, 2, limitful.WithObserver(events.observe))
 		defer c.Close(limitful.Drain)
 		reading, stop := context.WithCancel(t.Context())
 		defer stop()
@@ -367,6 +394,34 @@ func TestMapInputsBlock(t *testing.T) {
 		}
 		if !released {
 			t.Error("the loop ended while inputs was still in use")
+		}
+		if n := len(events.of(limitful.ItemComplete)); n != 1 {
+			t.Errorf("%d jobs, want the one before the break", n)
+		}
+	})
+}
+
+// An input that waits and watches the context given to Map ends with it.
+func TestMapContextEndsWhileInputsWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRate(t, 2)
+		defer c.Close(limitful.Drain)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		inputs := func(yield func(int) bool) {
+			if yield(1) {
+				<-ctx.Done()
+			}
+		}
+		results := 0
+		for r := range limitful.Map(ctx, c, 2, inputs, double) {
+			wantNil(t, r.Err)
+			results++
+			synctest.Wait()
+			cancel()
+		}
+		if results != 1 {
+			t.Errorf("%d results, want 1", results)
 		}
 	})
 }

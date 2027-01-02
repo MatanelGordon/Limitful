@@ -20,6 +20,10 @@ type meter interface {
 	spend(now time.Time, cost int)
 	// left returns the highest cost that fits now.
 	left(now time.Time) int
+	// use returns how much of the limit is in use, as a number of credits.
+	use(now time.Time) int
+	// resize changes the limit from now on. What is spent stays spent.
+	resize(now time.Time, limit int)
 	clone() meter
 }
 
@@ -40,6 +44,7 @@ type fixedWindow struct {
 	per   time.Duration
 	start time.Time // of the current window
 	used  int       // in the current window
+	last  int       // used in the window before
 }
 
 func (w *fixedWindow) most() int    { return w.limit }
@@ -49,13 +54,18 @@ func (w *fixedWindow) clone() meter { c := *w; return &c }
 func (w *fixedWindow) roll(now time.Time) {
 	// Sub stops at 292 years, so a greater leap takes more than one round.
 	for past := now.Sub(w.start); past >= w.per; past = now.Sub(w.start) {
+		w.last = 0
+		if past-w.per < w.per {
+			w.last = w.used
+		}
 		w.start = w.start.Add(past - past%w.per)
 		w.used = 0
 	}
 }
 
+// A cost above a limit that was lowered needs a window that is still empty.
 func (w *fixedWindow) fits(now time.Time, cost int) time.Time {
-	if w.roll(now); cost <= w.limit-w.used {
+	if w.roll(now); min(cost, w.limit) <= w.limit-w.used {
 		return time.Time{}
 	}
 	return w.start.Add(w.per)
@@ -68,7 +78,18 @@ func (w *fixedWindow) spend(now time.Time, cost int) {
 
 func (w *fixedWindow) left(now time.Time) int {
 	w.roll(now)
-	return w.limit - w.used
+	return max(w.limit-w.used, 0)
+}
+
+// A new window starts at zero, which says nothing about the demand.
+func (w *fixedWindow) use(now time.Time) int {
+	w.roll(now)
+	return max(w.used, w.last)
+}
+
+func (w *fixedWindow) resize(now time.Time, limit int) {
+	w.roll(now)
+	w.limit = limit
 }
 
 // slidingPrecision is the number of start times that a sliding window keeps
@@ -107,8 +128,10 @@ func (w *slidingWindow) expire(now time.Time) {
 	}
 }
 
+// A cost above a limit that was lowered needs an empty window.
 func (w *slidingWindow) fits(now time.Time, cost int) time.Time {
 	w.expire(now)
+	cost = min(cost, w.limit)
 	var at time.Time
 	free := w.limit - w.used
 	for i := 0; cost > free && i < len(w.log); i++ {
@@ -139,8 +162,15 @@ func (w *slidingWindow) spend(now time.Time, cost int) {
 
 func (w *slidingWindow) left(now time.Time) int {
 	w.expire(now)
-	return w.limit - w.used
+	return max(w.limit-w.used, 0)
 }
+
+func (w *slidingWindow) use(now time.Time) int {
+	w.expire(now)
+	return w.used
+}
+
+func (w *slidingWindow) resize(_ time.Time, limit int) { w.limit = limit }
 
 // tokenBucket holds whole tokens and the part of the next one that has already
 // been refilled, in units of 1/per.
@@ -193,6 +223,18 @@ func (b *tokenBucket) spend(now time.Time, cost int) {
 func (b *tokenBucket) left(now time.Time) int {
 	b.refill(now)
 	return b.tokens
+}
+
+// An empty bucket means that the whole rate is in use, and a full one that
+// nothing is.
+func (b *tokenBucket) use(now time.Time) int {
+	b.refill(now)
+	return int(float64(b.capacity-b.tokens) / float64(b.capacity) * float64(b.limit))
+}
+
+func (b *tokenBucket) resize(now time.Time, limit int) {
+	b.refill(now)
+	b.limit = limit
 }
 
 // divideUp returns (cost*per - less) / limit, rounded up to a whole nanosecond,

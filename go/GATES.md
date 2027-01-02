@@ -11,7 +11,7 @@ Run from `go/` on a machine with a C compiler (the race detector needs one). Eac
 - [ ] Every test passes under the race detector, in random order
       CHECK: for m in . redis grpc opentelemetry prometheus; do (cd "$m" && go test -race -shuffle=on ./...) || exit 1; done
 - [ ] Every module covers at least 80% of its statements
-      CHECK: for m in . redis grpc opentelemetry prometheus; do (cd "$m" && go test -coverprofile=/tmp/cover.out ./... >/dev/null && go tool cover -func=/tmp/cover.out | awk '/^total:/ {sub("%","",$3); exit !($3 >= 80)}') || exit 1; done
+      CHECK: for m in . redis grpc opentelemetry prometheus; do (cd "$m" && go test -coverprofile=/tmp/cover.out ./... >/dev/null && go tool cover -func=/tmp/cover.out | awk '/^total:/ {sub("%","",$3); exit !($3 + 0 >= 80)}') || exit 1; done
 - [ ] The core module depends only on the standard library
       CHECK: ! grep -qE '^(require|replace)' go.mod
 - [ ] Every example in the documentation compiles against the real modules

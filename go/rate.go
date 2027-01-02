@@ -54,7 +54,7 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 		done:   make(chan struct{}),
 	}
 	if c.adaptive != nil {
-		a, err := newAdaptation(c, 1, concurrency, hub, controller)
+		a, err := newAdaptation(c, concurrency, hub, controller)
 		if err != nil {
 			return nil, err
 		}
@@ -194,24 +194,38 @@ func (c *RateController) Subscribe(buffer int) *Subscription { return c.hub.subs
 
 // Close refuses new jobs and returns once every running function has returned.
 // Callers waiting outside a full queue get [ErrClosed]. [Drain] first runs the
-// queued jobs. [CancelPending] cancels them, and cancels the contexts of
-// running jobs at once unless [WithGracefulShutdownPeriod] gives them time.
+// queued jobs, without a time limit. [CancelPending] cancels them, and cancels
+// the contexts of running jobs at once. [WithGracefulShutdownPeriod] gives
+// running jobs time in both modes. When it is over, their contexts end and the
+// jobs that a drain has not started are cancelled.
 //
 // Close may be called again: CancelPending cuts a drain in progress short, and
 // every call returns when the one shutdown is over. Do not call it from a job
 // of the same controller, or from its observer, sampler, policy, classifier or
 // safety function: it waits for them.
 func (c *RateController) Close(mode ShutdownMode) {
+	// The steps are deferred, because shut and stop call the observer, which may
+	// leave through runtime.Goexit.
+	defer c.finish()
 	c.engine.shut(mode)
-	if c.closing.CompareAndSwap(false, true) {
-		if c.adaptation != nil {
-			c.adaptation.stop()
-		}
+}
+
+// finish waits for the end of the shutdown and, in the first call, brings it
+// about. It is not a sync.Once: a goroutine that waits for one counts as
+// running in a testing/synctest bubble, so a test with two closers would hang.
+func (c *RateController) finish() {
+	if !c.closing.CompareAndSwap(false, true) {
+		<-c.done
+		return
+	}
+	defer func() {
 		c.engine.wait()
 		c.hub.close()
 		close(c.done)
+	}()
+	if c.adaptation != nil {
+		c.adaptation.stop()
 	}
-	<-c.done
 }
 
 // Done returns a channel that is closed when [RateController.Close] has

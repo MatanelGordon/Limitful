@@ -17,8 +17,9 @@ var (
 	// ErrDeadlineUnreachable rejects a job that provably cannot start by its
 	// [JobOptions] Deadline.
 	ErrDeadlineUnreachable = errors.New("limitful: deadline unreachable")
-	// ErrTimedOut reports that one of the owner's own timers expired. The
-	// [Error] Stage says which.
+	// ErrTimedOut reports that one of the owner's own timers expired, or that
+	// the [JobOptions] Deadline of a job passed while it waited. The [Error]
+	// Stage says where.
 	ErrTimedOut = errors.New("limitful: timed out")
 	// ErrCancelled reports that the caller, or a shutdown, stopped the job. The
 	// cause is the caller's context error, or [ErrClosed] for a shutdown. Check

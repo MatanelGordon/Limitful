@@ -15,8 +15,8 @@ func (c *ThroughputController) CanStartNow(job JobOptions) bool {
 }
 
 // EstimatedStartAt returns when a job with these options would start if it were
-// submitted now and nothing else changed: no job is submitted or cancelled, and
-// no quota adjusted. The estimate is computed from the rate and the jobs ahead,
+// submitted now and nothing else changed: no job is submitted or cancelled, no
+// quota adjusted, and the limit does not move. The estimate is computed from the rate and the jobs ahead,
 // leaving out those that time out first. It reserves nothing, and ignores the
 // job's own Deadline so that the caller can compare the two.
 //

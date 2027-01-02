@@ -87,7 +87,8 @@ func (o *oracle) spaced() bool {
 }
 
 func (o *oracle) allows(cost int) bool {
-	fits := o.used()+cost <= o.limit
+	// A cost above a lowered limit takes a window of its own.
+	fits := o.used()+min(cost, o.limit) <= o.limit
 	if o.strategy.kind == TokenBucketKind {
 		fits = cost*int(o.per) <= o.tokens
 	}
@@ -113,6 +114,13 @@ func (o *oracle) start(cost int) {
 	}
 	o.paced += cost * int(o.per)
 	o.starts = append(o.starts, spent{o.now, cost})
+}
+
+// resize changes the limit. What is still to be earned for the last start is
+// the same number of credits as before.
+func (o *oracle) resize(limit int) {
+	o.paced = o.now*limit + max(0, o.paced-o.now*o.limit)
+	o.limit = limit
 }
 
 // first returns the first time from now on at which is holds.
@@ -161,6 +169,11 @@ func compare(t *testing.T, script []byte) {
 		cost := 1 + next(gate.most)
 		want.to(want.now + next(12))
 		now := epoch.Add(time.Duration(want.now))
+		if next(6) == 0 {
+			limit := 1 + next(s.limit)
+			gate.resize(now, limit)
+			want.resize(limit)
+		}
 		if want.restored() != isRestored(gate, now) {
 			t.Fatalf("%+v\nstep %d at %d: restored is %v", s, step, want.now, !want.restored())
 		}
@@ -174,6 +187,12 @@ func compare(t *testing.T, script []byte) {
 		ready := known && at.Equal(now)
 		if got.ready != ready || !ready && !got.at.Equal(at) {
 			t.Fatalf("%+v\nstep %d at %d, cost %d: %+v, want a start at %v (%v)", s, step, want.now, cost, got, at, known)
+		}
+		// Nobody may prove that a job is late if a raise could still save it.
+		raised := *want
+		raised.resize(s.limit)
+		if first, known := raised.first(func(o *oracle) bool { return o.allows(cost) }); known && first.Before(at) {
+			at = first
 		}
 		if bound := gate.earliest(now, cost); known && bound.After(at) {
 			t.Fatalf("%+v\nstep %d, cost %d: claims no start before %v, but %v is possible", s, step, cost, bound, at)
@@ -476,6 +495,55 @@ func TestGateRefusesInvalidRates(t *testing.T) {
 		_, err := newThroughputGate(test.limit, test.per, test.strategy, &config{}, epoch)
 		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), test.setting+": ") {
 			t.Errorf("%+v: got %v, want a refusal of %s", test.setup, err, test.setting)
+		}
+	}
+}
+
+// AC-017, AC-026: a new limit changes what is earned from now on. A bucket
+// keeps its tokens and its capacity, and a quota keeps its balance.
+func TestResizeMintsNothing(t *testing.T) {
+	gate := setup{limit: 10, per: time.Second, strategy: TokenBucket(5), quota: ManualQuota(7)}.gate(t)
+	gate.resize(epoch, 2)
+	gate.take(epoch, 5)
+	later := epoch.Add(time.Second)
+	gate.resize(later, 10)
+	if got := gate.left(later); got != 2 {
+		t.Errorf("%d credits after a second at the lower limit, want 2", got)
+	}
+	if got := gate.left(later.Add(time.Hour)); got != 2 || gate.quota.stored != 2 {
+		t.Errorf("%d credits after an hour, with a quota balance of 2", got)
+	}
+}
+
+// What a policy hears about the use of a rate.
+func TestInUse(t *testing.T) {
+	for name, test := range map[string]struct {
+		setup
+		spend int
+		at    time.Duration
+		front int // cost of the first queued job, or zero
+		want  int
+	}{
+		"unused":                        {setup{limit: 10, per: time.Second, strategy: SlidingWindow()}, 0, 0, 0, 0},
+		"partly used":                   {setup{limit: 10, per: time.Second, strategy: SlidingWindow()}, 4, 0, 0, 4},
+		"too little left for the next":  {setup{limit: 10, per: time.Second, strategy: SlidingWindow()}, 7, 0, 4, 10},
+		"enough left for the next":      {setup{limit: 10, per: time.Second, strategy: SlidingWindow()}, 7, 0, 3, 7},
+		"the pace holds the next back":  {setup{limit: 10, per: time.Second, strategy: TokenBucket(9), smooth: true}, 1, 0, 1, 10},
+		"a distance is not the rate":    {setup{limit: 10, per: time.Second, strategy: SlidingWindow(), spacing: time.Hour}, 1, 0, 1, 1},
+		"an empty quota is not either":  {setup{limit: 10, per: time.Second, strategy: SlidingWindow(), quota: ManualQuota(1)}, 1, 0, 1, 1},
+		"fixed window, as it goes on":   {setup{limit: 10, per: time.Second, strategy: FixedWindow()}, 6, 0, 0, 6},
+		"fixed window, in the next one": {setup{limit: 10, per: time.Second, strategy: FixedWindow()}, 6, time.Second, 0, 6},
+		"fixed window, after an idle one": {
+			setup{limit: 10, per: time.Second, strategy: FixedWindow()}, 6, 2 * time.Second, 0, 0,
+		},
+		"half a bucket": {setup{limit: 10, per: time.Second, strategy: TokenBucket(4)}, 2, 0, 0, 5},
+	} {
+		gate := test.gate(t)
+		if test.spend > 0 {
+			gate.take(epoch, test.spend)
+		}
+		if got := gate.inUse(epoch.Add(test.at), test.front); got != test.want {
+			t.Errorf("%s: %d in use, want %d", name, got, test.want)
 		}
 	}
 }

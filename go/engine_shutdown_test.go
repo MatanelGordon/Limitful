@@ -214,3 +214,41 @@ func TestCloseUnused(t *testing.T) {
 	c.Close(limitful.Drain)
 	<-c.Done()
 }
+
+// Close returns only when every outcome has been announced, also one that a
+// timer or a leaving caller has caused on another goroutine.
+func TestCloseWaitsForEveryAnnouncement(t *testing.T) {
+	for _, stage := range []limitful.Stage{limitful.QueueWait, limitful.Queued} {
+		t.Run(string(stage), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				c := newRate(t, 1, limitful.WithQueueWaitTimeout(time.Minute), limitful.WithObserver(func(e limitful.Event) {
+					if e.Stage == stage {
+						<-release
+					}
+				}))
+				running := hold(t.Context(), c)
+				ctx, cancel := context.WithCancel(t.Context())
+				queued := submit(ctx, c, mustNotRun(t))
+				synctest.Wait()
+				if stage == limitful.Queued {
+					cancel()
+				} else {
+					time.Sleep(time.Minute)
+				}
+				synctest.Wait()
+				running.finish(nil)
+				closed := closing(c, limitful.Drain)
+				if isClosed(closed) || len(queued) != 0 {
+					t.Error("Close or Do did not wait for the observer")
+				}
+				close(release)
+				<-closed
+				wantRefusal(t, <-queued, map[limitful.Stage]error{
+					limitful.QueueWait: limitful.ErrTimedOut, limitful.Queued: limitful.ErrCancelled,
+				}[stage], stage)
+				cancel()
+			})
+		})
+	}
+}
