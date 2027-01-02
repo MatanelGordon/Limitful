@@ -378,6 +378,6 @@ async def test_a_group_close_report_survives_a_hostile_source(
     )
     table.submit("a", 0.0, lambda child: child).close_error = OSError("no")
 
-    table.dispose()
+    table.expire(10.0)  # an eviction reports; `dispose` would raise instead
 
     assert [context["message"].startswith("closing a group") for context in loop_errors] == [True]

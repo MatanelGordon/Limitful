@@ -20,6 +20,7 @@ class FakeChild:
         self.closed = 0
         self.idle_reads = 0
         self.close_error: BaseException | None = None
+        self.on_close: Callable[[], None] | None = None
 
     @property
     def idle(self) -> bool:
@@ -29,6 +30,8 @@ class FakeChild:
     def close(self) -> None:
         assert self.work == 0, "a child with live work was closed"
         self.closed += 1
+        if self.on_close is not None:
+            self.on_close()
         if self.close_error is not None:
             raise self.close_error
 

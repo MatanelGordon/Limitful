@@ -52,7 +52,10 @@ class GroupChild(Protocol):
         ...
 
     def close(self) -> None:
-        """Release an idle child. Called once; what it raises is only reported."""
+        """Release an idle child. Called once.
+
+        What it raises is reported, except by `dispose`, which raises it.
+        """
         ...
 
 
@@ -210,6 +213,9 @@ class GroupTable(Generic[C]):
     def _create(self, key: str, now: float) -> "_Entry[C]":
         """Make and store the entry of a new key, or refuse it.
 
+        Making room closes children, and a `close` may submit to this very key:
+        the entry that call made is returned, so a key has one child.
+
         A group being configured counts against the limit before it is live, so
         a refusal made meanwhile reports fewer `active_groups` than the limit.
         """
@@ -217,6 +223,9 @@ class GroupTable(Generic[C]):
             raise RuntimeError("configure_group submitted to the group it is configuring")
         if self._full():
             self._sweep(now)
+            entry = self._entries.get(key)
+            if entry is not None:
+                return entry
         if self._full():
             self._recheck(now)
             self._refusals += 1
@@ -397,17 +406,40 @@ class GroupTable(Generic[C]):
         self._closed = True
 
     def dispose(self) -> None:
-        """Close every child and forget it. Only once all of them are idle."""
-        if self._creating:
-            raise RuntimeError("a group table cannot be disposed while a group is being configured")
+        """Close every child and forget it. Only once all of them are idle.
+
+        Every child is closed before the first failure to close is raised here;
+        the other failures are reported. A group still being configured is not
+        live: its submission finds the table closed and closes its child. A call
+        interrupted by a `BaseException` can be repeated to close the rest.
+        """
         if any(entry.holds or not entry.child.idle for entry in self._entries.values()):
             raise RuntimeError("a group table with live work cannot be disposed")
         self.close()
-        self._idle.clear()
-        self._unlisted.clear()
-        while self._entries:
-            key = next(iter(self._entries))
-            entry = self._entries.pop(key)
-            self._count(entry.config, -1)
-            self._close_child(entry.child)
+        failures: list[Exception] = []
+        try:
+            self._close_all(failures)
+        except BaseException:
+            self._close_errors += failures
+            self._publish()
+            raise
+        self._close_errors += failures[1:]
         self._publish()
+        if failures:
+            raise failures[0]
+
+    def _close_all(self, failures: list[Exception]) -> None:
+        # Not `next(iter(...))` per group: that walks over every slot already
+        # emptied, which is quadratic.
+        for key in list(self._entries):
+            entry = self._entries.pop(key, None)
+            if entry is None:
+                continue  # a child's `close` disposed the table as well
+            # One by one, so an interrupted call leaves the table consistent.
+            self._idle.pop(key, None)
+            self._unlisted.pop(key, None)
+            self._count(entry.config, -1)
+            try:
+                entry.child.close()
+            except Exception as error:
+                failures.append(error)
