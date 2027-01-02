@@ -146,6 +146,7 @@ func (e *engine) retire() {
 	if e.sampler != nil {
 		e.sampler.stop()
 	}
+	e.retireAdaptation()
 }
 
 // effects is what a state change leaves to be done without the lock.

@@ -36,6 +36,11 @@ type DynamicGroupController[I any, K comparable] struct {
 // groupBy runs for every job, on the goroutine that submits it, and may run
 // concurrently. It must be fast and free of side effects.
 //
+// A group returns with the normal limit of its policy, so one that [WithAdaptive]
+// has lowered stays while the policy is raising it again, for up to five minutes
+// more. After that, or if the policy leaves the limit low, the group goes like
+// any other.
+//
 // The error matches [ErrInvalidConfig] and names the setting that is missing or
 // invalid.
 func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group GroupConfig, idleTimeToLive time.Duration, maxActiveGroups int, options ...DynamicOption) (*DynamicGroupController[I, K], error) {
@@ -50,6 +55,7 @@ func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group Gro
 	if group.kind == concurrencyGroup {
 		c.owner.checkLimit("every group", group.limit)
 	}
+	c.owner.warnings = append(c.owner.warnings, group.plan.warningsOf("every group")...)
 	return c, nil
 }
 
@@ -197,8 +203,8 @@ func (c *DynamicGroupController[I, K]) Snapshot() DynamicSnapshot {
 }
 
 // Warnings returns what the configuration says that cannot work as written, such
-// as a limit above [WithGlobalConcurrency]. The controller runs all the same. The
-// policies of [NewDynamicGroupControllerFunc] are not known here.
+// as a limit above [WithGlobalConcurrency], and what the check of the
+// [WithAdaptive] policy found. The controller runs all the same. The policies of [NewDynamicGroupControllerFunc] are not known here.
 func (c *DynamicGroupController[I, K]) Warnings() []ConfigWarning {
 	return slices.Clone(c.owner.warnings)
 }

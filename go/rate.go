@@ -53,13 +53,12 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 		hub:    hub,
 		done:   make(chan struct{}),
 	}
-	if c.adaptive != nil {
-		a, err := newAdaptation(c, concurrency, hub, controller)
-		if err != nil {
-			return nil, err
-		}
-		controller.adaptation, controller.engine.adaptation, gate.adaptation = a, a, a
+	plan, err := c.planAdaptive(concurrency)
+	if err != nil {
+		return nil, err
 	}
+	controller.engine.adapt(plan)
+	controller.adaptation = controller.engine.adaptation
 	return controller, nil
 }
 
@@ -150,25 +149,6 @@ func (c *RateController) Warnings() []ConfigWarning {
 		return nil
 	}
 	return c.adaptation.warnings()
-}
-
-// adaptiveLoad implements [adaptiveOwner].
-func (c *RateController) adaptiveLoad() adaptiveLoad {
-	c.engine.Lock()
-	defer c.engine.Unlock()
-	now := c.engine.snapshot()
-	queued := now.Queued + now.Waiting
-	return adaptiveLoad{used: c.slots.taken, queued: queued, busy: queued+now.InFlight > 0}
-}
-
-// adaptiveResize implements [adaptiveOwner]. The gate reads the new limit
-// itself, so all that is left is to start the jobs that now fit.
-func (c *RateController) adaptiveResize() {
-	var fx effects
-	c.engine.Lock()
-	c.engine.pump(c.engine.config.clock.Now(), &fx)
-	c.engine.Unlock()
-	fx.apply()
 }
 
 // Snapshot returns the controller's state now.

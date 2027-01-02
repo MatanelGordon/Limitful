@@ -694,7 +694,7 @@ func TestStopWaitsForAnExpiry(t *testing.T) {
 			return true, true
 		}))
 		p.overclock(t)
-		p.adaptation.hub.observer = func(e Event) {
+		p.hub.observer = func(e Event) {
 			if e.Reason == reasonExpired {
 				<-release
 			}
@@ -743,7 +743,7 @@ func TestAdaptationConfiguration(t *testing.T) {
 		"negative nominal":  DefaultOverclockPolicy(-5),
 		"check that panics": panickingCheck{},
 	} {
-		_, err := newAdaptation(&config{adaptive: policy, clock: systemClock{}}, 10, nil, &plant{})
+		_, err := (&config{adaptive: policy}).planAdaptive(10)
 		if !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("%s: got %v", name, err)
 		}

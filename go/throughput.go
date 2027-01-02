@@ -61,8 +61,7 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 	if c.has("WithSynchronization") {
 		return nil, invalid("WithSynchronization", "cannot be used here: a ThroughputController does not share its rate")
 	}
-	now := c.clock.Now()
-	gate, err := newThroughputGate(limit, per, strategy, c, now)
+	gate, err := newThroughputGate(limit, per, strategy, c, c.clock.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -74,14 +73,12 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 		hub:     hub,
 		done:    make(chan struct{}),
 	}
-	if c.adaptive != nil {
-		a, err := newAdaptation(c, limit, hub, controller)
-		if err != nil {
-			return nil, err
-		}
-		controller.adaptation, controller.engine.adaptation = a, a
-		gate.resize(now, a.effective())
+	plan, err := c.planAdaptive(limit)
+	if err != nil {
+		return nil, err
 	}
+	controller.engine.adapt(plan)
+	controller.adaptation = controller.engine.adaptation
 	return controller, nil
 }
 
@@ -196,38 +193,6 @@ func (c *ThroughputController) Warnings() []ConfigWarning {
 		return nil
 	}
 	return c.adaptation.warnings()
-}
-
-// adaptiveLoad implements [adaptiveOwner]. It first starts what may start by
-// now: an evaluation may come at the instant at which a window begins.
-func (c *ThroughputController) adaptiveLoad() adaptiveLoad {
-	var fx effects
-	e := c.engine
-	e.Lock()
-	now := e.config.clock.Now()
-	e.pump(now, &fx)
-	front := 0
-	if j := e.queue.next(); j != nil {
-		front = j.cost
-	}
-	state := e.snapshot()
-	queued := state.Queued + state.Waiting
-	load := adaptiveLoad{used: c.credits.inUse(now, front), queued: queued, busy: queued+state.InFlight > 0}
-	e.Unlock()
-	fx.apply()
-	return load
-}
-
-// adaptiveResize implements [adaptiveOwner].
-func (c *ThroughputController) adaptiveResize() {
-	var fx effects
-	e := c.engine
-	e.Lock()
-	now := e.config.clock.Now()
-	c.credits.resize(now, c.adaptation.effective())
-	e.pump(now, &fx)
-	e.Unlock()
-	fx.apply()
 }
 
 // Snapshot returns the controller's state now.

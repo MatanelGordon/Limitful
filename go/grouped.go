@@ -18,7 +18,8 @@ type Group[I any] struct {
 
 // NewGroup describes a group that runs at most concurrency jobs at once and
 // accepts the inputs for which match returns true. Every group has a queue of
-// its own, bounded by [MaxQueued] or else by 1024.
+// its own, bounded by [MaxQueued] or else by 1024. With [WithAdaptive] the group
+// adapts on its own, below concurrency.
 //
 // match runs for every job, on the goroutine that submits it, and may run
 // concurrently. It must be fast and free of side effects. A mistake in the
@@ -40,11 +41,18 @@ func (g Group[I]) engine(owner *groupOwner) (*engine, error) {
 	if g.match == nil {
 		problems = append(problems, invalid("match", "must not be nil"))
 	}
-	if err := errors.Join(append(problems, c.checkOverflow(), c.checkSampling())...); err != nil {
+	if err := errors.Join(append(problems, c.checkOverflow(), c.checkSampling(), c.checkAdaptive())...); err != nil {
 		return nil, err
 	}
+	plan, err := c.planAdaptive(g.concurrency)
+	if err != nil {
+		return nil, err
+	}
+	owner.warnings = append(owner.warnings, plan.warningsOf(fmt.Sprintf("group %q", g.name))...)
 	c.clock = owner.config.clock
-	return newEngine(owner.domain, &slots{limit: g.concurrency}, c, owner.hub, g.name), nil
+	e := newEngine(owner.domain, &slots{limit: g.concurrency}, c, owner.hub, g.name)
+	e.adapt(plan)
+	return e, nil
 }
 
 // GroupedRateController gives each of a fixed set of groups its own concurrency
@@ -155,14 +163,14 @@ func (c *GroupedRateController[I]) Snapshot() GroupedSnapshot {
 	snapshot := GroupedSnapshot{QueueSnapshot: c.owner.load, Groups: make(map[string]GroupSnapshot, len(c.groups))}
 	for _, g := range c.groups {
 		gate := g.engine.gate.(*slots) //nolint:forcetypeassert // a static group has no other
-		snapshot.Groups[g.engine.group] = GroupSnapshot{QueueSnapshot: g.engine.snapshot(), Allocation: gate.limit}
+		snapshot.Groups[g.engine.group] = GroupSnapshot{QueueSnapshot: g.engine.snapshot(), Allocation: gate.inForce()}
 	}
 	return snapshot
 }
 
 // Warnings returns what the configuration says that cannot work as written, such
-// as a group whose limit is above [WithGlobalConcurrency]. The controller runs
-// all the same.
+// as a group whose limit is above [WithGlobalConcurrency], and what the checks of
+// the [WithAdaptive] policies found. The controller runs all the same.
 func (c *GroupedRateController[I]) Warnings() []ConfigWarning { return slices.Clone(c.owner.warnings) }
 
 // Subscribe returns a stream of the events of all groups that holds up to

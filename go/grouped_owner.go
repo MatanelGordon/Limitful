@@ -113,14 +113,20 @@ func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
 func (o *groupOwner) close(mode ShutdownMode, last func()) {
 	// Deferred, because shut calls the observer, which may leave through
 	// runtime.Goexit.
-	defer func() {
-		if o.stopped.CompareAndSwap(false, true) {
-			o.wait()
-			last()
-			o.hub.close()
-			close(o.done)
-		}
-		<-o.done
-	}()
+	defer o.finish(last)
 	o.shut(mode)
+}
+
+func (o *groupOwner) finish(last func()) {
+	if !o.stopped.CompareAndSwap(false, true) {
+		<-o.done
+		return
+	}
+	defer func() {
+		o.wait()
+		last()
+		o.hub.close()
+		close(o.done)
+	}()
+	o.stopAdaptations()
 }
