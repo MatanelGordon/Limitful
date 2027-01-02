@@ -283,12 +283,12 @@ impl ControllerMetrics {
     /// - the drop of this set or of a clone of it.
     ///
     /// Nothing runs in the background to do it. If none of these calls comes,
-    /// the handle stays until the SDK drops the callbacks of the gauges, which
-    /// is not before the meter provider is gone. A closed controller holds no
-    /// job, so what stays until then is its memory and what its listeners and
-    /// sampler captured. To have a controller dropped at a moment that you
-    /// choose, keep its `Subscription` and drop that once the controller has
-    /// closed.
+    /// as for a set that was dropped before its controller closed, the handle
+    /// stays until the SDK drops the callbacks of the gauges, which is not
+    /// before the meter provider is gone. A closed controller holds no job, so
+    /// what stays until then is its memory and what its listeners and sampler
+    /// captured. To have a controller dropped at a moment that you choose, keep
+    /// its `Subscription` and drop that once the controller has closed.
     ///
     /// When a handle that was set aside is dropped and a `Drop` of yours
     /// panics, the panic is caught: the panic hook has reported it, the other

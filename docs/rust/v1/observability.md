@@ -315,7 +315,8 @@ pub fn instrument(limit: &RateController) {
         .allow_task_names(["charge", "refund"]); // only these wrapper names become attribute values
 
     limit.subscribe(metrics.listener()).detach(); // counters and histograms
-    // Observable gauges read snapshot() on collection. Detached, they hold `limit` until it has closed.
+    // Observable gauges read snapshot() on collection. Detached, they keep `limit` alive at least until it
+    // has closed.
     metrics.observe_rate(limit).detach();
 }
 ```
@@ -353,9 +354,10 @@ wait in a trace, create the span yourself, as under [tracing](#tracing).
   of yours, on your thread: `observe_rate` on that set or a clone of it, the
   drop of a `Subscription` of that set, or the drop of the set or a clone. A
   panic in a `Drop` of yours is caught there. Nothing runs in the background:
-  if no such call comes, the handle stays until the SDK drops the gauges'
-  callbacks, which is not before the meter provider is gone. To choose the
-  moment, keep the `Subscription` and drop it after the close.
+  if no such call comes, as for a set that was dropped before its controller
+  closed (`instrument` above makes such a set), the handle stays until the SDK
+  drops the gauges' callbacks, which is not before the meter provider is gone.
+  To choose the moment, keep the `Subscription` and drop it after the close.
 - **Several readers.** With more than one reader on the meter provider, the
   SDK hands a gauge's value to every reader whenever one collects, so a reader
   can export, once, the last values of a controller that has closed since.

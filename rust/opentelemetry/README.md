@@ -32,7 +32,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_queued(1_000)
         .on_event(metrics.listener()) // counters and histograms
         .build()?;
-    // Gauges read snapshot() on collection. Detached, they hold `limit` until it has closed.
+    // Gauges read snapshot() on collection. Detached, they keep `limit` alive at
+    // least until it has closed.
     metrics.observe_rate(&limit).detach();
 
     let answer = limit.run(async { Ok::<_, std::io::Error>(42) }).await?;
