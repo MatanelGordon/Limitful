@@ -281,6 +281,7 @@ context manager that copies its targets' frozen snapshots **on the event loop**
 every `every` seconds and publishes them as one immutable tuple; a scrape only
 reads that reference. Register it after entering it, and on the way out stop
 the HTTP server and unregister the collector **before** its targets close.
+The `SIGTERM` handler below is the application's own ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ```python
 import asyncio
