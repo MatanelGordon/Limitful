@@ -21,6 +21,8 @@ Rules:
   callers (a failed batch, a shared job), and each must stamp its own job id.
 - A nested utility has already marked; marking again adds its stamp, and the
   outermost submission wins.
+- A utility that runs the user's function in a task of its own adopts the stamp
+  in the caller's task before re-raising (`adopt_job_failure`).
 - `limitful.retry` is a transparent wrapper, not a submission: it marks an
   exception only if it is neither marked already (`is_job_failure`) nor a
   `LimitfulError`, so a `QueueFullError` from a wrapped call stays
@@ -31,10 +33,14 @@ Rules:
   Otherwise one caller's outer controller marks the shared object and every
   other caller's `capture` reports a false `TaskFailedError`.
 
-`capture` takes the provenance from the stamp made in the task it runs in. When
-that task made none (the submission ran in another one), it takes the last
-stamp, and drops the `job_id` if the same source also stamped a different one:
-a wrong id is worse than none.
+`capture` takes the provenance from, in this order:
+
+1. the stamp of the awaited object, when that is a task that stamped;
+2. the stamp made in the task it runs in, which it uses up. A stamp left there
+   before this call (by a plain `await` that caught the error) gives way when a
+   newer one was made inside the call, here or in a task started under it;
+3. otherwise the last stamp, without its `job_id` if the same source also
+   stamped a different one: a wrong id is worse than none.
 
 The mark is a private attribute on the exception object. It changes nothing
 else about it: type, `args`, `str`, `__cause__` and `__context__` stay as they
@@ -43,7 +49,9 @@ were, so a plain `await` behaves as if there were no mark.
 
 import asyncio
 import copy
+import itertools
 from collections.abc import Awaitable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Generic, Never, TypeVar
 from weakref import WeakKeyDictionary
@@ -82,10 +90,17 @@ class Err:
         raise self.error
 
 
+_capture_calls = itertools.count()
+# The `capture` calls around the running code, which tasks started under them
+# inherit. Bounded, so a chain of tasks started from inside one cannot grow it.
+_captures: ContextVar[tuple[int, ...]] = ContextVar("limitful_captures", default=())
+_CAPTURE_DEPTH = 8
+
+
 class _JobFailureMark:
     """The submissions one exception object has left."""
 
-    __slots__ = ("_ambiguous", "_by_task", "_ids", "_last")
+    __slots__ = ("_ambiguous", "_by_task", "_ids", "_last", "_last_inside")
 
     def __init__(
         self,
@@ -96,21 +111,42 @@ class _JobFailureMark:
         self._ids = dict(ids or {})
         self._ambiguous = set(ambiguous or ())
         self._last = last
+        # The captures that surrounded the last stamp, and those around each task's.
+        self._last_inside: tuple[int, ...] = ()
+        self._by_task: WeakKeyDictionary[asyncio.Task[Any], tuple[_Origin, tuple[int, ...]]]
         # Weak, so a mark on a long-lived exception keeps no finished task alive.
-        self._by_task: WeakKeyDictionary[asyncio.Task[Any], _Origin] = WeakKeyDictionary()
+        self._by_task = WeakKeyDictionary()
 
     def add(self, origin: _Origin, task: "asyncio.Task[Any] | None") -> None:
         source, job_id = origin
         if self._ids.setdefault(source, job_id) != job_id:
             self._ambiguous.add(source)
-        self._last = origin
-        if task is not None:
-            self._by_task[task] = origin
+        self._stamp(origin, task)
 
-    def origin(self, task: "asyncio.Task[Any] | None") -> _Origin:
-        own = None if task is None else self._by_task.get(task)
-        if own is not None:
-            return own
+    def _stamp(self, origin: _Origin, task: "asyncio.Task[Any] | None") -> None:
+        self._last = origin
+        self._last_inside = _captures.get()
+        if task is not None:
+            self._by_task[task] = (origin, self._last_inside)
+
+    def adopt(self, made_by: "asyncio.Task[Any]", task: "asyncio.Task[Any] | None") -> None:
+        theirs = self._by_task.pop(made_by, None)
+        if theirs is not None:
+            # It is now on its way to this caller, which makes it the latest one.
+            self._stamp(theirs[0], task)
+
+    def take(
+        self, task: "asyncio.Task[Any] | None", awaited: "asyncio.Task[Any] | None", call: int
+    ) -> _Origin:
+        """The provenance for the `capture` numbered `call`, running in `task`."""
+        own = None if task is None else self._by_task.pop(task, None)
+        if awaited is not None:
+            theirs = self._by_task.get(awaited)
+            if theirs is not None:
+                return theirs[0]
+        # One made before this call gives way to a newer one made inside it.
+        if own is not None and (call in own[1] or call not in self._last_inside):
+            return own[0]
         source, job_id = self._last
         return source, None if source in self._ambiguous else job_id
 
@@ -141,6 +177,18 @@ def is_job_failure(error: BaseException) -> bool:
     return isinstance(error.__dict__.get(_JOB_FAILURE), _JobFailureMark)
 
 
+def adopt_job_failure(error: BaseException, made_by: "asyncio.Task[object]") -> None:
+    """Move the stamp that `made_by` put on `error` to the current task.
+
+    For a utility that ran the user's function in the task `made_by`, which has
+    ended. Call it in the caller's task before re-raising. Does nothing when
+    `made_by` stamped nothing.
+    """
+    mark = error.__dict__.get(_JOB_FAILURE)
+    if isinstance(mark, _JobFailureMark):
+        mark.adopt(made_by, _current_task())
+
+
 def outcome_copy(error: E) -> E:
     """A new, unmarked instance of a library outcome, for one more caller.
 
@@ -163,15 +211,28 @@ async def capture(awaitable: Awaitable[T]) -> Ok[T] | Err:
     A job's own failure becomes `Err(TaskFailedError(cause=...))`. An exception
     that is neither a job's failure nor a `LimitfulError` propagates, and so
     does cancellation.
+
+    The mark lives on the exception object, so one that once left a job and is
+    raised again by ordinary code still comes back as `TaskFailedError`.
+
+    An earlier job is named in one situation: this task caught the object from a
+    plain `await`, and it then left another task, where either that `await` was
+    inside this same call, or the other task was started before this call and is
+    awaited through a wrapper instead of being passed to `capture` itself.
     """
+    call = next(_capture_calls)
+    surrounding = _captures.set((*_captures.get()[1 - _CAPTURE_DEPTH :], call))
     try:
         value = await awaitable
     except Exception as error:
         mark = error.__dict__.get(_JOB_FAILURE)
         if isinstance(mark, _JobFailureMark):
-            source, job_id = mark.origin(_current_task())
+            awaited = awaitable if isinstance(awaitable, asyncio.Task) else None
+            source, job_id = mark.take(_current_task(), awaited, call)
             return Err(TaskFailedError(error, source=source, job_id=job_id))
         if isinstance(error, LimitfulError):
             return Err(error)
         raise
+    finally:
+        _captures.reset(surrounding)
     return Ok(value)

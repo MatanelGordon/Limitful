@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast, get_args
 
-from .._errors import JobCancelledError
+from .._errors import JobCancelledError, describe
 from .._events import (
     AdaptivePolicyFailed,
     EffectiveLimitChanged,
@@ -83,9 +83,9 @@ class AdaptiveEngine:
         self._state: Any = policy.initial_state()
         self._outcomes: dict[OutcomeClass, int] = {}
         self._closed = False
-        # Whether the policy or a failure left the limit away from nominal. Equal
-        # numbers are not enough: a lowered ceiling can meet a reduced limit.
-        self._moved = False
+        # The limit the policy last asked for, before the ceiling; `None` means
+        # nominal. Kept apart from the limit in force, which a ceiling can hold lower.
+        self._asked: int | None = None
 
     @property
     def ceiling(self) -> int:
@@ -109,7 +109,7 @@ class AdaptiveEngine:
     def record(self, outcome: OutcomeClass) -> None:
         """Count one classified outcome for the next sample; `"ignore"` is dropped."""
         if outcome not in _OUTCOMES:
-            raise ValueError(f"unknown outcome {outcome!r:.40}")
+            raise ValueError(f"unknown outcome {describe(outcome):.40}")
         if outcome != "ignore":
             self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
 
@@ -144,31 +144,31 @@ class AdaptiveEngine:
         )
         try:
             state, proposal = _unpack(self._policy(self._state, sample))
-            target, reason = self._resolve(proposal)
+            asked, reason = self._resolve(proposal)
         except BaseException as caught:
             self._carry_over(outcomes)
             return self._fail(caught, "policy")
         self._state = state
+        self._asked = asked
+        target = self._wanted()
         if self._closed:
             target = min(target, self._effective)
-        if target != self._nominal:
-            self._moved = True
-        elif not isinstance(proposal, Keep):
-            self._moved = False
         return self._move(target, reason)
 
     def set_ceiling(self, ceiling: int) -> Adjustment:
-        """Take a new ceiling; a limit the policy had moved is never raised by it."""
+        """Take a new ceiling: the limit is what the policy last asked for, within it.
+
+        After `close()` the limit never rises.
+        """
         require_int(ceiling, "ceiling", minimum=_MINIMUM)
-        untouched = not self._moved and not self._closed
         self._ceiling = ceiling
         self._nominal = self._nominal_under(ceiling)
-        target = self._nominal if untouched else min(self._effective, ceiling)
+        target = min(self._effective, ceiling) if self._closed else self._wanted()
         return self._move(target, "ceiling-changed")
 
     def idle(self) -> Adjustment:
         """End any overclock because the controller has nothing queued or running."""
-        return self._move(min(self._effective, self._nominal), "idle")
+        return self._move(self._end_overclock(), "idle")
 
     def close(self) -> Adjustment:
         """End any overclock for shutdown; later evaluations can only lower the limit."""
@@ -183,20 +183,34 @@ class AdaptiveEngine:
     def _nominal_under(self, ceiling: int) -> int:
         return ceiling if self._policy_nominal is None else min(self._policy_nominal, ceiling)
 
-    def _resolve(self, proposal: object) -> tuple[int, str]:
-        """The limit a proposal asks for, within bounds, and its reason."""
+    def _wanted(self) -> int:
+        """The last ask, or nominal, within the ceiling."""
+        return min(self._ceiling, self._nominal if self._asked is None else self._asked)
+
+    def _end_overclock(self) -> int:
+        """Forget an ask above the policy's nominal value; return the limit that leaves."""
+        if (
+            self._asked is not None
+            and self._policy_nominal is not None
+            and self._asked > self._policy_nominal
+        ):
+            self._asked = None
+        return min(self._effective, self._nominal)
+
+    def _resolve(self, proposal: object) -> tuple[int | None, str]:
+        """What the policy asks for after this proposal, and the proposal's reason."""
         match proposal:
             case Keep():
-                target = self._effective
+                asked = self._asked
             case Nominal():
-                target = self._nominal
+                asked = None
             case SetCapacity():
-                target = min(self._ceiling, max(_MINIMUM, _require_capacity(proposal.capacity)))
+                asked = max(_MINIMUM, _require_capacity(proposal.capacity))
             case _:
                 raise TypeError(
                     f"proposal must be Keep, Nominal or SetCapacity, got {type(proposal).__name__}"
                 )
-        return target, _require_reason(proposal.reason)
+        return asked, _require_reason(proposal.reason)
 
     def _move(self, target: int, reason: str, error: Exception | None = None) -> Adjustment:
         previous, self._effective = self._effective, target
@@ -208,9 +222,7 @@ class AdaptiveEngine:
         The limit is lowered first; an exception that stops the program is then
         re-raised.
         """
-        target = min(self._effective, self._nominal)
-        if target != self._nominal:
-            self._moved = True
+        target = self._end_overclock()
         if isinstance(caught, _STOPS):
             self._effective = target
             raise caught
@@ -247,7 +259,7 @@ def _require_policy(policy: object) -> None:
 def _require_outcome(value: object) -> OutcomeClass:
     discard_coroutine(value)
     if not isinstance(value, str) or value not in _OUTCOMES:
-        raise ValueError(f"classify must return an OutcomeClass, got {value!r:.40}")
+        raise ValueError(f"classify must return an OutcomeClass, got {describe(value):.40}")
     return cast("OutcomeClass", value)
 
 

@@ -136,19 +136,9 @@ jobs:
         shell: bash
         run: uv --directory python sync --locked --all-packages --all-extras --python 3.12
 
-      # Exit code 5 means pytest selected no test.
       - name: Run the tests marked redis
         shell: bash
-        run: |
-          set -euo pipefail
-          status=0
-          uv --directory python run --no-sync pytest -m redis || status=$?
-          # Remove this branch when the first redis-marked test lands (ticket T14).
-          if [[ "$status" -eq 5 ]]; then
-            echo "::warning title=No Redis tests::pytest found no test marked redis (exit code 5)."
-            exit 0
-          fi
-          exit "$status"
+        run: uv --directory python run --no-sync pytest -m redis
 
   package:
     name: Build and smoke-test the package

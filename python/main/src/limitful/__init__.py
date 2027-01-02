@@ -2,6 +2,13 @@
 
 from importlib import metadata as _metadata
 
+from ._accumulator import (
+    AccumulatorSnapshot,
+    AffectedItem,
+    AsyncAccumulator,
+    Compensation,
+    WeightedAsyncAccumulator,
+)
 from ._adaptive import (
     AdaptiveCapacityPolicy,
     AdaptiveSample,
@@ -80,6 +87,7 @@ from ._options import (
     current_job,
 )
 from ._outcomes import Err, Ok, capture
+from ._probe import Probe, ProbeScheduler, ProbeSnapshot, ProbeValue
 from ._protocols import Controller
 from ._rate import RateController
 from ._retry import (
@@ -112,10 +120,13 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AccumulatorSnapshot",
     "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
     "AdaptiveSample",
+    "AffectedItem",
     "AlreadyQueuedError",
+    "AsyncAccumulator",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
@@ -125,6 +136,7 @@ __all__ = [
     "ClaimDecision",
     "ClaimIdentity",
     "Clock",
+    "Compensation",
     "CompensationFailed",
     "ContractViolationError",
     "Controller",
@@ -167,8 +179,12 @@ __all__ = [
     "OutcomeClass",
     "OverweightItemError",
     "PeerEvicted",
+    "Probe",
     "ProbeFailed",
     "ProbeRefreshed",
+    "ProbeScheduler",
+    "ProbeSnapshot",
+    "ProbeValue",
     "ProviderSnapshot",
     "QueueFullError",
     "RateController",
@@ -202,6 +218,7 @@ __all__ = [
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "WeightedAsyncAccumulator",
     "adaptive_policy",
     "capture",
     "current_job",

@@ -90,7 +90,7 @@ def overclocked(policy: DefaultOverclockPolicy | None = None) -> Run:
     return run
 
 
-# AC-014: a single busy sample does not trigger an overclock.
+# AC-014 (policy only): a single busy sample does not trigger an overclock.
 def test_one_saturated_sample_never_overclocks_even_with_a_tiny_dwell() -> None:
     run = Run(preset(enter_after=0.000001))
 
@@ -98,7 +98,7 @@ def test_one_saturated_sample_never_overclocks_even_with_a_tiny_dwell() -> None:
     assert run.effective == NOMINAL
 
 
-# AC-014: a single busy sample does not trigger an overclock.
+# AC-014 (policy only): a single busy sample does not trigger an overclock.
 def test_entry_waits_for_the_whole_dwell_and_then_jumps_to_the_ceiling() -> None:
     run = Run(preset())
 
@@ -177,7 +177,7 @@ def test_an_overclock_is_kept_while_the_extra_capacity_is_used() -> None:
     assert run.effective == CEILING
 
 
-# AC-014: enter and exit thresholds are distinct.
+# AC-014 (policy only): enter and exit thresholds are distinct.
 def test_the_overclock_exits_only_after_the_use_stays_at_or_below_nominal() -> None:
     run = overclocked()
     fits = {"utilization": NOMINAL / CEILING, "queued": 0}
@@ -189,7 +189,7 @@ def test_the_overclock_exits_only_after_the_use_stays_at_or_below_nominal() -> N
     assert run.effective == NOMINAL
 
 
-# AC-014: enter and exit thresholds are distinct.
+# AC-014 (policy only): enter and exit thresholds are distinct.
 def test_a_use_between_the_exit_and_the_enter_threshold_does_not_end_the_overclock() -> None:
     run = overclocked()
 
