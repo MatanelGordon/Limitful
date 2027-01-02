@@ -50,14 +50,19 @@ async def test_cancelling_a_running_caller_cancels_the_job_at_once(
 
 async def test_a_callers_own_timeout_stops_its_running_job(clock: ManualClock) -> None:
     bench = Bench()
+    budgets: list[asyncio.Timeout] = []
     async with RateController(1, clock=clock) as controller:
 
         async def with_budget() -> str:
-            async with asyncio.timeout(0.02):  # the caller's budget, on the loop's clock
+            async with asyncio.timeout(None) as budget:  # the caller's own, not ours
+                budgets.append(budget)
                 return await controller.run(bench.job, "a")
 
+        call = spawn(with_budget())
+        await settle()
+        budgets[0].reschedule(asyncio.get_running_loop().time())  # expire it now
         with pytest.raises(TimeoutError) as info:
-            await with_budget()
+            await call
         assert not isinstance(info.value, TimedOutError)
         await settle()
         assert bench.cancelled == ["a"]
