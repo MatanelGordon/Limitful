@@ -398,20 +398,6 @@ async def test_wrap_validates_its_arguments() -> None:
     await controller.aclose()
 
 
-# A later ticket adds these; until then the call is refused, never run without the policy.
-@pytest.mark.parametrize("option", ["deduplicate_by", "share_job_by"])
-async def test_wrap_has_no_duplicate_policy_yet(option: str) -> None:
-    configure = Configured()
-    controller = build(configure)
-    wrap: Any = controller.wrap
-
-    with pytest.raises(TypeError, match=option):
-        wrap(noop, group_by=lambda: "acme", **{option: lambda: "key"})
-
-    assert configure.keys == []
-    await controller.aclose()
-
-
 async def test_configure_group_may_read_the_controller() -> None:
     seen: list[tuple[int, bool, bool]] = []
 

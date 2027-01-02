@@ -9,10 +9,11 @@ jobs run. Nothing is ever submitted to a scheduler outside `_enter`.
 import asyncio
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Hashable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast
+from typing import Any, ParamSpec, TypeVar, TypeVarTuple, Unpack, cast, overload
 
 from .._errors import (
     ControllerClosedError,
@@ -22,9 +23,19 @@ from .._errors import (
 )
 from .._events import JobRejected, RejectionReason
 from .._groups import GroupConfig, GroupTable, dynamic_key, require_group_by, resolve_dynamic_key
-from .._options import JobOptions, ParsedJobOptions, StartEstimate, parse_job_options, require_int
+from .._options import (
+    JobInfo,
+    JobOptions,
+    ParsedJobOptions,
+    StartEstimate,
+    parse_job_options,
+    require_int,
+)
 from .._resource import CloseMode
 from .._scheduler import (
+    SLOT_TASK_NAME,
+    CallerExecution,
+    CallerSlot,
     ConcurrencyGate,
     ControllerResource,
     Job,
@@ -33,6 +44,7 @@ from .._scheduler import (
     TaskExecution,
     require_function,
     task_name_of,
+    wrapped_calls,
 )
 from .._scheduler._timers import TimerHandle
 from .._snapshots import DynamicSnapshot, RateControllerSnapshot
@@ -151,6 +163,37 @@ class DynamicGroupController(ControllerResource):
         call = functools.partial(fn, *args)
         return cast("T", await self._submit(call, key, parsed, "cost" in options, task_name))
 
+    def slot(
+        self, *, group: str, **options: Unpack[JobOptions]
+    ) -> AbstractAsyncContextManager[JobInfo]:
+        """Hold capacity of `group` for the `async with` block, which runs in the caller's task.
+
+        The group is found, or configured, when the block is entered.
+        """
+        parsed = self._parse(options, "slot")
+        has_cost = "cost" in options
+
+        def submit(execution: CallerExecution) -> tuple[Scheduler, Job]:
+            self._bind_loop()
+            key = self._resolved(
+                SLOT_TASK_NAME,
+                parsed.id,
+                functools.partial(dynamic_key, group, source=self.name),
+            )
+            self._require_accepting(SLOT_TASK_NAME, parsed.id, key)
+
+            def put(child: RateChild) -> tuple[Scheduler, Job]:
+                if has_cost:
+                    child.require_cost_support()
+                job = child.scheduler.submit(execution, parsed, task_name=SLOT_TASK_NAME)
+                return child.scheduler, job
+
+            return self._enter(key, SLOT_TASK_NAME, parsed.id, put)
+
+        return CallerSlot(submit, controller=self.name)
+
+    # deduplicate_by and share_job_by are exclusive: no overload accepts both.
+    @overload
     def wrap(
         self,
         fn: Callable[P, Awaitable[T]],
@@ -158,13 +201,48 @@ class DynamicGroupController(ControllerResource):
         *,
         group_by: Callable[P, str],
         name: str | None = None,
+        deduplicate_by: Callable[P, Hashable] | None = None,
+        share_job_by: None = None,
+    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    @overload
+    def wrap(
+        self,
+        fn: Callable[P, Awaitable[T]],
+        /,
+        *,
+        group_by: Callable[P, str],
+        name: str | None = None,
+        deduplicate_by: None = None,
+        share_job_by: Callable[P, Hashable],
+    ) -> Callable[P, Coroutine[Any, Any, T]]: ...
+
+    def wrap(
+        self,
+        fn: Callable[P, Awaitable[T]],
+        /,
+        *,
+        group_by: Callable[P, str],
+        name: str | None = None,
+        deduplicate_by: Callable[P, Hashable] | None = None,
+        share_job_by: Callable[P, Hashable] | None = None,
     ) -> Callable[P, Coroutine[Any, Any, T]]:
-        """An async function with `fn`'s signature that runs it in the group `group_by` names."""
+        """An async function with `fn`'s signature that runs it in the group `group_by` names.
+
+        `deduplicate_by` refuses a call whose key is still queued and `share_job_by`
+        attaches a call to the job of its key. Keys are per wrapper, not per group.
+        """
         require_function(fn, "wrap")
         require_group_by(group_by)
         if name is not None and not (isinstance(cast("object", name), str) and name):
             raise ValueError(f"wrap() name must be a non-empty string, got {describe(name)}")
         label = name or task_name_of(fn)
+        calls = wrapped_calls(
+            deduplicate_by=deduplicate_by,
+            share_job_by=share_job_by,
+            hub=self._hub,
+            clock=self._clock,
+        )
 
         @functools.wraps(fn)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
@@ -175,7 +253,14 @@ class DynamicGroupController(ControllerResource):
             )
             key = self._resolved(label, None, resolve)
             call = functools.partial(fn, *args, **kwargs)
-            return cast("T", await self._submit(call, key, ParsedJobOptions(), False, label))
+
+            def put(child: RateChild) -> tuple[Scheduler, Job]:
+                return calls.start(
+                    child.scheduler, call, (args, kwargs), controller=self.name, task_name=label
+                )
+
+            owner, job = self._enter(key, label, None, put)
+            return cast("T", await owner.join(job))  # no await since `start`
 
         return wrapper
 
