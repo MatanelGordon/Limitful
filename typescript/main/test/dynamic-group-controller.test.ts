@@ -34,7 +34,7 @@ describe("groups on demand", () => {
   });
 
   // DGC-003: the first call is still being routed when the second one arrives
-  it("creates one child when a listener calls back during creation", () => {
+  it("creates one child when a listener calls back during creation", async () => {
     const { configured, controller, run, task } = setup();
     let called = false;
     controller.subscribe((event) => {
@@ -45,6 +45,7 @@ describe("groups on demand", () => {
     void run(call(1));
     expect(configured).toEqual(["a"]);
     expect(controller.snapshot()).toMatchObject({ inFlight: 1, queued: 1 });
+    await settle();
     expect(task.started).toHaveLength(1);
   });
 
@@ -266,6 +267,31 @@ describe("configuration", () => {
       { code: "group-limit-above-global" },
     ]);
   });
+
+  // DGC-009, DGC-035
+  it("warns about limits that keep a group longer than its time to live", () => {
+    const quota = { type: "reset", capacity: 9, credits: 9 } as const;
+    const { controller } = setup({
+      configureGroup: [
+        { key: "short", config: { ...perSecond(), per: milliseconds(TTL) } },
+        { key: "long", config: { ...perSecond(), per: seconds(60) } },
+        {
+          key: "quota",
+          config: { ...perSecond(), quota: { ...quota, every: seconds(90) } },
+        },
+      ],
+    });
+    expect(controller.warnings.map((it) => it.code)).toEqual([
+      "group-outlives-idle-time",
+      "group-outlives-idle-time",
+    ]);
+    expect(controller.warnings[0]?.message).toMatch(
+      /^configureGroup\[1\]\.config\.per is 60000 ms, .*idleTimeToLive.*1000 ms.*maxActiveGroups/,
+    );
+    expect(controller.warnings[1]?.message).toMatch(
+      /^configureGroup\[2\]\.config\.quota\.every is 90000 ms/,
+    );
+  });
 });
 
 describe("idle groups", () => {
@@ -407,6 +433,13 @@ describe("idle groups", () => {
       "token bucket",
       { strategy: { type: "token-bucket", capacity: 2 } },
       10_000,
+    ],
+    [
+      "token bucket that starts half full",
+      {
+        strategy: { type: "token-bucket", capacity: 2, initialTokens: 1 },
+      },
+      5_000,
     ],
     [
       "quota",
@@ -728,6 +761,29 @@ describe("child options and queries", () => {
     expect(controller.canStartNow({ group: "new" })).toBe(false);
     expect(controller.estimateStart({ group: "new" }).type).toBe("unknown");
     expect(controller.canStartNow({ group: 5 as never })).toBe(false);
+    const ask = controller as unknown as {
+      canStartNow: () => boolean;
+      estimateStart: () => unknown;
+    };
+    expect(ask.canStartNow()).toBe(false);
+    expect(ask.estimateStart()).toEqual({ type: "unknown" });
+  });
+
+  // DGC-016
+  it("counts the place of an expired group as free, as a call does", async () => {
+    const { clock, controller, finishAll, run, task } = setup({
+      maxActiveGroups: 1,
+    });
+    void run(call(1));
+    await finishAll();
+    clock.skip(TTL - 1);
+    expect(controller.canStartNow({ group: "b" })).toBe(false);
+    // The timer that would evict "a" is late.
+    clock.skip(1);
+    expect(controller.canStartNow({ group: "b" })).toBe(true);
+    expect(controller.estimateStart({ group: "b" })).toEqual({ type: "now" });
+    void run(call(2, "b"));
+    expect(task.started).toEqual([1, 2]);
   });
 
   it("keeps shared jobs of different groups apart", async () => {

@@ -106,10 +106,14 @@ export type DynamicGroupControllerOptions<
     unknownGroup?: UnknownGroup | undefined;
     /**
      * How long a group is kept after its last work ended. A throughput group
-     * stays longer if its past starts still count against its limit.
+     * stays longer, until its budget is as good as new: with `per` or a quota of
+     * a day, one call can keep its group for a day.
      */
     idleTimeToLive: Duration;
-    /** The most groups that may exist at once. Calls for more are refused, and no group in use is removed. */
+    /**
+     * The most groups that may exist at once. Calls for more are refused, and no
+     * group in use is removed. Idle groups that `idleTimeToLive` keeps count too.
+     */
     maxActiveGroups: number;
     /** The most tasks that may run at the same time across all groups. Recommended: group limits add up. */
     globalConcurrency?: number | undefined;
@@ -222,7 +226,8 @@ export interface DynamicGroupController<
  * longest. A group that is full does not hold up the others.
  *
  * `canStartNow` and `estimateStart` create no group. For one that does not exist
- * yet, they assume that its first call may start.
+ * yet, they assume that its first call may start, and make room as a call would
+ * by removing groups that have been idle for long enough.
  */
 export function createDynamicGroupController<
   Input extends object,
@@ -237,11 +242,18 @@ export function createDynamicGroupController<
       ? undefined
       : requireInteger("globalConcurrency", options.globalConcurrency);
   const owner = readOwnerOptions(options);
-  const source = readPolicySource(options, globalConcurrency);
+  const idleTimeToLive = requireDuration(
+    "idleTimeToLive",
+    options.idleTimeToLive,
+  );
+  const source = readPolicySource(options, {
+    globalConcurrency,
+    idleTimeToLive,
+  });
   const groups = new DynamicGroups({
     owner,
     source,
-    idleTimeToLive: requireDuration("idleTimeToLive", options.idleTimeToLive),
+    idleTimeToLive,
     maxActiveGroups: requireInteger("maxActiveGroups", options.maxActiveGroups),
     globalConcurrency,
   });

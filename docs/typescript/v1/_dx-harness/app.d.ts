@@ -122,6 +122,16 @@ declare module "piscina" {
   }
 }
 
+declare module "redis" {
+  type Client = {
+    on(event: "error", listener: (error: unknown) => void): void;
+    connect(): Promise<unknown>;
+    close(): Promise<void>;
+    sendCommand(args: string[]): Promise<unknown>;
+  };
+  export function createClient(options?: { url: string }): Client;
+}
+
 /** The part of Node.js that the examples use. */
 declare const process: {
   on(signal: "SIGINT" | "SIGTERM", listener: () => void): void;

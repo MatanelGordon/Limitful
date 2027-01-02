@@ -210,7 +210,7 @@ resource names for queues/schedulers.
 | `@limitful/redis`         | Redis healthcheck and accurate/loose synchronization                     |
 | `@limitful/neverthrow`    | Conversion between `Outcome` and `Result`/`ResultAsync`                  |
 | `@limitful/opentelemetry` | Optional metrics and targeted library spans                              |
-| `@limitful/node`          | Node-only event-loop diagnostics if later required; never needed by core |
+| `@limitful/node`          | Closes controllers on process signals in Node; never needed by core      |
 
 Core depends only on language facilities available in the supported JavaScript
 runtimes: promises, `AbortController`, and an injectable timer/clock seam.

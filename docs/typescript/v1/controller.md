@@ -367,7 +367,6 @@ Invalid configuration throws a `TypeError` or `RangeError` at creation instead.
 The optional `@limitful/neverthrow` package converts between these results and
 neverthrow's:
 
-<!-- dx: later -->
 ```ts
 import { asResultAsync } from "@limitful/neverthrow";
 import { createRateController } from "limitful";
@@ -395,6 +394,17 @@ function that returns a neverthrow result.
 Use the signal in your task, or the work goes on unseen. Either way the task
 keeps its slot until it has really ended. Otherwise more work than the limit
 could be running.
+
+## Request context
+
+A task runs in the async context of its own call, also if it had to wait. So a
+request id in an [`AsyncLocalStorage`](https://nodejs.org/api/async_context.html),
+or the trace of a library such as OpenTelemetry, stays with the right request.
+There is nothing to configure.
+
+- Every item of `map` runs in the context of the `map` call.
+- A job shared with `shareJobBy` runs in the context of the call that started it.
+- Event listeners run in the context of whatever caused the event. Use `jobId` there.
 
 ## Lifecycle
 
@@ -451,11 +461,13 @@ async function stop(mode: "drain" | "cancel-pending") {
   process.exit();
 }
 
-let presses = 0;
+let firstPress: number | undefined;
 process.on("SIGTERM", () => void stop("drain"));
 process.on("SIGINT", () => {
-  presses++;
-  void stop(presses === 1 ? "drain" : "cancel-pending");
+  firstPress ??= Date.now();
+  // npm can pass one Ctrl+C on twice.
+  const isSecond = Date.now() - firstPress >= 500;
+  void stop(isSecond ? "cancel-pending" : "drain");
 });
 ```
 
@@ -465,7 +477,10 @@ yourself, as `stop` does, after you have closed everything else, such as your se
 The grace period belongs to the controller, so here it also applies to `SIGINT`. Keep
 it shorter than the time your platform waits before it kills the process.
 
-The package [`@limitful/node`](../../../typescript/node/README.md) does this for you.
+The package [`@limitful/node`](../../../typescript/node/README.md) handles the
+signals and ends the process for you. It has a `gracePeriod` of its own, which
+covers all controllers and applies to `SIGTERM` only. So do not set
+`gracefulShutdownPeriod` on the controllers you give it.
 
 ## Options every controller takes
 

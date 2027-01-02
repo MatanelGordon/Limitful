@@ -26,11 +26,11 @@ export class Effects {
     }
   }
 
-  /** Runs all effects, also after one that throws. The first error is thrown at the end. */
+  /** Runs all effects, also after one that throws, which only a broken clock makes it do. */
   flush(): void {
     if (this.#flushing || this.#changes > 0) return;
     this.#flushing = true;
-    const errors: unknown[] = [];
+    const failures: unknown[] = [];
     while (this.#pending.length > 0) {
       const batch = this.#pending;
       this.#pending = [];
@@ -38,11 +38,11 @@ export class Effects {
         try {
           effect();
         } catch (error) {
-          errors.push(error);
+          failures.push(error);
         }
       }
     }
     this.#flushing = false;
-    if (errors.length > 0) throw errors[0];
+    if (failures.length > 0) throw failures[0];
   }
 }

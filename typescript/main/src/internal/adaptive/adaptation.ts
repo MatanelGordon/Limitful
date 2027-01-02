@@ -33,10 +33,13 @@ import {
 /** The limit of a controller that a policy may move. */
 export type AdaptiveLimit = Readonly<{
   policy: CheckedPolicy;
-  setCapacity: (capacity: number, now: number) => void;
+  /** `nominal` is safe at any time, so a return to it takes effect at once. */
+  setCapacity: (capacity: number, now: number, nominal: number) => void;
   /** Work arrived after a time without samples. */
   onResume?: (now: number) => void;
   used: (now: number) => number;
+  /** Whether `used` still covers time without work or with a lower limit. */
+  isWarmingUp?: (now: number) => boolean;
   /** Whether this limit is what holds back a queued job of this cost. */
   holdsBack: (cost: number, used: number, now: number) => boolean;
 }>;
@@ -76,7 +79,7 @@ export class Adaptation {
     this.#rules = rulesFor(this.#settings, ceiling);
     this.#capacity = initialCapacity(this.#rules);
     this.#policyState = decide.initialState ?? {};
-    limit.setCapacity(this.effective, clock.now());
+    limit.setCapacity(this.effective, clock.now(), this.#rules.nominal);
   }
 
   get effective(): number {
@@ -100,20 +103,40 @@ export class Adaptation {
     scheduler.onClosing(() => this.#close());
   }
 
-  /** The same gate, which also reports when work starts. */
+  /**
+   * The same gate, which also reports when work starts. An overclock that is
+   * due ends before the gate answers: the timer of the scheduler or a caller
+   * may come before the one here.
+   */
   watch(gate: Gate): Gate {
     const trial = gate.trial?.bind(gate);
     return {
-      eligibleAt: (lane, cost, now) => gate.eligibleAt(lane, cost, now),
+      eligibleAt: (lane, cost, now) => {
+        this.#expire(now);
+        return gate.eligibleAt(lane, cost, now);
+      },
       reserve: (lane, cost, now) => {
-        if (!this.#isSampling) this.#resume(now);
+        this.#expire(now);
+        this.#resume(now);
         gate.reserve(lane, cost, now);
       },
       confirm: (lane, cost, reservedAt) => gate.confirm(lane, cost, reservedAt),
       rollback: (lane, cost, at) => gate.rollback(lane, cost, at),
       release: (lane, cost) => gate.release(lane, cost),
-      ...(trial === undefined ? {} : { trial }),
+      ...(trial === undefined
+        ? {}
+        : {
+            trial: (now, atCeiling) => {
+              this.#expire(now);
+              return trial(now, atCeiling);
+            },
+          }),
     };
+  }
+
+  /** A job was queued, which may be long before the next one starts. */
+  onQueued(): void {
+    this.#resume(this.#clock.now());
   }
 
   /** Classifies the end of a task that ran. */
@@ -165,12 +188,28 @@ export class Adaptation {
     });
   }
 
+  /** Ends an overclock whose time is over. This never makes a start possible. */
+  #expire(now: number): void {
+    if (now < expiryOf(this.#capacity, this.#rules)) return;
+    const previous = this.effective;
+    const { nominal } = this.#rules;
+    this.#capacity = moveTo(
+      this.#capacity,
+      nominal,
+      "overclock-expired",
+      this.#rules,
+      now,
+    );
+    this.#limit.setCapacity(nominal, now, nominal);
+    this.#emitChange(previous, {});
+  }
+
   #resume(now: number): void {
-    if (this.#isClosed) return;
-    this.#isSampling = true;
+    if (this.#isSampling || this.#isClosed) return;
     this.#sampledAt = now;
     this.#limit.onResume?.(now);
     this.#arm(now);
+    this.#isSampling = true;
   }
 
   get #nextSampleAt(): number {
@@ -192,14 +231,20 @@ export class Adaptation {
 
   #tick(): void {
     this.#timer = undefined;
-    const now = this.#clock.now();
-    if (now >= expiryOf(this.#capacity, this.#rules)) {
-      this.#returnToNominal("overclock-expired", {});
+    try {
+      this.#takeTurn();
+    } finally {
+      // Also after a clock that threw: the next work starts sampling again.
+      this.#isSampling = this.#timer !== undefined;
     }
+  }
+
+  #takeTurn(): void {
+    const now = this.#clock.now();
+    this.#expire(now);
     if (now >= this.#nextSampleAt) this.#evaluate(now);
     if (this.#isClosed) return;
     if (this.#isIdle()) {
-      this.#isSampling = false;
       this.#capacity = { ...this.#capacity, askingSince: undefined };
     } else {
       this.#arm(this.#clock.now());
@@ -282,6 +327,7 @@ export class Adaptation {
       effective: this.effective,
       phase: phaseOf(this.#capacity, this.#rules, now),
       used,
+      isWarmingUp: this.#limit.isWarmingUp?.(now) ?? false,
       queued: this.#queued,
       isSaturated:
         head !== undefined && this.#limit.holdsBack(head.cost, used, now),
@@ -319,7 +365,7 @@ export class Adaptation {
     if (next.effective !== previous) {
       const now = this.#clock.now();
       scheduler.reconfigure(
-        () => this.#limit.setCapacity(next.effective, now),
+        () => this.#limit.setCapacity(next.effective, now, this.#rules.nominal),
         () => this.#change(previous, cause),
       );
     } else if (rejected !== undefined) {
@@ -348,7 +394,7 @@ export class Adaptation {
       this.#rules,
       now,
     );
-    this.#limit.setCapacity(nominal, now);
+    this.#limit.setCapacity(nominal, now, nominal);
     this.#emitChange(previous, {});
   }
 

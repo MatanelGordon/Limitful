@@ -157,7 +157,7 @@ describe("TimeQueue", () => {
     expect(log).toHaveLength(5);
   });
 
-  it("arms again after a clock that threw once", async () => {
+  it("adds nothing if the clock throws, and keeps the other entries", async () => {
     const clock = new VirtualClock(0);
     let isBroken = false;
     const log: number[] = [];
@@ -176,10 +176,9 @@ describe("TimeQueue", () => {
     isBroken = true;
     expect(() => add(10)).toThrow("clock");
     isBroken = false;
-    // The timer for 100 is gone, so an entry after it must set one too.
     add(200);
     await clock.advance(200);
-    expect(log).toEqual([10, 100, 200]);
+    expect(log).toEqual([100, 200]);
   });
 
   it("arms again after a callback that threw", async () => {

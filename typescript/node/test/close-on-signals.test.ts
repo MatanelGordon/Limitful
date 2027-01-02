@@ -7,14 +7,16 @@ import {
   createProbeScheduler,
   createRateController,
   milliseconds,
+  type RateController,
   seconds,
 } from "limitful";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settle, VirtualClock } from "../../main/test/support/virtual-clock.js";
 import {
   type Closable,
   closeOnSignals,
   type CloseOnSignalsOptions,
+  type CloseOnSignalsResources,
   type ShutdownError,
 } from "../src/index.js";
 import { fakeProcess } from "./support/fake-process.js";
@@ -58,7 +60,7 @@ beforeEach(() => {
 afterEach(() => host.restore());
 
 const install = (
-  resources: readonly Closable[],
+  resources: CloseOnSignalsResources,
   options: Partial<CloseOnSignalsOptions> = {},
 ) =>
   closeOnSignals(resources, {
@@ -67,6 +69,13 @@ const install = (
     clock,
     ...options,
   });
+
+/** A Ctrl+C that is late enough to be another press. */
+const pressAgain = async () => {
+  await clock.advance(500);
+  host.send("SIGINT");
+  await settle();
+};
 
 describe("SIGTERM", () => {
   // LC-012: SIGTERM drains, and the process then ends
@@ -120,13 +129,58 @@ describe("SIGINT", () => {
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
   });
 
-  it("cancels at once when both presses come together", async () => {
+  // LC-012: npm sends its child the SIGINT that the terminal has sent it already
+  it("takes signals within 500 ms for one press", async () => {
     install([fakeResource("controller", log, ["cancel-pending"])]);
+    host.send("SIGINT");
+    host.send("SIGINT");
+    await clock.advance(499);
+    host.send("SIGINT");
+    await settle();
+    expect(log).toEqual(["controller: drain"]);
+    await clock.advance(1);
     host.send("SIGINT");
     host.send("SIGINT");
     await settle();
     expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
+  });
+
+  it("does not skip cleanup when the press that began the end comes twice", async () => {
+    let finishCleanup!: () => void;
+    install([fakeResource("controller", log, ["drain"])], {
+      cleanup: () => new Promise<void>((resolve) => (finishCleanup = resolve)),
+    });
+    host.send("SIGINT");
+    await settle();
+    host.send("SIGINT");
+    await settle();
+    expect(host.exit).not.toHaveBeenCalled();
+    finishCleanup();
+    await settle();
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
+  });
+
+  it("lets Node see that nothing could finish the drain, after SIGTERM too", async () => {
+    const timers: unknown[] = [];
+    install([fakeResource("controller", log, ["cancel-pending"])], {
+      clock: {
+        now: () => clock.now(),
+        setTimer: (callback, delay, options) => {
+          timers.push([delay, options]);
+          return clock.setTimer(callback, delay);
+        },
+      },
+    });
+    host.send("SIGTERM");
+    await settle();
+    // Any other timer would keep the process waiting for the whole grace period.
+    expect(timers).toEqual([[20_000, { background: true }]]);
+    host.runOutOfWork();
+    await settle();
+    expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+    expect(clock.pendingTimers).toBe(0);
   });
 
   it("gets a grace period from a later SIGTERM, and keeps its status", async () => {
@@ -145,7 +199,7 @@ describe("SIGINT", () => {
     install([fakeResource("controller", log, ["cancel-pending"])]);
     host.send("SIGTERM");
     host.send("SIGINT");
-    await settle();
+    await clock.advance(500);
     expect(log).toEqual(["controller: drain"]);
     host.send("SIGINT");
     await settle();
@@ -153,20 +207,35 @@ describe("SIGINT", () => {
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
   });
 
-  it("changes nothing after the work was cancelled", async () => {
-    const controller = fakeResource("controller", log);
-    install([controller]);
+  it("ends at once on the third press", async () => {
+    install([fakeResource("controller", log)], {
+      cleanup: () => log.push("cleanup"),
+    });
     host.send("SIGINT");
-    host.send("SIGINT");
-    await settle();
-    host.send("SIGINT");
+    await pressAgain();
     host.send("SIGTERM");
     await settle();
     expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
-    controller.succeed();
-    await settle();
+    expect(host.exit).not.toHaveBeenCalled();
+    await pressAgain();
+    expect(log).toHaveLength(2);
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
-    expect(clock.pendingTimers).toBe(0);
+  });
+
+  it("ends at once when cleanup has begun, and keeps the first status", async () => {
+    install([fakeResource("controller", log, ["drain"])], {
+      cleanup: () => new Promise(() => {}),
+      forceExitAfter: seconds(300),
+    });
+    host.send("SIGTERM");
+    await settle();
+    host.send("SIGTERM");
+    await settle();
+    expect(host.exit).not.toHaveBeenCalled();
+    host.send("SIGINT");
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+    await clock.advance(300_000);
+    expect(host.exit).toHaveBeenCalledOnce();
   });
 
   it("cancels a drain that nothing could finish any more", async () => {
@@ -205,8 +274,7 @@ describe("the order of closing", () => {
     const provider = fakeProvider("provider", log, ["cancel-pending"]);
     install([first, second, provider]);
     host.send("SIGINT");
-    host.send("SIGINT");
-    await settle();
+    await pressAgain();
     expect(log).toEqual([
       "accumulator: drain",
       "accumulator: cancel-pending",
@@ -221,7 +289,72 @@ describe("the order of closing", () => {
     expect(host.exit).toHaveBeenCalledOnce();
   });
 
-  it("refuses a provider before a controller", () => {
+  it("closes an inner list together, and what follows it after all of them", async () => {
+    const [emails, first, second, last] = [
+      fakeResource("emails", log, ["drain"]),
+      fakeResource("first", log),
+      fakeResource("second", log),
+      fakeResource("last", log, ["drain"]),
+    ];
+    const providers = [
+      fakeProvider("provider 1", log, ["drain"]),
+      fakeProvider("provider 2", log, ["drain"]),
+    ];
+    install([emails, [first, second], [], last, providers]);
+    host.send("SIGINT");
+    await settle();
+    expect(log).toEqual(["emails: drain", "first: drain", "second: drain"]);
+    second.succeed();
+    await settle();
+    expect(log).toHaveLength(3);
+    first.succeed();
+    await settle();
+    expect(log.slice(3)).toEqual([
+      "last: drain",
+      "provider 1: drain",
+      "provider 2: drain",
+    ]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
+  });
+
+  it("lets every controller of an inner list refuse new calls at once", async () => {
+    const [busy, other] = [1, 2].map(() =>
+      createRateController({ concurrency: 1, clock }),
+    ) as [RateController, RateController];
+    install([[busy, other]]);
+    const running = busy.wrap(
+      (_: object, { signal }) =>
+        new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve()),
+        ),
+    )({});
+    await settle();
+    host.send("SIGTERM");
+    await clock.advance(19_000);
+    expect(await other.wrap(async (_: object) => 1)({})).toMatchObject({
+      ok: false,
+      error: { type: "controller-closed" },
+    });
+    expect(other.snapshot().state).toBe("closed");
+    await clock.advance(1_000);
+    expect((await running).ok).toBe(false);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+  });
+
+  it("gives an inner list of providers one share of the time", async () => {
+    const stuck = [1, 2].map((id) => fakeProvider(`provider ${id}`, log));
+    install([stuck], { cleanup: () => log.push("cleanup") });
+    host.send("SIGTERM");
+    await clock.advance(4_999);
+    expect(log).toEqual(["provider 1: drain", "provider 2: drain"]);
+    await clock.advance(1);
+    expect(log[2]).toBe("cleanup");
+    expect(errors).toEqual(
+      stuck.map((resource) => ({ type: "close-timed-out", resource })),
+    );
+  });
+
+  it("refuses a provider before or together with a controller", () => {
     const controller = createRateController({ concurrency: 1 });
     const provider = createInMemorySynchronization();
     const accumulator = createAsyncAccumulator(
@@ -232,9 +365,17 @@ describe("the order of closing", () => {
       },
     );
     for (const user of [controller, accumulator]) {
-      expect(() => install([provider, user])).toThrow(
-        /List a synchronization provider after the controllers/,
-      );
+      for (const resources of [
+        [provider, user],
+        [provider, [user]],
+        [[provider], user],
+        [[user, provider]],
+        [[provider, user]],
+      ]) {
+        expect(() => install(resources)).toThrow(
+          /List a synchronization provider after the controllers/,
+        );
+      }
     }
     expect(host.listeners()).toBe(0);
   });
@@ -306,7 +447,7 @@ describe("ending in any case", () => {
       forceExitAfter: seconds(4),
     });
     host.send("SIGINT");
-    host.send("SIGINT");
+    await pressAgain();
     await clock.advance(3_999);
     expect(host.exit).not.toHaveBeenCalled();
     await clock.advance(1);
@@ -332,14 +473,56 @@ describe("ending in any case", () => {
     const stuck = fakeResource("stuck", log, ["cancel-pending"]);
     install([failing, throwing, stuck]);
     host.send("SIGINT");
-    await settle();
-    host.send("SIGINT");
-    await settle();
+    await pressAgain();
     expect(errors).toEqual([
       { type: "close-failed", resource: failing, cause: error },
       { type: "close-failed", resource: throwing, cause },
     ]);
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
+  });
+
+  it("reports a cancel that hangs although the drain has ended", async () => {
+    const drain = fakeResource("drain", log);
+    const cancel = fakeResource("cancel", log);
+    const resource: Closable = {
+      close: ({ mode } = {}) => (mode === "drain" ? drain : cancel).close(),
+    };
+    install([resource]);
+    host.send("SIGINT");
+    await pressAgain();
+    drain.fail({ type: "gone" });
+    await clock.advance(5_000);
+    expect(errors).toEqual([
+      { type: "close-failed", resource, cause: { type: "gone" } },
+      { type: "close-timed-out", resource },
+    ]);
+  });
+
+  it("reports the error of the cancel too when it is another one", async () => {
+    const drain = fakeResource("drain", log);
+    const cancel = fakeResource("cancel", log);
+    const failing: Closable = {
+      close: ({ mode } = {}) => (mode === "drain" ? drain : cancel).close(),
+    };
+    const stuck = fakeResource("stuck", log, ["cancel-pending"]);
+    install([failing, stuck]);
+    drain.fail({ type: "first" });
+    cancel.fail({ type: "second" });
+    host.send("SIGINT");
+    await pressAgain();
+    expect(errors).toEqual([
+      { type: "close-failed", resource: failing, cause: { type: "first" } },
+      { type: "close-failed", resource: failing, cause: { type: "second" } },
+    ]);
+  });
+
+  it("takes a close() without a result for a success", async () => {
+    const closable = { close: async () => {} } as unknown as Closable;
+    install([closable]);
+    host.send("SIGTERM");
+    await settle();
+    expect(errors).toEqual([]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
   });
 
   it.each([
@@ -416,20 +599,33 @@ describe("installing", () => {
     expect(host.listeners()).toBe(2);
   });
 
+  it("refuses an installation by a second copy of the package", async () => {
+    install([]);
+    vi.resetModules();
+    const copy = await import("../src/index.js");
+    expect(copy.closeOnSignals).not.toBe(closeOnSignals);
+    expect(() =>
+      copy.closeOnSignals([], {
+        gracePeriod: seconds(20),
+        onError: (error) => errors.push(error),
+      }),
+    ).toThrow(/already active/);
+    expect(host.listeners()).toBe(2);
+  });
+
   it("cannot be undone once a signal has arrived", async () => {
     const controller = fakeResource("controller", log, ["cancel-pending"]);
     const undo = install([controller]);
     host.send("SIGINT");
     undo();
-    host.send("SIGINT");
-    await settle();
+    await pressAgain();
     expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
   });
 
   it("closes a resource listed twice once", async () => {
     const controller = fakeResource("controller", log, ["drain"]);
-    install([controller, controller]);
+    install([controller, [controller], [controller, controller]]);
     host.send("SIGTERM");
     await settle();
     expect(log).toEqual(["controller: drain"]);
@@ -441,6 +637,8 @@ describe("installing", () => {
     [{ forceExitAfter: Infinity }, /forceExitAfter must be a duration/],
     [{ onError: undefined }, /onError must be a function/],
     [{ cleanup: 5 }, /cleanup must be a function/],
+    [{ clock: null }, /clock must have now\(\) and setTimer\(\)/],
+    [{ clock: { now: () => 0 } }, /clock must have now\(\) and setTimer\(\)/],
   ])("refuses %o", (options, message) => {
     expect(() =>
       install([], options as unknown as CloseOnSignalsOptions),
@@ -448,10 +646,22 @@ describe("installing", () => {
     expect(host.listeners()).toBe(0);
   });
 
+  it.each([undefined, null])("names the options that %s lacks", (options) => {
+    expect(() =>
+      closeOnSignals([], options as unknown as CloseOnSignalsOptions),
+    ).toThrow(/needs options with a gracePeriod and an onError/);
+  });
+
   it("refuses something that cannot be closed", () => {
     expect(() => install([{} as Closable])).toThrow(
       /resources\[0\] has no close\(\)/,
     );
+    const closable = fakeResource("closable", log);
+    for (const wrong of [{}, null, [closable]] as unknown as Closable[]) {
+      expect(() => install([closable, [closable, wrong]])).toThrow(
+        /resources\[1\]\[1\] has no close\(\)/,
+      );
+    }
     expect(() => install(undefined as unknown as Closable[])).toThrow(
       /array of resources/,
     );

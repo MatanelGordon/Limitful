@@ -110,9 +110,10 @@ by their first call.
 - A group is idle when nothing of it is queued, waiting or running. It is removed
   after `idleTimeToLive`, counted from the end of its last work or from a later
   call.
-- A group with work is **never** removed. A throughput group also stays while its
-  past starts still count against its limit. A client cannot get a fresh budget by
-  waiting for the removal.
+- A group with work is **never** removed. A throughput group also stays until its
+  budget is as good as new, so a client cannot get a fresh one by waiting for the
+  removal. With a `per` or a quota of a day, one call can keep its group for a day.
+  Choose `maxActiveGroups` for that.
 - When `maxActiveGroups` exist, a call for a new key first removes groups that have
   been idle long enough. If there are none, the call fails with
   `group-capacity-reached`.
@@ -126,6 +127,9 @@ not hold up the others.
 
 It counts the tasks of this process, also if groups share their limits with other
 processes.
+
+When a slot will be free is not known. A call that its own group cannot start before
+its `startDeadline` still fails at once with `deadline-unreachable`.
 
 ## Errors
 
@@ -168,7 +172,13 @@ Each group takes:
 
 Problems with a group's settings are [warnings](./controller.md#warnings). Those of
 a table are in `controller.warnings`. Those of a function are known only when the
-group is created, so they reach only `onWarning`, once per code.
+group is created, so they reach only `onWarning`, once per code. Next to the common
+ones:
+
+| Code | Meaning |
+| --- | --- |
+| `group-limit-above-global` | The `limit` of a group is above `globalConcurrency` |
+| `group-outlives-idle-time` | `per` or `quota.every` is longer than `idleTimeToLive`. An idle group can then [stay longer](#when-groups-come-and-go) |
 
 ## Share or adapt the limit of a group
 
@@ -178,7 +188,6 @@ or its own [adaptive policy](./adaptive-capacity-policy.md), but not both.
 Give every group a scope of its own. Groups with the same scope would share one
 limit.
 
-<!-- dx: later -->
 ```ts
 const synchronization = createInMemorySynchronization();
 
@@ -194,7 +203,6 @@ const controller = createDynamicGroupController({
 });
 ```
 
-<!-- dx: later -->
 ```ts
 const controller = createDynamicGroupController({
   groupBy: (input: Readonly<{ tenantId: string }>) => input.tenantId,
@@ -229,7 +237,9 @@ if (maxConcurrency.type === "computed") {
 }
 ```
 
-`canStartNow()` and `estimateStart()` need the group. They never create one.
+`canStartNow()` and `estimateStart()` need the group. They never create one. For a
+group that does not exist, they tell whether there is room for it. This can remove
+groups that have been idle long enough, as a call would.
 
 The snapshot adds up all groups. It has the
 [common fields](./observability.md#snapshots) and:
@@ -245,7 +255,8 @@ The snapshot adds up all groups. It has the
 
 The events are `group-created`, `group-evicted`, `group-capacity-reached` and the
 [common ones](./observability.md#controller-events), with the `group` they belong
-to. Do not use `group` as a metric label. It can have any number of values.
+to. A refused call names its group too, if `groupBy` returned one. Do not use `group`
+as a metric label. It can have any number of values.
 
 [`close()`](./controller.md#lifecycle) closes all groups in the same way and
 resolves when all have ended.

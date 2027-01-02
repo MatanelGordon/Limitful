@@ -39,10 +39,16 @@ export class TimeQueue {
     return this.#heap.size;
   }
 
+  /** Throws if the clock does. Nothing is added then. */
   add(at: number, run: () => void): TimeEntry {
     const entry = { at, order: this.#order++, run, index: -1 };
     this.#heap.add(entry);
-    this.#arm();
+    try {
+      this.#arm();
+    } catch (error) {
+      this.#heap.remove(entry);
+      throw error;
+    }
     return entry;
   }
 
@@ -75,9 +81,7 @@ export class TimeQueue {
     }
     // A timer that fires before the next entry only causes one harmless check.
     if (this.#armed !== undefined && this.#armed.at <= next.at) return;
-    this.#armed?.timer.cancel();
-    // The clock may throw below, and then nothing is armed.
-    this.#armed = undefined;
+    const last = this.#armed;
     const delay = Math.max(0, Math.ceil(next.at - this.#clock.now()));
     this.#armed = {
       at: next.at,
@@ -94,6 +98,8 @@ export class TimeQueue {
         { background: this.#background },
       ),
     };
+    // Only now, because the clock may have thrown.
+    last?.timer.cancel();
   }
 }
 

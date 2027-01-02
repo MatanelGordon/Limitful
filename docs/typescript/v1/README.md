@@ -68,8 +68,6 @@ create the controller. See [results and promises](./controller.md#results-and-pr
 What all controllers have in common is in [Controllers](./controller.md): call
 options, queues, timeouts, cancellation, errors and shutdown.
 
-The Redis provider is not available yet. Its page describes the design.
-
 There is no [`ParallelWorkers`](./parallel-workers.md) in TypeScript.
 
 ## Share one limit between functions
@@ -139,7 +137,7 @@ Limitful decides when your function may **start**. It does not create threads.
 | `limitful` | Controllers, retry, accumulators, probes, adaptive limits, in-memory synchronization, results, events |
 | `@limitful/neverthrow` | Conversion to and from neverthrow results: `asResultAsync`, `asResult` and `fromResult` |
 | `@limitful/node` | [Closes controllers on process signals](../../../typescript/node/README.md) in Node.js |
-| `@limitful/redis` | Synchronization through Redis. Not available yet |
+| `@limitful/redis` | Synchronization through Redis |
 
 An OpenTelemetry package is not available yet. Until then,
 [forward the events](./observability.md#forward-to-opentelemetry) to your own

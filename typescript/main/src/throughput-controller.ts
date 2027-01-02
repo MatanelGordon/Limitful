@@ -11,7 +11,7 @@ import type {
 } from "./controller.js";
 import type { Duration } from "./duration.js";
 import { libraryError } from "./errors.js";
-import { readConnection } from "./internal/connection.js";
+import { readConnection, ruleToCheck } from "./internal/connection.js";
 import { createScheduledController } from "./internal/controller-base.js";
 import {
   queueWarnings,
@@ -160,7 +160,7 @@ export function createThroughputController(
   options: ThroughputControllerOptions,
 ): ThroughputController {
   const firstRule = readThroughputRule(options);
-  const connection = readConnection(options, firstRule.limit, {
+  const connection = readConnection(options, ruleToCheck(firstRule), {
     name: "ThroughputController",
     limit: "throughput",
   });

@@ -5,8 +5,8 @@ controller, parallel workers, batching accumulators, and a retry decorator —
 reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 
 > **Project status: early implementation.** C# has local rate control. TypeScript has
-> every utility except `ParallelWorkers` and the Redis provider. Rust, Go, and Python
-> are development scaffolds. The documentation defines the portability contract. See
+> every utility except `ParallelWorkers`, and synchronization through Redis. Rust, Go,
+> and Python are development scaffolds. The documentation defines the portability contract. See
 > [implementation status](./testing.md#implementation-status) for coverage.
 
 ## Documentation map

@@ -119,7 +119,10 @@ export class StartOrder {
         at = Math.max(at, job.expiresAt);
       } else {
         if (startAt === Infinity || startAt >= giveUpAt) return startAt;
-        trial.spend(job.cost, startAt);
+        // A job that may start later than this may also expire first.
+        if (!trial.isLowerBound || job.expiresAt === Infinity) {
+          trial.spend(job.cost, startAt);
+        }
         at = startAt;
         turn += stepOf(fair);
       }
@@ -146,6 +149,8 @@ const stepOf = (isFair: boolean): number => (isFair ? -STARTS_BY_PRIORITY : 1);
 
 /** A copy of a gate's state that can be spent without consequences. */
 export type GateTrial = Readonly<{
+  /** Something that is not known here may make every start later. */
+  isLowerBound?: boolean;
   eligibleAt: (cost: number, now: number) => number;
   spend: (cost: number, now: number) => void;
 }>;

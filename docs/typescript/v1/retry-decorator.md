@@ -40,6 +40,20 @@ It holds **one slot** for all attempts and the waits between them. Choose it onl
 if the whole sequence must count as one running job. A throughput limit then
 counts only the first attempt.
 
+If such a call is cancelled or runs out of time, its caller hears at once. The slot
+stays taken until your function has really ended, so the limit holds. In a function
+of your own around the retried one, pass the `signal` of the task on:
+
+```ts
+const controller = createRateController({ concurrency: 8 });
+const loadUser = withRetry(fetchUser);
+
+const loadName = controller.wrap(
+  async (input: Readonly<{ userId: string }>, { signal }) =>
+    (await loadUser(input, { signal }).orThrow()).name,
+);
+```
+
 ## Choose the attempts and the waits
 
 ```ts
@@ -79,6 +93,10 @@ Decisions of **Limitful** are not retried:
 
 The same holds if such an error comes from another controller or retry inside the
 task.
+
+A cancellation that the task caused itself is an ordinary failure. An example is a
+call of another controlled function that the task gives up on with a timeout signal
+of its own. It is retried for as long as the caller has not cancelled.
 
 Give `classify` to decide yourself:
 
@@ -127,8 +145,9 @@ const loadProfile = withRetry(controller.wrapResult(fetchProfile), {
 `ignore`, `cancelled` and `success` are not.
 
 `classify` can turn on retries for refusals and timeouts. It cannot do so for a
-cancelled call, a closed controller or invalid call options. Those always end the
-retry, also when they come from another controller inside the task.
+cancelled call, a closed controller or invalid call options. A closed controller and
+invalid call options also end the retry when they come from another controller
+inside the task, and so does a call that such a controller cancelled by closing.
 
 ## Errors
 
@@ -137,16 +156,18 @@ retry, also when they come from another controller inside the task.
 | The failure itself | The first attempt failed and may not be retried |
 | `retry-exhausted` | No attempts are left, or a later failure may not be retried. `errors` holds the error of every attempt |
 | `cancelled` | The signal aborted, also during a wait. The `stage` is `executing` if an attempt ran before that wait |
-| `controller-closed`, `invalid-call-options` | Any attempt ended with it |
+| `controller-closed` | The function's controller was closed before or between the attempts |
+| `invalid-call-options` | The options of the call were wrong |
 | `deadline-unreachable`, `timed-out` | No attempt could start before the `startDeadline` |
 | `retry-policy-threw` | `classify`, `backoff`, `random` or the clock threw or returned something unusable. `errors` holds the errors so far |
 
 The `reason` of `retry-exhausted` is `no-attempts-left`, or `not-retryable` if a
-later failure was not worth repeating.
+later failure was not worth repeating. With `attempts: 1`, a failure that is worth
+repeating gives `retry-exhausted` too, and any other failure comes as it is.
 
-Some errors always end the retry: a cancellation, a closed controller and invalid
+Some errors always end the retry: a cancelled call, a closed controller and invalid
 call options. You get them as they are, also after other attempts have failed. They
-have no `errors` list. If such an error happened inside the task, you get the
+have no `errors` list. If one of them came from inside the task, you get the
 `task-threw` or `task-failed` that holds it. Use `onEvent` to see the earlier
 failures.
 
@@ -159,7 +180,7 @@ failures.
 | `backoff` | none | Computes each wait instead |
 | `classify` | see [above](#what-is-retried) | Says what a failure means |
 | `retryPriority` | `{ type: "none" }` | Where a retry goes in the controller's queue |
-| `onEvent` | none | Receives `attempt-failed` after every failed attempt. The errors that always end the retry are not announced |
+| `onEvent` | none | Receives `attempt-failed` after every failed attempt. A cancelled call, a closed controller and invalid call options are not announced, unless they failed inside the task |
 | `onListenerError` | none | Receives errors thrown by `onEvent` |
 | `random` | `Math.random` | The random source |
 | `clock` | the system clock | The time source, for tests. It is not taken from the controller |
@@ -251,7 +272,11 @@ The queue takes the options of `withRetry`, except `onEvent`, and these:
   waiting jobs and the totals.
 - `close()` drains by default: it finishes every job, including its retries.
   `cancel-pending` cancels them. When a `gracefulShutdownPeriod` ends, everything
-  left is cancelled.
+  left is cancelled. The period is only for functions that run: `cancel-pending`
+  cancels an attempt that is still in the queue of a controller at once.
+- If a `clock` of your own throws, waiting jobs fail with `retry-policy-threw`. A
+  `gracefulShutdownPeriod` cannot be measured then, so closing goes on as if there
+  were none, and `onListenerError` receives the error.
 - `close()` waits until running functions have ended. With a controlled function,
   a cancelled task belongs to the controller. Close the controller too, to wait
   for that task.

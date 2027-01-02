@@ -4,7 +4,9 @@ import {
   type Clock,
   createAdaptivePolicy,
   createDefaultOverclockPolicy,
+  type Duration,
   type DynamicGroupConfiguration,
+  minutes,
   seconds,
 } from "../src/index.js";
 import { KEEP, manualPolicy, NOMINAL, set } from "./support/adaptive.js";
@@ -201,6 +203,30 @@ describe("the policy of a group is checked", () => {
       },
     ]);
   });
+});
+
+// D-266
+it("checks the policy of a group against its period", () => {
+  const adaptive = createDefaultOverclockPolicy({ nominal: 1 });
+  const codesPer = (per: Duration) =>
+    setup({
+      // As long as the longest period, or that gives a warning of its own.
+      idleTimeToLive: minutes(1),
+      configureGroup: [
+        {
+          key: "a",
+          config: {
+            limit: 4,
+            per,
+            strategy: { type: "sliding-window" },
+            maxQueued: 10,
+            adaptive,
+          },
+        },
+      ],
+    }).controller.warnings.map((it) => it.code);
+  expect(codesPer(seconds(1))).toEqual([]);
+  expect(codesPer(minutes(1))).toEqual(["overclock-too-short"]);
 });
 
 describe("eviction of a group with an adaptive policy", () => {

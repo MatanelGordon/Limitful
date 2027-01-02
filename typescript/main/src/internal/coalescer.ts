@@ -3,14 +3,17 @@ import { type LimitfulError, libraryError } from "../errors.js";
 import type { Job, JobOutcome, JobRequest } from "./job.js";
 import { cancelled, timedOut, waitingStageOf } from "./outcomes.js";
 import type { Scheduler } from "./scheduler.js";
+import { SharedSignals } from "./shared-signals.js";
 import type { TimeEntry } from "./time-queue.js";
 
 type Caller = {
   readonly id: string;
   readonly signal: AbortSignal | undefined;
   readonly settle: (outcome: JobOutcome) => void;
+  /** Stops waiting because its signal aborted. */
+  readonly leave: (reason: unknown) => void;
+  readonly onStart: (() => void) | undefined;
   deadline: TimeEntry | undefined;
-  stopListening: () => void;
 };
 
 type SharedJob = { readonly callers: Set<Caller>; readonly job: Job };
@@ -32,6 +35,8 @@ export type SharedCall = Readonly<{
   ) => JobRequest;
   /** Called once this call occupies no queue position. */
   onLeftQueue?: (() => void) | undefined;
+  /** Called when the shared job starts, or at once if it runs already. */
+  onStart?: (() => void) | undefined;
   settle: (outcome: JobOutcome) => void;
 }>;
 
@@ -42,6 +47,9 @@ export type SharedCall = Readonly<{
  */
 export class Coalescer {
   readonly #jobs = new Map<string, SharedJob>();
+  readonly #signals = new SharedSignals<Caller>((callers, reason) => {
+    for (const caller of callers) caller.leave(reason);
+  });
 
   call(call: SharedCall): void {
     const { scheduler } = call;
@@ -63,6 +71,7 @@ export class Coalescer {
       callId: call.id,
     }));
     call.onLeftQueue?.();
+    if (shared.job.stage === "executing") call.onStart?.();
   }
 
   #refusal(
@@ -90,6 +99,7 @@ export class Coalescer {
           call.onLeftQueue?.();
           for (const caller of callers) {
             scheduler.timers.remove(caller.deadline);
+            caller.onStart?.();
           }
         },
         onSettle: (outcome) => {
@@ -121,16 +131,12 @@ export class Coalescer {
       id: call.id,
       signal,
       settle: call.settle,
+      leave: (reason) => this.#leave(shared, caller, call, reason),
+      onStart: call.onStart,
       deadline: undefined,
-      stopListening: () => {},
     };
     shared.callers.add(caller);
-    if (signal !== undefined) {
-      const onAbort = (): void =>
-        this.#leave(shared, caller, call, signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      caller.stopListening = () => signal.removeEventListener("abort", onAbort);
-    }
+    this.#signals.add(signal, caller);
     return caller;
   }
 
@@ -171,7 +177,7 @@ export class Coalescer {
   #detach(shared: SharedJob, caller: Caller, scheduler: Scheduler): void {
     shared.callers.delete(caller);
     scheduler.timers.remove(caller.deadline);
-    caller.stopListening();
+    this.#signals.remove(caller.signal, caller);
   }
 
   #forget(key: string, shared: SharedJob): void {

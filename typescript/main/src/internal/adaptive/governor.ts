@@ -20,6 +20,8 @@ export type CapacityState = Readonly<{
   overclockedSince: number | undefined;
   coolingUntil: number;
   reason: CapacityReason | undefined;
+  /** The proposal that was rounded up to `effective`. Repeating it changes nothing. */
+  roundedUp?: number | undefined;
 }>;
 
 export type Rules = Bounds &
@@ -62,13 +64,30 @@ export function moveTo(
     overclockedSince: isOver ? (state.overclockedSince ?? now) : undefined,
     coolingUntil:
       wasOver && !isOver ? now + rules.cooldown : state.coolingUntil,
-    reason: capacity === state.effective ? state.reason : reason,
+    ...(capacity === state.effective
+      ? { reason: state.reason, roundedUp: state.roundedUp }
+      : { reason }),
   };
 }
 
 /** When the current overclock has to end, or Infinity. */
 export const expiryOf = (state: CapacityState, rules: Rules): number =>
   (state.overclockedSince ?? Infinity) + rules.overclockFor;
+
+/** Rounding in a proposal such as `effective * 1.1`, which is no wish for more. */
+const ROUNDING = 1e-9;
+
+/** Capacities are whole numbers. Rounded down, a small raise would never happen. */
+function wholeCapacity(
+  proposed: number,
+  { effective, roundedUp }: CapacityState,
+): number {
+  // A proposal above the limits is never reached, so it is not done yet.
+  if (proposed === roundedUp && proposed <= effective) return effective;
+  return proposed > effective
+    ? Math.ceil(proposed - ROUNDING)
+    : Math.floor(proposed);
+}
 
 /**
  * Follows a proposal as far as the rules allow. Lower is allowed at once.
@@ -89,7 +108,7 @@ export function follow(
     };
   }
   const { ceiling, minimum, nominal } = rules;
-  const asked = Math.floor(proposal.capacity);
+  const asked = wholeCapacity(proposal.capacity, state);
   const isCooling = now < state.coolingUntil;
   const highest = isCooling ? nominal : ceiling;
   const capacity = Math.min(Math.max(asked, minimum), highest);
@@ -109,7 +128,12 @@ export function follow(
   const askingSince = state.askingSince ?? now;
   return now - askingSince < rules.enterAfter
     ? { state: { ...state, askingSince }, rejected: "not-sustained" }
-    : { state: moveTo(state, capacity, proposal.reason, rules, now) };
+    : {
+        state: {
+          ...moveTo(state, capacity, proposal.reason, rules, now),
+          roundedUp: proposal.capacity,
+        },
+      };
 }
 
 export function phaseOf(

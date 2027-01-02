@@ -39,6 +39,9 @@ export type DynamicGroupsOptions = Readonly<{
 
 type CloseMode = "drain" | "cancel-pending";
 
+/** What a caller without types may ask about by leaving out the call. */
+const NO_GROUP = {} as DynamicGroupAdmission<string>;
+
 const refuse = (error: CallError): Refusal => ({
   ok: false,
   error: libraryError(error),
@@ -136,13 +139,14 @@ export class DynamicGroups {
     return this.#options.source.has(key)
       ? {
           ok: true,
+          group: key,
           open: () => this.#openFor(key, jobId),
           room: () => this.#active.get(key)?.room,
         }
       : refuse({ type: "unmatched-group", jobId, group: key });
   }
 
-  canStartNow(call: DynamicGroupAdmission<string>): boolean {
+  canStartNow(call = NO_GROUP): boolean {
     const group = this.#active.get(call.group);
     const maxCost = group === undefined ? Infinity : group.destination.maxCost;
     if (invalidCallOptions(call, { maxCost }) !== undefined) return false;
@@ -151,7 +155,7 @@ export class DynamicGroups {
       : group.scheduler.canStartNow(0, call.cost);
   }
 
-  estimateStart(call: DynamicGroupAdmission<string>): StartEstimate {
+  estimateStart(call = NO_GROUP): StartEstimate {
     const group = this.#active.get(call.group);
     if (group === undefined) {
       return { type: this.canStartNow(call) ? "now" : "unknown" };
@@ -201,11 +205,14 @@ export class DynamicGroups {
 
   close(options: CloseOptions = {}): LimitfulPromise<void, CloseError> {
     const mode = readCloseMode(options);
-    if (this.#state === "running") this.#beginClose(mode);
-    else if (this.#state === "draining" && mode === "cancel-pending") {
-      this.#enter("cancelling");
-      this.#closeAll(mode);
-    }
+    // A listener that closes again must find the first close complete.
+    this.#effects.change(() => {
+      if (this.#state === "running") this.#beginClose(mode);
+      else if (this.#state === "draining" && mode === "cancel-pending") {
+        this.#enter("cancelling");
+        this.#closeAll(mode);
+      }
+    });
     return waitUnlessAborted(this.#closed.promise, options.signal);
   }
 
@@ -225,8 +232,8 @@ export class DynamicGroups {
       this.accepting &&
       typeof key === "string" &&
       this.#options.source.has(key) &&
-      this.#active.size < this.#options.maxActiveGroups &&
-      (this.#globalLimit?.isOpen ?? true)
+      (this.#globalLimit?.isOpen ?? true) &&
+      this.#makeRoom()
     );
   }
 
@@ -299,6 +306,7 @@ export class DynamicGroups {
         owner,
         clock: shareClock(owner.clock, this.#timers, this.#backgroundTimers),
         events: this.events,
+        effects: this.#effects,
         globalLimit: this.#globalLimit,
         claimantId: `${this.id}/${this.#nextGroupNumber()}`,
       });
@@ -349,15 +357,17 @@ export class DynamicGroups {
 
   #evict(group: Group): void {
     const { idleForMs } = group;
-    this.#removeActive(group);
-    this.#evicted++;
-    this.#closeGroup(group, "drain");
-    this.#announce(() => ({
-      type: "group-evicted",
-      group: group.key,
-      policy: group.policy.limit.type,
-      idleForMs,
-    }));
+    this.#effects.change(() => {
+      this.#removeActive(group);
+      this.#evicted++;
+      this.#closeGroup(group, "drain");
+      this.#announce(() => ({
+        type: "group-evicted",
+        group: group.key,
+        policy: group.policy.limit.type,
+        idleForMs,
+      }));
+    });
   }
 
   #removeActive(group: Group): void {

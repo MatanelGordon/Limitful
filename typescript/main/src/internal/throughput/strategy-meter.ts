@@ -15,8 +15,9 @@ type StrategyRule = Pick<ThroughputRule, "limit" | "per" | "strategy">;
  * Counts credits for one strategy. Time is passed in and never read, so the
  * same calls always give the same answers.
  *
- * `limit` may be lowered and raised again below the rule's own limit. A job
- * that costs more than a lowered limit starts once nothing else counts.
+ * `limit` may be lowered and raised again below the rule's own limit. As with
+ * a new rule, a raise holds back what it adds, but only above `freeUpTo`.
+ * A job that costs more than a lowered limit starts once nothing else counts.
  */
 export interface StrategyMeter {
   /** The most one job may cost. */
@@ -32,7 +33,8 @@ export interface StrategyMeter {
   /** The start at `spentAt` happened. Left out by meters that do not need to know. */
   confirm?(cost: number, spentAt: number): void;
   usage(now: number): Usage;
-  setLimit(limit: number, now: number): void;
+  /** What a raise adds up to `freeUpTo` can be spent at once. */
+  setLimit(limit: number, now: number, freeUpTo?: number): void;
   /** A copy to try starts on, which is cheap. It is valid until this meter changes. */
   clone(): StrategyMeter;
   /**
@@ -203,8 +205,11 @@ class FixedWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number): void {
+  setLimit(limit: number, now: number, freeUpTo = 0): void {
+    this.#limit = Math.max(this.#limit, Math.min(limit, freeUpTo));
+    const before = this.usage(now);
     this.#limit = limit;
+    holdBack(this, limit, before, now);
   }
 
   clone(): FixedWindow {
@@ -344,8 +349,11 @@ class SlidingWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number): void {
+  setLimit(limit: number, now: number, freeUpTo = 0): void {
+    this.#limit = Math.max(this.#limit, Math.min(limit, freeUpTo));
+    const before = this.usage(now);
     this.#limit = limit;
+    holdBack(this, limit, before, now);
   }
 
   clone(): SlidingWindow {
@@ -381,6 +389,13 @@ class SlidingWindow implements StrategyMeter {
    * change keep their time, so repeated changes cannot hold them forever.
    */
   hold(credits: number, now: number): void {
+    const more = credits - (this.#used - this.#spent);
+    if (more >= 0) {
+      if (more > 0) this.#append({ at: now, cost: more, held: true });
+      return;
+    }
+    this.#entries = [...this.#shared, ...this.#entries];
+    this.#shared = [];
     const entries = this.#entries.splice(this.#first);
     this.#used = 0;
     this.#spent = 0;
@@ -390,7 +405,6 @@ class SlidingWindow implements StrategyMeter {
       if (entry.held) missing -= cost;
       if (cost > 0) this.#append({ ...entry, cost });
     }
-    if (missing > 0) this.#append({ at: now, cost: missing, held: true });
   }
 
   #append(entry: Entry): void {

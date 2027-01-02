@@ -10,6 +10,7 @@ import type {
 } from "../controller.js";
 import { libraryError, type TaskFailed } from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
+import { CallContext } from "./call-context.js";
 import {
   invalidCallOptions,
   isSignal,
@@ -17,7 +18,7 @@ import {
   readCallOptions,
   refuseSingleCallOptions,
 } from "./call-options.js";
-import { markControlled } from "./controlled.js";
+import { markControlled, type RunningListener } from "./controlled.js";
 import { Coalescer } from "./coalescer.js";
 import type { CallError, JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
@@ -40,6 +41,8 @@ export type Refusal = Readonly<{ ok: false; error: CallError }>;
 /** Where one call belongs. It is found once per call and opened when the call is submitted. */
 export type Route = Readonly<{
   ok: true;
+  /** The name of the group, where there are groups. */
+  group?: string | undefined;
   open: () => Destination | Refusal;
   /** The queue's room, or undefined if submitting is the way to find out. */
   room: () => RoomSource | undefined;
@@ -63,9 +66,13 @@ type Call = Readonly<{
   input: object;
   id: string;
   options: CallOptions;
+  context: CallContext;
   settle: Settle;
   route?: Route | Refusal | undefined;
+  /** Called once the call occupies no queue position. */
   onLeftQueue?: () => void;
+  /** Called when the task starts. */
+  onStart?: (() => void) | undefined;
 }>;
 
 /** Controls a task whose return value is the value. */
@@ -113,8 +120,9 @@ function control<
 
   const submit = (call: Call): void => {
     const { id, input } = call;
+    let group: string | undefined;
     const refuse = (error: CallError): void => {
-      host.report({ id, name }, error);
+      host.report({ id, name, group }, error);
       call.onLeftQueue?.();
       call.settle({ ok: false, error });
     };
@@ -125,6 +133,7 @@ function control<
       return refuse(libraryError({ type: "controller-closed", jobId: id }));
     }
     const route = call.route ?? host.route(input, id);
+    group = groupOf(route);
     if (!route.ok) return refuse(route.error);
     // Selectors are user code. None may run between opening a queue and submitting to it.
     const key = keyOf?.read(input as Readonly<Input>);
@@ -139,17 +148,22 @@ function control<
       lane,
       name,
       run: (context: TaskContext) => task(input as Readonly<Input>, context),
+      enter: call.context.enter,
       interpret,
     };
     const settle: Settle = (outcome) => {
       call.onLeftQueue?.();
       call.settle(outcome);
     };
+    const onStart = (): void => {
+      call.onLeftQueue?.();
+      call.onStart?.();
+    };
     if (keyOf === undefined || key === undefined) {
       const request = {
         ...base,
         ...metadata(call.options),
-        onStart: call.onLeftQueue,
+        onStart,
         onSettle: settle,
       };
       return scheduler.submit(scheduler.createJob(request));
@@ -161,7 +175,7 @@ function control<
         ...base,
         ...metadata(call.options),
         key: { unique: `${keyOf.scope}:${key.value}`, display: key.value },
-        onStart: call.onLeftQueue,
+        onStart,
         onSettle: settle,
       };
       return scheduler.submit(scheduler.createJob(request));
@@ -184,30 +198,41 @@ function control<
       key: `${lane}:${key.value}`,
       id,
       name,
-      group: scheduler.lanes[lane]?.options.group,
+      group,
       lane,
       options: call.options,
       scheduler,
       request: (hooks) => ({ ...base, ...hooks }),
       onLeftQueue: call.onLeftQueue,
+      onStart: call.onStart,
       settle,
     });
+  };
+
+  const start = (
+    input: object,
+    callOptions: CallOptions | undefined,
+    onRunning?: RunningListener,
+  ): LimitfulPromise<Value, Failure> => {
+    const { promise, settle } = pending<Value, Failure>();
+    const call = readCallOptions(callOptions);
+    const context = new CallContext();
+    submit({
+      input,
+      id: jobIdOf(call, host.createJobId),
+      options: call,
+      context,
+      settle,
+      onStart: onRunning && (() => onRunning(true)),
+    });
+    context.leave();
+    return promise;
   };
 
   const controlled = (
     input: Readonly<Input>,
     callOptions?: Options,
-  ): LimitfulPromise<Value, Failure> => {
-    const { promise, settle } = pending<Value, Failure>();
-    const call = readCallOptions(callOptions);
-    submit({
-      input,
-      id: jobIdOf(call, host.createJobId),
-      options: call,
-      settle,
-    });
-    return promise;
-  };
+  ): LimitfulPromise<Value, Failure> => start(input, callOptions);
 
   const mapWithIds = (
     inputs: readonly object[],
@@ -218,6 +243,7 @@ function control<
       input,
       id: ids[index] as string,
       route: undefined as Route | Refusal | undefined,
+      context: new CallContext(),
       ...pending<Value, Failure>(),
     }));
     if (!host.accepting()) {
@@ -236,13 +262,16 @@ function control<
           submit({ ...entry, options: shared, onLeftQueue }),
         abandon: (entry, reason) => {
           const error = cancelled(entry.id, "pre-admission", reason);
-          host.report({ id: entry.id, name }, error);
+          entry.route ??= host.route(entry.input, entry.id);
+          const group = groupOf(entry.route);
+          host.report({ id: entry.id, name, group }, error);
           entry.settle({ ok: false, error });
         },
       },
       // Each item reports an unusable signal itself.
       isSignal(shared.signal) ? shared.signal : undefined,
     );
+    for (const { context } of entries) context.leave();
     return entries.map((entry) => entry.promise);
   };
 
@@ -259,9 +288,16 @@ function control<
 
   return markControlled(Object.freeze(Object.assign(controlled, { map })), {
     hasQueue: true,
+    start,
     mapWithIds,
     acceptsPriority: keyOf?.mode !== "share",
   });
+}
+
+/** The group a call belongs to, also if it cannot go there. */
+function groupOf(route: Route | Refusal): string | undefined {
+  if (route.ok) return route.group;
+  return "group" in route.error ? route.error.group : undefined;
 }
 
 const metadata = ({ cost, priority, signal, startDeadline }: CallOptions) => ({

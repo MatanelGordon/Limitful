@@ -472,6 +472,7 @@ describe("scheduling", () => {
   it("does not pause for jobs that have left", async () => {
     const { abort, controller, credits, run, starts } = await setupPaused({});
     void credits();
+    await settle();
     abort.abort();
     expect(controller.canStartNow()).toBe(true);
     const call = run(item(999), {

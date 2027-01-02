@@ -41,6 +41,7 @@ export function enforce(
     | "announces"
     | "dispatchBatch"
     | "onOutcome"
+    | "onQueued"
   > &
     Readonly<{
       /** Who the scope sees. Left out if no other scheduler has the same `controllerId`. */
@@ -70,6 +71,7 @@ export function enforce(
     onOutcome:
       adaptation &&
       ((outcome) => adaptation.observe(outcome as AdaptiveOutcome)),
+    onQueued: adaptation && (() => adaptation.onQueued()),
     announces: limit.announces,
     ...(dispatchBatch === undefined ? {} : { dispatchBatch }),
   });

@@ -4,8 +4,8 @@ Load leveling for every stack: a fast, Bottleneck-style job queue and rate
 limiter for C#, TypeScript, Rust, Go, and Python.
 
 > **Project status: early implementation.** C# has local rate control in
-> `Limitful.Core`. TypeScript has every utility except `ParallelWorkers` and the
-> Redis provider. Rust, Go, and Python are development scaffolds.
+> `Limitful.Core`. TypeScript has every utility except `ParallelWorkers`,
+> and synchronization through Redis. Rust, Go, and Python are development scaffolds.
 > See [implementation status](./docs/testing.md#implementation-status) for coverage.
 
 ## Components
