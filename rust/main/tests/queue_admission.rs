@@ -28,8 +28,8 @@ fn cancelled<T, E>(stage: CancelStage) -> Result<T, Error<E>> {
     Err(Error::Cancelled { stage })
 }
 
-// QA-001, QA-002, QA-003, QA-010: a queue takes jobs up to its bound, and by
-// default refuses the next one at once
+// QA-001, QA-002, QA-003, QA-010, QA-011: a queue takes jobs up to its bound,
+// and by default refuses the next one at once; the refusal evicts nobody
 #[tokio::test]
 async fn a_full_queue_refuses_by_default() {
     let limit = one_slot().max_queued(2).build().unwrap();
@@ -217,6 +217,7 @@ async fn an_expired_queue_wait_removes_the_job() {
         .clock(clock.clone())
         .build()
         .unwrap();
+    let events = record(&limit);
     let held = hold(&limit).await;
     let ran = Log::default();
     let mut queued = pin!(limit.run(async {
@@ -235,6 +236,39 @@ async fn an_expired_queue_wait_removes_the_job() {
     held.finish(()).await;
     limit.run(ok()).await.unwrap();
     assert_eq!(ran.all().len(), 0);
+    // Three jobs, and each of them ended exactly once.
+    let mut ended: Vec<String> = events.outcomes().into_iter().map(|job| job.0).collect();
+    assert_eq!(ended.len(), 3);
+    ended.sort();
+    ended.dedup();
+    assert_eq!(ended.len(), 3);
+}
+
+// QA-015: each stage has its own limit, timed from the moment the stage begins.
+// A caller that gets into the queue is timed by the queue-wait limit from then
+// on, also when that ends before its limit on waiting for room would have
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_enters_the_queue_is_timed_from_then() {
+    let limit = one_slot()
+        .max_queued(1)
+        .overflow(Overflow::Wait { max_waiting: 4 })
+        .pre_admission_timeout(SECOND * 60)
+        .queue_wait_timeout(SECOND * 2)
+        .build()
+        .unwrap();
+    let begun = tokio::time::Instant::now();
+    let held = hold(&limit).await;
+    let queued = limit.spawn(must_not_run());
+    let waiting = limit.spawn(must_not_run());
+    tokio::time::sleep(SECOND).await;
+    let sizes = limit.snapshot();
+    assert_eq!((sizes.queued, sizes.waiting_for_queue), (1, 1));
+    queued.cancel(); // and its place goes to the caller outside
+    let sizes = limit.snapshot();
+    assert_eq!((sizes.queued, sizes.waiting_for_queue), (1, 0));
+    assert_eq!(waiting.await, timed_out(TimeoutStage::QueueWait));
+    assert_eq!(begun.elapsed(), SECOND * 3, "two seconds in the queue");
+    held.finish(()).await;
 }
 
 // QA-008, INV-7: a caller that is too busy to poll does not keep its expired job
@@ -262,7 +296,7 @@ async fn an_expired_job_of_a_busy_caller_never_starts() {
     assert_eq!(queued.await, timed_out(stage));
 }
 
-// QA-009, QA-011: a cancelled queued job never runs; older jobs are untouched
+// QA-009: a cancelled queued job never runs; older jobs are untouched
 #[tokio::test]
 async fn a_cancelled_queued_job_never_runs() {
     let limit = one_slot().max_queued(2).build().unwrap();

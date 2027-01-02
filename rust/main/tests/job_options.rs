@@ -128,6 +128,12 @@ async fn queries_reserve_nothing() {
     let limit = one_slot();
     let options = JobOptions::new();
     assert!(limit.can_start_now(&options) && limit.can_start_now(&options));
+    // Two callers were told yes. Both submit, and the ceiling still holds.
+    let both = [limit.spawn(ok()), limit.spawn(ok())];
+    let now = limit.snapshot();
+    assert_eq!((now.in_flight, now.queued), (1, 1));
+    assert!(join_all(both).await.iter().all(Result::is_ok));
+    let limit = one_slot();
     let now = limit.estimated_start_at(&options).unwrap();
     assert_eq!(now.starts_in(), Duration::ZERO);
     assert_eq!(limit.snapshot().state, limitful::ControllerState::Created);

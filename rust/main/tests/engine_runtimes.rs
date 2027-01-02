@@ -5,13 +5,17 @@
 
 mod common;
 
-use std::{pin::pin, sync::mpsc, time::Duration};
+use std::{
+    collections::HashMap, convert::Infallible, future::Future, pin::pin, sync::mpsc, task::Poll,
+    time::Duration,
+};
 
-use common::{Log, forever, ok, record, runtime};
-use futures::poll;
+use common::{Log, MS, Meter, forever, ok, record, runtime};
+use futures::{future::join_all, poll};
 use limitful::{
-    CancelStage, Error, ManualClock, RateController, Shutdown, ThroughputController,
-    ThroughputStrategy, TimeoutStage,
+    CancelStage, CancellationToken, Clock, ControllerEvent, ControllerState, Error, JobOptions,
+    JobOutcome, ManualClock, Overflow, RateController, Shutdown, StartDeadline,
+    ThroughputController, ThroughputStrategy, TimeoutStage,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -165,4 +169,227 @@ fn a_grace_period_ends_while_another_runtime_is_idle() {
     assert_eq!(outcome, Err(Error::Cancelled { stage }));
     assert_eq!(events.outcomes().len(), 2);
     drop(idle);
+}
+
+/// How long a test waits, in real time, for something that must happen.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+type Outcome = Result<(), Error<Infallible>>;
+
+fn threads() -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(2).enable_all().build().unwrap()
+}
+
+/// Work that yields a few times, and now and then takes longer than it may.
+fn work(
+    i: u32,
+    meter: &Meter,
+    clock: &ManualClock,
+) -> impl Future<Output = Result<(), Infallible>> + Send + 'static {
+    let (meter, clock) = (meter.clone(), clock.clone());
+    async move {
+        let busy = async {
+            for _ in 0..i % 4 {
+                tokio::task::yield_now().await;
+            }
+            if i % 5 == 0 {
+                clock.sleep_until(clock.now() + MS * (i % 30)).await;
+            }
+        };
+        meter.measure(busy).await;
+        Ok(())
+    }
+}
+
+/// What the events say about one job.
+#[derive(Default)]
+struct Seen {
+    starts: usize,
+    ends: Vec<Option<JobOutcome>>,
+}
+
+fn seen(events: &Log<ControllerEvent>) -> HashMap<String, Seen> {
+    let mut jobs: HashMap<String, Seen> = HashMap::new();
+    for event in events.all() {
+        match event {
+            ControllerEvent::JobStarted { job_id, .. } => {
+                jobs.entry(job_id.to_string()).or_default().starts += 1;
+            }
+            ControllerEvent::JobFinished {
+                job_id, outcome, ..
+            } => {
+                let job = jobs.entry(job_id.to_string()).or_default();
+                job.ends.push(Some(outcome));
+            }
+            ControllerEvent::JobRejected { job_id, .. } => {
+                jobs.entry(job_id.to_string()).or_default().ends.push(None);
+            }
+            _ => {}
+        }
+    }
+    jobs
+}
+
+/// Whether the caller was told what the event says.
+fn agree(told: &Outcome, seen: &Seen) -> bool {
+    let started = seen.starts == 1;
+    match (told, seen.ends.as_slice()) {
+        (Ok(()), [Some(JobOutcome::Succeeded)]) => started,
+        (Err(Error::TimedOut { stage }), [Some(JobOutcome::TimedOut { stage: event })]) => {
+            stage == event && started == (*stage == TimeoutStage::Execution)
+        }
+        (Err(Error::Cancelled { stage }), [Some(JobOutcome::Cancelled { stage: event, .. })]) => {
+            stage == event && started == (*stage == CancelStage::Executing)
+        }
+        (Err(refusal), [None]) => refusal.is_rejection() && !started,
+        _ => false,
+    }
+}
+
+/// One round: jobs of every kind on two runtimes, then a shutdown.
+fn jobs_end_exactly_once(round: u32) {
+    const JOBS: u32 = 40;
+    let clock = ManualClock::new();
+    let mut builder = RateController::builder(3)
+        .max_queued(24)
+        .overflow(Overflow::Wait { max_waiting: 24 })
+        .pre_admission_timeout(MS * 40)
+        .queue_wait_timeout(MS * 25)
+        .execution_timeout(MS * 15)
+        .graceful_shutdown_period(MS * 10)
+        .clock(clock.clone());
+    if round % 3 == 0 {
+        builder = builder
+            .concurrency_sampler(|now| Some(1 + now.queued % 3))
+            .sample_interval(MS * 7)
+            .max_scaling_delta(2);
+    }
+    let limit = builder.build().unwrap();
+    let (events, meter) = (record(&limit), Meter::default());
+    let (report, reports) = mpsc::channel::<(String, Outcome)>();
+    let (submitted, all_submitted) = mpsc::channel();
+    let (stays, goes) = (threads(), threads());
+    let (mut tokens, mut tasks) = (Vec::new(), Vec::new());
+    for (name, runtime) in [("stays", &stays), ("goes", &goes)] {
+        for i in 0..JOBS {
+            let id = format!("{name}-{i}");
+            let token = CancellationToken::new();
+            let mut options = JobOptions::new().id(id.clone()).cancellation(token.clone());
+            if i % 7 == 3 {
+                options = options.deadline(StartDeadline::within(MS * (i % 20)));
+            }
+            if i % 6 == 1 {
+                tokens.push(token);
+            }
+            let work = work(i, &meter, &clock);
+            let (limit, report) = (limit.clone(), report.clone());
+            let submitted = submitted.clone();
+            let clock = clock.clone();
+            let task = runtime.spawn(async move {
+                let told = match i % 9 {
+                    4 => {
+                        // A caller that leaves: the future is dropped wherever it is.
+                        let mut job = pin!(limit.run_with(options, work));
+                        let _ = poll!(job.as_mut());
+                        submitted.send(()).ok();
+                        clock.sleep_until(clock.now() + MS * (i % 13)).await;
+                        return;
+                    }
+                    0 | 5 => {
+                        let job = limit.spawn_with(options, work);
+                        submitted.send(()).ok();
+                        job.await
+                    }
+                    _ => {
+                        let mut job = pin!(limit.run_with(options, work));
+                        let first = poll!(job.as_mut());
+                        submitted.send(()).ok();
+                        match first {
+                            Poll::Ready(told) => told,
+                            Poll::Pending => job.await,
+                        }
+                    }
+                };
+                report.send((id, told)).ok();
+            });
+            tasks.push(task);
+        }
+    }
+    drop(report);
+    // Time moves only once every job is in, so that each round has the same load.
+    for _ in 0..JOBS * 2 {
+        let submitted = all_submitted.recv_timeout(PATIENCE);
+        assert!(
+            submitted.is_ok(),
+            "round {round}: a job was never submitted"
+        );
+    }
+    let driver = runtime(false);
+    driver.block_on(clock.advance(MS * 6));
+    for token in tokens {
+        token.cancel();
+    }
+    driver.block_on(clock.advance(MS * 6));
+    // In every other round one runtime goes away, with its jobs where they are.
+    let (mut goes, gone) = (Some(goes), round % 2 == 0);
+    if gone {
+        drop(goes.take());
+    }
+    driver.block_on(clock.advance(MS * 6));
+    limit.close(Shutdown::Drain);
+    driver.block_on(clock.advance(MS * 4));
+    limit.close(Shutdown::CancelPending);
+    driver.block_on(async {
+        clock.advance(MS * 20).await;
+        let closed = tokio::time::timeout(PATIENCE, limit.closed()).await;
+        assert_eq!(closed, Ok(()), "round {round}: it never closed");
+        let joined = tokio::time::timeout(PATIENCE, join_all(tasks)).await;
+        assert!(joined.is_ok(), "round {round}: a caller never heard");
+    });
+    drop((stays, goes));
+
+    let now = limit.snapshot();
+    assert_eq!(now.state, ControllerState::Closed);
+    assert_eq!(
+        (now.in_flight, now.queued, now.waiting_for_queue),
+        (0, 0, 0)
+    );
+    assert!(meter.peak() <= 3, "{} at once", meter.peak());
+    assert_eq!(meter.current(), 0, "work is left behind");
+    let seen = seen(&events);
+    for (id, job) in &seen {
+        let (starts, ends) = (job.starts, job.ends.len());
+        assert!(
+            starts <= 1 && ends == 1,
+            "{id}: {starts} starts, {ends} ends"
+        );
+    }
+    for (id, told) in reports.try_iter() {
+        // A handle that outlives its runtime answers for a job it can no longer
+        // see, and may name another stage than the event: not compared here.
+        if gone && id.starts_with("goes") {
+            continue;
+        }
+        let job = seen
+            .get(&id)
+            .unwrap_or_else(|| panic!("{id} left no event"));
+        let (starts, ends) = (job.starts, &job.ends);
+        assert!(
+            agree(&told, job),
+            "round {round}, {id}: told {told:?}, but {starts} starts and {ends:?}"
+        );
+    }
+}
+
+// QA-012, QA-017, INV-4 under threads: a slot is handed from job to job on two
+// multi-threaded runtimes while callers cancel, leave and time out in every
+// stage, one runtime goes away and the controller shuts down. Every job ends
+// exactly once, its caller is told what the event says, the ceiling holds, and
+// nothing is left behind
+#[test]
+fn jobs_on_two_runtimes_end_exactly_once() {
+    for round in 0..16 {
+        jobs_end_exactly_once(round);
+    }
 }

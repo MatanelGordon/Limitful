@@ -131,6 +131,29 @@ async fn nothing_starts_after_the_grace_period() {
     assert_eq!(outcome, Poll::Ready(cancelled(CancelStage::Queued)));
 }
 
+// D-248 with a late timer, for paced work: a job whose credits came back only
+// after the grace period had ended does not start either
+#[tokio::test]
+async fn a_paced_job_does_not_start_after_the_grace_period() {
+    let clock = LateClock::new();
+    let strategy = limitful::ThroughputStrategy::FixedWindow;
+    let pace = limitful::ThroughputController::builder(1, SECOND * 10, strategy)
+        .graceful_shutdown_period(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    pace.run(ok()).await.unwrap(); // this window is used up
+    let mut queued = pin!(pace.run(must_not_run()));
+    assert!(poll!(queued.as_mut()).is_pending());
+    pace.close(Shutdown::Drain);
+    settle().await;
+    clock.jump(SECOND * 30); // the period is over, and so is the window
+    assert_eq!(pace.run(ok()).await, Err(Error::Closed)); // the controller looks
+    let outcome = poll!(queued.as_mut());
+    assert_eq!(outcome, Poll::Ready(cancelled(CancelStage::Queued)));
+    pace.closed().await;
+}
+
 // D-248 without a runtime: a grace period that nothing can time is refused
 // like a timeout, instead of letting work run on after it
 #[test]

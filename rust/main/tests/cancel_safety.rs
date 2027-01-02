@@ -192,6 +192,33 @@ fn a_replaced_waker_is_dropped_without_a_lock() {
     assert_eq!(in_flight, Ok(1), "the thread is deadlocked");
 }
 
+// INV-4 for a job that is not polled: work that still exists holds its slot, and
+// no timeout of the controller takes it away. A caller that stops polling a
+// `run` future drops it before asking the same controller again
+#[tokio::test(start_paused = true)]
+async fn an_unpolled_job_keeps_its_slot_until_it_is_dropped() {
+    let second = Duration::from_secs(1);
+    let limit = RateController::builder(1)
+        .execution_timeout(second)
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let mut first = Box::pin(limit.run(forever()));
+    assert!(poll!(first.as_mut()).is_pending()); // it runs, and is not polled again
+    let next = tokio::time::timeout(second * 3600, limit.run(ok())).await;
+    assert!(
+        next.is_err(),
+        "the slot was given away under work that exists"
+    );
+    assert_eq!(limit.snapshot().in_flight, 1);
+    drop(first);
+    let stage = limitful::TimeoutStage::Execution;
+    let timed_out = [JobOutcome::TimedOut { stage }];
+    let outcomes: Vec<_> = events.outcomes().into_iter().map(|job| job.1).collect();
+    assert!(outcomes.ends_with(&timed_out), "{outcomes:?}");
+    assert_eq!(limit.run(ok()).await, Ok(()));
+}
+
 #[tokio::test]
 async fn work_may_borrow_and_need_not_be_send() {
     let limit = RateController::builder(1).build().unwrap();
@@ -224,16 +251,21 @@ async fn concurrent_submitters_lose_nothing() {
             job
         })
         .collect();
-    for (n, job) in jobs.into_iter().enumerate() {
-        match job.await {
-            Ok(value) => assert_eq!(value, n),
-            Err(Error::Cancelled { .. }) => assert_eq!(n % 7, 0),
-            Err(other) => panic!("job {n}: {other:?}"),
+    // A lost job would be awaited for ever: give the whole run a limit of its own.
+    let all = async {
+        for (n, job) in jobs.into_iter().enumerate() {
+            match job.await {
+                Ok(value) => assert_eq!(value, n),
+                Err(Error::Cancelled { .. }) => assert_eq!(n % 7, 0),
+                Err(other) => panic!("job {n}: {other:?}"),
+            }
         }
-    }
-    assert!(meter.peak() <= 3);
-    limit.close(limitful::Shutdown::Drain);
-    limit.closed().await;
+        assert!(meter.peak() <= 3);
+        limit.close(limitful::Shutdown::Drain);
+        limit.closed().await;
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(60), all).await;
+    assert!(finished.is_ok(), "a job was lost");
 }
 
 #[test]

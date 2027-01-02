@@ -73,3 +73,75 @@ impl Alarm {
         self.0 = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Waker,
+        time::Duration,
+    };
+
+    use super::*;
+
+    /// Counts the waits it is asked for. None of them ends.
+    #[derive(Default)]
+    struct Waits(AtomicUsize);
+
+    impl Clock for Waits {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn sleep_until(&self, _: Instant) -> BoxFuture<'static, ()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.build().expect("a runtime")
+    }
+
+    // QA-014 across runtimes: a job's wait belongs to the runtime that polls the
+    // job. It is made again when another runtime polls, and not at all outside one
+    #[test]
+    fn the_wait_follows_the_runtime_that_polls() {
+        let (clock, mut alarm) = (Waits::default(), Alarm::default());
+        let waits = || clock.0.load(Ordering::Relaxed);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let due = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!alarm.poll(due, &clock, cx));
+        assert_eq!(waits(), 0, "outside a runtime nothing can time the wait");
+        let (first, second) = (runtime(), runtime());
+        {
+            let _inside = first.enter();
+            assert!(!alarm.poll(due, &clock, cx));
+            assert!(!alarm.poll(due, &clock, cx));
+            assert_eq!(waits(), 1, "one wait for one moment");
+            let later = due.map(|at| at + Duration::from_secs(1));
+            assert!(!alarm.poll(later, &clock, cx));
+            assert_eq!(waits(), 2, "another moment, another wait");
+        }
+        let _inside = second.enter();
+        let later = due.map(|at| at + Duration::from_secs(1));
+        assert!(!alarm.poll(later, &clock, cx));
+        assert_eq!(waits(), 3, "another runtime, another wait");
+        assert!(!alarm.poll(None, &clock, cx));
+        assert!(alarm.0.is_none(), "nothing to wait for");
+    }
+
+    // The moment has come when the clock's wait ends, and only then
+    #[test]
+    fn the_alarm_goes_off_when_the_clocks_wait_ends() {
+        let clock = crate::ManualClock::new();
+        let mut alarm = Alarm::default();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let (runtime, due) = (runtime(), clock.now() + Duration::from_secs(1));
+        let _inside = runtime.enter();
+        assert!(!alarm.poll(Some(due), &clock, cx));
+        runtime.block_on(clock.advance(Duration::from_secs(1)));
+        assert!(alarm.poll(Some(due), &clock, cx));
+    }
+}

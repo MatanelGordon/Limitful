@@ -262,3 +262,100 @@ impl Drop for Lifeline {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::runtime::{Builder, Runtime};
+
+    use super::*;
+
+    fn runtime() -> Runtime {
+        Builder::new_current_thread().build().expect("a runtime")
+    }
+
+    /// Notes a job that comes from `runtime`.
+    fn enter(timers: &mut Timers, runtime: &Runtime) -> Id {
+        let _inside = runtime.enter();
+        timers.enter().expect("inside a runtime")
+    }
+
+    /// The runtimes on which a task is to start, and the generation of each.
+    fn started(launches: &[Launch]) -> Vec<(Id, u64)> {
+        let each = |launch: &Launch| (launch.lifeline.runtime, launch.lifeline.generation);
+        launches.iter().map(each).collect()
+    }
+
+    // QA-014 across runtimes (INV-12): every runtime with a job gets a task of
+    // its own, so none of them depends on another being driven
+    #[test]
+    fn every_runtime_with_a_job_gets_a_task() {
+        let (first, second) = (runtime(), runtime());
+        let (mut timers, nobody) = (Timers::default(), Weak::new());
+        let due = Instant::now() + Duration::from_secs(60);
+        assert_eq!(timers.enter(), None, "no runtime here");
+        let a = enter(&mut timers, &first);
+        assert!(timers.arm(None, &nobody).is_empty(), "nothing is due");
+        assert_eq!(started(&timers.arm(Some(due), &nobody)), [(a, 1)]);
+        assert!(timers.arm(Some(due), &nobody).is_empty(), "only once");
+        let b = enter(&mut timers, &second);
+        assert_eq!(started(&timers.arm(Some(due), &nobody)), [(b, 2)]);
+        // An earlier moment starts nothing: the tasks are told to look again.
+        assert!(
+            timers
+                .arm(Some(due - Duration::from_secs(1)), &nobody)
+                .is_empty()
+        );
+    }
+
+    // The same rule for tasks that end: a runtime without a job gives its task
+    // up when another runtime has one, and the last task stays for what is due
+    #[test]
+    fn a_task_ends_with_its_runtimes_last_job_unless_it_is_the_only_one() {
+        let (first, second) = (runtime(), runtime());
+        let (mut timers, nobody) = (Timers::default(), Weak::new());
+        let due = Instant::now() + Duration::from_secs(60);
+        let (a, b) = (enter(&mut timers, &first), enter(&mut timers, &second));
+        let tasks = started(&timers.arm(Some(due), &nobody));
+        let generation = |id| tasks.iter().find(|task| task.0 == id).expect("started").1;
+        timers.leave(Some(a));
+        assert_eq!(
+            timers.retime(a, generation(a) + 9, Some(due)),
+            None,
+            "not it"
+        );
+        assert_eq!(timers.retime(b, generation(b), Some(due)), Some(due));
+        assert_eq!(timers.retime(a, generation(a), Some(due)), None);
+        timers.leave(Some(b));
+        assert_eq!(timers.retime(b, generation(b), Some(due)), Some(due));
+        assert_eq!(
+            timers.retime(b, generation(b), None),
+            None,
+            "nothing is due"
+        );
+        assert!(timers.homes.is_empty());
+    }
+
+    // A runtime that shut down gets no second task, until a job comes from a
+    // runtime with that number again. A task that panicked is replaced
+    #[test]
+    fn a_lost_task_is_replaced_only_if_its_runtime_lives() {
+        let first = runtime();
+        let (mut timers, nobody) = (Timers::default(), Weak::new());
+        let due = Instant::now() + Duration::from_secs(60);
+        let a = enter(&mut timers, &first);
+        assert_eq!(started(&timers.arm(Some(due), &nobody)), [(a, 1)]);
+        timers.lost(a, 1, true);
+        assert_eq!(started(&timers.arm(Some(due), &nobody)), [(a, 2)]);
+        timers.lost(a, 1, false);
+        assert!(timers.arm(Some(due), &nobody).is_empty(), "an old task");
+        timers.lost(a, 2, false);
+        assert!(
+            timers.arm(Some(due), &nobody).is_empty(),
+            "the runtime is gone"
+        );
+        assert_eq!(enter(&mut timers, &first), a);
+        assert_eq!(started(&timers.arm(Some(due), &nobody)), [(a, 3)]);
+    }
+}
