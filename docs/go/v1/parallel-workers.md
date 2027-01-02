@@ -25,15 +25,20 @@ func indexers(poll func(context.Context) error) (*limitful.ParallelWorkers, erro
 `Run(ctx) error` blocks until stopped. A worker repeatedly fetches its own
 input; there is no submission queue. [Worker lifecycle](../../utilities/parallel-workers.md)
 prevents overlapping samples and skips sampling during count transitions.
-Bad, missing, failed or timed-out samples hold the current count. Scaling
-down finishes the current call; scaling back up creates fresh workers.
+A sample of 0 is clamped to the minimum. A negative, failed or timed-out sample
+is reported and keeps the current count. Scaling down finishes the current call;
+scaling back up creates fresh workers.
 
 - **How many workers.** Without `WithSample` there are always `maxWorkers`. With
   it the pool starts at `WithMinWorkers` and each sample moves it toward the
   sampled number.
+- **Never wait forever.** `Close` and every scale-down wait for the running
+  call and do not cancel its context. A call that waits only for input and
+  `ctx.Done()` makes both hang while the source is idle. Return nil after a
+  short poll. Closing the input also ends the wait, but only when it ends.
 - **Pace it yourself.** A worker calls the function again as soon as it returns,
-  also after an error or a panic, and there is no backoff. Block until there is
-  input, and wait before returning when the source is empty or failing.
+  also after an error or a panic, and there is no backoff. Spend the short poll
+  waiting, also when the source is failing, instead of returning at once.
 
 ## Recipes
 
@@ -101,6 +106,7 @@ package examples
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/MatanelGordon/Limitful/go"
 )
@@ -113,6 +119,8 @@ func resizeEmails(ctx context.Context, jobs <-chan string, send func(context.Con
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-time.After(time.Second):
+			return nil // idle: lets a scale-down retire this worker
 		case to, ok := <-jobs:
 			if !ok {
 				inputClosed()

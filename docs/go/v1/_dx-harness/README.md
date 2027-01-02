@@ -25,7 +25,10 @@ Required settings need no check of their own: every setting without a
 default is a positional parameter (GO-004), so a missing one fails go vet.
 
 A block whose fence is directly preceded by `<!-- dx: fragment -->` is skipped
-and counted in `skipped`.
+and counted in `skipped`. A block after `<!-- dx: helper NAME -->` defines a
+helper, and a block after `<!-- dx: uses NAME -->` is checked with a copy of it
+in its package. Use that when a page calls a helper that another page shows in
+full, and link to that page in the text.
 
 Informational (not counted): every passing block is re-checked with the
 **go1.26.12** toolchain in a throwaway `go 1.26.0` module, so both the 1.26

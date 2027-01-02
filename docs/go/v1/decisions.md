@@ -758,9 +758,8 @@ The owner ruled that out.
 Option D's objection was two adjacent integers that swap silently. That is
 why `max_queued` gets a default instead of a parameter: `NewRateController(8,
 100)` would have been exactly that trap. The other positional settings sit
-beside a value of another type (`int` and `Backoff`, `int` and
-`time.Duration`, `time.Duration` and `OverMaxPolicy`), so a swap does not
-compile. Group bounds are the one place where two numbers would sit side by
+beside a value of another type (`int` and `time.Duration`, `time.Duration` and
+`OverMaxPolicy`), so a swap does not compile. Group bounds are the one place where two numbers would sit side by
 side, so there the bound is a `MaxQueued(n)` struct: it does not compile when
 swapped, bare or missing. Option D's other objection, that a later default leaves the
 parameter in place, is accepted: these settings have no default because the
@@ -1174,7 +1173,8 @@ D-182 does not say **when** the caller learns that outcome; C# answers
 
 #### Option A — forward the caller
 
-The callback uses the request context directly.
+The callback gets a context derived from the caller's, with its cancellation
+and its deadline.
 
 ```go
 package examples
@@ -1186,14 +1186,14 @@ import (
 )
 
 func forward(ctx context.Context, c limitful.Controller, write func(context.Context) error) error {
-	return c.Do(ctx, func(context.Context) error { return write(ctx) })
+	return c.Do(ctx, write)
 }
 ```
 
 - **Pro:** most HTTP developers already pass the request context down.
 - **Pro:** cancellation can promptly stop cooperative database calls.
 - **Con:** a disconnected client aborts a half-finished payment, which
-  violates D-182.
+  violated D-182 until D-248 changed that rule.
 
 #### Option B — separate execution scope
 
@@ -1454,7 +1454,8 @@ func finish(ctx context.Context, s server) error {
 #### Option C — Option A plus owner escalation
 
 The same `Close` and `Done()`, but a later `Close(CancelPending)` upgrades a
-drain in progress: queued jobs are cancelled, running ones are still joined.
+drain in progress: queued jobs are cancelled and so, since D-248, are the
+contexts of running ones. `Close` still joins them all.
 
 ```go
 package examples
@@ -1470,13 +1471,13 @@ func stopWithin(c *limitful.RateController, grace time.Duration) {
 	select {
 	case <-c.Done():
 	case <-time.After(grace):
-		c.Close(limitful.CancelPending) // under Option C: drop the backlog, join running jobs
+		c.Close(limitful.CancelPending) // under Option C: cancel every job, join the running ones
 	}
 }
 ```
 
 - **Pro:** the standard SIGTERM sequence, drain first and then give up on
-  the backlog, in two calls the operator already knows.
+  what is left, in two calls the operator already knows.
 - **Con:** it changes portable shutdown semantics, so Rust and Python would
   have to change with it; in Go alone it would make the same code behave
   differently per language.
@@ -1486,7 +1487,7 @@ func stopWithin(c *limitful.RateController, grace time.Duration) {
 | Criterion | A `Close` + `Done` | B `Shutdown(ctx)` | C A plus escalation |
 | --- | --- | --- | --- |
 | Simple-path ergonomics | `defer c.Close(mode)` | Handle an error | Same as A |
-| Advanced power | Broadcast to observers | Built-in bound | Drain, then cut the backlog |
+| Advanced power | Broadcast to observers | Built-in bound | Drain, then cancel what is left |
 | Type-system friction | None | None | None |
 | Ecosystem fit | `WaitGroup.Wait`, `ctx.Done()` | `http.Server.Shutdown` | `GracefulStop` then `Stop` |
 | Testability | Wait on `Done()` | Assert error | Close twice |
@@ -1498,8 +1499,8 @@ Idempotent, blocking `Close(Drain)` or `Close(CancelPending)`, with `Done()`
 for observers. A `Close(CancelPending)` made while a drain is in progress
 escalates it: every job still queued is cancelled as a shutdown cancellation
 ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
-A `Close(Drain)` after cancel-pending
-changes nothing. Every `Close` call blocks until the shutdown completes.
+A `Close(Drain)` after cancel-pending changes nothing. Every `Close` call blocks
+until the shutdown completes.
 
 Running jobs ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped); before it, both modes let them finish):
 
@@ -1510,10 +1511,10 @@ Running jobs ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shut
   still queued.
 - Their callers hear `ErrCancelled` at `Executing`, caused by `ErrClosed`.
 
-D-248 names a drain as a system cancellation, and without a period that would
-stop running work at once. Go keeps the meaning of `Drain` from
-[D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending)
-instead: every accepted job runs.
+The owner confirmed on 2027-01-02 that a drain without a period waits for running
+work, as in [D-070](../../decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending).
+D-248's "no period configured" rule, which stops running work at once, is about
+cancel-pending.
 
 Resources without a queue use `Close()`. Core close is a join, not a second
 job outcome; asynchronous failures surface through events. An external
@@ -1534,7 +1535,7 @@ A `Shutdown(ctx) error` bounds the host's wait, but when it returns
 invites releasing resources too early. A host that needs a grace period sets
 `WithGracefulShutdownPeriod`, or runs `Close(Drain)` in a goroutine and calls
 `Close(CancelPending)` when its own timer fires
-([channels.md](channels.md#completion-is-a-broadcast)).
+([recipe](channels.md#shut-down-on-a-process-signal)).
 
 Escalation is the sequence Go operators already write for
 `http.Server.Shutdown` then `Close`, and for gRPC's `GracefulStop` then
@@ -1667,8 +1668,8 @@ func price(ctx context.Context, g *gate, lookup func(context.Context) (int, erro
 
 ### Decision
 
-Use `go 1.26.0`. Every admitted job runs on a goroutine of its own, started when
-it is admitted; a queued job has none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)). Limitful's other goroutines
+Use `go 1.26.0`. Every job runs on a goroutine of its own, started when the job
+starts; a queued job has none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)). Limitful's other goroutines
 serve recurring workers, batch loops and probes.
 
 *Superseded:* "Run admitted work on the caller's goroutine."

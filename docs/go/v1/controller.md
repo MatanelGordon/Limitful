@@ -52,8 +52,9 @@ outer call would wait for itself.
 
 `WrapDo` accepts `func(context.Context, I) error` and returns that same
 shape. Both wrappers accept `...WrapOption[I]`. If metadata changes per
-job, use `CallWith` on a `JobController` instead. Here a handler can opt
-into the caller's deadline as a latest **start** without passing it to I/O.
+job, use `CallWith` on a `JobController` instead. Here the caller's deadline,
+which already bounds the running work, also becomes the latest **start**, so a
+request that cannot start in time is refused before it waits.
 
 ```go
 package examples
@@ -110,10 +111,9 @@ func tenantSettings(c limitful.Controller, load func(context.Context, string) (S
 - Each caller keeps its own context ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
   One that is cancelled or runs out of time leaves alone with `ErrCancelled`;
   the job is cancelled only when every caller has left.
-- **What Go cannot express:** a wrapped function takes a context and an input,
-  so there is nowhere to pass `JobOptions`. Other bindings reject a priority
-  or a cost on a shared call; in Go you cannot write one. An ID and a latest
-  start cannot be passed either. A caller's own limit is its context deadline.
+- A wrapped function has no `JobOptions`, so a shared call has no priority,
+  cost, ID or latest start. To bound one caller's wait, give its context a
+  deadline.
 - `WithShareJobBy` and `WithDeduplicateBy` answer the same question
   differently. A wrapper with both returns `ErrInvalidConfig` from every call,
   because `Wrap` itself has no error result.
@@ -395,11 +395,16 @@ func fetchPaced(ctx context.Context, pace, pool limitful.Controller, get func(co
 }
 ```
 
+`Stage` says where it ended, with different names for a timeout and a
+cancellation. Running work has two: `Execution` is a **timeout**, reported after
+the function returned; `Executing` is a **cancellation**, reported while it may
+still run.
+
 | When | Timeout `Stage` | Cancellation `Stage` | What happens |
 | --- | --- | --- | --- |
 | Outside queue | `PreAdmission` (`pre-admission`) | `PreAdmission` | Never admitted |
 | Queued | `QueueWait` (`queue-wait`) | `Queued` (`queued`) | Removed for good, never runs |
-| Running | `Execution` (`execution`) | `Executing` (`executing`) | The work's context is cancelled. At `Execution` the function has returned; at `Executing` it **may still be running** |
+| Running | `Execution` (`execution`) | `Executing` (`executing`) | The function is called, and its context is cancelled. [Who stops what?](#who-stops-what) |
 
 ## Who stops what?
 
@@ -414,6 +419,11 @@ ignores it runs on, and keeps its slot until it returns.
 | The caller: cancelled, or its deadline passed | Cancelled at once | **At once** | `ErrCancelled` at `Executing`, caused by the context's error |
 | The execution timeout | Cancelled, with cause `ErrTimedOut` | When the function returns | An error becomes `ErrTimedOut` at `Execution` with it as `Cause`; `nil` is a success and keeps its value |
 | [Shutdown](#shutdown) | Cancelled, with cause `ErrClosed` | At once | `ErrCancelled` at `Executing`, caused by `ErrClosed` |
+
+**A launched job's function is always called, exactly once**, even if its context
+is already cancelled by then. A controller reports `Executing` and `Execution`
+only for launched jobs. So with those two stages or a `*TaskError` your function
+is called; with any other error it never is.
 
 ### After an error, leave captured variables alone
 
@@ -450,6 +460,7 @@ A response writer, a stream, a pooled buffer or a transaction belongs to the
 caller and must not be in use after the caller returns. Let the function
 close a channel, and wait for it when `Do` left early.
 
+<!-- dx: helper joined -->
 ```go
 package examples
 
@@ -468,15 +479,15 @@ func joined(ctx context.Context, c limitful.Controller, fn func(context.Context)
 		return fn(work)
 	})
 	if e, ok := err.(*limitful.Error); ok && e.Stage == limitful.Executing {
-		<-finished // started, and Do did not wait for it
+		<-finished // fn is called for certain, and Do did not wait for it
 	}
 	return err
 }
 ```
 
-The context is already cancelled, so a well-behaved function ends soon. With
-nested gates, join at every level: the outer function returns as soon as the
-inner `Do` does.
+The wait always ends if the function does: at `Executing` it is called, and its
+context is already cancelled. With nested gates, join at every level: the outer
+function returns as soon as the inner `Do` does.
 
 ### Finish work whose caller leaves
 
@@ -518,6 +529,9 @@ The period counts from the first `Close`. A later `Close(CancelPending)`
 escalates a drain; a later `Close(Drain)` changes nothing. Every call waits
 for the same shutdown, and `Done() <-chan struct{}` closes when it is over, so
 waiting on `Done()` after `Close` is redundant. New calls fail with `ErrClosed`.
+
+Limitful never listens for process signals. The application maps each signal to
+a mode ([SIGTERM and Ctrl+C recipe](channels.md#shut-down-on-a-process-signal)).
 
 `Close` waits for functions, not callers: one that ignores its context keeps
 `Close` waiting after its caller has been told. Never call `Close` from a

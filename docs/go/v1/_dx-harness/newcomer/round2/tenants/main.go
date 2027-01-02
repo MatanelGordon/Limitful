@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/MatanelGordon/Limitful/go"
@@ -185,15 +186,27 @@ func main() {
 	})))
 	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()
 	select {
-	case <-ctx.Done():
+	case <-signals:
 	case err := <-serveErr:
 		log.Error("serve", "error", err)
 	}
+	// channels.md § Shut down on a process signal. Here the HTTP server drains,
+	// with its own time limit, so the gates have no grace period and a second
+	// Ctrl+C stops the running handlers at once.
+	go func() {
+		for s := range signals {
+			if s == os.Interrupt {
+				signal.Stop(signals) // a third press ends the process
+				gate.Close()
+				return
+			}
+		}
+	}()
 	// README § Lifecycle and shutdown: accept no new requests, then close the
 	// gates (blocks until running handlers return), then release dependencies.
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)

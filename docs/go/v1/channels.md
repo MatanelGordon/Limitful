@@ -264,45 +264,68 @@ func affordable(seq iter.Seq2[int, error], budget int) (int, error) {
 ## Completion is a broadcast
 
 `Done()` is closed when shutdown has finished, so any number of goroutines
-can `select` on it. For a fixed grace period you need none of this:
-configure [`WithGracefulShutdownPeriod`](controller.md#shutdown) and call
-`Close(Drain)`. When the host decides at run time, run the blocking `Close` in a
-goroutine and wait on `Done()` and the host's own signal. If the signal wins,
-`Close(CancelPending)` escalates the drain: queued jobs and the contexts of
-running ones are cancelled, and the call returns when their functions have
+can `select` on it while one of them is blocked in `Close`
 ([GO-008](decisions.md#go-008-how-does-shutdown-join)).
+
+### Shut down on a process signal
+
+| Signal | Do |
+| --- | --- |
+| SIGTERM: a deploy or a stop | `Close(Drain)`, with a [grace period](controller.md#shutdown) shorter than the host's own kill timeout |
+| SIGINT: Ctrl+C | `Close(Drain)`; a second press is `Close(CancelPending)` |
+| SIGABRT | Nothing. It cannot be relied on |
+
+`Close` blocks, so the drain gets its own goroutine and the signal loop stays
+free for the second press.
 
 ```go
 package examples
 
 import (
-	"context"
 	"log/slog"
+	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-// serveUntilSignal drains on SIGTERM and, when the host's grace context
-// expires first, cancels every job and waits for the running functions.
-func serveUntilSignal(grace func() (context.Context, context.CancelFunc), c *limitful.RateController, log *slog.Logger) {
-	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
-	defer stop()
-	<-sig.Done()
+func newGate() (*limitful.RateController, error) {
+	// The host kills the process 30 s after SIGTERM.
+	return limitful.NewRateController(8, limitful.WithGracefulShutdownPeriod(20*time.Second))
+}
+
+// serveUntilSignal returns when the gate has shut down after a signal.
+func serveUntilSignal(c *limitful.RateController, log *slog.Logger) {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	log.Info("draining", "signal", <-signals)
 	go c.Close(limitful.Drain)
-	ctx, cancel := grace()
-	defer cancel()
-	select {
-	case <-c.Done():
-		log.Info("drained")
-	case <-ctx.Done():
-		s := c.Snapshot()
-		log.Warn("grace period over, cancelling", "in_flight", s.InFlight, "queued", s.Queued)
-		c.Close(limitful.CancelPending)
+	for {
+		select {
+		case <-c.Done():
+			return
+		case s := <-signals:
+			if s != os.Interrupt {
+				continue // the host repeats itself; already draining
+			}
+			signal.Stop(signals) // a third press ends the process
+			log.Warn("cancelling", "in_flight", c.Snapshot().InFlight, "queued", c.Snapshot().Queued)
+			c.Close(limitful.CancelPending)
+			return
+		}
 	}
 }
 ```
+
+**What the second press does.** It cancels the queue at once. The grace period
+belongs to the controller, not to a signal, so running work still has what is
+left of it, counted from the **first** `Close`: a second press after 5 of the 20
+seconds leaves it up to 15 more. If a second press must stop running work
+immediately, do not set the period; start your own timer at the first signal and
+let it call `Close(CancelPending)` too.
 
 Never call `Close` from inside a gated job: it would wait for itself.
 

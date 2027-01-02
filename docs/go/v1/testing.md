@@ -198,13 +198,13 @@ func TestQueueWaitExpires(t *testing.T) {
 		clock.Advance(time.Second - time.Nanosecond)
 		synctest.Wait()
 		if len(queued) != 0 {
-			t.Fatal("expired early")
+			t.Error("expired early")
 		}
 		clock.Advance(time.Nanosecond)
 		err = <-queued
 		e, ok := errors.AsType[*limitful.Error](err)
 		if !ok || !errors.Is(err, limitful.ErrTimedOut) || e.Stage != limitful.QueueWait {
-			t.Fatalf("expected queue-wait timeout, got %v", err)
+			t.Errorf("expected queue-wait timeout, got %v", err)
 		}
 		close(release)
 		if err := <-running; err != nil {
@@ -213,6 +213,10 @@ func TestQueueWaitExpires(t *testing.T) {
 	})
 }
 ```
+
+While a job is held, report with `t.Error`, not `t.Fatal`: leaving the test
+there runs the deferred `Close`, which waits for that job, and `synctest`
+reports a deadlock instead of your message.
 
 The controller reads time and schedules wake-ups only through the clock you
 pass, so your own `time.Sleep` calls do not move a `ManualClock`. Pass the

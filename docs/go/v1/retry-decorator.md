@@ -148,8 +148,8 @@ func syncIndex(ctx context.Context, c limitful.Controller, save func(context.Con
 For notification delivery, `Submit(ctx, fn) error` reports acceptance, not
 eventual success. The context bounds acceptance only. Once accepted, the
 queue owns the attempt lifetime; pass immutable payloads, not a live request
-or response writer. Close it with `Drain` before closing its
-borrowed controller. Delayed work is in memory, not durable dead-letter storage.
+or response writer. Close it with `Drain` before closing a controller its
+functions use. Delayed work is in memory, not durable dead-letter storage.
 
 ```go
 package examples
@@ -193,9 +193,19 @@ func notify(q *limitful.DeferredRetryQueue, r *http.Request, send func(context.C
 
 ## Options and defaults
 
+<!-- dx: fragment -->
+```go
+func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), options ...RetryOption) (T, error)
+
+func RetryDo(ctx context.Context, fn func(context.Context) error, options ...RetryOption) error
+
+func NewDeferredRetryQueue(terminal func(Event), options ...DeferredRetryOption) (*DeferredRetryQueue, error)
+```
+
+`terminal` is required: it receives one `RetryFinished` event per accepted job.
+
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `Retry`, `RetryDo`, `NewDeferredRetryQueue` options | `...RetryOption`, `...RetryOption`, `...DeferredRetryOption` | none | Value, error-only and deferred entry points |
 | `WithAttempts` | `int` | 3 | Total budget, including the first call; zero or negative returns `ErrInvalidConfig` before the first call |
 | `WithDelay` | `time.Duration` | 100 ms | The same wait before every retry |
 | `WithBackoff` | `Backoff`, a `func(Attempt) time.Duration` | none | Computes the wait. Together with `WithDelay` it is refused with `ErrInvalidConfig` |
@@ -204,15 +214,14 @@ func notify(q *limitful.DeferredRetryQueue, r *http.Request, send func(context.C
 | `WithOnAttempt` | `func(Attempt)` | none | `Number int`, `Err error` after each failed attempt |
 | `WithRetryPriority` | `RetryPriority` | `RetryPriorityNone`: a retry queues like new work | Or `RetryPriorityFull`, `RetryPriorityProbabilistic(p)`; full may starve new work. [Exact arbitration is open](../../utilities/retry-decorator.md#open-items) |
 | `WithRandom`, `WithClock` | `func() float64`, `Clock` | system | Draw in [0,1) for probabilistic priority only; timer source |
-| Terminal callback | `func(Event)` | required for deferred | `RetryFinished` is the final receipt |
 | Deferred `WithMaxQueued` | `int` | 1024 | Unfinished jobs, running ones included; one more `Submit` returns `ErrQueueFull` |
 
 ## Errors and outcomes
 
 | Result | When |
 | --- | --- |
-| The attempt's own error, unchanged | It is never retried, or the **first** attempt's failure is not to be retried |
-| `*RetryExhaustedError` | The last allowed attempt failed, or a **later** attempt's failure is not to be retried |
+| The attempt's own error, unchanged | The [table above](#what-is-retried) says never, or the **first** attempt failed in a way that is not retried |
+| `*RetryExhaustedError` | The last allowed attempt failed, or a **later** one failed in a way that is not retried |
 | `*Error` with `ErrCancelled` | Your context is done. The cause matches the context's and every attempt's error; the stage is `Queued` if the function never ran, `Executing` otherwise |
 | `*TaskError` with a `*PanicError` | The function panicked |
 | `*Error` with `ErrContractViolation` | A function given as an option panicked |
