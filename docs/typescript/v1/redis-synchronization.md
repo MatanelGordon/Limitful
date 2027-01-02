@@ -13,6 +13,11 @@ client that your application owns. Every resource comes from a creator function.
 import { createRateController } from "limitful";
 import { createRedisSynchronization } from "@limitful/redis";
 import { createNodeRedisAdapter } from "@limitful/redis/node-redis";
+import { createClient } from "redis";
+
+const redisClient = createClient();
+redisClient.on("error", report);
+await redisClient.connect();
 
 const synchronization = createRedisSynchronization({
   adapter: createNodeRedisAdapter(redisClient),
@@ -25,15 +30,16 @@ const controller = createRateController({
   synchronization: synchronization.scope("vendor-api"),
 });
 
-const callVendor = controller.wrap(vendorCall);
+const callVendor = controller.wrap(fetchUser);
 
 // Ordered shutdown: stop new work, release claims, then leave membership.
 await controller.close({ mode: "drain" }).orThrow();
 await synchronization.close().orThrow();
+await redisClient.close();
 ```
 
 This is accurate mode: every start obtains an atomic Redis claim while Redis is
-healthy. The synchronizer owns a healthcheck of its own. Nothing is sent before
+healthy. See [what "exact" needs](#what-exact-needs). The synchronizer owns a healthcheck of its own. Nothing is sent before
 the first claim.
 
 A throughput controller takes the same kind of scope. Reservations use Redis
@@ -45,9 +51,9 @@ Create the healthcheck separately to use several synchronizers in one process:
 
 ```ts
 const healthcheck = createRedisHealthcheck({
-  adapter,
+  adapter: createNodeRedisAdapter(redisClient),
   keyPrefix: "billing:limitful",
-  instanceId: hostname(),
+  instanceId: "worker",
   heartbeatEvery: seconds(10),
   staleAfter: seconds(45),
   backendTimeout: milliseconds(500),
@@ -74,13 +80,17 @@ const analytics = createThroughputController({
 An injected healthcheck is borrowed: closing a synchronizer does not close it.
 Close the controllers, then the synchronizers, then the healthcheck. An accurate
 synchronizer may take an `adapter` of its own, to send claims over another
-connection than the heartbeats.
+connection than the heartbeats. An option that a synchronizer would not use is
+refused at creation.
+
+A loose synchronizer counts a new process from its next heartbeat. A lower number
+counts from the next sample, so that a restart does not change every share twice.
 
 ## Advanced: groups, outage policy and events
 
 ```ts
 const synchronization = createRedisSynchronization({
-  healthcheck,
+  adapter: createNodeRedisAdapter(redisClient),
   backendTimeout: milliseconds(350),
   recheckEvery: milliseconds(50),
   outage: { membership: "frozen", startupLocalShare: 2 },
@@ -89,11 +99,11 @@ const synchronization = createRedisSynchronization({
 const unsubscribe = synchronization.subscribe((event) => {
   switch (event.type) {
     case "degraded":
-      return alerts.redisCoordinationDegraded(event);
+      return report(event.cause);
     case "recovered":
-      return audit.reconciliation(event);
+      return console.info(`Redis is back, ${event.instances} processes`);
     case "peer-evicted":
-      return metrics.increment("limitful.peer.evicted");
+      return metrics.observe("limitful.peer.evicted", 1);
   }
 });
 ```
@@ -101,10 +111,14 @@ const unsubscribe = synchronization.subscribe((event) => {
 Scope names become part of Redis keys. Transform a raw tenant or API key into an
 opaque, stable name first. Limitful does not hash it for you.
 
+A listener that throws does not disturb the others. Its error goes to
+`onListenerError`.
+
 ## Adapter
 
 Every Redis operation is one Lua script, so an adapter has one method:
 
+<!-- dx: reference -->
 ```ts
 export interface RedisAdapter {
   execute(
@@ -128,12 +142,15 @@ server time and then write.
 
 ## Redis representation
 
-| Key                                   | Type       | Content                                             |
-| ------------------------------------- | ---------- | --------------------------------------------------- |
-| `P:members`                           | Sorted set | Live processes by the time of their last heartbeat  |
-| `P:claims:S`                          | Sorted set | Claims of scope `S` by the end of their lease       |
-| `P:{P:S}:group:G` and `P:{P:S}:groups` | Sorted set | Claims of group `G`, and of all groups of the scope |
-| `P:{P:S}:rate` and `P:{P:S}:rate:log` | Hash, sorted set | Throughput state, and its reservations by time |
+| Key | Type | Content |
+| --- | --- | --- |
+| `P:members` | Sorted set | Live processes by the time of their last heartbeat |
+| `P:claims-of:S` | Sorted set | Claims of scope `S` by the end of their lease |
+| `P:{P:S}:group:G` | Sorted set | Claims of group `G` in scope `S` |
+| `P:{P:S}:groups` | Sorted set | Claims of all groups of the scope |
+| `P:{P:S}:rate` | Hash | Throughput state |
+| `P:{P:S}:rate:log` | Sorted set | Its reservations by time |
+| `P:{P:S}:rate:rules` | Hash | The rule of every live controller |
 
 `P` is the key prefix. Keys that one script uses together share the hash tag
 `{P:S}`. The others have none and spread over a cluster naturally.
@@ -145,26 +162,54 @@ server time and then write.
 - Repeating an operation has no further effect, because its identity is already
   a member. A reservation is remembered for as long as it counts, and for at
   least 10 seconds.
-- One throughput rule governs a scope at a time. A newer epoch replaces it at
-  once. Any other rule replaces it when no live process uses it any more, for
-  example after a deployment.
+- Every live controller has one throughput rule in the scope, and the strictest one
+  decides. An `update()` replaces the rule of that controller only. A rule goes when
+  its controller closes or a dynamic group is evicted. After a crash it goes with its
+  lease.
 - A concurrency denial names a wait of `recheckEvery`, because a script-only
   adapter cannot be told when another process releases a claim.
 - A throughput denial names the exact wait. Waiting jobs also ask again once per
   heartbeat, because another process may have refunded credits by then.
 - Every key expires once no process needs it.
 
+## What "exact" needs
+
+An accurate limit is as reliable as the data in Redis. It holds as long as Redis
+keeps what it has confirmed:
+
+- **No eviction.** Set `maxmemory-policy` to `noeviction`. Another policy may
+  delete claims while they run.
+- **No lost writes.** A restart without persistence, `FLUSHALL`, or a failover to a
+  replica that lags behind loses claims. Every process notices at its next heartbeat,
+  reports `degraded` with the cause, and records its running tasks again. Until then
+  the limit can be exceeded. Throughput state is not restored: it starts with full
+  credits.
+- **Heartbeats in time.** A process that is silent for longer than `staleAfter` loses
+  its claims, although its tasks may still run.
+- **A steady server clock.** If the clock of Redis is set back, throughput starts can
+  pause for up to `staleAfter`.
+
 ## Outage behavior
 
 A call that fails or exceeds `backendTimeout` moves every synchronizer of the
-healthcheck to degraded mode. Each process continues on its limit divided by the
-last known number of processes, and counts what it already runs. The share never
-grows before Redis is back.
+healthcheck to degraded mode. No job fails because of it, and a lost Redis never stops
+the application:
 
-Redis is then tried once per second. The first heartbeat that succeeds starts the
-recovery: new claims wait while the process removes finished claims, records
-running ones and reports starts that still count. Only then does the full limit
-apply again.
+1. Each process continues on its limit divided by the last known number of processes,
+   and counts what it already runs. The share is rounded down, but is at least one.
+   It never grows before Redis is back. So with more processes than the limit allows
+   tasks, the total exceeds the limit.
+2. A process that starts during the outage knows no other process. It uses
+   `outage.startupLocalShare`, or else its whole limit.
+3. Redis is tried once per second. The first heartbeat that succeeds starts the
+   recovery: the process removes finished claims, records running ones and reports
+   starts that still count. Only then is the limit shared again.
+4. Work that started without Redis may still run then, so the limit is exact again
+   once it has ended.
+
+Claims wait for a recovery, but no longer than `backendTimeout`. After that, the local
+share decides. A claim can therefore take twice that time: once for the recovery and
+once for its own call. Loose claims do not wait for a recovery.
 
 No queue, task or input is stored in Redis, and no caller-supplied job ID either.
 
@@ -172,7 +217,7 @@ No queue, task or input is stored in Redis, and no caller-supplied job ID either
 
 | Option                     | Default                       |
 | -------------------------- | ----------------------------- |
-| `keyPrefix`                | `"limitful"`                  |
+| `keyPrefix`                | `"limitful"`. Must not contain braces or the segment `claims-of` |
 | `instanceId`               | A random ID. A given one gets a random part per start |
 | `heartbeatEvery`           | 10 seconds                    |
 | `staleAfter`               | 45 seconds. More than twice `heartbeatEvery` |

@@ -48,9 +48,9 @@ await client.close();
 
 |                        | `createRedisSynchronization`        | `createLooseRedisSynchronization`              |
 | ---------------------- | ----------------------------------- | ---------------------------------------------- |
-| The limit              | Exact while Redis is healthy        | Divided by the live processes, so approximate  |
+| The limit              | Exact while Redis is healthy and keeps its data | Divided by the live processes, so approximate |
 | Redis calls            | One per start, and one per release  | Only the heartbeat                             |
-| A process joins        | Nothing changes                     | Briefly over the limit, up to `resampleEvery`  |
+| A process joins        | Nothing changes                     | Briefly over the limit, up to one heartbeat  |
 | More processes than `N` | Some of them wait                  | Each runs one task, so the total exceeds `N`   |
 
 ## Clients
@@ -88,6 +88,14 @@ back, it first learns what is running, and then the full limit applies again.
 `synchronization.subscribe()` reports `degraded`, `recovered` and
 `peer-evicted`. A process that dies frees its claims after `staleAfter`.
 
+## What an exact limit needs
+
+- Redis must not evict keys: set `maxmemory-policy` to `noeviction`.
+- Redis must not lose writes. After a restart without persistence, or a failover to a
+  replica that lags behind, the limit can be exceeded until the next heartbeat. The
+  processes then report `degraded` and record their running tasks again. Time limits
+  start again with full credits.
+
 ## Options
 
 | Option                     | Default             | Meaning                                                            |
@@ -98,8 +106,21 @@ back, it first learns what is running, and then the full limit applies again.
 | `staleAfter`               | 45 seconds          | Silence after which a process counts as dead                       |
 | `backendTimeout`           | 500 ms              | The longest a Redis call may take                                  |
 | `recheckEvery`             | 100 ms              | Accurate: wait before asking again when other processes are busy   |
-| `resampleEvery`            | 1 minute            | Loose: how often the number of processes is taken over             |
+| `resampleEvery`            | 1 minute            | Loose: how often a lower number of processes is taken over         |
 | `outage.startupLocalShare` | the whole limit     | Limit of a process that starts while Redis is away                 |
 
 To use both synchronizers in one process, or to close them separately, share one
 `createRedisHealthcheck()` and pass it as `healthcheck`. Close it last.
+
+## Work on this package
+
+Most tests use a Redis in memory. The others need a real one, and are skipped with a
+warning if `LIMITFUL_REDIS_URL` is not set. They only touch keys with a prefix of
+their own.
+
+```sh
+docker run --rm -d -p 127.0.0.1:6379:6379 --name limitful-redis redis:7.4-alpine
+LIMITFUL_REDIS_URL=redis://127.0.0.1:6379 npm test
+```
+
+If the variable is set and there is no Redis, the tests fail.
