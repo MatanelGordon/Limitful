@@ -4,17 +4,24 @@
 
 mod accumulator_support;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use accumulator_support::{
     Acc, Boom, Bound, Events, Log, MS, Probe, all, doubled, hand_over, hold, record,
     signals::{self, Comps, compensating},
+    within,
 };
 use futures::poll;
 use limitful::{
-    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, Error, RateController,
-    RejectReason, Retry, Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
-    accumulator::CompensationReason,
+    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, DynamicGroupController,
+    Error, GroupPolicy, JobOutcome, RateController, RejectReason, Retry, Shutdown,
+    ThroughputController, ThroughputStrategy, TimeoutStage, accumulator::CompensationReason,
 };
 use tokio::time::Instant;
 
@@ -262,4 +269,42 @@ async fn a_retried_submit_joins_a_new_batch() {
     let retry = Retry::with_delay(10 * MS);
     assert_eq!(retry.run(|| acc.submit(5)).await, Ok(10));
     assert_eq!(calls.all(), [vec![5], vec![5]]);
+}
+
+// R11-1, INV-14: a panic while the controller admits a batch ends that batch's callers with a panic; the batch task is not started again, and the next batch asks once
+#[tokio::test(start_paused = true)]
+async fn a_panic_during_an_admission_ends_that_batch_once() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&asked);
+    let groups = DynamicGroupController::builder(move |_: &u32| -> GroupPolicy {
+        // The limit only keeps a failing test from looping for ever.
+        assert!(count.fetch_add(1, Ordering::SeqCst) >= 1000, "no policy");
+        GroupPolicy::rate(1).max_queued(1).into()
+    })
+    .idle_time_to_live(LONG)
+    .max_active_groups(4)
+    .build()
+    .unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(MS)
+        .controller(groups.group(7))
+        .build()
+        .unwrap();
+    let events = record(&acc);
+    let callers: Vec<_> = (1..=4).map(|n| tokio::spawn(acc.submit(n))).collect();
+    for caller in callers {
+        let ended = within(caller, "a caller of a batch that was never admitted").await;
+        assert!(ended.unwrap_err().is_panic());
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "once for each batch");
+    assert!(probe.seen.all().is_empty(), "the batch function never ran");
+    let panicked = events.finished();
+    assert_eq!(panicked.len(), 4);
+    assert!(panicked.iter().all(|each| each.1 == JobOutcome::Panicked));
+    assert_eq!(acc.snapshot().in_flight_batches, 0);
+    acc.close(Shutdown::Drain);
+    within(acc.closed(), "the drain").await;
 }

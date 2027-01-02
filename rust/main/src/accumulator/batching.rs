@@ -332,6 +332,34 @@ where
         }
     }
 
+    /// A function behind the controller panicked while `task` asked it to
+    /// admit the batch at the head of the queue: the callers of that batch see
+    /// the panic, and the slot goes back.
+    pub(super) fn panic_admission(
+        &mut self,
+        limits: &Limits,
+        task: u64,
+        message: &Arc<str>,
+        effects: &mut Effects<I>,
+    ) {
+        if self.admitting.as_ref().is_none_or(|(id, _)| *id != task) {
+            return;
+        }
+        if let Some((_, planned)) = self.next(limits) {
+            for (_, entry) in self.take_head(planned.count) {
+                let job_id = entry.job_id;
+                let outcome = JobOutcome::Panicked;
+                self.hub
+                    .push(|| AccumulatorEvent::ItemFinished { job_id, outcome });
+                let settled = Settled::Panicked(Arc::clone(message));
+                let waker = entry.slot.settle_returning(settled, Box::new(entry.input));
+                effects.wakers.extend(waker);
+                effects.progress = true;
+            }
+        }
+        self.release(limits, task);
+    }
+
     /// Fails the queued items up to number `upto` with `refusal`: their batch
     /// is due, and each of them was handed over on a runtime that is gone.
     pub(super) fn refuse_upto(&mut self, upto: u64, refusal: &Refusal, effects: &mut Effects<I>) {

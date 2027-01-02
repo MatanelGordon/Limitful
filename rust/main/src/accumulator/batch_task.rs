@@ -445,6 +445,11 @@ where
         let limits = &inner.limits;
         match stage {
             Stage::Done => {}
+            // A new task would ask the controller again, and panic again.
+            Stage::Admitting { .. } if failed => inner.commit(|state, effects| {
+                let message = Arc::from(ADMISSION_PANICKED);
+                state.panic_admission(limits, self.id, &message, effects);
+            }),
             // Whatever is still due starts again, on a runtime that is left.
             Stage::Admitting { .. } => inner.commit(|state, _| state.release(limits, self.id)),
             // Nothing of the batch has run: it starts again elsewhere.
@@ -488,6 +493,8 @@ where
     }
 }
 
+const ADMISSION_PANICKED: &str =
+    "a function behind the injected controller panicked while it admitted the batch";
 const BATCH_FUNCTION: &str = "the batch function";
 const KEY_FUNCTION: &str = "the key function of the correlation";
 
