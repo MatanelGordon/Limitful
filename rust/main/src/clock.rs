@@ -27,7 +27,21 @@ pub trait Clock: Send + Sync + 'static {
     fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()>;
 }
 
-/// Tokio's clock. Waiting needs a tokio runtime with time enabled.
+/// A shared clock is a clock, so a service can pick one at run time and hand
+/// the same `Arc<dyn Clock>` to every utility.
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn now(&self) -> Instant {
+        (**self).now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        (**self).sleep_until(until)
+    }
+}
+
+/// Tokio's clock. Waiting needs a tokio runtime with time enabled
+/// (`enable_time` or `enable_all` on the runtime builder; `#[tokio::main]` and
+/// `#[tokio::test]` do it for you).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioClock;
 
@@ -64,10 +78,14 @@ struct Timeline {
     now: Instant,
     next_id: u64,
     sleepers: BTreeMap<(Instant, u64), Waker>,
+    /// Counts every use of the clock, so `advance` can tell that tasks are
+    /// still working at the current instant.
+    uses: u64,
 }
 
-/// How often `advance` yields at each step, so woken tasks run before time moves on.
-const SETTLE_YIELDS: usize = 32;
+/// How many yields in a row must pass without anybody using the clock before
+/// `advance` takes the current instant for finished.
+const QUIET_YIELDS: usize = 32;
 
 impl ManualClock {
     /// A clock standing at the current instant.
@@ -77,28 +95,62 @@ impl ManualClock {
             now: Instant::now(),
             next_id: 0,
             sleepers: BTreeMap::new(),
+            uses: 0,
         })))
     }
 
     /// Moves time forward by `duration`, stopping at every timer on the way and
-    /// letting woken tasks run.
+    /// letting the work that each timer sets off run at that timer's instant.
     ///
-    /// On a `current_thread` runtime, which `#[tokio::test]` uses, tasks woken by
-    /// a timer have run before this returns. On a multi-threaded runtime other
-    /// workers may still be busy.
+    /// Before it starts and at every stop, `advance` yields to the runtime for
+    /// as long as tasks keep using this clock: reading it, or creating, polling
+    /// or dropping one of its sleeps. A Limitful utility reads its clock at
+    /// every change of its state, so a chain of jobs of any length, each
+    /// started by the one before, runs at the instant that set it off. Time
+    /// moves on once 32 yields in a row have passed with the clock unused.
+    /// Work that never uses the clock gets those 32 yields and no more.
+    ///
+    /// On a `current_thread` runtime, which `#[tokio::test]` uses, that makes
+    /// the instants exact for work that goes through a utility with this clock.
+    /// On a multi-threaded runtime other workers run at the same time, and one
+    /// may be in the middle of work that has not reached the clock yet: the
+    /// same rule usually covers it, but nothing guarantees it. Use a
+    /// `current_thread` runtime for a test that asserts exact instants.
+    ///
+    /// A task that reads the clock in a loop without ever waiting keeps
+    /// `advance` from returning, as it keeps tokio's paused clock from moving.
     ///
     /// Dropping the returned future leaves the clock at the last timer it reached.
+    ///
+    /// # Panics
+    ///
+    /// If `duration` reaches past the last instant the clock can represent. A
+    /// step that large is a mistake in the test, and is not taken for zero.
+    #[allow(clippy::panic)]
     pub async fn advance(&self, duration: Duration) {
-        settle().await;
-        let target = {
-            let time = self.lock();
-            time.now.checked_add(duration).unwrap_or(time.now)
+        self.settle().await;
+        let Some(target) = self.lock().now.checked_add(duration) else {
+            panic!(
+                "ManualClock::advance({duration:?}) reaches past the last instant the clock can represent"
+            );
         };
         while let Some(waker) = self.step(target) {
             waker.wake();
-            settle().await;
+            self.settle().await;
         }
-        settle().await;
+        self.settle().await;
+    }
+
+    /// Yields until the tasks of this runtime have stopped using the clock.
+    async fn settle(&self) {
+        let mut seen = self.lock().uses;
+        let mut quiet = 0;
+        while quiet < QUIET_YIELDS {
+            tokio::task::yield_now().await;
+            let uses = self.lock().uses;
+            quiet = if uses == seen { quiet + 1 } else { 0 };
+            seen = uses;
+        }
     }
 
     /// Moves to the next timer due by `target` and returns its waker, or moves to
@@ -120,11 +172,12 @@ impl ManualClock {
     fn lock(&self) -> MutexGuard<'_, Timeline> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-async fn settle() {
-    for _ in 0..SETTLE_YIELDS {
-        tokio::task::yield_now().await;
+    /// Locks the time line for a use that `advance` must wait for.
+    fn used(&self) -> MutexGuard<'_, Timeline> {
+        let mut time = self.lock();
+        time.uses = time.uses.wrapping_add(1);
+        time
     }
 }
 
@@ -146,10 +199,11 @@ impl fmt::Debug for ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
-        self.lock().now
+        self.used().now
     }
 
     fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        drop(self.used());
         Box::pin(ManualSleep {
             clock: self.clone(),
             until,
@@ -169,26 +223,35 @@ impl Future for ManualSleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = &mut *self;
-        let mut time = this.clock.lock();
-        if time.now >= this.until {
-            if let Some(id) = this.id.take() {
-                time.sleepers.remove(&(this.until, id));
+        // A waker is the caller's code: it is cloned before the lock is taken,
+        // and the one it replaces is dropped after the lock is released.
+        let waker = cx.waker().clone();
+        let (poll, _replaced) = {
+            let mut time = this.clock.used();
+            if time.now >= this.until {
+                let registered = this.id.take();
+                let waker = registered.and_then(|id| time.sleepers.remove(&(this.until, id)));
+                (Poll::Ready(()), waker)
+            } else {
+                let id = *this.id.get_or_insert_with(|| {
+                    time.next_id += 1;
+                    time.next_id
+                });
+                (Poll::Pending, time.sleepers.insert((this.until, id), waker))
             }
-            return Poll::Ready(());
-        }
-        let id = *this.id.get_or_insert_with(|| {
-            time.next_id += 1;
-            time.next_id
-        });
-        time.sleepers.insert((this.until, id), cx.waker().clone());
-        Poll::Pending
+        };
+        poll
     }
 }
 
 impl Drop for ManualSleep {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            self.clock.lock().sleepers.remove(&(self.until, id));
+            // The waker is dropped once the lock is released.
+            let _waker = {
+                let mut time = self.clock.used();
+                time.sleepers.remove(&(self.until, id))
+            };
         }
     }
 }

@@ -6,7 +6,6 @@ mod common;
 use std::{
     collections::HashMap,
     convert::Infallible,
-    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
