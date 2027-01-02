@@ -14,6 +14,7 @@ npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 - [Scope](#scope)
 - [Install](#install)
 - [Commands](#commands)
+- [Retries](#retries)
 - [Shell-neutral by design](#shell-neutral-by-design)
 - [The `limitful.toml` file](#the-limitfultoml-file)
 - [Environment injection](#environment-injection)
@@ -66,7 +67,7 @@ limitful each --from urls.txt --rate 10/s -- curl -fsS {}
 | --- | --- | --- |
 | `-j, --concurrency <n>` | `4` | Hard ceiling on commands running at once |
 | `--rate <n>/<s\|m>` | off | Also cap how many *start* per second or minute |
-| `--retries <n>` | `0` | Re-run a failed command up to `n` more times |
+| `--attempts <n>` | `1` | Total runs per command, first included; see [Retries](#retries) (also `--delay`, `--backoff`, `--max-delay`, `--retry-on`) |
 | `--timeout <dur>` | off | Kill a command that runs longer (`30s`, `2m`) |
 | `--keep-going` | off | Do not stop launching after the first failure |
 | `--from <file>` | stdin | Read inputs, one per line, from a file |
@@ -97,6 +98,8 @@ cat ids.txt | limitful batch --max 50 --window 2s -- ./import {files}
 | `--window <dur>` | `200ms` | Quiet time after the last input; when it passes, the batch runs |
 | `--max <n>` | `1000` | Run as soon as this many distinct inputs are waiting |
 
+`batch` also accepts `--timeout` and the [retry flags](#retries).
+
 That is the whole surface. It is intentionally stupid:
 
 - `{files}` expands to the batch's inputs as **separate arguments** (never one
@@ -111,7 +114,43 @@ That is the whole surface. It is intentionally stupid:
 - Always ignores `.git` and `node_modules`. Build output inside a watched glob
   will retrigger itself, so choose a glob that excludes it.
 - Local to this PC: `batch` does not use `[sync]`.
-- No `--retries`, `--timeout`, `--keep-going`, `--stream`, or ignore lists.
+- No `--keep-going`, `--stream`, or ignore lists. A retried batch re-runs the
+  same batch; inputs that arrive meanwhile wait for the next one.
+
+## Retries
+
+Both commands can retry a failed command. This is the library's
+[RetryDecorator](../docs/utilities/retry-decorator.md), and it keeps its vocabulary:
+the budget is **attempts**, which includes the first run
+([D-010](../docs/decisions.md#d-010-the-retry-budget-is-named-attempts-and-includes-the-initial-execution)).
+
+```sh
+limitful each --attempts 3 -- curl -fsS {} ::: a b c                       # retry at once
+limitful each --attempts 5 --delay 1s --backoff exponential -- ./flaky {}  # 1s, 2s, 4s, 8s
+limitful each --attempts 3 --retry-on 1,75 -- ./job {}                      # only those exit codes
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--attempts <n>` | `1` | Total runs per command, first run included |
+| `--delay <dur>` | none | Wait before the next attempt |
+| `--backoff <kind>` | `fixed` | `fixed` waits `--delay` every time. `exponential` doubles it each attempt and adds random jitter |
+| `--max-delay <dur>` | none | Upper bound for `exponential` |
+| `--retry-on <codes>` | any non-zero | Comma list of exit codes worth retrying; any other failure is final |
+
+Behavior, all from the library contract:
+
+- **A timeout counts as a failure** and is retried like one. `--timeout` applies
+  to each attempt, not to the whole retry sequence.
+- **Waiting holds no slot.** While a command waits out its delay, its concurrency
+  slot (including the shared Redis slot) is free for other commands
+  ([D-013](../docs/decisions.md#d-013-a-retrying-job-releases-its-concurrency-slot-during-backoff)).
+- **Ctrl+C is never retried** and cancels a pending delay.
+- **Output:** every failed attempt is printed, labeled `attempt 2/3`. The summary
+  counts commands, not attempts. A command that failed all attempts reports the
+  last attempt's exit code.
+- The `--delay` default is deliberately "none"; no delay figure has been chosen
+  as a library default ([S-002](../docs/decisions.md#s-002-100-ms-as-the-default-retry-delay)).
 
 ## Shell-neutral by design
 
@@ -175,13 +214,15 @@ timeout     = "5m"
 
 [profiles.ci]
 concurrency = 2
-retries     = 1
+attempts    = 2
 keep_going  = false
 
 [profiles.api]                 # polite to a rate-limited API
 concurrency = 5
 rate        = "10/s"
-retries     = 3
+attempts    = 4
+delay       = "500ms"
+backoff     = "exponential"
 
 [profiles.build]               # for `limitful batch`
 watch   = ["src/**/*.ts", "package.json"]
@@ -204,8 +245,12 @@ limitful batch --profile build          # everything comes from the profile
 | --- | --- | --- | --- |
 | `concurrency` | integer ≥ 1 | `each` | `4` |
 | `rate` | string `"<n>/s"` or `"<n>/m"` | `each` | unset |
-| `retries` | integer ≥ 0 | `each` | `0` |
-| `timeout` | duration string | `each` | unset |
+| `attempts` | integer ≥ 1 | both | `1` |
+| `delay` | duration string | both | unset |
+| `backoff` | `"fixed"` or `"exponential"` | both | `"fixed"` |
+| `max_delay` | duration string | both | unset |
+| `retry_on` | array of integers | both | any non-zero |
+| `timeout` | duration string | both | unset |
 | `keep_going` | boolean | `each` | `false` |
 | `shell` | `"none"`, `"auto"`, `"bash"`, `"sh"`, `"pwsh"`, `"powershell"`, `"cmd"` | `each` | `"none"` |
 | `stream` | boolean | `each` | `false` |
@@ -354,7 +399,7 @@ Highest wins:
 | Code | Meaning |
 | --- | --- |
 | `0` | Every command succeeded |
-| `1` | At least one command failed after its retries (the first failing command's own code is printed in the summary) |
+| `1` | At least one command failed after all its attempts (the first failing command's own code is printed in the summary) |
 | `2` | Usage or configuration error; nothing was run |
 | `130` | Interrupted (Ctrl+C) |
 
@@ -371,7 +416,8 @@ already-running ones finish.
  CLI (TypeScript)                       Engine (Rust → WebAssembly)
  ───────────────                        ───────────────────────────
  parse flags + limitful.toml ──────────►   RateController, ThroughputController,
- resolve profile                        AsyncAccumulator (simple), retry
+ resolve profile                        AsyncAccumulator (simple),
+                                        RetryDecorator
  spawn processes   ◄──── "start job 7" ─  decides WHEN each job may start
  watch files       ────► "job 7 done" ──►  and WHICH inputs form a batch
  print output
@@ -402,7 +448,7 @@ cmd/
 
 To keep the first version small, these are **not** in v1:
 
-- For `batch`: per-input outcomes, retries, ignore lists, weights, and sharing the limit across PCs.
+- For `batch`: per-input outcomes, ignore lists, weights, and sharing the limit across PCs.
 - A JavaScript API. It is a CLI; use the `limitful` library package from code.
 - Any coordination backend besides Redis (Postgres etc. follow the library's provider model later).
 - Global queue order or priority across machines; only the limit is shared.
