@@ -21,8 +21,8 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | One in-flight ceiling shared by several engines | A count plus the engines waiting for a slot, ordered by the submission number of their next job | `engine/ceiling.rs` |
 | `max_queued` and the bounded waiting room | The lengths of the engine's queue and of its ordered set of waiting callers | `engine/queue.rs`, `engine/schedule.rs` |
 | Priority, first in first out, no starvation | An ordered set by priority and age, with a count of the starts that overtook the oldest job | `engine/queue.rs` |
-| Stage timeouts and start deadlines | Each job's own future waits for the moment, on the runtime that polls it, and then asks the engine | `engine/alarm.rs`, `engine/admitted.rs` |
-| Pacing, the grace period, sampling | A timer task of the engine on each runtime that has a job in it, started when something becomes due | `engine/timer.rs` |
+| Execution timeouts of running work | Its own future waits for the moment too, on the runtime that polls it, and then asks the engine | `engine/alarm.rs`, `engine/admitted.rs` |
+| Stage timeouts, start deadlines, pacing, the grace period, sampling | A timer task of the engine on each runtime that has a job in it, started when something becomes due | `engine/timer.rs` |
 | One winner between a start, a timeout and a cancellation | Every change of a job's phase happens under the engine's lock | `engine/ticket.rs` |
 | `close(mode)` | A lifecycle state in the engine | `engine/shutdown.rs` |
 | `closed()` | Asyncband `completion` | `engine/mod.rs`, `dynamic/registry.rs`, `accumulator/core.rs` |
@@ -103,28 +103,26 @@ open. A `RateController` refuses an explicit `cost`.
 
 ## Timers
 
-Two things wait for time, and neither depends on a runtime other than the
-one that has the work.
+**The engine's timers.** An engine keeps one timer task on each runtime that
+has a job in it, found by the runtime's id. The task waits for the earliest
+moment at which time changes something: a start deadline or a stage timeout,
+the moment credits allow the next start, the end of the grace period, or the
+next sample. A job that waits therefore has no sleep of its own, and a queued
+job is timed whether or not its future is polled. A job counts for the runtime
+that polls it: a future that moves takes its job along at its next poll. Each
+task does the same work for everybody, so a runtime that is idle, whose thread
+is blocked, or that has shut down delays no timeout of a job that is polled
+elsewhere. A task is spawned when something becomes due, sleeps on the
+controller's `Clock`, holds only a weak reference to the engine, and ends when
+nothing is due, or when its runtime has no job left, no sample is due and
+another task is there. A builder spawns nothing.
 
-**A job times itself.** Its start deadline and its stage timeouts are awaited
-by the job's own future: the one `run` returned, or the task `spawn` started.
-The wait is a sleep on the controller's `Clock`, made on the runtime that
-polls the job and made again if another runtime polls it. When it ends, the
-future asks the engine, which decides under its lock: a start at that very
-moment wins, otherwise the job has timed out. A job whose future is not
-polled needs no timer to stay correct. The engine applies what is overdue at
-every change, so that job never starts late and holds no place against a
-newcomer; it is removed and announced at the next change.
-
-**The engine times what no job owns**: the moment credits allow the next
-start, the end of the grace period, and the next sample. For these it keeps
-one timer task on each runtime that has a job in it, found by the runtime's
-id. Each task does the same work for everybody, so a runtime that is idle,
-whose thread is blocked, or that has shut down delays nothing on the others.
-A task is spawned when something becomes due, sleeps on the controller's
-`Clock`, holds only a weak reference to the engine, and ends when nothing is
-due or when its runtime has no job left and another task is there. A builder
-spawns nothing.
+**Two more waits.** Running work also sleeps until its execution timeout, in
+the future that runs it, so that a future awaited outside a runtime after it
+started still stops on time. And `closed` waits for the end of the grace period
+itself, for the case that every job sits on a runtime that nobody drives. When
+any of these waits ends, the engine decides under its lock: a start at that
+very moment wins, otherwise the job has timed out.
 
 A job that needs a timer must therefore be submitted from inside a tokio
 runtime; otherwise it is refused with `InvalidJobOptions`. A runtime that an
