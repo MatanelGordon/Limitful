@@ -24,6 +24,7 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
     it("calls the batch function once for a full batch and answers each caller", async () => {
       const { accumulator, batches, clock, submit } = setupBatches();
       const results = ids(1, 3).map((id) => submit(id));
+      await settle();
       expect(batches.calls).toEqual([[1, 2, 3]]);
       expect(clock.pendingTimers).toBe(0);
       await batches.finish(0);
@@ -71,6 +72,7 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
     it("starts a backlog without waiting for a window", async () => {
       const { batches, clock, submit } = setupBatches();
       for (const id of ids(1, 8)) void submit(id);
+      await settle();
       expect(batches.calls).toEqual([[1, 2, 3]]);
       await batches.finish(0);
       expect(batches.calls[1]).toEqual([4, 5, 6]);
@@ -85,6 +87,7 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
         maxConcurrentBatches: 2,
       });
       for (const id of ids(1, 9)) void submit(id);
+      await settle();
       expect(batches.calls).toEqual([
         [1, 2, 3],
         [4, 5, 6],
@@ -463,9 +466,9 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
       const flush = accumulator.flush().then((it) => {
         flushed = it.ok;
       });
+      await settle();
       expect(batches.calls).toEqual([[1]]);
       expect(clock.pendingTimers).toBe(0);
-      await settle();
       expect(flushed).toBe(false);
       await batches.finish(0);
       await flush;
@@ -499,6 +502,7 @@ describe.each(BOUNDS)("with a $bound bound", ({ setup: setupBatches }) => {
       void submit(1);
       void submit(2);
       const flushes = [accumulator.flush(), accumulator.flush()];
+      await settle();
       expect(batches.calls).toEqual([[1, 2]]);
       await batches.finish(0);
       expect((await Promise.all(flushes)).every((it) => it.ok)).toBe(true);

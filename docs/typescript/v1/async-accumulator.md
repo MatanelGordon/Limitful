@@ -161,9 +161,20 @@ before a slot is free may still join the same batch.
 Never await `flush()` or `close()` inside the batch function. They wait for it to
 end, so neither would.
 
-A batch holds items of several callers, so the batch function runs in no particular
-[request context](./controller.md#request-context). Put what it needs into each item,
-for example `{ row, requestId }`.
+## Request context
+
+A batch holds items of several callers, so it belongs to none of them. The batch
+function and `compensate` run in the
+[async context](./controller.md#request-context) in which the accumulator was
+created, never in that of a caller. So a transaction, tenant or trace that a library
+keeps in an `AsyncLocalStorage` is not there. Put what the function needs into each
+item, for example `{ row, requestId }`.
+
+Create accumulators outside of request handling, for example when your program starts.
+One created inside a request keeps the context of that request for as long as it lives,
+and every batch runs in it.
+
+`weight` runs in `submit()`, so in the context of its caller.
 
 ## Limit or retry the batches
 
@@ -228,6 +239,10 @@ job, so a controller that repeats the job only gets the same failure again.
 
 One caller can never stop a batch that others wait for. A batch keeps its slot
 until the function has really ended.
+
+Your function is called one microtask after its batch has started. If every caller has
+gone by then, it is not called, and neither is `compensate`. The callers still get an
+outcome of a started batch, such as `cancelled` with stage `executing`.
 
 When the signal of a batch aborts, its `reason` is a `LimitfulException`. The `error`
 in it is a `BatchStoppedError`: `{ type: "batch-stopped", batchId, by }`.
@@ -344,7 +359,7 @@ delivers:
 | --- | --- |
 | `item-queued`, `item-rejected`, `item-finished` | An item enters, is refused, or has its outcome |
 | `batch-started` | A batch starts, with its `size`, `weight` and `trigger` |
-| `batch-finished` | The batch function has really ended |
+| `batch-finished` | The batch function has really ended, or was [not called after all](#timeouts-and-cancellation) |
 | `compensation-failed` | `compensate` threw |
 | `accumulator-state-changed` | The accumulator starts or finishes closing |
 

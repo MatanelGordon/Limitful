@@ -55,17 +55,21 @@ export class ManualBatches {
 
   /** Ends a call, by default with one success per item. */
   async finish(call: number, results?: readonly ItemResult[]): Promise<void> {
+    await settle();
     const { inputs, resolve } = this.#take(call);
     resolve(results ?? inputs.map(done));
     await settle();
   }
 
   async fail(call: number, error: unknown): Promise<void> {
+    await settle();
     this.#take(call).reject(error);
     await settle();
   }
 
   async finishAll(): Promise<void> {
+    // A batch function is called a microtask after its batch has started.
+    await settle();
     while (this.#open.size > 0) {
       for (const call of this.#open.keys()) await this.finish(call);
     }

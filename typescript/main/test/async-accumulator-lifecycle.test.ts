@@ -51,6 +51,7 @@ describe.each(BOUNDS)(
           maxBatchSize: 1,
         });
         const [running, queued] = [submit(1), submit(2)];
+        await settle();
         const closed = accumulator.close({ mode: "cancel-pending" });
         expect(await running).toMatchObject({
           error: { type: "cancelled", stage: "executing", reason: "shutdown" },
@@ -134,6 +135,7 @@ describe.each(BOUNDS)(
         });
         void submit(1);
         const held = submit(2);
+        await settle();
         const closed = accumulator.close({ mode: "cancel-pending" });
         expect(await held).toMatchObject({
           error: { type: "cancelled", stage: "queued" },
@@ -212,6 +214,7 @@ describe.each(BOUNDS)(
             compensate: (context) => void contexts.push(context),
           });
           for (const id of ids(1, 3)) void submit(id);
+          await settle();
           if (interruptedBy === "shutdown") {
             void accumulator.close({ mode: "cancel-pending" });
           } else await clock.advance(1_000);
@@ -237,6 +240,7 @@ describe.each(BOUNDS)(
         const { events } = recordEvents(accumulator);
         const abort = new AbortController();
         const result = submit(1, abort.signal);
+        await settle();
         abort.abort();
         let closed = false;
         const close = accumulator.close().then(() => {
