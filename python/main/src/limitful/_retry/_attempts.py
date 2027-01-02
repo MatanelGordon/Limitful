@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from random import Random
 from typing import TYPE_CHECKING, TypeVar, cast
 
-from .._errors import LimitfulError, RetryExhaustedError
+from .._errors import LimitfulError, RetryExhaustedError, describe
 from .._events import AttemptFailed, EventHub, Listener, OutcomeClass, RetryEvent
 from .._outcomes import is_job_failure, mark_job_failure
 from .._time import Clock, duration_seconds
@@ -19,28 +19,40 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 
-def _add_note(error: BaseException, note: str) -> None:
-    # `add_note` raises on a frozen dataclass exception; this works on both.
+# The notes the last retry wrote on an exception, so that the next one replaces them.
+_WRITTEN = "__limitful_retry_notes__"
+
+
+def _set_notes(error: BaseException, notes: list[str]) -> None:
+    """Give `error` these retry notes in place of earlier ones, keeping all others.
+
+    One exception object may be shared by callers or cached; it must not grow.
+    """
+    earlier: tuple[str, ...] = error.__dict__.get(_WRITTEN, ())
+    if not earlier and not notes:
+        return
     existing: list[str] = getattr(error, "__notes__", [])
-    object.__setattr__(error, "__notes__", [*existing, note])
+    kept = [note for note in existing if all(note is not old for old in earlier)]
+    # `add_note` raises on a frozen dataclass exception; this works on both.
+    object.__setattr__(error, "__notes__", [*kept, *notes])
+    object.__setattr__(error, _WRITTEN, tuple(notes))
 
 
-def _describe(error: BaseException) -> str:
-    # A broken `__repr__` must not replace the failure that is being reported.
-    try:
-        return repr(error)
-    except Exception:
-        return type(error).__name__
-
-
-def _raise_if_cancelled(
+async def _raise_if_cancelled(
     task: "asyncio.Task[object] | None", baseline: int, cause: BaseException | None = None
 ) -> None:
     # A hook may have asked for the cancellation, or a clock eaten it. What reaches
     # the function is handled where it is awaited. Requests older than this call are
     # the caller's own business.
-    if task is not None and task.cancelling() > baseline:
-        raise asyncio.CancelledError from cause
+    if task is None or task.cancelling() <= baseline:
+        return
+    try:
+        # A request asyncio has not delivered yet is delivered here, and only once:
+        # raising over it would cancel the caller's cleanup as well.
+        await asyncio.sleep(0)
+    except asyncio.CancelledError as cancelled:
+        raise cancelled from cause
+    raise asyncio.CancelledError from cause
 
 
 def is_marked(error: Exception) -> bool:
@@ -139,14 +151,25 @@ class _Attempts:
             self._hub.emit(event)
 
     def _unchanged(self, error: Exception) -> None:
-        for number, earlier in enumerate(self.failures[:-1], start=1):
-            _add_note(error, f"attempt {number} failed: {_describe(earlier)}")
+        _set_notes(
+            error,
+            [
+                f"attempt {number} failed: {describe(earlier)}"
+                for number, earlier in enumerate(self.failures[:-1], start=1)
+            ],
+        )
         self._mark(error)
 
     def _exhausted(self) -> RetryExhaustedError:
         made = len(self.failures)
+        # One instance may have failed several attempts. Keyed by identity: not every
+        # exception is hashable.
+        noted: dict[int, tuple[Exception, list[str]]] = {}
         for number, error in enumerate(self.failures, start=1):
-            _add_note(error, f"attempt {number} of {self._policy.attempts}")
+            _, notes = noted.setdefault(id(error), (error, []))
+            notes.append(f"attempt {number} of {self._policy.attempts}")
+        for error, notes in noted.values():
+            _set_notes(error, notes)
         return RetryExhaustedError(
             f"retry exhausted after {made} attempt{'' if made == 1 else 's'}",
             self.failures,
@@ -173,14 +196,16 @@ async def run_attempts(
     name: str,
     job_id: str | None = None,
     wait: Callable[[float], Awaitable[None]],
+    failed: Callable[[], None] | None = None,
     hub: EventHub | None = None,
     stopping: Callable[[], Exception | None] | None = None,
     mark: Callable[[Exception], None] = _mark_as_wrapper,
 ) -> T:
     """Call until it succeeds or `policy` gives up, each attempt in its own task.
 
-    `name` labels those tasks. `wait` sleeps until a deadline on `clock`. `stopping` returns the error to end
-    with when no further attempt may be scheduled. `mark` records the function's
+    `name` labels those tasks. `wait` sleeps until a deadline on `clock`. `failed` is
+    told that an attempt's failure has arrived here. `stopping` returns the error to
+    end with when no further attempt may be scheduled. `mark` records the function's
     own failure before it is raised unchanged.
     """
     task = asyncio.current_task()
@@ -194,17 +219,26 @@ async def run_attempts(
         stopping=stopping,
         mark=mark,
     )
-    while True:
-        try:
-            return await in_own_task(call, f"{name}, attempt {len(attempts.failures) + 1}")
-        except NotAwaitableError:
-            raise  # a mistake in the calling code, not a failed attempt
-        except Exception as error:
-            then = attempts.decide(error)
-            _raise_if_cancelled(task, baseline, error)
-            if then is None:
-                raise
-            if isinstance(then, RetryExhaustedError):
-                raise then from None
-        await wait(clock.now() + then)
-        _raise_if_cancelled(task, baseline)
+    then: float | RetryExhaustedError | None = None
+    try:
+        while True:
+            try:
+                return await in_own_task(call, f"{name}, attempt {len(attempts.failures) + 1}")
+            except NotAwaitableError:
+                raise  # a mistake in the calling code, not a failed attempt
+            except Exception as error:
+                if failed is not None:
+                    failed()
+                then = attempts.decide(error)
+                await _raise_if_cancelled(task, baseline, error)
+                if then is None:
+                    raise
+                if isinstance(then, RetryExhaustedError):
+                    raise then from None
+            await wait(clock.now() + then)
+            await _raise_if_cancelled(task, baseline)
+    finally:
+        # Every failure's traceback holds this frame. Keeping them, or the function
+        # with its arguments, would leave a cycle for the garbage collector.
+        attempts.failures.clear()
+        del attempts, call, then

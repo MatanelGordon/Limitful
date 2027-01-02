@@ -120,6 +120,7 @@ class QuotaGate(TimeGate):
     def adjust(self, delta: int, *, now: float) -> int:
         """Add `delta` credits, kept between zero and the capacity; return the balance."""
         _require_delta(delta)
+        self._changed()
         balance, self._index = self._replenished(reached(now))
         wanted = balance + delta
         self._balance = max(0, min(self._capacity, wanted))

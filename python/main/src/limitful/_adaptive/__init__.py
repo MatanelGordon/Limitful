@@ -7,6 +7,9 @@ task, and never emits: every call that may move the limit returns an
 
 How a controller uses this
 --------------------------
+`_driver.AdaptiveDriver` does steps 2 to 6; a controller plugs into that and
+does not call the engine's methods itself.
+
 Only when `adaptive=` is given; without it there is no engine and `classify` is
 never called.
 
@@ -36,7 +39,9 @@ never called.
 4. At a sampling tick that finds nothing queued or running:
    `apply(engine.idle())` and stop sampling. Not at the instant the count
    reaches zero: a momentary zero must not end an overclock and cost a cooldown.
-5. On a live change of the limit: `apply(engine.set_ceiling(limit))`.
+5. On a live change of the limit: `apply(engine.set_ceiling(limit))`. The
+   result is what the policy last asked for within the new ceiling, so it can
+   rise back towards that ask; after `close()` it never rises.
 6. When shutdown starts: `apply(engine.close())`. A drain may keep sampling;
    the limit can then only go down.
 

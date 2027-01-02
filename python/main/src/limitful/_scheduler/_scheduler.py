@@ -23,6 +23,7 @@ from .._errors import (
     TimedOutError,
     TimeoutStage,
     WaitingRoomFullError,
+    describe,
 )
 from .._events import EventHub, JobOutcome, RejectionReason
 from .._options import ParsedJobOptions, Reject, Wait
@@ -59,6 +60,12 @@ class Scheduler:
     waiting, queued, reserved or running, and cancelled work has really ended.
     A job's `done` does not say that. It runs after the job's events, and not at
     all if a listener of those submitted again.
+
+    `on_busy`, when set, is called whenever a job moves and the queue has work.
+    `on_ran`, when set, is called once for each launched job that says something
+    about what it called: with `None` for a success, else with its failure or
+    its execution timeout. Not for a cancelled job. It runs once the capacity
+    is released and before that capacity is offered again.
     """
 
     def __init__(
@@ -78,6 +85,8 @@ class Scheduler:
         self.gates = tuple(gates)
         self.group = group
         self.on_idle = on_idle
+        self.on_busy: Callable[[], None] | None = None
+        self.on_ran: Callable[[BaseException | None], None] | None = None
         # Had a job since `on_idle` was last due, so a refusal alone never reports it.
         self._was_busy = False
         self._dispatcher = dispatcher
@@ -88,6 +97,8 @@ class Scheduler:
         self._ready = ReadyQueue()
         self._waiting: OrderedDict[Job, None] = OrderedDict()
         self._reserved: dict[Job, None] = {}
+        # The job whose submission is pumping: no time has passed for its deadline.
+        self._arriving: Job | None = None
         self._running: dict[Job, None] = {}
         self._accepted = 0
         self._started = 0
@@ -215,7 +226,13 @@ class Scheduler:
             self._enqueue(job, now)
         else:
             self._park(job, now)
-        self._dispatcher.pump()
+        # Until this pump is over it is still "now" for the newcomer, although a real
+        # clock has moved on: without this, `deadline=0` could never start.
+        self._arriving = job
+        try:
+            self._dispatcher.pump()
+        finally:
+            self._arriving = None
         # A parked job that got in meanwhile has been announced by the pump.
         if direct:
             self.announce_queued(job)
@@ -302,6 +319,10 @@ class Scheduler:
                 return job
             self._time_out(job, stage)
         return None
+
+    def next_turn(self) -> int:
+        """Where this queue stands among those that share a gate; lower goes first."""
+        return self._ready.next_turn()
 
     def reserve(self, job: Job, gates: tuple[Gate, ...]) -> None:
         """Take a job whose gates have committed out of the ready queue."""
@@ -432,7 +453,11 @@ class Scheduler:
         if limit is not None and now >= limit:
             return stage
         # A deadline is the latest acceptable start, so exactly then is still fine.
-        if job.deadline_at is not None and now > with_slack(job.deadline_at):
+        if (
+            job.deadline_at is not None
+            and job is not self._arriving
+            and now > with_slack(job.deadline_at)
+        ):
             return "queue-wait"
         return None
 
@@ -488,9 +513,22 @@ class Scheduler:
             job.resolve()  # only a cancelled caller is unanswered, and it has left
         self._ended[outcome] += 1
         error = raised if isinstance(raised, Exception) else None
-        self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
-        self._report_idle()
-        self._dispatcher.pump()
+        try:
+            self._tell_ran(job, raised)
+        finally:
+            # A stop signal from the hook's user code must not strand the queue.
+            self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
+            self._report_idle()
+            self._dispatcher.pump()
+
+    def _tell_ran(self, job: Job, raised: BaseException | None) -> None:
+        if self.on_ran is None:
+            return
+        if job.cancel_reason is None:
+            self.on_ran(raised)
+        elif job.cancel_reason is CancelReason.EXECUTION_TIMEOUT:
+            # Not the callers' instance: what the hook does to it stays with the hook.
+            self.on_ran(TimedOutError("execution", source=self.source, job_id=job.id))
 
     # -- where this scheduler stands ---------------------------------------------
 
@@ -498,6 +536,8 @@ class Scheduler:
         busy = not self.idle
         self._was_busy = self._was_busy or busy
         self._dispatcher.track(self, queued=bool(len(self._ready) or self._waiting), busy=busy)
+        if busy and self.on_busy is not None:
+            self.on_busy()
 
     def _report_idle(self) -> None:
         if not self._was_busy or not self.idle:
@@ -509,7 +549,7 @@ class Scheduler:
             self.on_idle()
         except Exception as error:  # the owner's bug must not disturb the scheduler
             asyncio.get_running_loop().call_exception_handler(
-                {"message": f"on_idle of {self.source!r} raised", "exception": error}
+                {"message": f"on_idle of {describe(self.source)} raised", "exception": error}
             )
 
     def announce_queued(self, job: Job) -> None:

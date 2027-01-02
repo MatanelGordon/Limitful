@@ -18,7 +18,7 @@ from limitful import (
     TokenBucket,
 )
 from limitful._options import Strategy
-from limitful._throughput import Blocked, QuotaSnapshot, ThroughputGate, build_gate
+from limitful._throughput import Blocked, QuotaSnapshot, ThroughputGate, _base, build_gate
 
 STRATEGIES: list[Strategy] = [FixedWindow(), SlidingWindow(), TokenBucket(capacity=4)]
 
@@ -488,6 +488,7 @@ def test_no_strategy_switch_forgets_what_the_last_period_started(seed: int) -> N
     gate = gate_of(current, limit=limit)
     now, anchor = 0.0, 0.0
     history: list[tuple[float, int]] = []  # when, cost
+    held: list[tuple[Job, tuple[float, int]]] = []  # started, not yet launched or ended
 
     def recent(since: float) -> int:
         return sum(cost for when, cost in history if when > since)
@@ -508,14 +509,25 @@ def test_no_strategy_switch_forgets_what_the_last_period_started(seed: int) -> N
         if gate.check(job, now) is not None:
             continue
         gate.commit(job, now)
-        gate.release(job)
         history.append((now, cost))
+        held.append((job, history[-1]))
         if isinstance(current, SlidingWindow):
             assert recent(now - 1.0) <= limit, (now, history)
         elif isinstance(current, FixedWindow):
             opened = anchor + math.floor(now - anchor)
-            held = sum(c for when, c in history if when >= opened)
-            assert held <= limit, (now, history)
+            in_window = sum(c for when, c in history if when >= opened)
+            assert in_window <= limit, (now, history)
+        # Some launch and some are withdrawn; a withdrawn one never happened.
+        while held and rng.random() < 0.5:
+            ended, entry = held.pop(rng.randrange(len(held)))
+            if rng.random() < 0.6:
+                gate.release(ended)
+                continue
+            gate.cancel(ended)
+            for position in range(len(history) - 1, -1, -1):
+                if history[position] is entry:  # a switch from a bucket replaces them
+                    del history[position]
+                    break
 
 
 def test_the_estimate_drops_jobs_ahead_that_will_have_left_the_queue() -> None:
@@ -540,3 +552,97 @@ def test_a_job_ahead_that_would_start_as_it_leaves_is_not_counted() -> None:
 
     assert gate.earliest_start(Job(), [Job(start_by=1.0), Job()], 0.0) == 2.0
     assert gate.earliest_start(Job(), [Job(start_by=1.1), Job()], 0.0) == 3.0
+
+
+def _fresh_estimate(gate: ThroughputGate, job: Job, ahead: list[Job], now: float) -> float | None:
+    gate._changed()  # forget the walk kept from the last query
+    return gate.earliest_start(job, ahead, now)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_kept_walk_answers_like_a_fresh_one(seed: int) -> None:
+    """Two gates live the same history; only one keeps its walk between queries."""
+    rng = random.Random(seed)
+    limit, per = rng.randint(2, 8), rng.choice([0.3, 1.0, 7.0])
+    strategies: list[Strategy] = [FixedWindow(), SlidingWindow(), TokenBucket(capacity=limit)]
+    strategy = rng.choice(strategies)
+    quota = rng.choice(
+        [
+            None,
+            ManualQuota(capacity=60, initial_credits=30),
+            RefillQuota(capacity=12, initial_credits=5, credits=3, every=per * 1.7),
+            ResetQuota(capacity=12, credits=9, every=per * 2.3),
+        ]
+    )
+    pacing: dict[str, Any] = rng.choice([{}, {"smooth": True}, {"minimum_start_spacing": per / 9}])
+    gates = [gate_of(strategy, limit=limit, per=per, quota=quota, **pacing) for _ in range(2)]
+    queue: list[Job] = []
+    held: list[Job] = []
+    now = 0.0
+    for _ in range(300):
+        now += rng.choice([0.0, 0.0, 0.0, per / 97, per / 7, per])
+        roll = rng.random()
+        if roll < 0.35:
+            cost = rng.randint(1, min(limit, 5))
+            start_by = now + rng.choice([per / 2, 2 * per, 9 * per]) if rng.random() < 0.3 else None
+            position = len(queue) if rng.random() < 0.85 else rng.randint(0, len(queue))
+            queue.insert(position, Job(cost, start_by=start_by))
+        elif roll < 0.40 and queue:
+            queue.pop(rng.randrange(len(queue)))
+        elif roll < 0.55 and queue and gates[0].check(queue[0], now) is None:
+            held.append(queue.pop(0))
+            for gate in gates:
+                gate.commit(held[-1], now)
+        elif roll < 0.62 and held:
+            job = held.pop(rng.randrange(len(held)))
+            end = rng.choice([ThroughputGate.release, ThroughputGate.cancel])
+            for gate in gates:
+                end(gate, job)
+        elif roll < 0.63:
+            allowance = rng.randint(1, gates[0].limit)
+            for gate in gates:
+                gate.set_effective_limit(now, allowance)
+        elif roll < 0.64:
+            new_limit = rng.randint(5, 9)
+            for gate in gates:
+                gate.update(now, limit=new_limit, largest_queued_cost=min(limit, 5))
+        elif roll < 0.66 and quota is not None:
+            delta = rng.randint(-4, 6)
+            for gate in gates:
+                gate.adjust_quota(delta, now=now)
+        request = Job(rng.randint(1, min(limit, 5)))
+        kept = gates[0].earliest_start(request, queue, now)
+        assert kept == _fresh_estimate(gates[1], request, queue, now), (seed, now, len(queue))
+
+
+def test_a_quota_that_ran_out_in_the_walk_is_judged_again_later() -> None:
+    quota = ManualQuota(capacity=10, initial_credits=4)
+    gate = gate_of(SlidingWindow(), limit=10, per=10.0, smooth=True, quota=quota)
+    queue = [Job(1), Job(2, start_by=1.5), Job(2)]
+
+    assert gate.earliest_start(Job(1), queue, 0.0) is None  # the last one cannot start
+
+    # Asked later, the second job leaves unstarted, and its credits are not spent.
+    assert gate.earliest_start(Job(1), queue, 0.6) == 3.6
+
+
+def test_a_burst_of_estimates_walks_each_queued_job_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = gate_of(SlidingWindow(), limit=10)
+    for _ in range(10):
+        commit(gate, 0.0)
+    steps = 0
+    settle_of = _base.settle
+
+    def counted(*args: Any) -> Any:
+        nonlocal steps
+        steps += 1
+        return settle_of(*args)
+
+    monkeypatch.setattr(_base, "settle", counted)
+    queue: list[Job] = []
+    for index in range(1000):
+        # Time passes between submissions, but not up to the next start.
+        assert gate.earliest_start(Job(), queue, index * 1e-4) == 1.0 + index // 10
+        queue.append(Job())
+
+    assert steps <= 2 * 1000

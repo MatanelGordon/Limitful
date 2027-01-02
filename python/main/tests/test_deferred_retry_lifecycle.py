@@ -143,20 +143,34 @@ async def test_cancel_pending_reports_every_delayed_job(
     assert clock.now() == 0.0 and clock.pending_timers == 0 and loop_errors == []
 
 
-# LC-002: a job that has not started its first attempt never does.
-async def test_cancel_pending_reaches_a_job_that_has_not_started(
-    clock: ManualClock, recorder: EventRecorder
+# LC-002: whichever tick cancel-pending lands on, no attempt starts after it, and a
+# job that has not started its first attempt never does.
+@pytest.mark.parametrize("ticks", range(30))
+async def test_no_attempt_starts_after_cancel_pending(
+    ticks: int, clock: ManualClock, recorder: EventRecorder
 ) -> None:
-    work = Work()
-    queue = build(work, clock, recorder)
-    job_id = await queue.submit("a")
+    late: list[bool] = []
+
+    async def fn() -> None:
+        late.append("cancelling" in states(recorder))
+        raise ConnectionError("down")
+
+    policy = limitful.retry(attempts=100, delay=0, clock=clock)
+    queue: DeferredRetryQueue[()] = DeferredRetryQueue(fn, policy=policy)
+    queue.subscribe(recorder)
+    job_id = await queue.submit()
+    for _ in range(ticks):
+        await asyncio.sleep(0)
 
     await queue.aclose(mode="cancel-pending")
 
-    cancelled_while_queued(results(recorder)[job_id])
-    assert results(recorder)[job_id].attempts == 0
-    assert work.calls == []
-    assert queue.snapshot().totals.started == 0
+    assert not any(late)
+    event = results(recorder)[job_id]
+    cancelled_while_queued(event)
+    assert event.attempts == len(late)
+    assert queue.snapshot().totals.started == min(1, len(late))
+    if ticks == 0:
+        assert late == []
 
 
 # LC-003: an attempt already running finishes and is not cancelled.

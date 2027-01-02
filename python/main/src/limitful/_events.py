@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Self
 
+from ._errors import describe
 from ._outcomes import Err, Ok
 
 ResourceState = Literal["running", "draining", "cancelling", "closed"]
@@ -292,10 +293,13 @@ def _report(error: BaseException, listener: Listener, event: LimitfulEvent) -> N
         return
     loop.call_exception_handler(
         {
-            "message": "a Limitful event listener raised",
+            "message": "a Limitful event listener raised: "
+            f"source {describe(event.source)}, listener {describe(listener)}",
             "exception": error,
             "listener": listener,
-            "event": event,
+            # The type only: asyncio logs the whole context, and an event can
+            # hold a dynamic group key, which no library message may carry.
+            "event": type(event).__name__,
         }
     )
 
@@ -332,18 +336,25 @@ class EventHub:
 
     def emit(self, event: LimitfulEvent) -> None:
         """Deliver `event` to every listener, after any event already being delivered."""
-        self.emit_all((event,))
+        # Not through `emit_all`: this runs for every job, and wrapping costs there.
+        if not self._listeners:
+            return
+        # Captured now, so a listener added later never sees an earlier event.
+        self._pending.append((event, tuple(self._listeners.items())))
+        if not self._delivering:
+            self._drain()
 
     def emit_all(self, events: Sequence[LimitfulEvent]) -> None:
         """Deliver `events` in order: what a listener emits meanwhile comes after the last one."""
         if not self._listeners:
             return
-        # Captured now, so a listener added later never sees an earlier event.
         subscribed = tuple(self._listeners.items())
         # All queued before any is delivered, so a re-entrant emit cannot get in between.
         self._pending.extend((event, subscribed) for event in events)
-        if self._delivering:
-            return
+        if not self._delivering:
+            self._drain()
+
+    def _drain(self) -> None:
         self._delivering = True
         try:
             while self._pending:

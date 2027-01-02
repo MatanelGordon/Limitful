@@ -6,7 +6,7 @@ from collections.abc import Callable
 from enum import Enum, auto
 from typing import Protocol
 
-from .._errors import LimitfulError
+from .._errors import LimitfulError, describe
 from .._outcomes import mark_job_failure, outcome_copy
 from ._gates import Gate
 from ._timers import TimerHandle
@@ -92,6 +92,7 @@ class Job:
         "state",
         "task_name",
         "timer",
+        "turn",
         "value",
         "waiters",
     )
@@ -124,6 +125,8 @@ class Job:
         self.on_dequeue = on_dequeue
         self.state = JobState.SUBMITTED
         self.sequence = 0
+        # The turn its start spent (see `_ready`).
+        self.turn = 0
         self.queued_at = 0.0
         self.started_at = 0.0
         self.admit_by: float | None = None
@@ -148,7 +151,9 @@ class Job:
 
     def move(self, state: JobState) -> None:
         if state not in _TRANSITIONS[self.state]:
-            raise RuntimeError(f"job {self.id!r} cannot go from {self.state.name} to {state.name}")
+            raise RuntimeError(
+                f"job {describe(self.id)} cannot go from {self.state.name} to {state.name}"
+            )
         self.state = state
 
     def stop_timer(self) -> None:

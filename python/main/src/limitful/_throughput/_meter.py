@@ -62,6 +62,7 @@ class ThroughputReading:
     per: float
     strategy: Strategy
     limit_in_force: int
+    effective_limit: int
     available_credits: int
     next_eligible_in: float | None
     quota: QuotaSnapshot | None
@@ -117,6 +118,7 @@ class ThroughputGate(TimeGate):
         self._pace = pace
         self._pacing = pacing
         self._quota = quota
+        self._effective: int | None = None  # set by `set_effective_limit`
 
     @property
     def limit(self) -> int:
@@ -131,6 +133,29 @@ class ThroughputGate(TimeGate):
         """
         pace = self._pace
         return pace.limit_in_force(now) if isinstance(pace, FixedWindowGate) else pace.limit
+
+    @property
+    def effective_limit(self) -> int:
+        """The credits per period that starts are held to: `limit` or less."""
+        return self.limit if self._effective is None else self._effective
+
+    def set_effective_limit(self, now: float, n: int) -> None:
+        """Hold starts to `n` credits per period, from 1 up to `limit`.
+
+        For a policy that adapts. A reduction applies at once, the running fixed
+        window included. It changes the window allowance, the refill rate and
+        the smooth gap, and nothing about what may be submitted: a cost above `n`
+        starts when the window is empty, or when the bucket holds it. Pump the
+        dispatcher afterwards.
+        """
+        require_int(n, "effective limit", minimum=1)
+        if n > self.limit:
+            raise ValueError(f"effective limit {n} exceeds the ceiling, limit={self.limit}")
+        self._changed()
+        self._effective = n
+        self._pace.set_allowance(now, n)
+        if self._pacing is not None:
+            self._pacing.retune(n, self.per)
 
     @property
     def per(self) -> float:
@@ -198,6 +223,7 @@ class ThroughputGate(TimeGate):
         return ThroughputReading(
             limit=self.limit,
             limit_in_force=self.limit_in_force(now),
+            effective_limit=self.effective_limit,
             per=self.per,
             strategy=self.strategy,
             available_credits=self.available_credits(now),
@@ -209,6 +235,7 @@ class ThroughputGate(TimeGate):
         """Change the quota balance and return it. `ValueError` without a quota."""
         if self._quota is None:
             raise ValueError("adjust_quota needs a controller built with quota=")
+        self._changed()
         return self._quota.adjust(delta, now=now)
 
     def update(
@@ -226,6 +253,7 @@ class ThroughputGate(TimeGate):
         and keep what was already spent. No change creates credit. Pass the
         largest queued cost so that a change cannot strand a queued job.
         """
+        self._changed()
         if limit is None and per is None and strategy is None:
             return
         new_limit = self.limit if limit is None else require_int(limit, "limit", minimum=1)
@@ -250,14 +278,18 @@ class ThroughputGate(TimeGate):
         else:
             pace.update(now, limit=new_limit, per=new_per)
         self._strategy = new_strategy
+        if self._effective is not None:
+            self._effective = min(self._effective, new_limit)
+            self._pace.set_allowance(now, self._effective)
         if self._pacing is not None:
-            self._pacing.retune(new_limit, new_per)
+            self._pacing.retune(self.effective_limit, new_per)
 
     def _replacement(self, now: float, strategy: Strategy, limit: int, per: float) -> _Pace:
         """A new strategy that starts no more than the old one could right now.
 
-        A fixed window that ended less than the new `per` ago is still owed: the
-        new strategy counts per period, not from the old boundaries.
+        It also owes what the old window still counts, and a fixed window that
+        ended less than the new `per` ago: the new strategy counts per period,
+        not from the old boundaries.
         """
         old = self._pace
         ended = (
@@ -265,23 +297,21 @@ class ThroughputGate(TimeGate):
             if isinstance(old, FixedWindowGate)
             else []
         )
-        available = max(0, self.available_credits(now) - sum(cost for _, cost in ended))
+        past = sum(cost for _, cost in ended)
+        held = 0 if isinstance(old, TokenBucketGate) else old.held(now)
+        allowance = limit if self._effective is None else min(self._effective, limit)
+        available = max(0, self.available_credits(now) - past)
+        owed = max(held + past, allowance - available)
         pace = _pace(strategy, limit, per, now)
+        pace.set_allowance(now, allowance)
         if isinstance(pace, TokenBucketGate):
-            pace.charge(now, max(0, pace.available(now) - available))
+            pace.charge(now, max(0, pace.available(now) - max(0, allowance - owed)))
         elif isinstance(pace, FixedWindowGate):
-            if spent := max(0, limit - available):
-                pace.spend(spent, At.of(stamp(now)))
+            if owed:
+                pace.spend(owed, At.of(stamp(now)))
         else:
-            owed = max(0, limit - available)
-            # What the running window holds leaves last, so it is counted first.
-            running = old.held(now) if ended and isinstance(old, FixedWindowGate) else 0
-            past = 0
             for end, cost in ended:
-                part = min(cost, max(0, owed - running - past))
-                if part:
-                    pace.charge_at(end, part)
-                    past += part
+                pace.charge_at(end, cost)
             pace.charge(now, owed - past)
         return pace
 

@@ -68,6 +68,7 @@ class PacingGate(TimeGate):
 
     def retune(self, limit: int, per: float) -> None:
         """Pace later starts at a new rate."""
+        self._changed()
         if self._smooth is not None:
             self._smooth = (limit, period_ns(per, "per"))
             self._stretch()

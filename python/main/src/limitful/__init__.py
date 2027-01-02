@@ -2,6 +2,13 @@
 
 from importlib import metadata as _metadata
 
+from ._accumulator import (
+    AccumulatorSnapshot,
+    AffectedItem,
+    AsyncAccumulator,
+    Compensation,
+    WeightedAsyncAccumulator,
+)
 from ._adaptive import (
     AdaptiveCapacityPolicy,
     AdaptiveSample,
@@ -12,6 +19,7 @@ from ._adaptive import (
     SetCapacity,
     adaptive_policy,
 )
+from ._dynamic import DynamicGroupController
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -61,6 +69,7 @@ from ._events import (
     SynchronizationDegraded,
     SynchronizationRecovered,
 )
+from ._grouped import GroupedRateController
 from ._groups import Group, GroupConfig
 from ._options import (
     FixedWindow,
@@ -79,6 +88,7 @@ from ._options import (
     current_job,
 )
 from ._outcomes import Err, Ok, capture
+from ._probe import Probe, ProbeScheduler, ProbeSnapshot, ProbeValue
 from ._protocols import Controller
 from ._rate import RateController
 from ._retry import (
@@ -88,7 +98,26 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import RateControllerSnapshot, ScopeStatus, ThroughputControllerSnapshot
+from ._snapshots import (
+    DynamicSnapshot,
+    GroupedSnapshot,
+    RateControllerSnapshot,
+    ThroughputControllerSnapshot,
+)
+from ._synchronization import (
+    Capability,
+    ClaimDecision,
+    ClaimIdentity,
+    DeniedClaim,
+    GrantedClaim,
+    InMemorySynchronization,
+    ProviderSnapshot,
+    ScopeStatus,
+    SynchronizationClaim,
+    SynchronizationProvider,
+    SynchronizationScope,
+    ThroughputRule,
+)
 from ._throughput import QuotaSnapshot
 from ._throughput._controller import ThroughputController
 from ._time import Clock
@@ -99,16 +128,23 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AccumulatorSnapshot",
     "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
     "AdaptiveSample",
+    "AffectedItem",
     "AlreadyQueuedError",
+    "AsyncAccumulator",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
+    "Capability",
     "CapacityProposal",
+    "ClaimDecision",
+    "ClaimIdentity",
     "Clock",
+    "Compensation",
     "CompensationFailed",
     "ContractViolationError",
     "Controller",
@@ -117,9 +153,13 @@ __all__ = [
     "DeadlineUnreachableError",
     "DefaultOverclockPolicy",
     "DeferredRetryQueue",
+    "DeniedClaim",
+    "DynamicGroupController",
+    "DynamicSnapshot",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
+    "GrantedClaim",
     "Group",
     "GroupCapacityReached",
     "GroupCapacityReachedError",
@@ -127,6 +167,9 @@ __all__ = [
     "GroupCreated",
     "GroupEvicted",
     "GroupResolutionError",
+    "GroupedRateController",
+    "GroupedSnapshot",
+    "InMemorySynchronization",
     "InvalidJobOptionsError",
     "ItemCarriedOver",
     "JobCancelledError",
@@ -146,8 +189,13 @@ __all__ = [
     "OutcomeClass",
     "OverweightItemError",
     "PeerEvicted",
+    "Probe",
     "ProbeFailed",
     "ProbeRefreshed",
+    "ProbeScheduler",
+    "ProbeSnapshot",
+    "ProbeValue",
+    "ProviderSnapshot",
     "QueueFullError",
     "QuotaSnapshot",
     "RateController",
@@ -168,17 +216,22 @@ __all__ = [
     "StartEstimate",
     "StateChanged",
     "Subscription",
+    "SynchronizationClaim",
     "SynchronizationDegraded",
+    "SynchronizationProvider",
     "SynchronizationRecovered",
+    "SynchronizationScope",
     "TaskFailedError",
     "ThroughputController",
     "ThroughputControllerSnapshot",
+    "ThroughputRule",
     "TimedOutError",
     "TokenBucket",
     "UnboundedWait",
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "WeightedAsyncAccumulator",
     "adaptive_policy",
     "capture",
     "current_job",
