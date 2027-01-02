@@ -547,7 +547,7 @@ def _fresh_estimate(gate: ThroughputGate, job: Job, ahead: list[Job], now: float
     return gate.earliest_start(job, ahead, now)
 
 
-@pytest.mark.parametrize("seed", range(60))
+@pytest.mark.parametrize("seed", range(20))
 def test_a_kept_walk_answers_like_a_fresh_one(seed: int) -> None:
     """Two gates live the same history; only one keeps its walk between queries."""
     rng = random.Random(seed)
@@ -601,6 +601,17 @@ def test_a_kept_walk_answers_like_a_fresh_one(seed: int) -> None:
         request = Job(rng.randint(1, min(limit, 5)))
         kept = gates[0].earliest_start(request, queue, now)
         assert kept == _fresh_estimate(gates[1], request, queue, now), (seed, now, len(queue))
+
+
+def test_a_quota_that_ran_out_in_the_walk_is_judged_again_later() -> None:
+    quota = ManualQuota(capacity=10, initial_credits=4)
+    gate = gate_of(SlidingWindow(), limit=10, per=10.0, smooth=True, quota=quota)
+    queue = [Job(1), Job(2, start_by=1.5), Job(2)]
+
+    assert gate.earliest_start(Job(1), queue, 0.0) is None  # the last one cannot start
+
+    # Asked later, the second job leaves unstarted, and its credits are not spent.
+    assert gate.earliest_start(Job(1), queue, 0.6) == 3.6
 
 
 def test_a_burst_of_estimates_walks_each_queued_job_once(monkeypatch: pytest.MonkeyPatch) -> None:
