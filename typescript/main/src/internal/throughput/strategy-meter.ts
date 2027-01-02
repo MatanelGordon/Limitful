@@ -370,7 +370,8 @@ class SlidingWindow implements StrategyMeter {
   }
 
   history(): readonly Entry[] {
-    return this.#entries.filter(({ held }) => !held);
+    // Merging only held entries leaves one without credits or a time.
+    return this.#entries.filter(({ held, cost }) => !held && cost > 0);
   }
 
   /** The same entries under another rule. A longer period counts expired ones again. */

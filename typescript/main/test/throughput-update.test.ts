@@ -343,6 +343,34 @@ describe("an update of the pacing", () => {
   });
 });
 
+const toBucket = (capacity: number) =>
+  ({ type: "token-bucket", capacity }) as const;
+
+describe("a bucket that follows another strategy", () => {
+  // TC-017 is Blocked in the matrix. This pins our choice: no retroactive credit.
+  // Credits that a raise holds back are not starts, also once they are merged.
+  it("still limits after many raises of a sliding window", async () => {
+    const { clock, controller, submit, times } = setup({ limit: 10 });
+    for (let limit = 11; limit <= 150; limit++) {
+      await clock.advance(1);
+      await controller
+        .update({ limit, per: seconds(1), strategy: SLIDING })
+        .orThrow();
+    }
+    await clock.advance(5_000);
+    await controller
+      .update({ limit: 2, per: seconds(1), strategy: toBucket(2) })
+      .orThrow();
+    submit(500);
+    await settle();
+    expect(times()).toHaveLength(2);
+    expect(controller.snapshot()).toMatchObject({
+      availableCredits: 0,
+      queued: 498,
+    });
+  });
+});
+
 describe("repeated updates", () => {
   /** The most starts within one second, at no more than 3 a second. */
   const rules: [string, ThroughputStrategy, number][] = [
