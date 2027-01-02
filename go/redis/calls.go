@@ -111,6 +111,10 @@ func (b *accurateBudget) touch(claim limitful.SynchronizationClaim) error {
 	p := b.provider
 	p.touching <- struct{}{}
 	defer func() { <-p.touching }()
+	// Close may have begun while this call waited for its turn.
+	if p.isClosed() {
+		return errClosed
+	}
 	p.renewing <- struct{}{}
 	defer func() { <-p.renewing }()
 	_, err := b.call(claim, "touch")
