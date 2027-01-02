@@ -20,6 +20,8 @@ toolchain CI had when these gates were written; the MSRV of `limitful` is 1.86.
       CHECK: for c in limitful-tower limitful-telemetry limitful-opentelemetry; do ${CARGO:-cargo} pkgid -p "$c" || exit 1; done
 - [ ] Line coverage of the workspace is at least 80%
       CHECK: ${CARGO:-cargo} llvm-cov --workspace --all-features --locked --fail-under-lines 80
+- [ ] Core never listens for process signals (owner decision, 2027-01-02)
+      CHECK: ! grep -rnE 'tokio::signal|signal_hook|ctrlc|"signal"' main/src main/Cargo.toml
 - [ ] No placeholder and no silenced dead code is left in library sources
       CHECK: ! grep -rnE 'todo!\(|unimplemented!\(|(expect|allow)\(dead_code' --include='*.rs' */src
 - [ ] No test is ignored
