@@ -268,7 +268,7 @@ func TestThroughputPolicyConfiguration(t *testing.T) {
 	for name, options := range map[string][]limitful.ThroughputOption{
 		"WithClassify": {limitful.WithClassify(refusedIsThrottled)},
 		"WithSafety":   {limitful.WithSafety(func() (bool, bool) { return true, true })},
-		"WithAdaptive": {askFor(1), limitful.WithSynchronization(unusedScope{})},
+		"WithAdaptive": {askFor(1), limitful.WithSynchronization(newManualScope())},
 	} {
 		_, err := limitful.NewThroughputController(5, time.Second, limitful.SlidingWindow(), options...)
 		if !errors.Is(err, limitful.ErrInvalidConfig) {

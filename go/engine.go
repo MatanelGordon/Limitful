@@ -59,6 +59,9 @@ type domain struct {
 	arrivals uint64
 	load     QueueSnapshot // of all engines together
 	ceiling  *ceiling      // on their running jobs, or nil
+	// reserved counts the jobs that are not running but hold a slot of a scope,
+	// or may get one. The ceiling counts them too.
+	reserved int
 
 	closing   bool
 	stopGrace func() bool
@@ -311,7 +314,7 @@ func (e *engine) refuse(j *job, now time.Time) *Error {
 	if !j.deadline.IsZero() && now.After(j.deadline) {
 		return &Error{Kind: ErrDeadlineUnreachable}
 	}
-	if !j.deadline.IsZero() && e.credits != nil && e.credits.earliest(now, j.cost).After(j.deadline) {
+	if !j.deadline.IsZero() && e.credits != nil && e.desk == nil && e.credits.earliest(now, j.cost).After(j.deadline) {
 		return &Error{Kind: ErrDeadlineUnreachable}
 	}
 	if e.hasRoom(now, j.cost) || e.config.overflow == UnboundedWait {
@@ -369,7 +372,8 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 		}
 		answer := e.check(now, j.cost)
 		if !answer.ready {
-			if e.credits != nil && !j.delayed {
+			// Without a time, a job only waits for the scope's answer to others.
+			if e.credits != nil && !j.delayed && (e.desk == nil || !answer.at.IsZero()) {
 				j.delayed = true
 				if !answer.at.IsZero() {
 					j.delay = answer.at.Sub(now)

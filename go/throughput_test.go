@@ -130,7 +130,7 @@ func TestThroughputPacesABacklog(t *testing.T) {
 // TC-004: what the constructor refuses, by name.
 func TestThroughputRefusesInvalidConfiguration(t *testing.T) {
 	window := limitful.FixedWindow()
-	shared := limitful.WithSynchronization(struct{ limitful.SynchronizationScope }{})
+	shared := limitful.WithSynchronization(newManualScope())
 	for _, test := range []struct {
 		setting  string
 		limit    int
@@ -148,7 +148,7 @@ func TestThroughputRefusesInvalidConfiguration(t *testing.T) {
 		{"WithQuota", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithQuota(limitful.ManualQuota(1))}},
 		{"WithMinimumStartSpacing", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithMinimumStartSpacing(1)}},
 		{"WithSmooth", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithSmooth(true)}},
-		{"WithSynchronization", 1, time.Second, window, []limitful.ThroughputOption{shared}},
+		{"WithAdaptive", 1, time.Second, window, []limitful.ThroughputOption{shared, askFor(1)}},
 	} {
 		c, err := limitful.NewThroughputController(test.limit, test.per, test.strategy, test.options...)
 		if c != nil || !errors.Is(err, limitful.ErrInvalidConfig) || !strings.Contains(err.Error(), test.setting+": ") {

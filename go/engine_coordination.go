@@ -11,11 +11,10 @@ import (
 // it under the lock.
 type coordination struct {
 	*domain
-	scope   SynchronizationScope
-	hub     *eventHub
-	engines []*engine
-	begun   atomic.Bool
-	stop    func() // ends the scope's notifications
+	scope SynchronizationScope
+	hub   *eventHub
+	begun atomic.Bool
+	stop  func() // ends the scope's notifications
 
 	// Guarded by the lock.
 	looking bool // a goroutine looks at the scope's health
@@ -24,12 +23,27 @@ type coordination struct {
 	phase EventKind // the last announced; only the goroutine that looks uses it
 }
 
-// coordinate makes every start of e need a claim on scope. Each claim is template
-// with its own ID and Cost.
-func (e *engine) coordinate(scope SynchronizationScope, template SynchronizationClaim) *coordination {
-	c := &coordination{domain: e.domain, scope: scope, hub: e.hub, engines: []*engine{e}, phase: Recovered}
+// newCoordination connects the engines of d to scope. Each engine has to join,
+// and one call of listen starts the scope's notifications.
+func newCoordination(d *domain, scope SynchronizationScope, hub *eventHub) *coordination {
+	return &coordination{domain: d, scope: scope, hub: hub, phase: Recovered}
+}
+
+// join makes every start of e need a claim on the scope. Each claim is template
+// with its own ID and Cost. Unless e is new, the lock is held.
+func (c *coordination) join(e *engine, template SynchronizationClaim) {
 	e.desk = &claimDesk{coordination: c, template: template, most: math.MaxInt}
-	c.stop = scope.Notify(c.changed)
+}
+
+// listen must not run under the lock, and needs every engine to have joined that
+// the domain has by now.
+func (c *coordination) listen() { c.stop = c.scope.Notify(c.changed) }
+
+// coordinate connects the one engine of a controller to scope.
+func (e *engine) coordinate(scope SynchronizationScope, template SynchronizationClaim) *coordination {
+	c := newCoordination(e.domain, scope, e.hub)
+	c.join(e, template)
+	c.listen()
 	return c
 }
 
@@ -65,13 +79,22 @@ func (c *coordination) changed() {
 	c.look()
 }
 
-// retry lets every engine ask again about the jobs that were denied.
+// retry lets every engine ask again about the jobs that were denied. It looks at
+// every engine of the domain, so its cost grows with the number of groups.
 func (c *coordination) retry() {
 	var fx effects
 	c.Lock()
-	for _, e := range c.engines {
+	for e := range c.engines {
 		e.desk.heard++
 		e.desk.denied = denial{}
+	}
+	if c.ceiling != nil {
+		// All must be in line for the room under the ceiling before any gets it.
+		for e := range c.engines {
+			c.ceiling.enter(e, e.front(e.clock.Now(), &fx))
+		}
+	}
+	for e := range c.engines {
 		e.pump(e.clock.Now(), &fx)
 	}
 	c.Unlock()
@@ -150,6 +173,7 @@ type claimDesk struct {
 	// with many free slots would ask once for each of them whenever a single
 	// shared one becomes free.
 	asking, most int
+	cost         int // of those claims together
 	denied       denial
 	heard        uint64 // notifications so far
 }
@@ -163,7 +187,9 @@ type denial struct {
 
 // check says whether a claim for a job of this cost may be sent.
 func (d *claimDesk) check(now time.Time, cost int) eligibility {
-	if d.asking >= d.most {
+	// More credits than can be available at once are never granted at once.
+	tooMuch := d.template.Per > 0 && d.cost+cost > d.template.maxCost()
+	if d.asking >= d.most || d.asking > 0 && tooMuch {
 		return eligibility{}
 	}
 	if d.denied.cost > 0 && cost >= d.denied.cost && (d.denied.until.IsZero() || now.Before(d.denied.until)) {

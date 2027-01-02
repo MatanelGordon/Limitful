@@ -23,7 +23,7 @@ type claim struct {
 
 // full reports whether the ceiling lets no further job start. Without a ceiling
 // there is always room.
-func (c *ceiling) full() bool { return c != nil && c.domain.load.InFlight >= c.limit }
+func (c *ceiling) full() bool { return c != nil && c.domain.load.InFlight+c.domain.reserved >= c.limit }
 
 // offer takes j, which e's own gate would let start and which may be nil, and
 // gives the room under the ceiling to whoever is first in line.

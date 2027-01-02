@@ -29,6 +29,10 @@ sliding windows count the trailing period; a token bucket stores replenished
 credits up to its capacity. None limits outstanding callbacks. Smoothing,
 minimum spacing and optional quota are **additional** gates, not strategies.
 
+With [`WithSynchronization`](synchronization-provider.md#how-it-behaves), all
+instances on the same scope share the rate, and every start waits for the
+scope's answer. `EstimatedStartAt` then reports nothing.
+
 A sliding window is exact for 1024 distinct start times per period. A busier one
 may delay a job by up to 1/1024 of the period, and never starts one early.
 `ThroughputStrategy` has `Kind()`, which returns `FixedWindowKind`,
