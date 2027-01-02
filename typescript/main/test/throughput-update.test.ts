@@ -4,6 +4,7 @@ import {
   seconds,
   type ThroughputStrategy,
 } from "../src/index.js";
+import { randomFrom } from "./support/random.js";
 import { item } from "./support/tasks.js";
 import {
   FIXED,
@@ -245,11 +246,7 @@ describe("an update with a longer period or another strategy", () => {
   // INV-4 for time, with every start ever made on record
   it("never exceeds a sliding window that updates lead to", async () => {
     for (let seed = 1; seed <= 60; seed++) {
-      let state = seed;
-      const random = (below: number): number => {
-        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-        return Math.floor((state / 2_147_483_648) * below);
-      };
+      const random = randomFrom(seed);
       const pick = <T>(from: readonly [T, ...T[]]): T =>
         from[random(from.length)] ?? from[0];
       const { clock, controller, run, starts } = setup({
