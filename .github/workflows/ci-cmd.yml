@@ -1,0 +1,106 @@
+name: CI (cmd)
+
+on:
+  push:
+    paths:
+      - 'cmd/**'
+      - '.github/workflows/ci-cmd.yml'
+  pull_request:
+    paths:
+      - 'cmd/**'
+      - '.github/workflows/ci-cmd.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cmd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Must match the `wasm-bindgen` crate version pinned in cmd/engine/Cargo.toml.
+  WASM_BINDGEN_VERSION: 0.2.132
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: cmd
+    services:
+      # GitHub service containers exist on Linux runners only; macOS starts its own below
+      # and Windows skips the Redis tests (they skip when LIMITFUL_TEST_REDIS_URL is unset).
+      redis:
+        image: ${{ matrix.os == 'ubuntu-latest' && 'redis:7' || '' }}
+        ports:
+          - 6390:6379
+    env:
+      LIMITFUL_TEST_REDIS_URL: ${{ matrix.os != 'windows-latest' && 'redis://127.0.0.1:6390' || '' }}
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cmd/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # zizmor: ignore[superfluous-actions] pinned stable toolchain
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - name: Cache wasm-bindgen-cli
+        id: wbg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen*
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.wbg-cache.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+        shell: bash
+
+      - name: Start Redis (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install redis
+          redis-server --port 6390 --bind 127.0.0.1 --daemonize yes
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Lint (ESLint, clippy)
+        run: npm run lint
+
+      - name: Formatting (Prettier, rustfmt)
+        run: npm run format:check
+
+      - name: Engine tests
+        run: npm run test:engine
+
+      - name: Build (wasm and TypeScript)
+        run: npm run build
+
+      - name: Tests
+        run: npm test
+
+      - name: Pack and run the tarball without a Rust toolchain
+        shell: bash
+        run: node scripts/check-pack.mjs

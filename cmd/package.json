@@ -1,0 +1,67 @@
+{
+  "name": "@limitful/cmd",
+  "version": "0.0.0",
+  "description": "Run many commands under a hard concurrency limit, shared across PCs, or collapse bursts of changes into one run. Same behavior in bash, PowerShell, and cmd.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MatanelGordon/Limitful.git",
+    "directory": "cmd"
+  },
+  "homepage": "https://github.com/MatanelGordon/Limitful/tree/master/cmd#readme",
+  "bugs": {
+    "url": "https://github.com/MatanelGordon/Limitful/issues"
+  },
+  "keywords": [
+    "cli",
+    "concurrency",
+    "rate-limiting",
+    "xargs",
+    "parallel",
+    "retry"
+  ],
+  "type": "module",
+  "bin": {
+    "limitful": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist/",
+    "wasm/",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:ts": "tsc --project tsconfig.build.json && node scripts/postbuild.mjs",
+    "build": "npm run build:wasm && npm run build:ts",
+    "prepack": "npm run build",
+    "test": "vitest run --no-coverage",
+    "test:engine": "cargo test --manifest-path engine/Cargo.toml -j 2",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint . && cargo clippy --manifest-path engine/Cargo.toml --all-targets -j 2 -- -D warnings",
+    "format": "prettier --write . && cargo fmt --manifest-path engine/Cargo.toml",
+    "format:check": "prettier --check . && cargo fmt --manifest-path engine/Cargo.toml --check",
+    "clean": "node scripts/clean.mjs",
+    "ci": "npm run typecheck && npm run lint && npm run format:check && npm run test:engine && npm run build && npm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.0",
+    "@types/node": "^24.0.0",
+    "@types/picomatch": "^4.0.0",
+    "eslint": "^10.0.0",
+    "prettier": "^3.6.0",
+    "typescript": "~6.0.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^5.0.0"
+  },
+  "dependencies": {
+    "picomatch": "^4.0.7",
+    "redis": "^6.4.0",
+    "smol-toml": "^1.9.1"
+  }
+}
