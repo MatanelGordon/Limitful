@@ -5,7 +5,7 @@
 //! them after unlocking.
 
 mod admitted;
-mod alarm;
+pub(crate) mod alarm;
 mod callers;
 mod ceiling;
 mod credits;

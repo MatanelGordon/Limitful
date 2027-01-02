@@ -36,7 +36,7 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | A batch never exceeds its size or weight bound | The size and weight of the batch that is forming are kept as items come and go, from the stored weights, by pure steps that a test checks against a walk of the queue | `accumulator/plan.rs` |
 | `max_concurrent_batches` | A count of running batches, under the accumulator's lock | `accumulator/state.rs`, `accumulator/batching.rs` |
 | One result for each caller of a batch | One cell per item, settled once under the accumulator's lock | `accumulator/submit.rs`, `accumulator/correlate.rs` |
-| The accumulation window and the accumulator's timeouts | No timer task: each `Submit` future waits for its own item's moments on the runtime that polls it, and every step under the lock first catches up with what is over | `accumulator/submit.rs`, `accumulator/signals.rs` |
+| The accumulation window and the accumulator's timeouts | No timer task: each `Submit` future waits for its own item's moments on the runtime that polls it, with the alarm that a job's future uses, and every step under the lock first catches up with what is over | `engine/alarm.rs`, `accumulator/submit.rs`, `accumulator/signals.rs` |
 
 Limitful needs tokio for timers and `spawn`
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).

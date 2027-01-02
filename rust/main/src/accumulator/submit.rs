@@ -11,7 +11,7 @@ use std::{
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::{BoxFuture, CancelStage, Error};
+use crate::{CancelStage, Clock, Error, engine::alarm::Alarm};
 
 /// How an item ended for its caller.
 pub(super) enum Settled<T, E> {
@@ -179,9 +179,8 @@ pub(super) trait Home: Send + Sync {
     /// The moment `at`, which item `seq` was waiting for, has come.
     fn reached(&self, seq: u64, at: Instant);
 
-    /// A wait for `at` that belongs to the runtime this is called on, or
-    /// `None` outside a tokio runtime.
-    fn sleep_until(&self, at: Instant) -> Option<BoxFuture<'static, ()>>;
+    /// The clock that times the caller's waits.
+    fn clock(&self) -> &dyn Clock;
 }
 
 /// An item that the accumulator accepted.
@@ -219,8 +218,8 @@ enum Stage<T, E> {
     Waiting {
         entered: Entered<T, E>,
         cancelled: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
-        /// The wait for the item's next moment, made by the last poll.
-        sleep: Option<BoxFuture<'static, ()>>,
+        /// The wait for the item's next moment, on the runtime that polls.
+        alarm: Alarm,
     },
     Done,
 }
@@ -258,7 +257,7 @@ impl<T, E> Future for Submit<T, E> {
                     this.0 = Stage::Waiting {
                         entered,
                         cancelled: token.map(|token| Box::pin(token.cancelled_owned())),
-                        sleep: None,
+                        alarm: Alarm::default(),
                     };
                 }
                 Err(refusal) => return Poll::Ready(Err(refusal)),
@@ -269,13 +268,11 @@ impl<T, E> Future for Submit<T, E> {
             let Stage::Waiting {
                 entered,
                 cancelled,
-                sleep,
+                alarm,
             } = &mut this.0
             else {
                 return polled_after_completion();
             };
-            // A wait made by an earlier poll may belong to another runtime.
-            *sleep = None;
             let due = match entered.slot.poll(cx) {
                 Ok(taken) => return this.finish(taken),
                 Err(due) => due,
@@ -294,16 +291,10 @@ impl<T, E> Future for Submit<T, E> {
                     stage: CancelStage::Executing,
                 }));
             }
-            let Some(at) = due else {
+            // A wait that another runtime's poll made is made again here.
+            let (Some(at), true) = (due, alarm.poll(due, entered.home.clock(), cx)) else {
                 return Poll::Pending;
             };
-            let Some(mut wait) = entered.home.sleep_until(at) else {
-                return Poll::Pending;
-            };
-            if wait.as_mut().poll(cx).is_pending() {
-                *sleep = Some(wait);
-                return Poll::Pending;
-            }
             entered.home.reached(entered.seq, at);
         }
         // Still not settled: give way, and look again at once.

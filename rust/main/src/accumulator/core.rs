@@ -362,11 +362,7 @@ where
         });
     }
 
-    fn sleep_until(&self, at: Instant) -> Option<BoxFuture<'static, ()>> {
-        // The default clock waits on the runtime it is called on, and cannot
-        // wait outside one.
-        Handle::try_current()
-            .is_ok()
-            .then(|| self.clock.sleep_until(at))
+    fn clock(&self) -> &dyn Clock {
+        &*self.clock
     }
 }
