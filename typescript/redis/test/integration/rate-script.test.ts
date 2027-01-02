@@ -258,6 +258,9 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     per: number,
   ): ThroughputRule => ({ limit: 10, per: ms(per), strategy: { type } });
 
+  /** A new ID each time, because a repeated claim is granted at no cost. */
+  let claims = 0;
+
   /** Claims single credits under one rule until the script denies. */
   const claimAll = async (
     run: ReturnType<typeof scriptAt>,
@@ -265,7 +268,7 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     rule: ThroughputRule,
   ): Promise<number> => {
     for (let granted = 0; ; granted++) {
-      const id = `${epoch}/${granted}`;
+      const id = `${claims++}`;
       const [isGranted] = await run(
         "claim",
         "a",
@@ -466,6 +469,14 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         rule = { ...next, limit: 3 + random(6) };
       }
     }
+  });
+
+  // SP-015: a heartbeat can reach a Redis that has lost its data before a claim
+  it("ignores a rule that was replaced before the first start", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    await run("touch", "a", 1, encodeRule({ ...sliding, limit: 1 }));
+    expect(await claimAll(run, 2, sliding)).toBe(5);
   });
 
   // SP-015

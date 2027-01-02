@@ -30,7 +30,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "a51d7d93057e0a272c34dd39f1afe23b8accab44",
+  "ca83a90295858423f5e542121290578eebd5544e",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -422,7 +422,9 @@ if operation == 'claim' or operation == 'record' then
     state = { time = now, checked = now, last = 0, lastCost = 0, past = 0,
       pastAt = 0 }
     redis.call('DEL', LOG)
-    for wire in pairs(countUsers()) do inForce[wire] = fresh(wire) end
+    for wire, count in pairs(countUsers()) do
+      if count > 0 then inForce[wire] = fresh(wire) end
+    end
     if not next(inForce) then inForce[ARGV[5]] = fresh(ARGV[5]) end
   end
 elseif operation == 'touch' then
