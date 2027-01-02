@@ -125,3 +125,15 @@ def test_optional_seconds_passes_none_through() -> None:
     assert optional_seconds(None, "every") is None
     assert optional_seconds(timedelta(seconds=2), "every") == 2.0
     assert optional_seconds(0, "every", allow_zero=True) == 0.0
+
+
+async def test_an_early_wake_never_sleeps_less_than_the_clock_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A shorter sleep would fire at once on a coarse clock, and spin until it ticks.
+    monkeypatch.setattr("limitful._time._RESOLUTION", 0.015)
+    time = FakeLoopTime(monkeypatch, early_by=0.0001)
+
+    await LoopClock().sleep_until(101.0)
+
+    assert time.delays == [1.0, 0.015]
