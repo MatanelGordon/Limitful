@@ -3,6 +3,7 @@
 from collections.abc import Set as AbstractSet
 from typing import cast, get_args
 
+from .._errors import describe
 from ._types import Capability, SynchronizationScope
 
 # Every coordinated utility needs these: the outage rule divides by the last known
@@ -36,7 +37,7 @@ GROUPED_CAPABILITIES: frozenset[Capability] = LOOSE_CAPABILITIES | frozenset[Cap
 def _declared(capabilities: object, scope_name: str) -> AbstractSet[object]:
     if not isinstance(capabilities, AbstractSet):
         raise TypeError(
-            f"scope {scope_name!r} must declare its capabilities as a frozenset, "
+            f"scope {describe(scope_name)} must declare its capabilities as a frozenset, "
             f"got {type(capabilities).__name__}"
         )
     return cast("AbstractSet[object]", capabilities)
@@ -61,4 +62,4 @@ def require_capabilities(
     if missing:
         # In the order of the Literal, so the message is stable.
         names = ", ".join(repr(name) for name in get_args(Capability) if name in missing)
-        raise ValueError(f"{utility} requires {names} from scope {scope.name!r}")
+        raise ValueError(f"{utility} requires {names} from scope {describe(scope.name)}")

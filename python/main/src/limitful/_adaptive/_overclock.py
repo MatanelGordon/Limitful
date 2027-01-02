@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from numbers import Real
 
+from .._errors import describe
 from .._options import require_int
 from .._time import duration_seconds
 from ._values import (
@@ -71,7 +72,9 @@ def _judge(pressure: object) -> str | None:
         or not isinstance(pressure, Real)
         or not 0 <= float(pressure) <= 1
     ):
-        raise ValueError(f"safety must return a number from 0 to 1, or None; got {pressure!r:.40}")
+        raise ValueError(
+            f"safety must return a number from 0 to 1, or None; got {describe(pressure):.40}"
+        )
     return "safety-veto" if float(pressure) > _VETO_ABOVE else None
 
 
