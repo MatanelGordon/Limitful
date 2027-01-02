@@ -629,6 +629,37 @@ async fn cancel_pending_reaches_every_group() {
     assert_eq!(tenants.run("abrupt", ok()).await, Err(Error::Closed));
 }
 
+// DGC-023, OB-001: a shutdown that has begun is announced to its end, also
+// when the application has let go of every handle by then
+#[tokio::test]
+async fn closing_is_announced_after_the_last_handle_is_gone() {
+    let tenants = tenants(1).build().unwrap();
+    let events = record(&tenants);
+    let held = hold_in(&tenants.group("acme")).await;
+    tenants.close(Shutdown::Drain);
+    drop(tenants);
+    held.finish(()).await;
+    let closed = |event: &&ControllerEvent| matches!(event, ControllerEvent::ControllerStateChanged { to, .. } if *to == ControllerState::Closed);
+    assert_eq!(events.all().iter().filter(closed).count(), 1);
+}
+
+// OB-001: every listener given to the builder sees every event from the first
+// one: a second `on_event` does not replace the first
+#[tokio::test]
+async fn the_builder_keeps_every_listener() {
+    let (first, second) = (Log::default(), Log::default());
+    let (one, two) = (first.clone(), second.clone());
+    let tenants = tenants(1)
+        .on_event(move |event| one.push(event.clone()))
+        .on_event(move |event| two.push(event.clone()))
+        .build()
+        .unwrap();
+    tenants.run("acme", ok()).await.unwrap();
+    let seen = first.all().len();
+    assert!(seen >= 3, "a state change, a group and a job: {seen}");
+    assert_eq!(second.all().len(), seen);
+}
+
 // LC-011 for a controller that was never used: it closes at once
 #[tokio::test]
 async fn an_unused_controller_closes_at_once() {
