@@ -12,11 +12,33 @@ and the disagreement is a bug in this file.
 > TypeScript, Rust, Go, and Python have development scaffolds. See
 > [implementation status](./docs/testing.md#implementation-status) for tested cases.
 
+## Running heavy commands
+
+One build, test or other heavy command runs on a machine at a time, across every
+session, worktree and clone. Details: [scripts/README.md](./scripts/README.md).
+These rules bind every coding agent, every time:
+
+- **Run every heavy command through the `make` targets.** Dependency installs,
+  builds, tests, lint, type checks, formatting, coverage, fuzzing, benchmarks,
+  packaging and the docs harnesses each have a target (`make help`). For anything
+  else use `make locked CMD="..."`, or without `make`
+  `python scripts/heavy_lock run -- <command>`. Never call `dotnet`, `npm`,
+  `cargo`, `go`, `uv` or the like directly for such work, including the commands
+  written in a `GATES.md`.
+- **Run it once and let it wait.** A busy lock is not an error: the same
+  invocation retries until it gets the lock, then runs. Do not poll it, retry it
+  or start a second copy. Agent shells often cut off long foreground commands, so
+  run it in the background when a wait may be long.
+- **Never set or use `LIMITFUL_LOCK`.** It turns the lock and its caps off for the
+  owner's pipelines only. Likewise never set any `LIMITFUL_LOCK_*` variable, edit
+  or delete the lock file, or stop another session's command to get ahead.
+
 ## Where things are
 
 | You need | Read |
 | --- | --- |
 | The map of everything | [docs/README.md](./docs/README.md) |
+| Running builds and tests — the heavy-command lock | [scripts/README.md](./scripts/README.md) |
 | Component boundaries, invariants, composition, lifecycle | [docs/architecture.md](./docs/architecture.md) |
 | Defaults philosophy, functional conventions, policy vs mechanism | [docs/design-principles.md](./docs/design-principles.md) |
 | **Test behavior — the source of truth** | [docs/testing.md](./docs/testing.md) |

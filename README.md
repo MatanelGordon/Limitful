@@ -54,6 +54,10 @@ make test         # all five test runners
 Every aggregate target also has a language-specific form, such as
 `make test-csharp`, `make test-typescript`, or `make test-rust`.
 
+Only one of these heavy commands runs on a machine at a time; the others wait
+their turn. Run anything else that is heavy as `make locked CMD="..."`. See
+[scripts/README.md](./scripts/README.md).
+
 ## Documentation
 
 Start at **[docs/README.md](./docs/README.md)** — the documentation index and map.

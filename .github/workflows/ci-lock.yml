@@ -1,0 +1,41 @@
+name: ci-lock
+
+# The heavy-command lock's own tests, on the two systems it has to work on.
+
+on:
+  pull_request:
+    paths: ["Makefile", "scripts/**", ".github/workflows/ci-lock.yml"]
+  push:
+    branches: [master]
+    paths: ["Makefile", "scripts/**", ".github/workflows/ci-lock.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-lock-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # A runner has the machine to itself, so its make targets take no lock.
+  LIMITFUL_LOCK: "off"
+
+jobs:
+  test:
+    name: Lock tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Test the lock
+        shell: bash
+        run: make test-lock
