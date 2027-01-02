@@ -135,7 +135,9 @@ func explain(err error) string {
 
 **Queues are bounded.** 1024 jobs may wait unless `WithMaxQueued` says otherwise, and the
 next one is refused with `ErrQueueFull`. `WithOverflow(Wait)` and `WithMaxWaiting` let a
-number of callers wait for room instead. Queued jobs live in memory and do not survive
+number of callers wait for room instead. With `WithSynchronization` more jobs can be queued
+while the shared scope is being asked about them, up to as many as can run at once (for a
+rate, as can start at once). Queued jobs live in memory and do not survive
 the process.
 
 **Observing.** Limitful never logs. `WithObserver` calls your function for every event,

@@ -99,7 +99,7 @@ overflow, adaptive policy, synchronization and observer settings.
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `int` | required | Positive hard ceiling |
-| `WithMaxQueued` | `int` | 1024 | Finite backlog; zero or negative fails `New` with `ErrInvalidConfig`. [How to size it](controller.md#sizing-the-bounds) |
+| `WithMaxQueued` | `int` | 1024 | Finite backlog; zero or negative fails `New` with `ErrInvalidConfig`. [How to size it](controller.md#sizing-the-bounds). With `WithSynchronization` the queue [can hold more](synchronization-provider.md#how-it-behaves), up to `concurrency` |
 | `WithOverflow`, `WithMaxWaiting` | `Overflow`, `int` | `Reject`, absent | Optional bounded `Wait` |
 | `WithPreAdmissionTimeout`, `WithQueueWaitTimeout` | `time.Duration` | absent | Separate waits |
 | `WithExecutionTimeout` | `time.Duration` | none | Cancels the work's context |

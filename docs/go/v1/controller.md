@@ -259,6 +259,8 @@ when you know your service's numbers ([sizing](#sizing-the-bounds)); an
 invalid value fails `New` at startup with `ErrInvalidConfig` naming
 `WithMaxQueued`. Only a dynamic group's child has no default: its bound is a
 [required `MaxQueued(n)`](dynamic-group-controller.md#options-and-defaults).
+With `WithSynchronization` a queue
+[can hold more than its bound](synchronization-provider.md#how-it-behaves).
 
 ```go
 package examples

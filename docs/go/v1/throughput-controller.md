@@ -31,7 +31,9 @@ minimum spacing and optional quota are **additional** gates, not strategies.
 
 With [`WithSynchronization`](synchronization-provider.md#how-it-behaves), all
 instances on the same scope share the rate, and every start waits for the
-scope's answer. `EstimatedStartAt` then reports nothing.
+scope's answer. `EstimatedStartAt` then reports nothing. A cheaper job behind
+the front one may then start first, and the queue
+[can hold more than its bound](synchronization-provider.md#how-it-behaves).
 
 A sliding window is exact for 1024 distinct start times per period. A busier one
 may delay a job by up to 1/1024 of the period, and never starts one early.
@@ -49,7 +51,8 @@ started. Leave some room below a partner's strict limit.
 ### Charge by export size
 
 Reserve five credits for an expensive report. A cheaper queued item cannot
-skip the head merely because it fits.
+skip the head merely because it fits, except with
+[`WithSynchronization`](synchronization-provider.md#how-it-behaves).
 
 ```go
 package examples

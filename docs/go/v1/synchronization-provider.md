@@ -28,7 +28,13 @@ applies a finite local allocation and can temporarily overshoot as membership
 changes. Neither is a durable broker.
 
 A job waits for the scope's answer before it starts, and counts as queued
-meanwhile. Queues, priorities and timeouts stay local to each instance. The
+meanwhile. A denied one stays queued. So that a free slot or credit can be asked
+for, a job is taken into a full queue while every job in it still waits for an
+answer. The queue can therefore hold more than `WithMaxQueued` or `MaxQueued`
+says, if more jobs than that can be asked about at once: up to the concurrency
+of the controller or group, and for a rate up to its limit or, for a token
+bucket, its capacity. Queues, priorities and timeouts stay local to each
+instance. The
 advisory reads change too: `CanStartNow` knows only this instance's side, and
 `EstimatedStartAt` reports nothing, because another instance may take the slot.
 
@@ -37,16 +43,27 @@ scope, which counts the windows on its own clock. Only a deadline that has
 passed is refused ahead of time, and `CreditsLeft` counts the starts of this
 instance alone. If the scope fails altogether, for example because its provider
 was closed first, the controller goes on with the whole rate for itself and
-reports `Failed` events.
+reports `Failed` events. Several jobs can be asked about at once, so a cheaper
+job behind the front one may be granted, and start, while the front one is
+denied.
 
 A [grouped](grouped-rate-controller.md) or
 [dynamic group](dynamic-group-controller.md) controller uses one scope for all
 its groups. Each group claims under its name, together with
-`WithGlobalConcurrency`, so both hold over all instances. The name of a dynamic
-group is its key as `fmt.Sprint` writes it: every instance must write a key the
-same way, which rules out pointers, and keys written alike share one limit.
-After a notification the controller looks at all its groups, so that costs more
-the more groups there are.
+`WithGlobalConcurrency`, so both hold over all instances. After a notification
+the controller looks at all its groups and asks again for those that were
+denied, so each notification costs more, up to one claim for each of them, the
+more groups there are.
+
+The name of a dynamic group in the scope is its key as `fmt.Sprint` writes it:
+
+- Keys written alike share one limit. A `String` method that hides the value, as
+  one for secrets may, makes all keys one.
+- The key `""` shares with the ungrouped controllers on the same scope.
+- Every instance must write a key the same way. A pointer is written as an
+  address, which means nothing to another process.
+- The written key is part of the names of keys in a shared backend such as
+  Redis, so do not use a secret that is written in clear.
 
 The public `SynchronizationProvider` interface has these methods:
 
@@ -229,9 +246,9 @@ A claim carries a limit or a rate and nothing else, so these are refused with
 `ErrInvalidConfig` together with `WithSynchronization`: `WithQuota`,
 `WithMinimumStartSpacing`, `WithSmooth` and `WithAdaptive`. A grouping
 controller takes the scope itself, not its group policies, and then no group can
-have `WithAdaptive`. Workers and
-accumulators refuse `WithSynchronization` itself; give an accumulator a
-synchronized controller through [`WithController`](async-accumulator.md#composition).
+have `WithAdaptive`. `ParallelWorkers` refuses `WithSynchronization`, and the
+accumulators have no such option: give an accumulator a synchronized controller
+through [`WithController`](async-accumulator.md#composition).
 See the [requirement matrix](../../utilities/synchronization-provider.md#requirement-matrix).
 
 ## Errors and outcomes

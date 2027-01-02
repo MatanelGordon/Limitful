@@ -65,7 +65,8 @@
 //
 // Every queue is bounded, by 1024 jobs unless [WithMaxQueued] says otherwise. A
 // full one refuses the job with [ErrQueueFull], unless [WithOverflow] says to
-// wait. Queued jobs live in memory and do not survive the process.
+// wait. With [WithSynchronization] a queue can hold more than its bound, as
+// described there. Queued jobs live in memory and do not survive the process.
 //
 // # Errors
 //

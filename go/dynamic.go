@@ -38,11 +38,19 @@ type DynamicGroupController[I any, K comparable] struct {
 //
 // With [WithSynchronization], the limit or rate of each group and the limit of
 // [WithGlobalConcurrency] count for all controllers on the same scope together,
-// as described at [NewRateController] and [NewThroughputController]. Keys share a
-// limit across instances when [fmt.Sprint] writes them alike, so a key must be
-// written the same in every instance, which a pointer is not. A [ThroughputGroup]
-// then refuses the options that [NewThroughputController] refuses with a scope,
-// and no group can have [WithAdaptive].
+// as described at [NewRateController] and [NewThroughputController]. A
+// [ThroughputGroup] then refuses the options that [NewThroughputController]
+// refuses with a scope, and no group can have [WithAdaptive].
+//
+// The name of a group in the scope is its key as [fmt.Sprint] writes it, so:
+//
+//   - Keys that are written alike share one limit. A String method that hides
+//     the value, as one for secrets may, makes all keys one.
+//   - The key "" shares with the ungrouped controllers on the same scope.
+//   - A key must be written the same in every instance. A pointer is written as
+//     an address, which means nothing to another process.
+//   - The written key is part of the names of keys in a shared backend such as
+//     Redis, so do not use a secret that is written in clear.
 //
 // A group returns with the normal limit of its policy, so one that [WithAdaptive]
 // has lowered stays while the policy is raising it again, for up to five minutes

@@ -10,7 +10,8 @@ import (
 // WithMaxQueued bounds the number of admitted jobs waiting to start. The
 // default is 1024. Size it as concurrency × tolerable wait ÷ job latency. A
 // [DeferredRetryQueue] has no such jobs: there it bounds all unfinished ones,
-// those that run included.
+// those that run included. With [WithSynchronization] the queue can hold more
+// than this bound, as described there.
 func WithMaxQueued(n int) QueueBoundOption {
 	return option{"WithMaxQueued", positive(n), func(c *config) { c.maxQueued = n }}
 }
@@ -83,12 +84,29 @@ func WithObserver(observe func(Event)) ObservedOption {
 }
 
 // WithSynchronization shares the limit with every instance that uses the same
-// scope. Construction fails when the scope lacks a capability the utility
-// needs.
+// scope. [NewRateController], [NewThroughputController],
+// [NewGroupedRateController], [NewDynamicGroupController] and
+// [NewDynamicGroupControllerFunc] accept it. The groups of the last three take
+// the scope of their controller and none of their own. [NewParallelWorkers]
+// refuses it: call a synchronized controller inside the work. The accumulators
+// have no such option. Construction fails when the scope lacks a capability the
+// utility needs, or has no name.
 //
-// A claim carries a limit or a rate and nothing else, so a throughput
-// controller refuses it together with [WithQuota], [WithMinimumStartSpacing]
-// and [WithSmooth]: each instance would enforce those on its own.
+// It cannot be combined with [WithAdaptive], on a controller or on any of its
+// groups. A claim carries a limit or a rate and nothing else, so a throughput
+// controller or group also refuses it together with [WithQuota],
+// [WithMinimumStartSpacing] and [WithSmooth]: each instance would enforce those
+// on its own. The groups of [NewDynamicGroupControllerFunc] are checked when
+// they are made, and a refused one fails the job with
+// [ErrGroupResolutionFailed].
+//
+// A job is queued until the scope has answered for it, and stays queued when the
+// answer is no. So that a free slot or credit can be asked for, a job is taken
+// into a full queue while every job in it is still waiting for an answer. The
+// queue can therefore hold more than [WithMaxQueued] says: as many jobs as can
+// be asked about at once, if that is more. That is up to the concurrency of the
+// controller or group, and for a rate up to its limit or, for a token bucket,
+// its capacity.
 func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 	return option{"WithSynchronization", notNil(scope), func(c *config) { c.scope = scope }}
 }

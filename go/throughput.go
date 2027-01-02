@@ -138,7 +138,9 @@ func (c *ThroughputController) Do(ctx context.Context, fn func(context.Context) 
 
 // DoWith is [ThroughputController.Do] with options for this one job. A job that
 // costs more than is left waits for its credits, and the jobs behind it wait
-// too, however little they cost.
+// too, however little they cost. With [WithSynchronization] that is not so:
+// several jobs can be asked about at once, and a cheaper one behind may be
+// granted, and start, while the one in front is denied.
 //
 // It can also return an [*Error] of category [ErrInvalidJobOptions], for a Cost
 // that is not positive or that could never be available at once, or
