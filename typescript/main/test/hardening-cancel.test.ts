@@ -69,11 +69,20 @@ function setup(
   inTask: (victims: AbortController) => void,
 ): Setup {
   const overflow = { type: "wait", maxWaiting: 30 } as const;
+  // A short queue with callers waiting for a place, whatever the kind.
+  const queue = { maxQueued: 2, overflow } as const;
   const harness = new Harness(kind, {
-    options:
-      kind.name.includes("grouped") || kind.name.startsWith("dynamic")
+    options: kind.name.endsWith("grouped")
+      ? {
+          groups: {
+            a: { concurrency: 1, ...queue },
+            b: { concurrency: 2, ...queue },
+          },
+        }
+      : kind.name.startsWith("dynamic")
         ? {}
-        : { maxQueued: 2, overflow },
+        : queue,
+    configure: (make) => (key) => ({ ...make(key), ...queue }),
   });
   harness.mayEndTwice = variant.startsWith("retried");
   const victims = countedSignal();
