@@ -293,8 +293,12 @@ async fn caller(wires: Wires, i: u32, id: String, options: JobOptions) {
             // A caller that leaves: the future is dropped wherever it is.
             let mut job = pin!(limit.run_with(options, work));
             let _ = poll!(job.as_mut());
+            // Read before the test hears of this job: it moves time as soon as
+            // it has heard of all, and a sleep that began after its last move
+            // would never end.
+            let leaves_at = clock.now() + MS * (i % 13);
             submitted.send(()).ok();
-            clock.sleep_until(clock.now() + MS * (i % 13)).await;
+            clock.sleep_until(leaves_at).await;
             return;
         }
         0 | 5 => {
