@@ -70,3 +70,49 @@ func TestAdjustQuotaNeedsAQuota(t *testing.T) {
 	defer c.Close(limitful.Drain)
 	wantRefusal(t, c.AdjustQuota(1), limitful.ErrInvalidConfig, "")
 }
+
+// Jobs that one addition starts together announce what each of them left in the
+// order of their starts, so the last event is right.
+func TestCreditsAreAnnouncedInTheOrderOfTheStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const jobs = 50
+		var events recorder
+		c := newThroughput(t, 1000, time.Hour, limitful.FixedWindow(),
+			limitful.WithQuota(limitful.ManualQuota(0)), limitful.WithObserver(events.observe))
+		for range jobs {
+			submit(t.Context(), c, nothing)
+		}
+		synctest.Wait()
+		wantNil(t, c.AdjustQuota(jobs))
+		c.Close(limitful.Drain)
+		spent := events.of(limitful.CreditsSpent)
+		if len(spent) != jobs {
+			t.Fatalf("%d starts announced, want %d", len(spent), jobs)
+		}
+		for i, e := range spent {
+			if want := jobs - 1 - i; e.Current != want {
+				t.Fatalf("start %d left %d credits, want %d", i, e.Current, want)
+			}
+		}
+	})
+}
+
+// A delay that only AdjustQuota can end has no known length. Every other one is
+// positive.
+func TestUnknownDelayIsZero(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events recorder
+		c := newThroughput(t, 1, time.Second, limitful.FixedWindow(),
+			limitful.WithQuota(limitful.ManualQuota(2)), limitful.WithObserver(events.observe))
+		defer c.Close(limitful.CancelPending)
+		for range 3 {
+			submit(t.Context(), c, nothing)
+			synctest.Wait()
+		}
+		<-time.After(time.Hour)
+		delayed := events.of(limitful.EligibilityDelayed)
+		if len(delayed) != 2 || delayed[0].Duration != time.Second || delayed[1].Duration != 0 {
+			t.Errorf("delays announced as %+v, want one second and an unknown one", delayed)
+		}
+	})
+}

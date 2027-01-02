@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ type oracle struct {
 	now    int // nanoseconds since creation
 	tokens int // in 1/per credits
 	stored int // quota balance
-	paced  int // in 1/limit nanoseconds
+	paced  int // first nanosecond that the pace allows
 }
 
 type spent struct{ at, cost int }
@@ -82,7 +83,7 @@ func (o *oracle) used() int {
 }
 
 func (o *oracle) spaced() bool {
-	return (!o.smooth || o.now*o.limit >= o.paced) &&
+	return (!o.smooth || o.now >= o.paced) &&
 		(len(o.starts) == 0 || o.now >= o.starts[len(o.starts)-1].at+int(o.spacing))
 }
 
@@ -93,6 +94,18 @@ func (o *oracle) allows(cost int) bool {
 		fits = cost*int(o.per) <= o.tokens
 	}
 	return fits && o.spaced() && (o.quota.kind == 0 || cost <= o.stored)
+}
+
+// left returns the credits that the strategy and the quota hold now.
+func (o *oracle) left() int {
+	left := max(0, o.limit-o.used())
+	if o.strategy.kind == TokenBucketKind {
+		left = o.tokens / int(o.per)
+	}
+	if o.quota.kind != 0 {
+		left = min(left, o.stored)
+	}
+	return left
 }
 
 // restored says whether nothing is left of earlier starts.
@@ -107,20 +120,9 @@ func (o *oracle) start(cost int) {
 	if o.quota.kind != 0 {
 		o.stored -= cost
 	}
-	// A start within a nanosecond of its exact time keeps that time, so that
-	// rounding does not add up. A later one starts the schedule anew.
-	if len(o.starts) == 0 || (o.now-1)*o.limit >= o.paced {
-		o.paced = o.now * o.limit
-	}
-	o.paced += cost * int(o.per)
+	// Counted from the real start and rounded up to a whole nanosecond.
+	o.paced = o.now + (cost*int(o.per)+o.limit-1)/o.limit
 	o.starts = append(o.starts, spent{o.now, cost})
-}
-
-// resize changes the limit. What is still to be earned for the last start is
-// the same number of credits as before.
-func (o *oracle) resize(limit int) {
-	o.paced = o.now*limit + max(0, o.paced-o.now*o.limit)
-	o.limit = limit
 }
 
 // first returns the first time from now on at which is holds.
@@ -172,7 +174,7 @@ func compare(t *testing.T, script []byte) {
 		if next(6) == 0 {
 			limit := 1 + next(s.limit)
 			gate.resize(now, limit)
-			want.resize(limit)
+			want.limit = limit
 		}
 		if want.restored() != isRestored(gate, now) {
 			t.Fatalf("%+v\nstep %d at %d: restored is %v", s, step, want.now, !want.restored())
@@ -182,6 +184,9 @@ func compare(t *testing.T, script []byte) {
 				t.Fatalf("%+v\nstep %d at %d: restored at %v (%v), want %v (%v)", s, step, want.now, got, ok, at, known)
 			}
 		}
+		if got := gate.left(now); got != want.left() {
+			t.Fatalf("%+v\nstep %d at %d: %d credits left, want %d", s, step, want.now, got, want.left())
+		}
 		got := gate.check(now, cost)
 		at, known := want.first(func(o *oracle) bool { return o.allows(cost) })
 		ready := known && at.Equal(now)
@@ -190,7 +195,7 @@ func compare(t *testing.T, script []byte) {
 		}
 		// Nobody may prove that a job is late if a raise could still save it.
 		raised := *want
-		raised.resize(s.limit)
+		raised.limit = s.limit
 		if first, known := raised.first(func(o *oracle) bool { return o.allows(cost) }); known && first.Before(at) {
 			at = first
 		}
@@ -303,31 +308,48 @@ func backlog(gate *credits, jobs int) []time.Duration {
 	return starts
 }
 
-func TestRoundingDoesNotAddUp(t *testing.T) {
-	for _, test := range []struct {
-		setup
-		burst int // starts that do not wait
-	}{
-		{setup{limit: 3, per: time.Second, strategy: TokenBucket(2)}, 2},
-		{setup{limit: 3, per: time.Second, strategy: FixedWindow(), smooth: true}, 1},
-		{setup{limit: 7, per: time.Second, strategy: SlidingWindow(), smooth: true}, 1},
-	} {
-		// A third of a second is no whole number of nanoseconds. Each start is
-		// rounded up by itself, also the last of many.
-		for i, got := range backlog(test.gate(t), 300_000) {
-			waits := int64(max(0, i+1-test.burst))
-			limit := int64(test.limit)
-			if want := (waits*int64(test.per) + limit - 1) / limit; int64(got) != want {
-				t.Fatalf("%+v: start %d after %d ns, want %d", test.setup, i, got, want)
-			}
+// A third of a second is no whole number of nanoseconds. Each start of a bucket
+// is rounded up by itself, also the last of many.
+func TestRoundingDoesNotAddUpInABucket(t *testing.T) {
+	gate := setup{limit: 3, per: time.Second, strategy: TokenBucket(2)}.gate(t)
+	for i, got := range backlog(gate, 300_000) {
+		waits := int64(max(0, i-1)) // the first two do not wait
+		if want := (waits*int64(time.Second) + 2) / 3; int64(got) != want {
+			t.Fatalf("start %d after %d ns, want %d", i, got, want)
 		}
 	}
 }
 
-func TestPaceFinerThanANanosecond(t *testing.T) {
-	gate := setup{limit: 3_000_000_000, per: time.Second, strategy: FixedWindow(), smooth: true}.gate(t)
-	if got := backlog(gate, 3001)[3000]; got != time.Microsecond {
-		t.Errorf("start 3000 came after %v, want 1µs", got)
+// A smooth pace counts from the real start of the job before, in whole
+// nanoseconds and never early.
+func TestSmoothPaceCountsFromTheRealStart(t *testing.T) {
+	for _, test := range []struct {
+		limit int
+		want  []time.Duration
+	}{
+		{3, []time.Duration{0, 333_333_334, 666_666_668, 1_000_000_002}},
+		{3_000_000_000, []time.Duration{0, 1, 2, 3}},
+	} {
+		gate := setup{limit: test.limit, per: time.Second, strategy: FixedWindow(), smooth: true}.gate(t)
+		if got := backlog(gate, len(test.want)); !slices.Equal(got, test.want) {
+			t.Errorf("%d a second: started at %d, want %d", test.limit, got, test.want)
+		}
+	}
+}
+
+// A new limit counts from the next start on. The distance that the last start
+// has earned already stays.
+func TestSmoothPaceUnderANewLimit(t *testing.T) {
+	gate := setup{limit: 10, per: time.Second, strategy: TokenBucket(9), smooth: true}.gate(t)
+	gate.take(epoch, 1)
+	gate.resize(epoch, 5)
+	first := epoch.Add(100 * time.Millisecond)
+	if got := gate.check(epoch, 1); !got.at.Equal(first) {
+		t.Errorf("%+v right after the change, want %v", got, first)
+	}
+	gate.take(first, 1)
+	if got, want := gate.check(first, 1), first.Add(200*time.Millisecond); !got.at.Equal(want) {
+		t.Errorf("%+v after a start at the new limit, want %v", got, want)
 	}
 }
 
@@ -417,7 +439,7 @@ func TestExtremeLimitsAndPeriods(t *testing.T) {
 }
 
 // The log of a busy sliding window stays small. What it forgets makes a later
-// start at most 1/4096 of the period late, and never early.
+// start at most 1/1024 of the period late, and never early.
 func TestSlidingWindowRemembersABoundedNumberOfStarts(t *testing.T) {
 	const limit, per = 100_000, time.Second
 	gate := setup{limit: limit, per: per, strategy: SlidingWindow()}.gate(t)
@@ -427,7 +449,7 @@ func TestSlidingWindowRemembersABoundedNumberOfStarts(t *testing.T) {
 	for now := epoch; len(starts) < cap(starts); {
 		if answer := gate.check(now, 1); !answer.ready {
 			exact := starts[len(starts)-limit].Add(per)
-			if late := answer.at.Sub(exact); late < 0 || late > per/4096 {
+			if late := answer.at.Sub(exact); late < 0 || late > per/1024 {
 				t.Fatalf("start %d is %v later than the exact rule", len(starts), late)
 			}
 			now = answer.at
@@ -438,7 +460,7 @@ func TestSlidingWindowRemembersABoundedNumberOfStarts(t *testing.T) {
 		longest = max(longest, len(window.log))
 		now = now.Add(7 * time.Microsecond)
 	}
-	if longest > 2*4096+2 {
+	if longest > 2*1024+2 {
 		t.Errorf("the log grew to %d entries", longest)
 	}
 	for i := limit; i < len(starts); i++ {
