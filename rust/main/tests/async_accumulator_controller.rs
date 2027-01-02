@@ -497,3 +497,75 @@ async fn the_controller_sees_the_outcome_of_the_batch() {
     );
     assert_eq!(limit.snapshot().in_flight, 0);
 }
+
+// RAA-1, AA-019, D-180: when every queued item leaves, the wait at the controller is withdrawn, and a drain does not wait for the controller
+#[tokio::test(start_paused = true)]
+async fn an_emptied_queue_withdraws_the_wait_at_the_controller() {
+    let limit = RateController::builder(1).build().unwrap();
+    let _held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let pending = hand_over(&acc, [1]).await;
+    tokio::time::sleep(MS).await;
+    assert_eq!(limit.snapshot().queued, 1, "the batch waits");
+    drop(pending);
+    tokio::time::sleep(MS).await;
+    assert_eq!(limit.snapshot().queued, 0, "nothing is left to admit");
+    acc.close(Shutdown::Drain);
+    within(acc.closed(), "the drain of an empty accumulator").await;
+    assert!(probe.seen.all().is_empty(), "no batch was called");
+}
+
+// RAA-1, D-180: a withdrawn wait spends no credit of a throughput controller
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_emptied_while_it_waited_spends_no_credit() {
+    let second = Duration::from_secs(1);
+    let pace = ThroughputController::builder(1, second, ThroughputStrategy::FixedWindow)
+        .build()
+        .unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .controller(pace)
+        .build()
+        .unwrap();
+    let origin = Instant::now();
+    assert_eq!(acc.submit(1).await, Ok(2)); // the credit of the first second
+    let pending = hand_over(&acc, [2]).await;
+    tokio::time::sleep(100 * MS).await;
+    drop(pending);
+    tokio::time::sleep_until(origin + 1100 * MS).await;
+    assert_eq!(acc.submit(3).await, Ok(6));
+    assert_eq!(origin.elapsed(), 1100 * MS, "the credit was still there");
+}
+
+// RAA-1: a guard. The wait that was withdrawn ends without failing the batch that asked after it
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_wait_does_not_fail_the_batch_after_it() {
+    let limit = RateController::builder(1).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let first = hand_over(&acc, [1]).await;
+    tokio::time::sleep(MS).await;
+    drop(first);
+    let next = hand_over(&acc, [2]).await; // before the first wait has ended
+    tokio::time::sleep(MS).await;
+    held.finish(()).await;
+    assert_eq!(within(all(next), "batch 2").await, doubled([2]));
+    assert_eq!(probe.seen.all(), [vec![2]]);
+}

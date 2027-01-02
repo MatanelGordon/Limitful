@@ -432,8 +432,10 @@ where
     fn refused(&self, refusal: &Refusal) {
         let limits = &self.inner.limits;
         self.inner.commit_here(|state, effects| {
-            state.release(self.id);
-            state.refuse_batch(limits, refusal, effects);
+            // A wait that was withdrawn has no batch left to fail.
+            if state.release(self.id) {
+                state.refuse_batch(limits, refusal, effects);
+            }
             *lock(&self.stage) = Stage::Done;
         });
     }
@@ -450,7 +452,9 @@ where
                 state.panic_admission(limits, self.id, &message, effects);
             }),
             // Whatever is still due starts again, on a runtime that is left.
-            Stage::Admitting { .. } => inner.commit(|state, _| state.release(self.id)),
+            Stage::Admitting { .. } => {
+                inner.commit(|state, _| state.release(self.id));
+            }
             // Nothing of the batch has run: it starts again elsewhere.
             Stage::Ready(claim) => {
                 let stage = Arc::new(Mutex::new(Stage::Ready(claim)));

@@ -19,7 +19,7 @@ use crate::{
 /// Configures an [`AsyncAccumulator`].
 ///
 /// A batch bound and the accumulation interval are required, in any order:
-/// `build` exists only once [`max_batch_size`](Self::max_batch_size) or
+/// `build` compiles only once [`max_batch_size`](Self::max_batch_size) or
 /// [`weigh_by`](Self::weigh_by), and
 /// [`accumulation_interval`](Self::accumulation_interval), have been called.
 /// Every other option has a default.
@@ -38,9 +38,9 @@ use crate::{
 /// # Ok::<(), limitful::ConfigError>(())
 /// ```
 ///
-/// Without the interval there is no `build`:
+/// Without the interval `build` does not compile:
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use limitful::{AsyncAccumulator, Batch};
 ///
 /// let lookups = AsyncAccumulator::builder(|ids: Batch<u32>| async move {
@@ -50,9 +50,9 @@ use crate::{
 /// .build();
 /// ```
 ///
-/// Without a batch bound there is none either:
+/// Without a batch bound it does not either:
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use limitful::{AsyncAccumulator, Batch};
 /// use std::time::Duration;
 ///
@@ -63,9 +63,9 @@ use crate::{
 /// .build();
 /// ```
 ///
-/// Nor with neither:
+/// Nor with neither of the two:
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use limitful::{AsyncAccumulator, Batch};
 ///
 /// let lookups = AsyncAccumulator::builder(|ids: Batch<u32>| async move {
@@ -79,6 +79,37 @@ pub struct AccumulatorBuilder<I, T, E, Bound = Unset, Interval = Unset> {
     config: Config<I, T, E>,
     required: PhantomData<fn() -> (Bound, Interval)>,
 }
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::Set {}
+}
+
+/// Says that an [`AccumulatorBuilder`] has a batch bound.
+///
+/// Only [`Set`] implements it. It exists so that a `build()` without a bound
+/// is a compile error that names the options.
+#[diagnostic::on_unimplemented(
+    message = "`max_batch_size` or `weigh_by` is required, and this builder has neither yet",
+    label = "call `.max_batch_size(..)` or `.weigh_by(..)` before `.build()`",
+    note = "without a bound, a batch would take everything that is queued"
+)]
+pub trait BatchBoundIsSet: sealed::Sealed {}
+
+impl BatchBoundIsSet for Set {}
+
+/// Says that an [`AccumulatorBuilder`] has its `accumulation_interval`.
+///
+/// Only [`Set`] implements it. It exists so that a `build()` without the
+/// option is a compile error that names the option.
+#[diagnostic::on_unimplemented(
+    message = "`accumulation_interval` is required, and this builder has none yet",
+    label = "call `.accumulation_interval(..)` before `.build()`",
+    note = "it says how long a batch that is not full waits for more items"
+)]
+pub trait AccumulationIntervalIsSet: sealed::Sealed {}
+
+impl AccumulationIntervalIsSet for Set {}
 
 struct Config<I, T, E> {
     parts: Parts<I, T, E>,
@@ -384,7 +415,7 @@ where
     }
 }
 
-impl<I, T, E> AccumulatorBuilder<I, T, E, Set, Set>
+impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval>
 where
     I: Send + 'static,
     T: Send + 'static,
@@ -417,7 +448,11 @@ where
     /// let option = "accumulation_interval";
     /// assert!(matches!(no_window, Err(ConfigError::Invalid { option: o, .. }) if o == option));
     /// ```
-    pub fn build(self) -> Result<AsyncAccumulator<I, T, E>, ConfigError> {
+    pub fn build(self) -> Result<AsyncAccumulator<I, T, E>, ConfigError>
+    where
+        Bound: BatchBoundIsSet,
+        Interval: AccumulationIntervalIsSet,
+    {
         let config = self.config;
         let at_least_one = |option, value: usize| {
             if value == 0 {

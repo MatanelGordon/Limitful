@@ -67,6 +67,10 @@
 //! job was refused before it entered the queue. A builder that cannot be used
 //! returns a [`ConfigError`] from `build`.
 //!
+//! `?` converts an `Error<E>` into a boxed or `anyhow` error only when `E`
+//! implements [`std::error::Error`], which `Box<dyn Error>` and
+//! `anyhow::Error` themselves do not. [`Error`] shows the line they need.
+//!
 //! # Runtime model
 //!
 //! - **Work runs inline.** `run` polls your future in the task that awaits it,
@@ -153,8 +157,9 @@ mod typestate;
 mod wrap;
 
 pub use accumulator::{
-    AccumulatorBuilder, AccumulatorEvent, AccumulatorSnapshot, AsyncAccumulator, Batch,
-    BatchReason, Correlation, OverMaxPolicy,
+    AccumulatorBuilder, AccumulatorEvent, AccumulatorSnapshot, Affected, AsyncAccumulator, Batch,
+    BatchReason, Compensation, CompensationError, CompensationReason, Correlation, ItemOutcome,
+    OverMaxPolicy, Submit,
 };
 pub use clock::{BoxFuture, Clock, ManualClock, TokioClock};
 pub use controller::Controller;

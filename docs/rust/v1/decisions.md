@@ -994,9 +994,11 @@ work is resumed only in the task that awaits its `JobHandle`.
 - **One vocabulary everywhere.** Every utility and adapter returns the same
   enum, so a handler that maps `QueueFull` to 503 works for rate, throughput,
   grouped, and dynamic controllers, and for retry output.
-- **The simple path stays one `?`.** `Error<E>` implements `std::error::Error`,
-  so `?` converts it into `anyhow::Error` or `Box<dyn Error>` without a single
-  extra line.
+- **The simple path stays one `?`.** `Error<E>` implements `std::error::Error`
+  when `E` does, so `?` then converts it into `anyhow::Error` or `Box<dyn Error>`
+  without a single extra line. `Box<dyn Error>` and `anyhow::Error` do not
+  implement that trait, so an `E` of either type needs
+  [one `map_err`](./controller.md#when-your-error-is-boxed-or-anyhowerror).
 - **A shared failure is shared, not cloned.** A batch that fails fails for
   every caller at once; handing each of them the same `Arc<E>` as
   `BatchFailed` tells them it was the batch, not their item, and keeps

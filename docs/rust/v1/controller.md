@@ -99,7 +99,7 @@ impl Renderer {
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `id` | `impl Into<JobId>` | generated | Correlation id in events and snapshots. Not an idempotency key |
+| `id` | `impl Into<JobId>` | generated | Correlation id in events. Not an idempotency key |
 | `priority` | `i32` | `0` | A higher number starts first; equal priorities start first in, first out. So that low priorities cannot starve, the oldest queued job is started after at most 8 consecutive starts that overtook it. Order among *queued* work only; never bypasses a gate ([D-112](../../decisions.md#d-112-priority-is-optional-banded-and-protected-by-aging)) |
 | `cost` | `u32` | unset (counts as `1`) | `ThroughputController`: credits spent at launch, never refunded. Rate-limited controllers: see the table below ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)) |
 | `deadline` | `StartDeadline::within(Duration)` or `::at(tokio::time::Instant)` | none | Latest acceptable **start** ([D-115](../../decisions.md#d-115-deadline-aware-admission-rejects-at-submission-with-controller-bounded-accuracy)). `within(d)` is measured from each submission, so a cloned `JobOptions` restarts it for every job or retry attempt; `at(instant)` is one absolute budget shared by every job that carries it |
@@ -622,7 +622,7 @@ impl Crm {
 | `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch: `PreAdmission` if the job had not entered the queue (the token had already fired at submission, or the caller was waiting for room), `Queued` if it had. Or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
-| `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
+| `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys; `flatten` returns it too, for a batch error it cannot hand over | Yes (the batch ran) | `false` | No: a bug in the batch function |
 | `RetryExhausted { errors, ended_by }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, a failure that `Retry` declined to repeat followed earlier failures, or a refusal or a deadline ended it after an attempt may have run (`ended_by`) | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
 | `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
 
@@ -677,6 +677,63 @@ Configuration mistakes are a separate `ConfigError`, returned from `build()`.
 A panic in inline work unwinds through `run` into your task, exactly as it
 would without Limitful; the controller still releases the slot and reports
 `JobOutcome::Panicked`.
+
+### When your error is boxed or `anyhow::Error`
+
+Neither `Box<dyn Error + Send + Sync>` nor `anyhow::Error` implements
+`std::error::Error`, so with one of them as `E`, `Error<E>` does not either and
+`?` alone does not compile. For a boxed error the compiler says that
+`dyn Error + Send + Sync` is not `Sized`. Add one `map_err` that hands your own
+error back as it is and turns every other outcome into an error with its
+message:
+
+```rust
+use limitful::{Error, RateController, Shutdown};
+use std::future::Future;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+pub async fn boxed(
+    limit: &RateController,
+    call: impl Future<Output = Result<u32, BoxError>>,
+) -> Result<u32, BoxError> {
+    let answer = limit.run(call).await.map_err(|e| match e {
+        Error::Task(e) => e,
+        other => other.to_string().into(),
+    })?;
+    Ok(answer)
+}
+
+pub async fn with_anyhow(
+    limit: &RateController,
+    call: impl Future<Output = anyhow::Result<u32>>,
+) -> anyhow::Result<u32> {
+    let answer = limit.run(call).await.map_err(|e| match e {
+        Error::Task(e) => e,
+        other => anyhow::Error::msg(other.to_string()),
+    })?;
+    Ok(answer)
+}
+
+#[tokio::test]
+async fn your_error_comes_back_and_a_refusal_keeps_its_message() -> anyhow::Result<()> {
+    let limit = RateController::builder(1).build()?;
+    let failed = with_anyhow(&limit, async { Err(anyhow::anyhow!("declined")) }).await;
+    assert_eq!(failed.unwrap_err().to_string(), "declined");
+
+    limit.close(Shutdown::Drain);
+    let refused = boxed(&limit, async { Ok(1) }).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "closed: no new work is accepted"
+    );
+    Ok(())
+}
+```
+
+The outcome's variant is gone after this line, so match on it first where you
+need it. The messages of `RetryExhausted` and `BatchFailed` do not repeat your
+error: take it from `errors` or `error` first if the report should name it.
 
 ## Shed load early
 
@@ -871,21 +928,30 @@ one means and calls `close` itself. A sound default:
 | Signal | Meaning | Do |
 | --- | --- | --- |
 | `SIGTERM` | A deploy or a stop | `close(Shutdown::Drain)`, with a `graceful_shutdown_period` on the builder so that the drain ends before the platform kills the process |
-| `SIGINT` (Ctrl+C) | A person wants out | `close(Shutdown::Drain)`; on a second press, `close(Shutdown::CancelPending)` |
+| `SIGINT` (Ctrl+C) | A person wants out | `close(Shutdown::Drain)`; once a drain runs, after a first press or after `SIGTERM`, `close(Shutdown::CancelPending)` |
 | `SIGABRT` | The process is aborting | Nothing: it cannot be relied on to run your code |
 
 ```rust
 use limitful::{RateController, Shutdown};
 use std::time::Duration;
+use tokio::task::JoinSet;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let limit = RateController::builder(16)
         .graceful_shutdown_period(Duration::from_secs(20))
         .build()?;
-    // .. start serving through `limit` ..
+    // Your own tasks, which do their work through `limit`.
+    let mut tasks = JoinSet::new();
+    let shared = limit.clone();
+    tasks.spawn(async move {
+        let answer = shared.run(async { Ok::<_, std::io::Error>(()) }).await;
+        // .. store or send the answer ..
+    });
     stop_on_signal(&limit).await?;
     limit.closed().await;
+    // `closed` waits for the jobs, not for what your code does with their answers.
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -896,16 +962,15 @@ async fn stop_on_signal(limit: &RateController) -> std::io::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
-        // A deploy or a stop: queued and running jobs complete, within the grace period.
-        _ = terminate.recv() => limit.close(Shutdown::Drain),
-        _ = interrupt.recv() => {
-            limit.close(Shutdown::Drain);
-            tokio::select! {
-                () = limit.closed() => {}
-                // A second Ctrl+C: give up on the queue.
-                _ = interrupt.recv() => limit.close(Shutdown::CancelPending),
-            }
-        }
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    // Queued and running jobs complete, within the grace period.
+    limit.close(Shutdown::Drain);
+    tokio::select! {
+        () = limit.closed() => {}
+        // Ctrl+C during the drain: give up on the queue.
+        _ = interrupt.recv() => limit.close(Shutdown::CancelPending),
     }
     Ok(())
 }

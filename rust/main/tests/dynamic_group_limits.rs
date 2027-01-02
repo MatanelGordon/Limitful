@@ -184,6 +184,35 @@ fn the_bounds_must_be_real() {
     assert_eq!(invalid_option(no_slots), "global_concurrency");
 }
 
+// DGC-007, DGC-008: a value that is refused for meaning "no bound" is told so,
+// not that it is too small
+#[test]
+fn a_refused_maximum_is_not_called_too_small() {
+    let reason = |ttl, groups| {
+        let built = DynamicGroupController::builder(|_: &Key| GroupPolicy::rate(1).max_queued(1))
+            .idle_time_to_live(ttl)
+            .max_active_groups(groups)
+            .build();
+        built.expect_err("refused").to_string()
+    };
+    assert_eq!(
+        reason(Duration::MAX, 10),
+        "invalid `idle_time_to_live`: must be shorter than `Duration::MAX`: no value removes the bound"
+    );
+    assert_eq!(
+        reason(TTL, usize::MAX),
+        "invalid `max_active_groups`: must be less than `usize::MAX`: no value removes the bound"
+    );
+    assert_eq!(
+        reason(Duration::ZERO, 10),
+        "invalid `idle_time_to_live`: must be longer than zero: no value removes the bound"
+    );
+    assert_eq!(
+        reason(TTL, 0),
+        "invalid `max_active_groups`: must be at least 1: no value removes the bound"
+    );
+}
+
 // The Rust page: `.build()` checks a policy at startup, with the same rules
 // that otherwise apply when the child is created
 #[test]
