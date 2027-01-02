@@ -1,166 +1,26 @@
 //! Running an operation again when it fails.
 
+mod progress;
+mod types;
+
 use std::{
     fmt,
     future::{Future, poll_fn},
-    hash::{BuildHasher, RandomState},
     sync::Arc,
     task::Poll,
     time::Duration,
 };
 
-use tokio::time::Instant;
+use progress::{Call, Failed, Progress, is_terminal, may_have_run};
+use types::RandomFn;
+pub use types::{Attempt, OutcomeClass, RetryContext, RetryEvent};
 
-use crate::{
-    CancelStage, CancellationToken, Clock, ConfigError, Error, JobOptions, StartDeadline,
-    TimeoutStage, TokioClock,
-};
-
-/// What a failure means for whoever decides to repeat or slow down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OutcomeClass {
-    /// Not a failure after all. Not repeated.
-    Success,
-    /// The other side asked for fewer calls. Repeated.
-    Throttled,
-    /// The other side cannot keep up. Repeated.
-    Overloaded,
-    /// A failure that may pass by itself. Repeated.
-    TransientFailure,
-    /// The request is wrong, so repeating it cannot help. Not repeated.
-    CallerError,
-    /// Says nothing about the other side. Not repeated.
-    Ignore,
-}
-
-impl OutcomeClass {
-    fn repeats(self) -> bool {
-        matches!(
-            self,
-            Self::Throttled | Self::Overloaded | Self::TransientFailure
-        )
-    }
-}
-
-/// What a backoff function sees after a failed attempt.
-#[non_exhaustive]
-pub struct RetryContext<'a, E> {
-    /// The attempt that failed. The first one is `1`.
-    pub attempt: u32,
-    /// Why it failed.
-    pub error: &'a Error<E>,
-    /// Time since the first attempt began.
-    pub elapsed: Duration,
-    random: Option<&'a RandomFn>,
-}
-
-impl<E> RetryContext<'_, E> {
-    /// A random number from `0.0` up to, but not including, `1.0`, for spreading
-    /// waits out (jitter). Every call draws a new one.
-    ///
-    /// It comes from [`Retry::random`] when that is set, so a test can fix it.
-    /// It is in that range whatever the source returns.
-    ///
-    /// ```
-    /// use limitful::Retry;
-    /// use std::time::Duration;
-    ///
-    /// // 100 ms, then 200 ms, each shortened by up to half.
-    /// let policy = Retry::<std::io::Error>::with_backoff(|context| {
-    ///     let full = Duration::from_millis(100) * context.attempt;
-    ///     full.mul_f64(1.0 - context.random() / 2.0)
-    /// });
-    /// # let _ = policy;
-    /// ```
-    #[must_use]
-    pub fn random(&self) -> f64 {
-        in_range(self.random.map_or_else(random, |draw| draw()))
-    }
-}
-
-impl<E: fmt::Debug> fmt::Debug for RetryContext<'_, E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RetryContext")
-            .field("attempt", &self.attempt)
-            .field("error", &self.error)
-            .field("elapsed", &self.elapsed)
-            .finish_non_exhaustive()
-    }
-}
-
-/// One execution of the operation.
-#[derive(Debug, Clone)]
-pub struct Attempt {
-    /// The number of this attempt. The first one is `1`.
-    pub attempt: u32,
-    options: JobOptions,
-}
-
-impl Attempt {
-    /// The options given to [`Retry::run_with`]. Pass them on to the controller, so
-    /// that the token and the deadline reach this attempt.
-    #[must_use]
-    pub fn job_options(&self) -> JobOptions {
-        self.options.clone()
-    }
-}
-
-/// Something that happened during a retried operation.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum RetryEvent<'a, E> {
-    /// An attempt failed.
-    AttemptFailed {
-        /// The attempt. The first one is `1`.
-        attempt: u32,
-        /// How the failure was classified. It is [`OutcomeClass::Ignore`] when
-        /// `classify` was not asked, because the failure is terminal or the
-        /// operation was cancelled.
-        class: OutcomeClass,
-        /// The wait before the next attempt, or `None` if none follows.
-        next_delay: Option<Duration>,
-        /// The failure.
-        error: &'a Error<E>,
-        /// Time since the first attempt began.
-        elapsed: Duration,
-    },
-    /// An attempt succeeded.
-    Succeeded {
-        /// How many attempts it took.
-        attempts: u32,
-        /// Time since the first attempt began.
-        elapsed: Duration,
-    },
-    /// No attempt is left: the attempts or the schedule ran out.
-    Exhausted {
-        /// How many attempts were made.
-        attempts: u32,
-        /// Time since the first attempt began.
-        elapsed: Duration,
-    },
-    /// Retrying ended on a failure that is not repeated, on a cancellation, or on
-    /// the caller's deadline.
-    Stopped {
-        /// What ended the operation. The caller receives it as it is, or as the
-        /// last of [`Error::RetryExhausted`]: a declined failure after earlier
-        /// ones, and a refusal or a deadline once an attempt may have run.
-        error: &'a Error<E>,
-    },
-}
-
-impl<E> Clone for RetryEvent<'_, E> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<E> Copy for RetryEvent<'_, E> {}
+use crate::{Clock, ConfigError, Error, JobOptions, StartDeadline, TimeoutStage, TokioClock};
 
 type BackoffFn<E> = Arc<dyn Fn(&RetryContext<'_, E>) -> Duration + Send + Sync>;
 type Schedule = Box<dyn Iterator<Item = Duration> + Send>;
 type ClassifyFn<E> = Arc<dyn Fn(&Error<E>) -> OutcomeClass + Send + Sync>;
 type HookFn<E> = Arc<dyn Fn(&RetryEvent<'_, E>) + Send + Sync>;
-type RandomFn = dyn Fn() -> f64 + Send + Sync;
 
 enum Backoff<E> {
     Fixed(Duration),
@@ -232,7 +92,7 @@ impl<E> Clone for Backoff<E> {
 ///   attempts that ran. So [`Error::is_rejection`] is `true` for the result only
 ///   if no attempt started.
 /// - A cancellation is always a plain [`Error::Cancelled`]. Its stage is
-///   [`Executing`](CancelStage::Executing) once an attempt may have run.
+///   [`Executing`](crate::CancelStage::Executing) once an attempt may have run.
 ///
 /// Your `classify`, backoff, random and event functions run on the task that
 /// awaits the operation, and a panic in one of them unwinds into it.
@@ -417,7 +277,7 @@ impl<E> Retry<E> {
     /// Like [`run`](Self::run), and:
     ///
     /// - [`Error::Cancelled`] when the token fires or an attempt was cancelled.
-    ///   The stage is [`Executing`](CancelStage::Executing) once an attempt may
+    ///   The stage is [`Executing`](crate::CancelStage::Executing) once an attempt may
     ///   have run, whatever the cancelled attempt itself was doing. The errors of
     ///   earlier attempts are then in the events only.
     /// - [`Error::DeadlineUnreachable`] when an `at` deadline has passed before
@@ -631,130 +491,6 @@ impl<E> Retry<E> {
     }
 }
 
-/// What stays the same for every attempt of one operation.
-struct Call<'a> {
-    /// When the first attempt began.
-    began: Instant,
-    token: &'a CancellationToken,
-    /// The moment given to [`StartDeadline::at`], after which no attempt starts.
-    last_start: Option<Instant>,
-}
-
-/// An attempt that ended without a value.
-struct Failed<E> {
-    attempt: u32,
-    /// The attempt's own deadline.
-    deadline: Option<Instant>,
-    error: Error<E>,
-}
-
-/// What an operation has gathered so far.
-struct Progress<E> {
-    /// The failures that were repeated, oldest first.
-    errors: Vec<Error<E>>,
-    /// Whether some attempt may have run. From then on no result may say that
-    /// nothing started.
-    ran: bool,
-}
-
-impl<E> Default for Progress<E> {
-    fn default() -> Self {
-        Self {
-            errors: Vec::new(),
-            ran: false,
-        }
-    }
-}
-
-impl<E> Progress<E> {
-    /// The cancellation that ends the operation. `own_stage` is the stage of the
-    /// attempt that was cancelled itself, which counts while nothing may have run.
-    fn cancelled(&self, own_stage: Option<CancelStage>) -> Error<E> {
-        let stage = match own_stage {
-            _ if self.ran => CancelStage::Executing,
-            Some(stage) => stage,
-            None => CancelStage::PreAdmission,
-        };
-        Error::Cancelled { stage }
-    }
-
-    /// What the caller receives when `ending` ends the operation and says that its
-    /// own job never started: `ending` itself, or, once an attempt may have run,
-    /// every error with `ending` last.
-    fn unstarted(&mut self, ending: Error<E>) -> Error<E> {
-        if !self.ran {
-            return ending;
-        }
-        self.errors.push(ending);
-        self.exhausted()
-    }
-
-    /// Every error so far, as the result of the operation.
-    fn exhausted(&mut self) -> Error<E> {
-        let errors = std::mem::take(&mut self.errors);
-        Error::RetryExhausted { errors }
-    }
-}
-
-/// Whether the attempt that ended in `error` may have begun its work.
-fn may_have_run<E>(error: &Error<E>) -> bool {
-    match error {
-        Error::QueueFull
-        | Error::WaitingRoomFull
-        | Error::DeadlineUnreachable
-        | Error::AlreadyQueued { .. }
-        | Error::InvalidJobOptions { .. }
-        | Error::Closed
-        | Error::UnmatchedGroup { .. }
-        | Error::GroupCapacityReached { .. }
-        | Error::InvalidGroupConfiguration { .. }
-        | Error::TimedOut {
-            stage: TimeoutStage::PreAdmission | TimeoutStage::QueueWait,
-        }
-        | Error::Cancelled {
-            stage: CancelStage::PreAdmission | CancelStage::Queued,
-        } => false,
-        Error::RetryExhausted { errors } => errors.iter().any(may_have_run),
-        Error::TimedOut {
-            stage: TimeoutStage::Execution,
-        }
-        | Error::Cancelled {
-            stage: CancelStage::Executing,
-        }
-        | Error::ContractViolation { .. }
-        | Error::BatchFailed { .. }
-        | Error::Task(_) => true,
-    }
-}
-
-/// Whether a failure always ends the operation, unseen by `classify`.
-/// `missed_deadline`: the attempt's own deadline had passed when it failed.
-fn is_terminal<E>(error: &Error<E>, missed_deadline: bool) -> bool {
-    match error {
-        Error::Cancelled { .. }
-        | Error::Closed
-        | Error::DeadlineUnreachable
-        | Error::InvalidJobOptions { .. }
-        | Error::InvalidGroupConfiguration { .. }
-        | Error::ContractViolation { .. } => true,
-        // A controller reports a missed deadline like its own queue timeouts.
-        Error::TimedOut {
-            stage: TimeoutStage::PreAdmission | TimeoutStage::QueueWait,
-        } => missed_deadline,
-        Error::TimedOut {
-            stage: TimeoutStage::Execution,
-        }
-        | Error::QueueFull
-        | Error::WaitingRoomFull
-        | Error::AlreadyQueued { .. }
-        | Error::UnmatchedGroup { .. }
-        | Error::GroupCapacityReached { .. }
-        | Error::BatchFailed { .. }
-        | Error::RetryExhausted { .. }
-        | Error::Task(_) => false,
-    }
-}
-
 /// Lets other tasks run once. It needs no runtime of a certain kind.
 async fn give_way() {
     let mut gave_way = false;
@@ -766,25 +502,6 @@ async fn give_way() {
         Poll::Pending
     })
     .await;
-}
-
-/// Brings what a random source returned into `0.0..1.0`.
-fn in_range(draw: f64) -> f64 {
-    /// The largest `f64` below one.
-    const BELOW_ONE: f64 = 1.0 - f64::EPSILON / 2.0;
-    if draw.is_finite() {
-        draw.clamp(0.0, BELOW_ONE)
-    } else {
-        0.0
-    }
-}
-
-/// A number from `0.0` up to `1.0`. Good enough to spread retries; not for secrets.
-#[allow(clippy::cast_precision_loss)]
-fn random() -> f64 {
-    const BITS: u32 = 53;
-    let bits = RandomState::new().hash_one(0_u8) >> (u64::BITS - BITS);
-    bits as f64 / (1_u64 << BITS) as f64
 }
 
 impl<E> Default for Retry<E> {
