@@ -11,8 +11,9 @@ import (
 // DynamicGroupController gives every key its own limit and its own queue, for
 // keys that are known only at run time, such as tenants, API keys or addresses.
 // A key gets its group with its first job. A group that has been without work
-// for the idle time to live is removed when the controller is next used; one
-// with queued or running work never is.
+// for the idle time to live is removed when the controller is next used, or
+// instead of its next sample if it has a [WithSample] function. One with queued
+// or running work never is.
 //
 // The limits of the groups add up. [WithGlobalConcurrency] bounds the jobs
 // running in all groups together, as it does for a [GroupedRateController].
