@@ -105,30 +105,8 @@ impl Engine {
         if nobody_ahead && self.try_start(state, effects, seq) {
             return Ok(ticket);
         }
-        let mut swept = false;
-        let refusal = loop {
-            let refusal = match self.settings.overflow {
-                _ if state.queue.len() < state.max_queued => {
-                    self.enqueue(state, effects, seq);
-                    self.pump(state, effects);
-                    return Ok(ticket);
-                }
-                Overflow::Reject => Error::QueueFull,
-                Overflow::Wait { max_waiting } if state.waiting.len() >= max_waiting => {
-                    Error::WaitingRoomFull
-                }
-                Overflow::Wait { .. } | Overflow::UnboundedWait => {
-                    self.park(state, effects, seq);
-                    return Ok(ticket);
-                }
-            };
-            // A job that was cancelled or ran out of time will never run, though its
-            // caller may not have taken it out yet: it does not hold a place.
-            if swept || !self.drop_stale(state, effects) {
-                break refusal;
-            }
-            swept = true;
-            self.pump(state, effects);
+        let Err(refusal) = self.find_place(state, effects, seq) else {
+            return Ok(ticket);
         };
         // It was never queued and never waited: only its runtime knows of it.
         if let Some(job) = state.jobs.remove(&seq) {
@@ -147,6 +125,40 @@ impl Engine {
         self.pump(state, effects);
         let (id, name) = (ticket.job_id.clone(), ticket.task_name.clone());
         Err(self.reject(state, id, name, refusal))
+    }
+
+    /// Queues or parks the admitted job, or says why there is no place for it.
+    fn find_place(
+        &self,
+        state: &mut State,
+        effects: &mut Effects,
+        seq: u64,
+    ) -> Result<(), Refusal> {
+        let mut swept = false;
+        loop {
+            let refusal = match self.settings.overflow {
+                _ if state.queue.len() < state.max_queued => {
+                    self.enqueue(state, effects, seq);
+                    self.pump(state, effects);
+                    return Ok(());
+                }
+                Overflow::Reject => Error::QueueFull,
+                Overflow::Wait { max_waiting } if state.waiting.len() >= max_waiting => {
+                    Error::WaitingRoomFull
+                }
+                Overflow::Wait { .. } | Overflow::UnboundedWait => {
+                    self.park(state, effects, seq);
+                    return Ok(());
+                }
+            };
+            // A job that was cancelled or ran out of time will never run, though its
+            // caller may not have taken it out yet: it does not hold a place.
+            if swept || !self.drop_stale(state, effects) {
+                return Err(refusal);
+            }
+            swept = true;
+            self.pump(state, effects);
+        }
     }
 
     /// Everything that can refuse a job before the queue is looked at. Returns
