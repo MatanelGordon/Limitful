@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CancelStage, Error, Run,
-    engine::{Admission, Request},
+    engine::{Admission, Request, Watch},
     error::Refusal,
 };
 
@@ -26,6 +26,9 @@ use crate::{
 pub struct JobHandle<T, E> {
     task: JoinHandle<Result<Result<T, E>, Refusal>>,
     cancellation: CancellationToken,
+    /// How to tell what the job came to if its task is lost with its runtime:
+    /// by looking at the job, or the refusal it got at submission.
+    lost: Result<Watch, Refusal>,
 }
 
 impl<T, E> JobHandle<T, E> {
@@ -57,9 +60,11 @@ impl<T, E> Future for JobHandle<T, E> {
             Ok(Err(refusal)) => Poll::Ready(Err(refusal.widen())),
             Err(error) => match error.try_into_panic() {
                 Ok(panic) => resume_unwind(panic),
-                // Only a runtime shutting down stops the task from outside.
-                Err(_) => Poll::Ready(Err(Error::Cancelled {
-                    stage: CancelStage::Executing,
+                // Only a runtime shutting down stops the task from outside. The
+                // job was cancelled where it stood: a queued one never ran.
+                Err(_) => Poll::Ready(Err(match &self.lost {
+                    Ok(watch) => watch.left().widen(),
+                    Err(refusal) => refusal.clone().widen(),
                 })),
             },
         }
@@ -93,11 +98,21 @@ where
     request.options.cancellation = Some(cancellation.clone());
     let mut run = Box::pin(Run::new(admission, request, work));
     let submitted = run.as_mut().submit();
+    let lost = match &submitted {
+        Ok(()) => run.watch().ok_or(Refusal::Cancelled {
+            stage: CancelStage::Executing,
+        }),
+        Err(refusal) => Err(refusal.clone()),
+    };
     let task = runtime.spawn(async move {
         match submitted {
             Ok(()) => poll_fn(|cx| run.as_mut().poll_outcome(cx)).await,
             Err(refusal) => Err(refusal),
         }
     });
-    JobHandle { task, cancellation }
+    JobHandle {
+        task,
+        cancellation,
+        lost,
+    }
 }

@@ -6,7 +6,10 @@ use crate::{
     Clock, ConfigError, Controller, ControllerEvent, ControllerState, JobOptions, SampleContext,
     Shutdown, Subscription, TokioClock,
     builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
-    controller::{admission_methods, sealed::Sealed},
+    controller::{
+        admission_methods,
+        sealed::{Sealed, Token},
+    },
     engine::{Admission, Engine, Gate, Sampler},
     events::{Hub, Listener},
 };
@@ -71,6 +74,7 @@ impl RateController {
     /// The controller's state now, as a value that never changes.
     #[must_use]
     pub fn snapshot(&self) -> RateSnapshot {
+        // One lock, and none of the caller's code: the values are of one moment.
         let reading = self.engine.read();
         let (concurrency, effective_concurrency) = self.engine.with_gate(|gate, _| match gate {
             Gate::Slots { limit, effective } => (*limit, *effective),
@@ -116,11 +120,11 @@ impl RateController {
 
 impl Sealed for RateController {
     #[allow(private_interfaces)]
-    fn admission(&self) -> Arc<dyn Admission> {
+    fn admission(&self, _: Token) -> Arc<dyn Admission> {
         Arc::clone(&self.engine) as Arc<dyn Admission>
     }
 
-    fn estimate(&self, options: &JobOptions) -> Option<Duration> {
+    fn estimate(&self, options: &JobOptions, _: Token) -> Option<Duration> {
         // A slot frees when your work ends, which nobody can compute.
         self.engine.estimate(options)
     }
