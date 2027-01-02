@@ -114,16 +114,16 @@ async function simulate(
   });
   const { events } = recordEvents(controller);
   const starts: Start[] = [];
+  const submitted: number[] = [];
   const run = controller.wrap(({ cost }: { cost: number }) => {
     const { effectiveLimit: effective } = controller.snapshot();
     starts.push({ at: clock.now(), cost, effective });
   });
   const hasCosts = random(3) === 0;
-  let submitted = 0;
   const submit = (jobs: number): void => {
     for (let turn = 0; turn < jobs; turn++) {
       const cost = hasCosts && random(8) === 0 ? random(CAPACITY) + 1 : 1;
-      submitted++;
+      submitted.push(clock.now());
       void run({ cost }, { cost });
     }
   };
@@ -156,8 +156,9 @@ async function simulate(
     (it): it is Change => it.type === "capacity-changed",
   );
   expect(controller.snapshot().queued).toBe(0);
-  expect(starts).toHaveLength(submitted);
-  return { changes, cooldown, overclockFor, per, starts };
+  expect(starts).toHaveLength(submitted.length);
+  const isPlain = !hasCosts && !smooth;
+  return { changes, cooldown, isPlain, overclockFor, per, starts, submitted };
 }
 
 type History = Awaited<ReturnType<typeof simulate>>;
@@ -180,9 +181,10 @@ function expectWindows(history: History, isFixed: boolean): void {
   const { changes, per, starts } = history;
   const raises = changes
     .filter((it) => it.effectiveCapacity > it.previousCapacity)
-    .map(({ occurredAt: at, previousCapacity: from }): Raise => ({
+    .map(({ occurredAt: at, previousCapacity }): Raise => ({
       at,
-      from,
+      // Up to nominal the credits are free at once. The rest is held back.
+      from: Math.max(previousCapacity, NOMINAL),
       // Starts at the moment of the raise may come before or after it.
       spent: spentAt(history, isFixed, at),
     }));
@@ -201,6 +203,24 @@ function expectWindows(history: History, isFixed: boolean): void {
       );
     }
   }
+}
+
+/** A return to nominal starts all that nominal allows, if so much is queued. */
+function expectRecovery(history: History, isFixed: boolean): number {
+  const { changes, isPlain, starts, submitted } = history;
+  if (!isPlain) return 0;
+  const recoveries = changes.filter(
+    (it) =>
+      it.previousCapacity < NOMINAL &&
+      it.effectiveCapacity >= NOMINAL &&
+      submitted.filter((at) => at <= it.occurredAt).length >
+        starts.filter(({ at }) => at <= it.occurredAt).length,
+  );
+  for (const { occurredAt: at } of recoveries) {
+    const spent = spentAt(history, isFixed, at);
+    expect(spent, `recovery at ${at}`).toBeGreaterThanOrEqual(NOMINAL);
+  }
+  return recoveries.length;
 }
 
 /** Repeats the history on the simplest possible bucket. */
@@ -255,7 +275,9 @@ describe.each(KINDS)("random loads on a $name", (kind) => {
     Array.from({ length: 6 }, (_, seed) => ({ length, per, seed: seed + 1 })),
   );
 
-  // AC-011, AC-015, AC-017, AC-026
+  let recoveries = 0;
+
+  // AC-011, AC-015, AC-016, AC-017, AC-026
   it.each(cases)("keeps every bound per $length (seed $seed)", async (it) => {
     const isOnTime = it.seed % 3 !== 0;
     const history = await simulate(
@@ -266,7 +288,14 @@ describe.each(KINDS)("random loads on a $name", (kind) => {
     );
     const { type } = kind.strategy;
     if (type === "token-bucket") expectBucket(history);
-    else expectWindows(history, type === "fixed-window");
+    else {
+      expectWindows(history, type === "fixed-window");
+      recoveries += expectRecovery(history, type === "fixed-window");
+    }
     expectTimeBox(history, isOnTime);
+  });
+
+  it.runIf(kind.name.match(/^(sliding|fixed)/))("has seen recoveries", () => {
+    expect(recoveries).toBeGreaterThan(0);
   });
 });

@@ -209,9 +209,9 @@ export function createThroughputController(
         policy: options.adaptive,
         ceiling: rule.limit,
         rule,
-        setCapacity: (capacity, now) => {
+        setCapacity: (capacity, now, nominal) => {
           if (capacity > gate.meter.limit) spendRate.raised(now);
-          gate.meter.setLimit(capacity, now);
+          gate.meter.setLimit(capacity, now, nominal);
         },
         onResume: (now) => spendRate.restart(gate.spentCredits, now),
         used: (now) =>
@@ -404,7 +404,10 @@ export class ThroughputGate implements Gate {
   trial(now: number, atCeiling = false): ThroughputMeter {
     const copy = this.meter.clone(now);
     const { limit } = copy.rule;
-    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now, true);
+    if (atCeiling && copy.limit < limit) {
+      // The best that may happen, so that a refused deadline is certain.
+      copy.setLimit(limit, now, limit);
+    }
     return copy;
   }
 }

@@ -41,7 +41,8 @@ export type AdaptiveLimit = Readonly<{
   ceiling: number;
   /** Left out if time plays no part in the limit. */
   rule?: Pick<ThroughputRule, "per" | "strategy">;
-  setCapacity: (capacity: number, now: number) => void;
+  /** `nominal` is safe at any time, so a return to it takes effect at once. */
+  setCapacity: (capacity: number, now: number, nominal: number) => void;
   /** Work arrived after a time without samples. */
   onResume?: (now: number) => void;
   used: (now: number) => number;
@@ -90,7 +91,7 @@ export class Adaptation {
     this.#policyState = policy.initialState ?? {};
     const { per, strategy } = limit.rule ?? {};
     this.warnings = policy.check?.({ ceiling, per, strategy }) ?? [];
-    limit.setCapacity(this.effective, clock.now());
+    limit.setCapacity(this.effective, clock.now(), this.#rules.nominal);
   }
 
   get effective(): number {
@@ -200,7 +201,7 @@ export class Adaptation {
       this.#rules,
       now,
     );
-    this.#limit.setCapacity(nominal, now);
+    this.#limit.setCapacity(nominal, now, nominal);
     this.#emitChange(previous, {});
   }
 
@@ -363,7 +364,7 @@ export class Adaptation {
     if (next.effective !== previous) {
       const now = this.#clock.now();
       scheduler.reconfigure(
-        () => this.#limit.setCapacity(next.effective, now),
+        () => this.#limit.setCapacity(next.effective, now, this.#rules.nominal),
         () => this.#change(previous, cause),
       );
     } else if (rejected !== undefined) {
@@ -392,7 +393,7 @@ export class Adaptation {
       this.#rules,
       now,
     );
-    this.#limit.setCapacity(nominal, now);
+    this.#limit.setCapacity(nominal, now, nominal);
     this.#emitChange(previous, {});
   }
 

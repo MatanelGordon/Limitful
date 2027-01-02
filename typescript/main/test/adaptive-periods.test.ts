@@ -62,27 +62,54 @@ describe("a raise", () => {
     },
   );
 
-  // AC-026
-  it("gives back no credits when capacity only dipped", async () => {
-    const control = manualPolicy({}, set(5));
-    const { clock, controller, load, starts } = throughputSetup(
-      control.policy,
-      { per: minutes(1) },
+  // AC-010, AC-016
+  it.each(WINDOWS)(
+    "gives the credits of nominal back at once per $name of a $strategy.type",
+    async ({ per, strategy }) => {
+      const control = manualPolicy(
+        { nominal: 20, enterAfter: seconds(1), overclockFor: minutes(600) },
+        set(5),
+      );
+      const { clock, controller, load, starts } = throughputSetup(
+        control.policy,
+        { per, strategy },
+      );
+      load(3);
+      await clock.advance(1_000);
+      expect(controller.snapshot().availableCredits).toBe(2);
+      load(100);
+      control.propose = () => NOMINAL;
+      await clock.advance(1_000);
+      expect(starts).toHaveLength(20);
+      // Above nominal nothing is given back, also in one step from below it.
+      control.propose = () => set(5);
+      await clock.advance(1_000);
+      control.propose = () => set(30);
+      await clock.advance(2_000);
+      expect(controller.snapshot()).toMatchObject({
+        effectiveLimit: 30,
+        availableCredits: 0,
+      });
+      expect(starts).toHaveLength(20);
+    },
+  );
+
+  it("holds back only the part above nominal", async () => {
+    const control = manualPolicy(
+      { nominal: 20, enterAfter: seconds(1) },
+      set(5),
     );
+    const { clock, controller, load } = throughputSetup(control.policy, {
+      per: minutes(10),
+    });
     load(3);
     await clock.advance(1_000);
-    expect(controller.snapshot().availableCredits).toBe(2);
-    control.propose = () => NOMINAL;
-    load(10);
-    await clock.advance(1_000);
+    control.propose = () => set(30);
+    await clock.advance(2_000);
     expect(controller.snapshot()).toMatchObject({
       effectiveLimit: 30,
-      availableCredits: 0,
+      availableCredits: 17,
     });
-    expect(starts).toHaveLength(5);
-    await clock.advance(60_000);
-    expect(starts).toHaveLength(13);
-    expect(controller.snapshot().availableCredits).toBe(22);
   });
 
   // JO-018

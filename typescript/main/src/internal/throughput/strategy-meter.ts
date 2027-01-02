@@ -16,7 +16,7 @@ type StrategyRule = Pick<ThroughputRule, "limit" | "per" | "strategy">;
  * same calls always give the same answers.
  *
  * `limit` may be lowered and raised again below the rule's own limit. As with
- * a new rule, a raise makes no credit available that was not available before.
+ * a new rule, a raise holds back what it adds, but only above `freeUpTo`.
  * A job that costs more than a lowered limit starts once nothing else counts.
  */
 export interface StrategyMeter {
@@ -33,8 +33,8 @@ export interface StrategyMeter {
   /** The start at `spentAt` happened. Left out by meters that do not need to know. */
   confirm?(cost: number, spentAt: number): void;
   usage(now: number): Usage;
-  /** With `isTrial`, all that a raise adds can be spent at once: the best that may happen. */
-  setLimit(limit: number, now: number, isTrial?: boolean): void;
+  /** What a raise adds up to `freeUpTo` can be spent at once. */
+  setLimit(limit: number, now: number, freeUpTo?: number): void;
   /** A copy to try starts on, which is cheap. It is valid until this meter changes. */
   clone(): StrategyMeter;
   /**
@@ -181,10 +181,11 @@ class FixedWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number, now: number, isTrial = false): void {
+  setLimit(limit: number, now: number, freeUpTo = 0): void {
+    this.#limit = Math.max(this.#limit, Math.min(limit, freeUpTo));
     const before = this.usage(now);
     this.#limit = limit;
-    if (!isTrial) holdBack(this, limit, before, now);
+    holdBack(this, limit, before, now);
   }
 
   clone(): FixedWindow {
@@ -319,10 +320,11 @@ class SlidingWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number, now: number, isTrial = false): void {
+  setLimit(limit: number, now: number, freeUpTo = 0): void {
+    this.#limit = Math.max(this.#limit, Math.min(limit, freeUpTo));
     const before = this.usage(now);
     this.#limit = limit;
-    if (!isTrial) holdBack(this, limit, before, now);
+    holdBack(this, limit, before, now);
   }
 
   clone(): SlidingWindow {

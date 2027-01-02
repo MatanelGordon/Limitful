@@ -124,9 +124,10 @@ export class ThroughputMeter {
     );
   }
 
-  setLimit(limit: number, now: number, isTrial = false): void {
+  /** What a raise adds above `freeUpTo` is held back, so that it causes no burst. */
+  setLimit(limit: number, now: number, freeUpTo?: number): void {
     this.#limit = limit;
-    this.#strategy.setLimit(limit, now, isTrial);
+    this.#strategy.setLimit(limit, now, freeUpTo);
   }
 
   /**
