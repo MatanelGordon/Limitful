@@ -559,3 +559,38 @@ fn handles_and_futures_have_the_auto_traits_users_rely_on() {
     let _ = waits_are_send;
     let _ = clone_without_clone_items;
 }
+
+// RS-004: every public type is re-exported at the crate root. This list is the
+// ones that `limitful::accumulator` also holds, so a missing one fails to build
+#[test]
+fn the_accumulator_types_are_at_the_crate_root() {
+    use limitful::{
+        Affected, Compensation, CompensationError, CompensationReason, ItemOutcome, Submit,
+    };
+    fn same<T>(_: Option<T>, _: Option<T>) {}
+    type E = std::io::Error;
+    same(
+        None::<Affected<u8, u8, E>>,
+        None::<limitful::accumulator::Affected<u8, u8, E>>,
+    );
+    same(
+        None::<Compensation<u8, u8, E>>,
+        None::<limitful::accumulator::Compensation<u8, u8, E>>,
+    );
+    same(
+        None::<CompensationError>,
+        None::<limitful::accumulator::CompensationError>,
+    );
+    same(
+        None::<CompensationReason>,
+        None::<limitful::accumulator::CompensationReason>,
+    );
+    same(
+        None::<ItemOutcome<u8, E>>,
+        None::<limitful::accumulator::ItemOutcome<u8, E>>,
+    );
+    same(
+        None::<Submit<u8, E>>,
+        None::<limitful::accumulator::Submit<u8, E>>,
+    );
+}

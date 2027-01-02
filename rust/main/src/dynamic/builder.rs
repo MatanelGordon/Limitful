@@ -222,17 +222,23 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
         Ttl: IdleTimeToLiveIsSet,
         Max: MaxActiveGroupsIsSet,
     {
-        let unbounded = |option, lowest: &str| {
-            let reason = format!("must be {lowest}, and no value removes the bound");
+        let unbounded = |option, required: &str| {
+            let reason = format!("must be {required}: no value removes the bound");
             Err(ConfigError::invalid(option, reason))
         };
         let time_to_live = self.idle_time_to_live;
-        if time_to_live.is_zero() || time_to_live == Duration::MAX {
+        if time_to_live.is_zero() {
             return unbounded("idle_time_to_live", "longer than zero");
         }
+        if time_to_live == Duration::MAX {
+            return unbounded("idle_time_to_live", "shorter than `Duration::MAX`");
+        }
         let groups = self.max_active_groups;
-        if groups == 0 || groups == usize::MAX {
+        if groups == 0 {
             return unbounded("max_active_groups", "at least 1");
+        }
+        if groups == usize::MAX {
+            return unbounded("max_active_groups", "less than `usize::MAX`");
         }
         if self.global_concurrency == Some(0) {
             return Err(ConfigError::invalid(

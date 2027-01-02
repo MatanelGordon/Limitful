@@ -456,7 +456,10 @@ Limitful did: `QueueFull`, `TimedOut { stage }`, `Cancelled { stage }`,
 `Closed` and so on. `Error::is_rejection()` is true when the job was refused at
 admission, so its work never started. `Error<E>` implements
 `std::error::Error` when `E` does, so `?` converts it into `anyhow::Error` or
-`Box<dyn Error>`. A mistake in a builder is a separate `ConfigError`, returned
+`Box<dyn Error>`. A boxed error or `anyhow::Error` as `E` does not, and needs
+one line before the `?`:
+`.map_err(|e| match e { Error::Task(e) => e, other => other.to_string().into() })`
+(for `anyhow`, `other => anyhow::Error::msg(other.to_string())`). A mistake in a builder is a separate `ConfigError`, returned
 by `build()`.
 
 ## Minimum supported Rust version

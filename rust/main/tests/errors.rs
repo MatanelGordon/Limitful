@@ -221,3 +221,24 @@ fn a_shared_task_error_is_moved_to_its_last_holder() {
     );
     assert!(matches!(last.flatten(), Error::Task(Upload(_))));
 }
+
+// ER-003: a message says nothing that may be false for the error that has it.
+// `PreAdmission` also stands for a token that had fired before submission, and
+// `flatten` makes a `ContractViolation` that the batch function did not cause
+#[test]
+fn a_message_claims_no_more_than_its_variant_knows() {
+    let early: Error<&str> = Error::Cancelled {
+        stage: CancelStage::PreAdmission,
+    };
+    assert_eq!(early.to_string(), "cancelled before entering the queue");
+
+    let shared = Arc::new(Error::Task("down"));
+    let [early, _held] = [(); 2].map(|()| Error::BatchFailed {
+        batch_id: "b1".to_owned(),
+        error: Arc::clone(&shared),
+    });
+    assert_eq!(
+        early.flatten().to_string(),
+        "contract violation: the error of batch b1 holds a task error that other callers still share, so it cannot be flattened"
+    );
+}
