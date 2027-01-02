@@ -53,7 +53,7 @@ They are open items in the shared specification, not Rust decisions.
 | [RS-017](#rs-017-how-does-work-choose-a-group) | Group routing | The caller names the group: `run(group, fut)` / `group(key)`; `GroupedRateController` cut by RS-022 |
 | [RS-018](#rs-018-is-the-shared-controller-contract-a-rust-trait) | Shared contract | A sealed `Controller` trait plus inherent methods |
 | [RS-019](#rs-019-is-a-controllers-builder-number-its-ceiling-when-a-policy-is-attached) | Adaptive ceiling vs nominal | Always the ceiling (D-266) |
-| [RS-020](#rs-020-is-asyncband-limitfuls-building-block) | Building block | Asyncband, private: semaphore, shutdown, completion, oneshot |
+| [RS-020](#rs-020-is-asyncband-limitfuls-building-block) | Building block | Asyncband, private to core; as built, only `completion` |
 | [RS-021](#rs-021-how-does-rust-expose-call-coalescing) | Call coalescing | `share_job_by` (D-251) → `Coalesced`; outcome `Result<T, Error<Arc<E>>>` |
 | [RS-022](#rs-022-what-ships-in-rust-v1) | v1 scope | Three controllers, accumulator, retry, telemetry, tower; Redis in v1.1 |
 
@@ -2221,6 +2221,7 @@ the reader checks it or calls `mark_changed()`.
 
 #### Option A — `current()`, `snapshot()`, and `watch()` returning `watch::Receiver`
 
+<!-- dx: after-v1 -->
 ```rust
 use limitful::{Probe, ProbeSnapshot};
 use std::time::Duration;
@@ -3146,6 +3147,7 @@ one rule for both controllers.
 
 #### Option A — a ceiling for `RateController`, the nominal for `ThroughputController` (rejected)
 
+<!-- dx: after-v1 -->
 ```rust
 use limitful::{
     ConfigError, DefaultOverclockPolicy, RateController, ThroughputController, ThroughputStrategy,
@@ -3192,6 +3194,7 @@ number" — which the pages now spell out in one table.
 
 #### Option B — the builder number is always the ceiling (chosen)
 
+<!-- dx: after-v1 -->
 ```rust
 use limitful::{ConfigError, DefaultOverclockPolicy, ThroughputController, ThroughputStrategy};
 use std::time::Duration;
@@ -3390,6 +3393,15 @@ module considered and not used, is listed in
   enforces it until a public-API check runs in CI.
 - Asyncband never makes Limitful runtime-agnostic. tokio still supplies timers
   and `spawn`.
+
+### As built in v1
+
+The v1 crate uses less of Asyncband than this record planned: only
+`completion`, for `closed()` and for the outcome of a shared job. Slots and
+the shared ceiling are counts under the engine's lock, shutdown is a lifecycle
+state of the engine, and `JobHandle` wraps tokio's `JoinHandle`.
+[building-blocks.md](./building-blocks.md#considered-and-not-used) gives the
+reason for each. Asyncband stays private to core, as decided.
 
 ### What would change this decision
 

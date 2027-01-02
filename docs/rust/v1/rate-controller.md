@@ -173,6 +173,7 @@ a deliberate choice ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurab
 > **`Probe` comes after v1** ([RS-022](./decisions.md#rs-022-what-ships-in-rust-v1)). The sampler ships in v1: until then,
 > read the lag from a value your own task refreshes.
 
+<!-- dx: after-v1 -->
 ```rust
 use limitful::{ConfigError, Probe, RateController};
 use std::time::Duration;

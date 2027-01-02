@@ -567,7 +567,7 @@ pub fn log_state(pace: &ThroughputController) {
     let s = pace.snapshot();
     println!(
         "{}/{:?} via {:?}: {} credits now, next start in {:?}, {} queued, quota {:?}",
-        s.effective_limit,
+        s.limit,
         s.per,
         s.strategy,
         s.credits_available,

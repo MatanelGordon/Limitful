@@ -47,3 +47,22 @@ OpenTelemetry listeners return `impl Fn(&ControllerEvent)` (a bare
 `Rejected` carries the `limitful::Error<Infallible>` it wraps, and
 `InMemorySynchronization` has the `close`/`closed` the provider table lists.
 Rejected DR alternatives are not public API.
+
+## Against the real crates: `check.sh --real`
+
+`check.sh --real` compiles the same examples against the crates in `rust/`
+instead of the stubs, from the `real/` package. It proves that the v1 pages
+and the published API agree.
+
+- Pages about later releases are left out: `adaptive-capacity-policy.md`,
+  `probe.md`, `synchronization-provider.md` and `redis-synchronization.md`,
+  and the two historical reviews, `dx-review.md` and `research.md`. Only the
+  stubs can carry them.
+- An example of a later API on a v1 page gets `<!-- dx: after-v1 -->` on the
+  line directly before its fence. The real mode skips it and the stub mode
+  still checks it.
+- `real/Cargo.toml` names the third-party crates the examples use. Add a crate
+  there when a v1 example needs one.
+
+Both modes must pass. The stub mode stays, because the stubs are the only
+place where the later APIs are type checked.

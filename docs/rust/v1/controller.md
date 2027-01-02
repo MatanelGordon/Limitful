@@ -414,6 +414,7 @@ work has ended. An `execution_timeout` stops work the same way
 
 | Stage | `JobOptions::cancellation(token)` with `run` | Same token with `spawn`, or `JobHandle::cancel()` | Dropping the `run` future |
 | --- | --- | --- | --- |
+| Not submitted yet (the token fired before the first poll of `run`, or before `spawn` was called) | `Cancelled { stage: PreAdmission }`, never enters | Same | Nothing was submitted |
 | Waiting for queue room | `Cancelled { stage: PreAdmission }`, never enters | Same | Removed, never enters |
 | Queued | Removed, never runs; `Cancelled { stage: Queued }` | Same | Removed, never runs |
 | Executing | Work future dropped; `Cancelled { stage: Executing }` at once; slot released | Same | Work future dropped; slot released |
@@ -532,7 +533,7 @@ impl Crm {
 | `TimedOut { stage: PreAdmission }` | Waited for queue room too long | No | `false` | Yes, after backoff |
 | `TimedOut { stage: QueueWait }` | Queued too long, or the deadline passed before launch | No | `false` | Yes, after backoff |
 | `TimedOut { stage: Execution }` | Ran past `execution_timeout`; no longer polled | **Yes** — outcome unknown | `false` | Only if the work is idempotent |
-| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch, or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
+| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch: `PreAdmission` if the job had not entered the queue (the token had already fired at submission, or the caller was waiting for room), `Queued` if it had. Or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
