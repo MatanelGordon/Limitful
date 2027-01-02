@@ -381,10 +381,11 @@ async fn a_rate_group_refuses_a_cost() {
     );
 }
 
-// `configure_group` runs with no lock held: it may use the controller for
-// another key, and work for the key it is asked about is refused, not a deadlock
+// `configure_group` runs with no lock held: it may use a group that exists.
+// Work for the key it is asked about is refused, not a deadlock, and so is work
+// for any other key that has no group: it is never asked again from inside
 #[test]
-fn configure_group_may_use_the_controller_for_another_key() {
+fn configure_group_may_use_a_group_that_exists() {
     let (handle, nested) = (Arc::new(OnceLock::new()), Log::default());
     let (inner, sink) = (Arc::clone(&handle), nested.clone());
     let tenants = DynamicGroupController::builder(move |key: &Key| {
@@ -392,18 +393,21 @@ fn configure_group_may_use_the_controller_for_another_key() {
         if let (Some(tenants), "acme") = (tenants, *key) {
             // One poll decides both: nothing here has to wait.
             sink.push(tenants.run("acme", ok()).now_or_never());
+            sink.push(tenants.run("initech", ok()).now_or_never());
             sink.push(tenants.run("globex", ok()).now_or_never());
         }
         GroupPolicy::rate(1).max_queued(1)
     })
     .idle_time_to_live(TTL)
-    .max_active_groups(2)
+    .max_active_groups(3)
     .build()
     .unwrap();
     assert!(handle.set(tenants.clone()).is_ok());
 
+    futures::executor::block_on(tenants.run("initech", ok())).unwrap();
     futures::executor::block_on(tenants.run("acme", ok())).unwrap();
-    let [Some(Err(own_key)), Some(Ok(()))] = &nested.all()[..] else {
+    let seen = nested.all();
+    let [Some(Err(own_key)), Some(Ok(())), Some(Err(other_key))] = &seen[..] else {
         panic!("unexpected {:?}", nested.all())
     };
     let Error::InvalidGroupConfiguration { group, reason } = own_key else {
@@ -411,6 +415,7 @@ fn configure_group_may_use_the_controller_for_another_key() {
     };
     assert_eq!(group, "acme");
     assert!(reason.contains("configure_group"), "{reason}");
+    assert!(matches!(other_key, Error::InvalidGroupConfiguration { .. }));
     assert_eq!(tenants.snapshot().active_groups, 2);
 }
 

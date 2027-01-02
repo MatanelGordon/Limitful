@@ -96,6 +96,7 @@ impl<K: DynamicKey> Seat<K> {
     ///
     /// For a key without a child the answer is the one a new child would give,
     /// which means asking `configure_group`. Nothing is created or reserved.
+    /// From inside `configure_group` it is not known.
     pub(super) fn estimate(&self, options: &JobOptions) -> Option<Duration> {
         let config = &self.owner.config;
         match self.owner.peek(&self.key) {
@@ -103,7 +104,8 @@ impl<K: DynamicKey> Seat<K> {
             Peek::NoRoom => return None,
             Peek::Room => {}
         }
-        let blueprint = self.owner.ask(&self.key).blueprint().ok()??;
+        let policy = self.owner.ask_for_query(&self.key)?;
+        let blueprint = policy.blueprint().ok()??;
         let ceiling = config.ceiling.as_ref();
         if ceiling.is_some_and(|ceiling| !ceiling.has_room(u64::MAX)) {
             return None;
@@ -124,18 +126,40 @@ impl<K: DynamicKey> Admission for Seat<K> {
         self.owner.admit(&self.key, request)
     }
 
-    /// The clock of the key's child. For a key that has none yet, it is the
-    /// clock the key's policy names, which means asking `configure_group`: a
-    /// deadline must be read on the time line of the child that will take the
-    /// job, and that child exists only after the submission.
+    /// The clock of the key's child, for a query. For a key that has none and
+    /// could get one, it is the clock the key's policy names, which means
+    /// asking `configure_group`.
     fn clock(&self) -> Arc<dyn Clock> {
-        if let Some(engine) = self.owner.live_child(&self.key) {
-            return Arc::clone(engine.clock());
-        }
-        let policy = self.owner.ask(&self.key);
-        let named = policy.blueprint().ok().flatten();
-        let named = named.and_then(|blueprint| blueprint.clock);
+        let named = match self.owner.peek(&self.key) {
+            Peek::Live(engine) => return Arc::clone(engine.clock()),
+            Peek::NoRoom => None,
+            Peek::Room => {
+                let policy = self.owner.ask_for_query(&self.key);
+                let blueprint = policy.and_then(|policy| policy.blueprint().ok().flatten());
+                blueprint.and_then(|blueprint| blueprint.clock)
+            }
+        };
         named.unwrap_or_else(|| Arc::clone(&self.owner.config.clock))
+    }
+
+    /// A deadline is read on the time line of the child that takes the job, so
+    /// the child is made first: `configure_group` is asked once, by this or by
+    /// the submission.
+    fn timeline(
+        &self,
+        job_id: &JobId,
+        task_name: &Option<Arc<str>>,
+    ) -> Result<Arc<dyn Clock>, Refusal> {
+        if let Some(engine) = self.owner.engine_of(&self.key) {
+            return Ok(Arc::clone(engine.clock()));
+        }
+        match self.owner.resolve(&self.key) {
+            Ok(engine) => Ok(Arc::clone(engine.clock())),
+            Err(refusal) => {
+                let (job_id, task_name) = (job_id.clone(), task_name.clone());
+                Err(self.owner.refuse(&self.key, job_id, task_name, refusal))
+            }
+        }
     }
 
     fn refuse(&self, job_id: JobId, task_name: Option<Arc<str>>, refusal: Refusal) -> Refusal {

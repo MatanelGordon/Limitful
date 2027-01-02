@@ -117,6 +117,9 @@ enum Step {
         active_groups: usize,
     },
     Closed,
+    /// The key has no child and this thread is inside `configure_group`,
+    /// which is never asked again from inside itself.
+    Nested,
 }
 
 /// What became of a child that was ready to be added.
@@ -149,16 +152,10 @@ impl<K: DynamicKey> Owner<K> {
                 Step::Live(engine) => Ok(engine),
                 Step::Closed => Err(Error::Closed),
                 Step::Full { active_groups } => Err(self.full(key, now, active_groups)),
-                // The thread that creates the child may itself be waiting for
-                // this one, inside its own `configure_group`.
-                Step::Wait(_) if Configuring::is_under_way() => {
-                    Err(Error::InvalidGroupConfiguration {
-                        group: key.to_string(),
-                        reason: "`configure_group` submitted work for a key that is being \
-                                 configured: its own, or one that another thread is configuring"
-                            .into(),
-                    })
-                }
+                Step::Nested => Err(Error::InvalidGroupConfiguration {
+                    group: key.to_string(),
+                    reason: "`configure_group` submitted work for a key that has no group".into(),
+                }),
                 Step::Wait(pending) => {
                     self.config.hub.deliver();
                     pending.wait();
@@ -175,6 +172,12 @@ impl<K: DynamicKey> Owner<K> {
     pub(super) fn ask(&self, key: &K) -> GroupPolicy {
         let _configuring = Configuring::begin();
         (self.config.configure)(key)
+    }
+
+    /// [`ask`](Self::ask) for a query, which has no answer to give from inside
+    /// `configure_group`: asking it again there could recurse without end.
+    pub(super) fn ask_for_query(&self, key: &K) -> Option<GroupPolicy> {
+        (!Configuring::is_under_way()).then(|| self.ask(key))
     }
 
     /// Finds the child of `key`, or holds room for a new one: a free group
@@ -199,8 +202,14 @@ impl<K: DynamicKey> Owner<K> {
         if let Some(engine) = found {
             return Step::Live(engine);
         }
+        // The thread that creates the child may itself be waiting for this one,
+        // inside its own `configure_group`: such a thread does not wait.
+        let nested = Configuring::is_under_way();
         if let Some(other) = creation.creating.get(key) {
-            return Step::Wait(Arc::clone(&other.pending));
+            return match nested {
+                true => Step::Nested,
+                false => Step::Wait(Arc::clone(&other.pending)),
+            };
         }
         let mut stands_on = None;
         if creation.used(groups) >= self.config.max_active_groups {
@@ -211,6 +220,9 @@ impl<K: DynamicKey> Owner<K> {
                     active_groups: groups,
                 };
             }
+        }
+        if nested {
+            return Step::Nested;
         }
         let pending = Arc::new(Pending::default());
         creation.claimed.extend(stands_on.clone());

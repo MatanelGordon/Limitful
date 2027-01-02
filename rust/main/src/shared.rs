@@ -173,8 +173,15 @@ where
             unreachable!("`new` fixed the outcome types of this function")
         };
 
-        let clock = self.admission.clock();
-        let mut start_by = deadline.and_then(|deadline| deadline.resolve(clock.now()));
+        // Without a deadline no clock is needed, and none is asked for: a
+        // dynamic group would have to be made to know its clock.
+        let clock = match deadline {
+            Some(_) => Some(self.admission.timeline(&caller_id, &self.name)?),
+            None => None,
+        };
+        let mut start_by = deadline
+            .zip(clock.as_ref())
+            .and_then(|(deadline, clock)| deadline.resolve(clock.now()));
         let (caller, completer) = jobs.sit(&key, &caller_id, start_by, cancellation.as_ref());
         let job = Arc::clone(&caller.seat.job);
         if let Some(completer) = completer {
@@ -194,7 +201,12 @@ where
             let Some(caller) = caller else {
                 return Err(Error::DeadlineUnreachable);
             };
-            return Ok(Attached::new(caller, cancellation, start_by, &*clock));
+            return Ok(Attached::new(
+                caller,
+                cancellation,
+                start_by,
+                clock.as_deref(),
+            ));
         }
         let watch = job.watch.get();
         let waits = watch.filter(|watch| watch.started().is_none());
@@ -214,7 +226,12 @@ where
         if let Some(job) = waits {
             job.review();
         }
-        Ok(Attached::new(caller, cancellation, start_by, &*clock))
+        Ok(Attached::new(
+            caller,
+            cancellation,
+            start_by,
+            clock.as_deref(),
+        ))
     }
 
     /// Refuses a call whose token had fired before it began. The engine announces
@@ -533,13 +550,15 @@ impl<T: Clone + Send + Sync + 'static, E: Send + Sync + 'static> Attached<T, E> 
         caller: Caller<T, E>,
         cancellation: Option<CancellationToken>,
         start_by: Option<Instant>,
-        clock: &dyn Clock,
+        clock: Option<&dyn Clock>,
     ) -> Self {
         let job = Arc::clone(&caller.seat.job);
         Self {
             ending: Box::pin(async move { job.outcome().await }),
             cancelled: cancellation.map(|token| Box::pin(token.cancelled_owned())),
-            deadline: start_by.map(|at| (at, clock.sleep_until(at))),
+            deadline: start_by
+                .zip(clock)
+                .map(|(at, clock)| (at, clock.sleep_until(at))),
             caller,
         }
     }
