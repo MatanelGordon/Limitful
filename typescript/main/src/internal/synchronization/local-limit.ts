@@ -7,6 +7,7 @@ import type {
 } from "../../synchronization/types.js";
 import { RecentMap } from "./recent-map.js";
 import { SharedMeter } from "./shared-meter.js";
+import { ignoreRejection } from "../user-values.js";
 
 type ThroughputClaim = Extract<
   SynchronizationClaim,
@@ -184,7 +185,7 @@ export class LocalLimit {
   }
 
   #shareOf(limit: number): number {
-    const share = this.#share(limit);
+    const share = ignoreRejection(this.#share(limit));
     if (!(share > 0)) {
       throw new RangeError(
         `share must return a number above zero. Received ${String(share)}.`,

@@ -9,6 +9,7 @@ import { readSettings } from "./internal/adaptive/settings.js";
 import { optionalDuration, requireFunction } from "./internal/validate.js";
 import type { OutcomeClass } from "./retry.js";
 import type { ThroughputStrategy } from "./throughput-rule.js";
+import { ignoreRejection } from "./internal/user-values.js";
 
 /** What a policy remembers between samples. Treat it as immutable. It starts as `{}`. */
 export type AdaptivePolicyState = Readonly<Record<string, unknown>>;
@@ -296,7 +297,7 @@ export function createAdaptivePolicy<State extends object>(
       ...(nominal === undefined
         ? []
         : tooShortToHelp(nominal, overclockFor, { ceiling, ...time })),
-      ...(check?.({ ceiling, ...time }) ?? []),
+      ...(ignoreRejection(check?.({ ceiling, ...time })) ?? []),
     ],
   );
 }

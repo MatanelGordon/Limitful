@@ -46,6 +46,7 @@ import { FlushBarrier } from "./flush-barrier.js";
 import type { Batch, Item, ItemOutcome } from "./items.js";
 import type { AccumulatorSettings } from "./options.js";
 import { AccumulatorReporter } from "./reporter.js";
+import { ignoreRejection, textOf } from "../user-values.js";
 
 type SubmitOptions = Pick<CallOptions, "id" | "signal">;
 type ItemError = TaskFailed<object> | AccumulatorError;
@@ -258,7 +259,7 @@ export class Batcher {
     if (weigh === undefined) return 1;
     let weight: number;
     try {
-      weight = weigh(input);
+      weight = ignoreRejection(weigh(input));
     } catch (cause) {
       return libraryError({
         type: "invalid-weight",
@@ -271,7 +272,7 @@ export class Batcher {
       return libraryError({
         type: "invalid-weight",
         jobId,
-        reason: `The weight must be a whole number of at least 1. Received ${String(weight)}.`,
+        reason: `The weight must be a whole number of at least 1. Received ${textOf(weight)}.`,
       });
     }
     return weight > maxBatchWeight && overMax === "reject"

@@ -15,6 +15,7 @@ import {
   readQueueOptions,
 } from "./internal/options.js";
 import { readScope } from "./internal/synchronization/read-scope.js";
+import { ignoreRejection, textOf } from "./internal/user-values.js";
 import {
   requireFunction,
   requireInteger,
@@ -165,13 +166,13 @@ export function createGroupedRateController<
       route: (input, jobId) => {
         let group: unknown;
         try {
-          group = groupBy(input as Readonly<Input>);
+          group = ignoreRejection(groupBy(input as Readonly<Input>));
         } catch (cause) {
           return { type: "group-resolution-failed", jobId, cause };
         }
         return (
           laneByName.get(group as string) ??
-          fallback ?? { type: "unmatched-group", jobId, group: String(group) }
+          fallback ?? { type: "unmatched-group", jobId, group: textOf(group) }
         );
       },
       laneOf: (call) => laneByName.get((call as GroupAdmission<Group>).group),

@@ -12,6 +12,7 @@ import {
   requireMethod,
   requireObject,
 } from "../validate.js";
+import { ignoreRejection } from "../user-values.js";
 
 /** Everything that depends on the interval, which can change later. */
 export type Timing = Readonly<{
@@ -143,7 +144,7 @@ const isAttemptTimeout = (error: object): boolean =>
   error.stage === "attempt";
 
 function drawShare(random: () => number): number {
-  const share = random();
+  const share = ignoreRejection(random());
   if (share >= 0 && share <= 1) return share;
   throw new RangeError(
     `random must return a number from 0 to 1. Received ${String(share)}.`,

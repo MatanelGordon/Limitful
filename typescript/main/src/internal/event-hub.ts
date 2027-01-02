@@ -1,3 +1,4 @@
+import { ignoreRejection } from "./user-values.js";
 import { requireFunction } from "./validate.js";
 
 /** Where a reporter sends its events. */
@@ -49,7 +50,8 @@ export class EventHub<Event> {
   /** Passes a failure of user code to the caller's hook. */
   report(error: unknown): void {
     try {
-      this.#onListenerError?.(error);
+      const returned: unknown = this.#onListenerError?.(error);
+      ignoreRejection(returned);
     } catch {
       // The hook is the last place a telemetry failure can go.
     }

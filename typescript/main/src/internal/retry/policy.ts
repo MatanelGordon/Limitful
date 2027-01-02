@@ -4,6 +4,7 @@ import { type Duration, milliseconds } from "../../duration.js";
 import type { OutcomeClass, RetryContext, RetryOptions } from "../../retry.js";
 import { requireFunction, requireInteger, requireMethod } from "../validate.js";
 import { isOrdinary } from "./failures.js";
+import { ignoreRejection } from "../user-values.js";
 
 const DEFAULT_ATTEMPTS = 3;
 const DEFAULT_DELAY = milliseconds(100);
@@ -60,11 +61,14 @@ export function readRetryOptions(
     shouldRetry: (context) =>
       classify === undefined
         ? isOrdinary(context.error)
-        : isRetryable(classify(context.error, context)),
+        : isRetryable(ignoreRejection(classify(context.error, context))),
     delayAfter: (context) =>
       backoff === undefined
         ? fixed
-        : requireDelay("The result of backoff", backoff(context)),
+        : requireDelay(
+            "The result of backoff",
+            ignoreRejection(backoff(context)),
+          ),
   };
 }
 
@@ -94,7 +98,7 @@ function readPriority(
           `retryPriority.probability must be from 0 to 1. Received ${String(probability)}.`,
         );
       }
-      return () => random() < probability;
+      return () => ignoreRejection(random()) < probability;
     }
     default:
       throw new TypeError(

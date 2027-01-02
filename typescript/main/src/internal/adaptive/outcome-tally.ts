@@ -3,7 +3,7 @@ import type {
   AdaptiveSample,
   AdaptiveSettings,
 } from "../../adaptive-capacity.js";
-import { ignoreRejection } from "./settings.js";
+import { ignoreRejection } from "../user-values.js";
 
 type Signal = keyof AdaptiveSample["outcomes"];
 

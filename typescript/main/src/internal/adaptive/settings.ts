@@ -9,6 +9,7 @@ import type {
 } from "../../adaptive-capacity.js";
 import type { ConfigurationWarning } from "../../controller.js";
 import { type Duration, minutes, seconds } from "../../duration.js";
+import { ignoreRejection } from "../user-values.js";
 import {
   optionalDuration,
   requireFunction,
@@ -48,7 +49,7 @@ export function readPolicy(
 ): CheckedPolicy {
   requireFunction(`${path}adaptive`, policy);
   const settings = readSettings(policy.settings ?? {});
-  const warnings = policy.check?.(controller) ?? [];
+  const warnings = ignoreRejection(policy.check?.(controller)) ?? [];
   return {
     decide: policy,
     settings,
@@ -110,14 +111,6 @@ const REASONS: ReadonlySet<unknown> = new Set(
 
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null;
-
-/**
- * A promise is refused like any other wrong value. Without this, one that
- * rejects would also end a Node process.
- */
-export function ignoreRejection(returned: unknown): void {
-  if (returned instanceof Promise) returned.catch(() => undefined);
-}
 
 /** What a policy returned, or undefined if it cannot be used. */
 export function readDecision(returned: unknown): AdaptiveDecision | undefined {

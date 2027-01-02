@@ -1,5 +1,6 @@
 import type { Correlation } from "../../async-accumulator.js";
 import { isLimitfulResult, type Result } from "../../result.js";
+import { ignoreRejection } from "../user-values.js";
 
 type ItemResult = Result<unknown, object>;
 
@@ -27,6 +28,8 @@ export function correlate(
   }
   const wrong = returned.findIndex((it) => !isResult(it));
   if (wrong >= 0) {
+    // An async `map` without `Promise.all` returns promises, which may reject.
+    returned.forEach(ignoreRejection);
     return violated(
       `Result ${wrong} must be { ok: true, value } or { ok: false, error }.`,
     );
@@ -60,16 +63,18 @@ function matchKeys(
         "The batch function returned a failed item, and correlation.errorKey is not set to tell which.",
       );
     }
-    const key = result.ok
-      ? outputKey(result.value)
-      : (errorKey as (error: object) => string)(result.error);
+    const key = ignoreRejection(
+      result.ok
+        ? outputKey(result.value)
+        : (errorKey as (error: object) => string)(result.error),
+    );
     const same = byKey.get(key);
     if (same === undefined) byKey.set(key, [result]);
     else same.push(result);
   }
   const indexesByKey = new Map<string, number[]>();
   inputs.forEach((input, index) => {
-    const key = inputKey(input);
+    const key = ignoreRejection(inputKey(input));
     const same = indexesByKey.get(key);
     if (same === undefined) indexesByKey.set(key, [index]);
     else same.push(index);

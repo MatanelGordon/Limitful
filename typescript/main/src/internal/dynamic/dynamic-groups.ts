@@ -25,6 +25,7 @@ import type { Owner } from "../options.js";
 import { type CallIdentity, type EventBody, Reporter } from "../reporter.js";
 import { RecentMap } from "../synchronization/recent-map.js";
 import { TimeQueue } from "../time-queue.js";
+import { ignoreRejection } from "../user-values.js";
 import type { Destination, Refusal, Route } from "../wrap.js";
 import { GlobalLimit } from "./global-limit.js";
 import { Group, shareClock } from "./group.js";
@@ -148,6 +149,7 @@ export class DynamicGroups {
   /** Where calls with this key go. The group is created when one is submitted. */
   route(key: unknown, jobId: string): Route | Refusal {
     if (typeof key !== "string") {
+      ignoreRejection(key);
       const cause = new TypeError(
         `groupBy must return a string. Received ${typeof key}.`,
       );
@@ -331,7 +333,10 @@ export class DynamicGroups {
     for (const warning of warnings) {
       if (this.#announcedWarnings.has(warning.code)) continue;
       this.#announcedWarnings.add(warning.code);
-      this.#options.owner.onWarning?.(Object.freeze({ ...warning }));
+      const returned: unknown = this.#options.owner.onWarning?.(
+        Object.freeze({ ...warning }),
+      );
+      ignoreRejection(returned);
     }
   }
 

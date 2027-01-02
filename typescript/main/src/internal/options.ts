@@ -5,6 +5,7 @@ import type {
   QueueOptions,
 } from "../controller.js";
 import type { LaneOptions } from "./lane.js";
+import { ignoreRejection } from "./user-values.js";
 import {
   optionalDuration,
   requireFunction,
@@ -100,6 +101,9 @@ export function announceWarnings(
   owner: Owner,
 ): readonly ConfigurationWarning[] {
   const frozen = Object.freeze(warnings.map((it) => Object.freeze({ ...it })));
-  for (const warning of frozen) owner.onWarning?.(warning);
+  for (const warning of frozen) {
+    const returned: unknown = owner.onWarning?.(warning);
+    ignoreRejection(returned);
+  }
   return frozen;
 }

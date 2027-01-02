@@ -1,5 +1,6 @@
 import type { Duration } from "./duration.js";
 import { requireDuration, requireInteger } from "./internal/validate.js";
+import { ignoreRejection } from "./internal/user-values.js";
 
 /** Returns a number from 0 up to, but not including, 1. `Math.random` is one. */
 export type RandomSource = () => number;
@@ -40,7 +41,7 @@ export function exponentialBackoff(
 }
 
 function shareFrom(jitter: RandomSource): number {
-  const share = jitter();
+  const share = ignoreRejection(jitter());
   if (share >= 0 && share <= 1) return share;
   throw new RangeError(
     `jitter must return a number from 0 to 1, as Math.random does. Received ${String(share)}.`,
