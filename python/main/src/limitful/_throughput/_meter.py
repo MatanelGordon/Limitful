@@ -303,7 +303,9 @@ class ThroughputGate(TimeGate):
         available = max(0, self.available_credits(now) - past)
         owed = max(held + past, allowance - available)
         pace = _pace(strategy, limit, per, now)
-        pace.set_allowance(now, allowance)
+        # Only an effective limit is pinned: without one, the pace must follow later updates.
+        if self._effective is not None:
+            pace.set_allowance(now, allowance)
         if isinstance(pace, TokenBucketGate):
             pace.charge(now, max(0, pace.available(now) - max(0, allowance - owed)))
         elif isinstance(pace, FixedWindowGate):

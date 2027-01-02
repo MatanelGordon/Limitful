@@ -231,11 +231,14 @@ async def test_the_preset_overclocks_a_backlog_and_returns(
 ) -> None:
     starts = Starts(clock)
     policy = DefaultOverclockPolicy(
-        nominal=2, evaluate_every=1.0, enter_after=2.0, exit_after=2.0, max_duration=60.0
+        nominal=2,
+        evaluate_every=1.0,
+        enter_after=2.0,
+        exit_after=2.0,
+        max_duration=60.0,
+        cooldown=60.0,
     )
-    api = ThroughputController(
-        4, 1.0, strategy=SlidingWindow(), adaptive=policy, clock=clock
-    )
+    api = ThroughputController(4, 1.0, strategy=SlidingWindow(), adaptive=policy, clock=clock)
     api.subscribe(recorder)
     tasks = _flood(api, starts, 40)
     for _ in range(6):

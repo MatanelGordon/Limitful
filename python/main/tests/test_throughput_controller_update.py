@@ -260,3 +260,32 @@ async def test_a_job_may_change_its_own_controller(clock: ManualClock) -> None:
         await clock.advance(1)
         await asyncio.gather(other, *tasks)
         assert starts.times == [0.0, 100.0]
+
+
+# A new strategy must not keep the limit of the moment it was switched in.
+@pytest.mark.parametrize(("limit", "changed"), [(8, 3), (2, 6)], ids=["lowered", "raised"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (FixedWindow(), SlidingWindow()),
+        (SlidingWindow(), FixedWindow()),
+        (SlidingWindow(), TokenBucket(capacity=10)),
+    ],
+    ids=["sliding", "fixed", "bucket"],
+)
+async def test_a_limit_changed_after_a_strategy_switch_is_the_one_enforced(
+    before: Strategy, after: Strategy, limit: int, changed: int, clock: ManualClock
+) -> None:
+    starts = Starts(clock)
+    controller = ThroughputController(limit, 10.0, strategy=before, clock=clock)
+    await controller.update(strategy=after)
+    await controller.update(limit=changed)
+    await clock.advance(100)  # whatever was charged has left, and a bucket is full
+    tasks = [spawn(controller.run(starts.job, str(n))) for n in range(30)]
+    await settle()
+    burst = 10 if isinstance(after, TokenBucket) else changed
+    assert len(starts.log) == burst
+    await clock.advance(10)
+    assert len(starts.log) == burst + changed
+    await controller.aclose(mode="cancel-pending")
+    await asyncio.gather(*tasks, return_exceptions=True)
