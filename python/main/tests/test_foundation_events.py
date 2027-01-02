@@ -50,7 +50,7 @@ SAMPLES: list[tuple[LimitfulEvent, tuple[str, ...]]] = [
         JobRejected("s", 1.0, "j", "t", None, "queue-full"),
         ("job_id", "task_name", "group", "reason"),
     ),
-    (CallCoalesced("s", 1.0, "j", "t", None, "j2"), ("job_id", "task_name", "group", "caller_id")),
+    (CallCoalesced("s", 1.0, "j", "t", None), ("job_id", "task_name", "group")),
     (StateChanged("s", 1.0, "running", "draining"), ("previous", "current")),
     (
         EffectiveLimitChanged("s", 1.0, 8, 8, 4, "slow"),
@@ -83,7 +83,6 @@ def _state(source: str = "s") -> StateChanged:
     return StateChanged(source, 0.0, "running", "draining")
 
 
-# OB-001: each documented event carries its documented payload.
 @pytest.mark.parametrize(("event", "fields"), SAMPLES, ids=IDS)
 def test_event_payload(event: LimitfulEvent, fields: tuple[str, ...]) -> None:
     names = tuple(field.name for field in dataclasses.fields(event))
@@ -93,7 +92,7 @@ def test_event_payload(event: LimitfulEvent, fields: tuple[str, ...]) -> None:
     assert (event.source, event.occurred_at) == ("s", 1.0)
 
 
-# OB-006: payloads cannot be edited by a handler.
+# OB-006 (helper only): payloads cannot be edited by a handler.
 @pytest.mark.parametrize(("event", "fields"), SAMPLES, ids=IDS)
 def test_events_are_frozen_and_slotted(event: LimitfulEvent, fields: tuple[str, ...]) -> None:
     assert not hasattr(event, "__dict__")
@@ -102,8 +101,9 @@ def test_events_are_frozen_and_slotted(event: LimitfulEvent, fields: tuple[str, 
             setattr(event, name, None)
 
 
-def test_compensation_failure_defaults_to_no_affected_items() -> None:
-    assert CompensationFailed("s", 0.0, "b", ERROR).affected == ()
+def test_compensation_failure_must_state_the_affected_items() -> None:
+    with pytest.raises(TypeError, match="affected"):
+        CompensationFailed("s", 0.0, "b", ERROR)  # type: ignore[call-arg]  # the point of the test
 
 
 def test_retry_events_share_a_base() -> None:
@@ -119,7 +119,7 @@ def test_events_match_by_class_and_keyword() -> None:
             pytest.fail("no match")
 
 
-# OB-002: with no handler subscribed, emitting does nothing and nothing throws.
+# OB-002 (helper only): with no handler subscribed, emitting does nothing and nothing throws.
 def test_emitting_without_listeners() -> None:
     hub = EventHub()
 
@@ -164,7 +164,7 @@ def test_the_same_listener_can_subscribe_twice() -> None:
     assert len(seen) == 1
 
 
-# OB-003: a throwing handler neither breaks the emitter nor other handlers.
+# OB-003 (helper only): a throwing handler neither breaks the emitter nor other handlers.
 async def test_a_raising_listener_is_isolated(loop_errors: list[dict[str, Any]]) -> None:
     hub = EventHub()
     seen: list[LimitfulEvent] = []
@@ -186,7 +186,7 @@ async def test_a_raising_listener_is_isolated(loop_errors: list[dict[str, Any]])
     assert loop_errors[0]["listener"] is broken
 
 
-# OB-003: a handler's own CancelledError does not cancel the emitting task.
+# OB-003 (helper only): a handler's own CancelledError does not cancel the emitting task.
 async def test_a_listener_raising_cancelled_error_is_isolated(
     loop_errors: list[dict[str, Any]],
 ) -> None:
@@ -334,3 +334,20 @@ def test_an_async_listener_is_refused() -> None:
 def test_a_listener_must_be_callable() -> None:
     with pytest.raises(TypeError, match="callable"):
         EventHub().subscribe(3)  # type: ignore[arg-type]  # the untyped caller's mistake
+
+
+def test_a_late_subscriber_gets_nothing_emitted_before_it_subscribed() -> None:
+    hub = EventHub()
+    late: list[str] = []
+
+    def chain(event: LimitfulEvent) -> None:
+        if event.source == "one":
+            hub.emit(_state("queued-before"))
+            hub.subscribe(lambda later: late.append(later.source))
+            hub.emit(_state("emitted-after"))
+
+    hub.subscribe(chain)
+
+    hub.emit(_state("one"))
+
+    assert late == ["emitted-after"]

@@ -81,6 +81,12 @@ from ._synchronization import (
     SynchronizationClaim,
     SynchronizationProvider,
     SynchronizationScope,
+from ._retry import (
+    DeferredRetryQueue,
+    RetryContext,
+    RetryPolicy,
+    exponential_backoff,
+    retry,
 )
 from ._time import Clock
 
@@ -107,6 +113,7 @@ __all__ = [
     "CreditsSpent",
     "DeadlineUnreachableError",
     "DeniedClaim",
+    "DeferredRetryQueue",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
@@ -143,10 +150,12 @@ __all__ = [
     "Reject",
     "RejectedError",
     "ResetQuota",
+    "RetryContext",
     "RetryEvent",
     "RetryExhaustedError",
     "RetryFinished",
     "ScopeStatus",
+    "RetryPolicy",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
@@ -165,4 +174,6 @@ __all__ = [
     "WaitingRoomFullError",
     "capture",
     "current_job",
+    "exponential_backoff",
+    "retry",
 ]

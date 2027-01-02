@@ -5,6 +5,7 @@ import heapq
 import itertools
 import math
 from collections.abc import Sized
+from fractions import Fraction
 from typing import TypeVar
 
 from ._events import LimitfulEvent
@@ -13,10 +14,14 @@ __all__ = ["EventRecorder", "ManualClock", "settle"]
 
 E = TypeVar("E", bound=LimitfulEvent)
 
-# Ten steps of 0.1 add up to just under 1.0; a timer that close is due.
+# A deadline built from float sums can land a few representable steps past the
+# target. Near zero the floor applies; at large times the step size does.
 _ROUNDING = 1e-9
+_ROUNDING_ULPS = 16
 _MAX_PASSES = 100_000
 _BLIND_PASSES = 100
+# How many `settle` calls are in flight on each loop.
+_settlers: dict[asyncio.AbstractEventLoop, int] = {}
 
 
 def _ready_queue(loop: asyncio.AbstractEventLoop) -> Sized | None:
@@ -28,25 +33,40 @@ def _ready_queue(loop: asyncio.AbstractEventLoop) -> Sized | None:
 async def settle() -> None:
     """Run every ready task and callback until the loop is idle, without moving time.
 
-    It cannot wait for real I/O or for other threads.
+    It cannot wait for real I/O or for other threads. On a loop whose ready
+    queue cannot be inspected (uvloop) it yields a fixed 100 times instead, so a
+    longer chain of wake-ups is left unfinished.
     """
-    ready = _ready_queue(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    ready = _ready_queue(loop)
     if ready is None:
         for _ in range(_BLIND_PASSES):
             await asyncio.sleep(0)
         return
-    for _ in range(_MAX_PASSES):
-        await asyncio.sleep(0)
-        if not len(ready):
-            return
-    raise RuntimeError("the event loop never became idle; is a task spinning?")
+    _settlers[loop] = _settlers.get(loop, 0) + 1
+    try:
+        for _ in range(_MAX_PASSES):
+            await asyncio.sleep(0)
+            # Every other settle in flight keeps one wake-up of its own queued.
+            if len(ready) < _settlers[loop]:
+                return
+        raise RuntimeError("the event loop never became idle; is a task spinning?")
+    finally:
+        _settlers[loop] -= 1
+        if not _settlers[loop]:
+            del _settlers[loop]
 
 
 class ManualClock:
     """A `Clock` whose time moves only when a test calls `advance`."""
 
     def __init__(self, start: float = 0.0) -> None:
+        if not math.isfinite(start):
+            raise ValueError(f"start must be a finite number of seconds, got {start}")
         self._now = float(start)
+        # The exact sum of every advance, so that many small steps do not drift.
+        self._exact = Fraction(self._now)
+        self._advancing = False
         # (deadline, arm order, future): the order breaks ties.
         self._sleepers: list[tuple[float, int, asyncio.Future[None]]] = []
         self._order = itertools.count()
@@ -81,13 +101,32 @@ class ManualClock:
         """Move time forward, firing each due timer in deadline order.
 
         It settles first, then after every step, and again at the target, so a
-        timer armed during a wake-up fires in the same call when it is due.
+        timer armed during a wake-up fires in the same call when it is due. One
+        clock runs one `advance` at a time.
         """
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError(f"seconds must be zero or more and finite, got {seconds}")
+        if self._advancing:
+            raise RuntimeError(
+                "advance is already running on this clock: time moves one call at a "
+                "time, in order, so await each advance before the next"
+            )
+        self._advancing = True
+        exact = self._exact + Fraction(seconds)
+        try:
+            await self._advance_to(float(exact))
+        except BaseException:
+            self._exact = Fraction(self._now)  # time stopped part of the way
+            raise
+        else:
+            self._exact = exact
+        finally:
+            self._advancing = False
+
+    async def _advance_to(self, target: float) -> None:
+        tolerance = max(_ROUNDING, _ROUNDING_ULPS * math.ulp(target))
         await settle()
-        target = self._now + seconds
-        while self._sleepers and self._sleepers[0][0] <= target + _ROUNDING:
+        while self._sleepers and self._sleepers[0][0] <= target + tolerance:
             deadline = self._sleepers[0][0]
             self._now = max(self._now, deadline)
             # Timers with one deadline fire together, as on a real loop.
