@@ -69,6 +69,13 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
+from ._retry import (
+    DeferredRetryQueue,
+    RetryContext,
+    RetryPolicy,
+    exponential_backoff,
+    retry,
+)
 from ._synchronization import (
     Capability,
     ClaimDecision,
@@ -81,12 +88,6 @@ from ._synchronization import (
     SynchronizationClaim,
     SynchronizationProvider,
     SynchronizationScope,
-from ._retry import (
-    DeferredRetryQueue,
-    RetryContext,
-    RetryPolicy,
-    exponential_backoff,
-    retry,
 )
 from ._time import Clock
 
@@ -112,8 +113,8 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
-    "DeniedClaim",
     "DeferredRetryQueue",
+    "DeniedClaim",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
@@ -154,8 +155,8 @@ __all__ = [
     "RetryEvent",
     "RetryExhaustedError",
     "RetryFinished",
-    "ScopeStatus",
     "RetryPolicy",
+    "ScopeStatus",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
