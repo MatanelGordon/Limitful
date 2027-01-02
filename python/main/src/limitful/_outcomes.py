@@ -213,10 +213,12 @@ async def capture(awaitable: Awaitable[T]) -> Ok[T] | Err:
     does cancellation.
 
     The mark lives on the exception object, so one that once left a job and is
-    raised again by ordinary code still comes back as `TaskFailedError`. One case
-    names an earlier job: this task caught the object from a plain `await`, it
-    then left a task that was started before this call, and that task is awaited
-    here through a wrapper instead of being passed to `capture` itself.
+    raised again by ordinary code still comes back as `TaskFailedError`.
+
+    An earlier job is named in one situation: this task caught the object from a
+    plain `await`, and it then left another task, where either that `await` was
+    inside this same call, or the other task was started before this call and is
+    awaited through a wrapper instead of being passed to `capture` itself.
     """
     call = next(_capture_calls)
     surrounding = _captures.set((*_captures.get()[1 - _CAPTURE_DEPTH :], call))

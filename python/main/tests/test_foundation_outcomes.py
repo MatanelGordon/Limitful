@@ -619,7 +619,7 @@ async def test_another_callers_newer_stamp_does_not_replace_my_own() -> None:
 
 
 async def test_an_old_child_behind_a_wrapper_leaves_the_earlier_job() -> None:
-    # The one case left, and stated in `capture`'s docstring.
+    # One of the two cases left, both stated in `capture`'s docstring.
     cached = ValueError("cached")
     await _await_directly_and_catch(cached, "first", "j1")
     child = asyncio.create_task(_leave(cached, "second", "j2"))
@@ -643,3 +643,14 @@ async def test_the_record_of_surrounding_captures_stays_small() -> None:
 
     assert max(depths) == 8
     assert _captures.get() == ()
+
+
+async def test_a_plain_await_inside_the_same_call_leaves_the_earlier_job() -> None:
+    # The other case stated in `capture`'s docstring.
+    cached = ValueError("cached")
+
+    async def catch_then_use_a_child() -> None:
+        await _await_directly_and_catch(cached, "first", "j1")
+        await asyncio.create_task(_leave(cached, "second", "j2"))
+
+    assert _origin(await capture(catch_then_use_a_child())) == ("first", "j1")
