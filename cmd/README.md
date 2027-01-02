@@ -3,11 +3,12 @@
 > **Status: proposed design. Nothing is implemented.** This document is the
 > contract to review before any code is written.
 
-Run many commands with a hard concurrency limit, on one PC or shared across
-several. Same behavior in bash, PowerShell, and cmd.
+Run many commands with a hard concurrency limit (on one PC or shared across
+several), or collapse a burst of changes into one run. Same behavior in bash, PowerShell, and cmd.
 
 ```sh
 npx @limitful/cmd each -j 4 -- npm test {}  ::: pkg-a pkg-b pkg-c pkg-d pkg-e
+npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 ```
 
 - [Scope](#scope)
@@ -25,15 +26,14 @@ npx @limitful/cmd each -j 4 -- npm test {}  ::: pkg-a pkg-b pkg-c pkg-d pkg-e
 
 ## Scope
 
-One job, nothing else.
+Two jobs, nothing else.
 
 | Command | Job | Limitful utility behind it |
 | --- | --- | --- |
 | `each` | Run one command per input, never more than `N` at once | [RateController](../docs/utilities/rate-controller.md) (+ optional [ThroughputController](../docs/utilities/throughput-controller.md)) |
+| `batch` | Collect inputs (changed files or lines), then run **one** command for the whole batch | A deliberately simple [AsyncAccumulator](../docs/utilities/async-accumulator.md) |
 
-A single command is just `each` with one input. Batching many inputs into one
-command run (`AsyncAccumulator`) is **not** in v1; see
-[Deliberately left out](#deliberately-left-out).
+A single command is just `each` with one input. There is no third verb.
 
 ## Install
 
@@ -78,6 +78,41 @@ Output of each command is **buffered and printed whole** when it finishes, so
 parallel jobs never interleave lines. Use `--stream` to print live with a
 `[input]` prefix instead.
 
+### `limitful batch`
+
+Collect inputs, wait until they stop arriving, then run the command **once** for
+the whole batch. Two uses:
+
+```sh
+# 1. debounced rebuild: 20 saves in a second = one build
+limitful batch --watch "src/**/*.ts" -- tsc -p .
+
+# 2. xargs at a pace: lines in, a run per 50 lines or after 2s of quiet
+cat ids.txt | limitful batch --max 50 --window 2s -- ./import {files}
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--watch <glob>` | off | Inputs are changed files matching the glob (repeatable). Without it, inputs are stdin lines |
+| `--window <dur>` | `200ms` | Quiet time after the last input; when it passes, the batch runs |
+| `--max <n>` | `1000` | Run as soon as this many distinct inputs are waiting |
+
+That is the whole surface. It is intentionally stupid:
+
+- `{files}` expands to the batch's inputs as **separate arguments** (never one
+  joined string), de-duplicated, in first-seen order. Without it the command gets
+  no extra arguments, which is right for `tsc -p .`.
+- **One batch runs at a time.** Inputs that arrive during a run form the next
+  batch. Nothing is dropped and a second copy never starts.
+- **One exit code for the whole batch.** There are no per-input outcomes. A failed
+  batch prints the failure and the tool keeps going (watch mode) or exits `1`
+  (stdin mode, after the last batch).
+- Stdin mode flushes what is left when stdin closes. Watch mode runs until Ctrl+C.
+- Always ignores `.git` and `node_modules`. Build output inside a watched glob
+  will retrigger itself, so choose a glob that excludes it.
+- Local to this PC: `batch` does not use `[sync]`.
+- No `--retries`, `--timeout`, `--keep-going`, `--stream`, or ignore lists.
+
 ## Shell-neutral by design
 
 Differences between bash, PowerShell, and cmd cause most script breakage. The
@@ -88,7 +123,7 @@ tool removes the class of problem instead of papering over it:
    re-parses a string, so an input containing spaces, quotes, `$`, `&`, or `%`
    is one argument on every platform.
 2. **No shell-specific syntax in the tool.** The separator is `--`, inputs use
-   `:::`, and the placeholder is `{}`. None of these are special in
+   `:::`, and placeholders are `{}` and `{files}`. None of these are special in
    bash, PowerShell, or cmd.
 3. **Paths are normalized** to the platform's native form before substitution;
    glob patterns always use `/` in config and flags.
@@ -148,8 +183,10 @@ concurrency = 5
 rate        = "10/s"
 retries     = 3
 
-[profiles.build]
-command = ["tsc", "-p", "{}"]      # runs when no `--` command is given
+[profiles.build]               # for `limitful batch`
+watch   = ["src/**/*.ts", "package.json"]
+window  = "300ms"
+command = ["tsc", "-p", "."]   # runs when no `--` command is given
 
 [profiles.win-scripts]
 shell   = "pwsh"
@@ -158,7 +195,7 @@ extends = "ci"                 # inherit everything from `ci`, then override
 
 ```sh
 limitful each --profile api --from urls.txt -- curl -fsS {}
-limitful each --profile build --from files.txt   # the command comes from the profile
+limitful batch --profile build          # everything comes from the profile
 ```
 
 ### Keys
@@ -172,9 +209,12 @@ limitful each --profile build --from files.txt   # the command comes from the pr
 | `keep_going` | boolean | `each` | `false` |
 | `shell` | `"none"`, `"auto"`, `"bash"`, `"sh"`, `"pwsh"`, `"powershell"`, `"cmd"` | `each` | `"none"` |
 | `stream` | boolean | `each` | `false` |
-| `command` | array of strings | `each` | unset |
-| `env_file` | string or array of paths | `each` | unset |
-| `env` | table of strings | `each` | unset |
+| `watch` | array of globs | `batch` | unset |
+| `window` | duration string | `batch` | `"200ms"` |
+| `max` | integer ≥ 1 | `batch` | `1000` |
+| `command` | array of strings | both | unset |
+| `env_file` | string or array of paths | both | unset |
+| `env` | table of strings | both | unset |
 | `sync` | table, see [below](#several-machines-one-limit) | `each` | unset (no coordination) |
 | `extends` | profile name | profiles only | unset |
 
@@ -196,7 +236,7 @@ limitful config                  # print the resolved config, and where each val
 limitful config --profile api
 ```
 
-This is the only command besides `each`; it exists because layered config
+This is the only command besides `each` and `batch`; it exists because layered config
 is impossible to debug without it.
 
 ## Environment injection
@@ -225,7 +265,8 @@ Rules:
   resolved value, so pasting its output into a chat or issue does not leak a secret.
 
 The same injection applies to the commands that run. `[env]` sets variables in
-every spawned process, and each job also gets `LIMITFUL_INPUT` (its input):
+every spawned process, and each job also gets `LIMITFUL_INPUT` (its input, for `each`) or
+`LIMITFUL_FILES` (newline-separated, for `batch`):
 
 ```toml
 env_file = ".env"
@@ -330,9 +371,9 @@ already-running ones finish.
  CLI (TypeScript)                       Engine (Rust → WebAssembly)
  ───────────────                        ───────────────────────────
  parse flags + limitful.toml ──────────►   RateController, ThroughputController,
- resolve profile                        retry/backoff
+ resolve profile                        AsyncAccumulator (simple), retry
  spawn processes   ◄──── "start job 7" ─  decides WHEN each job may start
-                   ────► "job 7 done" ──►
+ watch files       ────► "job 7 done" ──►  and WHICH inputs form a batch
  print output
 ```
 
@@ -342,7 +383,7 @@ already-running ones finish.
   [testing.md](../docs/testing.md). The engine is pure logic driven by events
   and a clock; it never touches processes or files.
 - The **TypeScript host** owns the parts WebAssembly cannot do: spawning
-  processes, timers, and printing.
+  processes, watching files, timers, and printing.
 - The package is one npm package with one `.wasm` file. There are no
   per-platform native binaries and no postinstall download.
 
@@ -361,8 +402,7 @@ cmd/
 
 To keep the first version small, these are **not** in v1:
 
-- **Batching** (`limitful batch`, AsyncAccumulator, and file-change watching). There is no
-  agreed real-world use for it yet; add it when one exists.
+- For `batch`: per-input outcomes, retries, ignore lists, weights, and sharing the limit across PCs.
 - A JavaScript API. It is a CLI; use the `limitful` library package from code.
 - Any coordination backend besides Redis (Postgres etc. follow the library's provider model later).
 - Global queue order or priority across machines; only the limit is shared.
@@ -381,6 +421,7 @@ Anything here can be added later without breaking the v1 surface.
 | --- | --- | --- |
 | 1 | npm name: `@limitful/cmd` with binary `limitful`, or binary `lmf`? | `limitful` |
 | 2 | Is `:::` for inline inputs worth keeping, or should inputs only come from stdin and `--from`? | Keep; it is the easiest thing to type |
-| 3 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
-| 4 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
-| 5 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
+| 3 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
+| 4 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
+| 5 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
+| 6 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
