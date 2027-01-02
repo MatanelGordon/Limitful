@@ -7,11 +7,14 @@ outage. You hand it a future; it decides when that future may run. Controllers
 are cheap `Clone` handles, work runs inline in your task (borrowing works, no
 `'static`), and every outcome is a `Result<T, limitful::Error<E>>`.
 
-> **Status:** v1 API proposal. Nothing is implemented in Rust yet; these pages
-> define the surface. Behavior is owned by the language-neutral
-> [specification](../../README.md). Rust-specific choices are recorded in
-> [decisions.md](./decisions.md) (`RS-nnn`), backed by [research.md](./research.md),
-> and reviewed in [dx-review.md](./dx-review.md).
+> **Status:** v1 is implemented in the [`limitful` crate](../../../rust/main/README.md)
+> and its adapter crates under [`rust/`](../../../rust). These pages describe that
+> API, and their Rust examples are compiled against the crates
+> ([`_dx-harness/check.sh --real`](./_dx-harness/README.md)). Pages marked
+> *v1.1* or *after v1* are designs for later releases. Behavior is owned by the
+> language-neutral [specification](../../README.md). Rust-specific choices are
+> recorded in [decisions.md](./decisions.md) (`RS-nnn`), backed by
+> [research.md](./research.md), and reviewed in [dx-review.md](./dx-review.md).
 
 ## Install
 
@@ -33,7 +36,7 @@ thiserror = "2"
 
 Core needs Rust 1.86 or newer (edition 2024) and tokio 1.x
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
-Core is built on [Apache Asyncband](./building-blocks.md) internally; you never
+Core uses [Apache Asyncband](./building-blocks.md) internally; you never
 name an Asyncband type, and you do not add it yourself ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 Integration crates follow their dependencies' MSRVs: `redis` 1.x,
 `deadpool-redis` 0.23, and `tonic` 0.14 need Rust 1.88, so the integration
@@ -111,6 +114,13 @@ At 100 starts per second, ten-second calls can pile up to ~1,000 in flight:
 throughput is not a concurrency bound. Combine both when you need both
 ([controller.md](./controller.md#compose-two-controllers)). A bare ceiling with
 no queue, timeouts, or events is just a `tokio::sync::Semaphore`.
+
+Limitful counts a start when it grants it, and the work of `run` begins when
+its future is next polled. A `buffer_unordered` stream whose consumer is busy
+between items does not poll, so jobs a `ThroughputController` granted one by
+one begin together later. When the downstream limit must hold at the moment the
+work begins, use `spawn`, or drive the stream from a task of its own
+([streams](./integrations.md#streams)).
 
 ## What ships in v1
 
@@ -231,22 +241,18 @@ pub async fn run_payments(
             charge.call_with(order.clone(), attempt.job_options())
         })
         .await;
-    match outcome.as_ref().map_err(ended_by) {
+    match &outcome {
         Ok(receipt) => println!("charged: {}", receipt.id),
-        Err(Error::Task(GatewayError::Declined)) => println!("card declined"),
-        // The charge started and its answer never arrived: it may have succeeded.
-        Err(
-            Error::TimedOut {
-                stage: TimeoutStage::Execution,
-            }
-            | Error::Cancelled {
-                stage: CancelStage::Executing,
-            },
-        ) => {
+        // A retried call is a rejection only if no attempt started.
+        Err(error) if error.is_rejection() => eprintln!("not sent to the gateway: {error}"),
+        // A charge started and its answer never arrived: it may have succeeded.
+        Err(error) if may_have_charged(error) => {
             reconcile.push(order.idempotency_key.clone()); // look it up by key; never charge again blindly
         }
-        Err(error) if error.is_rejection() => eprintln!("not sent to the gateway: {error}"),
-        Err(error) => eprintln!("charge failed: {error}"),
+        Err(error) => match ended_by(error) {
+            Error::Task(GatewayError::Declined) => println!("card declined"),
+            other => eprintln!("charge failed: {other}"),
+        },
     }
 
     limit.close(Shutdown::Drain);
@@ -254,8 +260,22 @@ pub async fn run_payments(
     Ok(())
 }
 
-/// The failure that ended a retried call. A declined one that follows earlier failures is the
-/// last of `RetryExhausted`; a terminal one, such as a cancellation, always arrives as itself.
+/// True when some attempt started and its answer never arrived. The failures of a retried call
+/// arrive together in `RetryExhausted`, and a cancellation after a charge ran is `Executing`.
+fn may_have_charged<E>(error: &Error<E>) -> bool {
+    match error {
+        Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        }
+        | Error::Cancelled {
+            stage: CancelStage::Executing,
+        } => true,
+        Error::RetryExhausted { errors } => errors.iter().any(may_have_charged),
+        _ => false,
+    }
+}
+
+/// The failure that ended a retried call: alone, or the last of `RetryExhausted`.
 fn ended_by<E>(error: &Error<E>) -> &Error<E> {
     match error {
         Error::RetryExhausted { errors } => errors.last().unwrap_or(error),
@@ -336,9 +356,9 @@ explicit steps:
   early or bursts to catch up.
 - **Nothing runs before first use.** Builders spawn nothing. `Probe` and
   `RedisHealthcheck`, which come after v1, say `.spawn()` because they start tasks.
-- **Synchronization comes from Asyncband, privately.** Slots, shutdown, and
-  shared outcomes use [Apache Asyncband](./building-blocks.md)'s primitives; the
-  queue, deadlines, and timeouts are Limitful's own. No Asyncband type appears
+- **Asyncband is used privately.** Shared outcomes and `closed()` use
+  [Apache Asyncband](./building-blocks.md)'s `completion`; slots, the queue,
+  deadlines, timeouts, and shutdown are Limitful's own. No Asyncband type appears
   in the API, so its releases never break your code ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 
 ## Conventions
@@ -373,7 +393,7 @@ explicit steps:
 | [synchronization-provider.md](./synchronization-provider.md) | *v1.1.* A `dyn`-compatible trait (`mode`, `capabilities(scope)`, `claim`, `release`, `health`); `scope(name)` on Limitful's providers, `SynchronizationScope::new` for your own |
 | [redis-synchronization.md](./redis-synchronization.md) | *v1.1.* `limitful-redis` over your `ConnectionManager` |
 | [observability.md](./observability.md) | Events, snapshots, `limitful-telemetry` and OpenTelemetry crates |
-| [building-blocks.md](./building-blocks.md) | For contributors: which Asyncband primitive carries which guarantee, and what stays Limitful's own |
+| [building-blocks.md](./building-blocks.md) | For contributors: what carries each guarantee in the crate, and where Asyncband is used |
 | [integrations.md](./integrations.md) | axum, tonic, tower, streams, deadpool, metrics, tracing, OpenTelemetry; reqwest and redis after v1 |
 | [testing.md](./testing.md) | Paused tokio time, `ManualClock`, latches instead of sleeps |
 | [decisions.md](./decisions.md) · [research.md](./research.md) · [dx-review.md](./dx-review.md) | Why it looks like this |

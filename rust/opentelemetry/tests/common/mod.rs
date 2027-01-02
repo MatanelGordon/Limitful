@@ -9,7 +9,7 @@ use opentelemetry::{
     metrics::{Meter, MeterProvider},
 };
 use opentelemetry_sdk::metrics::{
-    InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+    InMemoryMetricExporter, Instrument as SdkInstrument, PeriodicReader, SdkMeterProvider, Stream,
     data::{AggregatedMetrics, MetricData, ScopeMetrics},
 };
 use tokio::time::Instant;
@@ -105,6 +105,59 @@ impl Sdk {
             }
         }
         instruments
+    }
+}
+
+/// The buckets of one histogram data point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Buckets {
+    /// The upper bounds, in the instrument's unit.
+    pub bounds: Vec<f64>,
+    /// One count per bucket: one more than there are bounds.
+    pub counts: Vec<u64>,
+}
+
+impl Sdk {
+    /// Collects now, and returns the buckets of every histogram, by name. Each
+    /// histogram must have one data point.
+    pub fn buckets(&self) -> BTreeMap<String, Buckets> {
+        self.exporter.reset();
+        self.provider.force_flush().expect("the flush succeeds");
+        let mut histograms = BTreeMap::new();
+        for resource in self.exporter.get_finished_metrics().expect("readable") {
+            for metric in resource.scope_metrics().flat_map(ScopeMetrics::metrics) {
+                if let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() {
+                    let mut points = histogram.data_points().map(|point| Buckets {
+                        bounds: point.bounds().collect(),
+                        counts: point.bucket_counts().collect(),
+                    });
+                    let only = points.next().expect("a data point");
+                    assert!(points.next().is_none(), "one data point");
+                    histograms.insert(metric.name().to_owned(), only);
+                }
+            }
+        }
+        histograms
+    }
+}
+
+/// An SDK whose `view` may replace the stream of an instrument.
+pub fn sdk_with_view(
+    view: impl Fn(&SdkInstrument) -> Option<Stream> + Send + Sync + 'static,
+) -> Sdk {
+    let exporter = InMemoryMetricExporter::default();
+    let reader = PeriodicReader::builder(exporter.clone())
+        .with_interval(Duration::from_secs(86_400))
+        .build();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader)
+        .with_view(view)
+        .build();
+    let meter = provider.meter("limitful-tests");
+    Sdk {
+        provider,
+        exporter,
+        meter,
     }
 }
 

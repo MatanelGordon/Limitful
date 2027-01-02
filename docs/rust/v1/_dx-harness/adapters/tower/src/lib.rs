@@ -1,6 +1,34 @@
 use limitful::{Controller, Error, Run};
 use std::task::{Context, Poll};
-use tower::{Layer, Service, util::Oneshot};
+use tower::{BoxError, Layer, Service, util::Oneshot};
+
+/// `Error<BoxError>` as a `std::error::Error`, for tower's boxing layers outside the layer.
+#[derive(Debug)]
+pub struct ControllerError(Error<BoxError>);
+impl ControllerError {
+    pub fn get_ref(&self) -> &Error<BoxError> {
+        todo!()
+    }
+    pub fn into_inner(self) -> Error<BoxError> {
+        todo!()
+    }
+}
+impl From<Error<BoxError>> for ControllerError {
+    fn from(_: Error<BoxError>) -> Self {
+        todo!()
+    }
+}
+impl From<ControllerError> for Error<BoxError> {
+    fn from(_: ControllerError) -> Self {
+        todo!()
+    }
+}
+impl std::fmt::Display for ControllerError {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        todo!()
+    }
+}
+impl std::error::Error for ControllerError {}
 
 #[derive(Clone)]
 pub struct ControllerLayer<C>(C);

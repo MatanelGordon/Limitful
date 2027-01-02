@@ -241,9 +241,14 @@ impl Search {
 }
 ```
 
-A caller whose key is missing from the results receives
-`Error::ContractViolation` by default; duplicate and unknown returned keys
-are an [open item](../../utilities/async-accumulator.md#open-items).
+A missing key fails the whole batch: every caller in it receives
+`Error::ContractViolation`
+([D-181](../../decisions.md#d-181-batch-correlation-mismatches-fail-the-whole-batch-by-default)).
+Duplicate and unknown returned keys are an
+[open item](../../utilities/async-accumulator.md#open-items) in the shared
+design. Until it is decided, this binding matches inputs with equal keys to
+the results with that key one to one, in returned order, and treats a result
+that matches no input as a contract violation for the whole batch.
 
 ### Share a database budget between batches and ordinary queries
 
@@ -317,6 +322,24 @@ impl Db {
 uses the controller but never closes it, so close it yourself after the
 accumulator has drained. Do not combine `.controller(..)` with a retry inside
 the batch function ([Composition](#composition)).
+
+A batch is formed when the controller admits it. While the controller makes
+a batch wait, its items are still queued: they count toward `max_queued`, and
+a token, a deadline, `queue_wait_timeout` or a dropped `Submit` still removes
+them. Two things follow from the controller being yours to close:
+
+- If the controller **refuses** a batch (it is closed, its queue is full, or
+  its own timeout or cancellation ends the wait), the items that batch would
+  have held fail with the controller's refusal, for example `Error::Closed`.
+  The batch function is not called.
+- If the controller **stops a running batch** (its `execution_timeout`, or
+  `close(Shutdown::CancelPending)` on the controller), the controller drops
+  the batch future. Every caller still waiting gets the controller's error
+  (`TimedOut { stage: Execution }` or `Cancelled { stage: Executing }`), and
+  `compensate` receives those items with `ItemOutcome::NoResult`.
+
+Nothing is lost silently in either case. To avoid both, close the accumulator
+first and the controller after `closed()` resolves.
 
 ### End of input: flush the partial batch now
 
@@ -453,7 +476,8 @@ impl Inventory {
 - The callback is `Fn(Compensation<I, T, E>) -> Fut + Send + Sync + 'static`
   with `Fut: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static`,
   so `?` converts any `std::error::Error + Send + Sync + 'static`.
-- A compensation failure emits `AccumulatorEvent::CompensationFailed` only; it
+- A compensation failure (an `Err` or a panic) emits
+  `AccumulatorEvent::CompensationFailed { batch_id, job_ids, error }` only; it
   is never retried and never changes an outcome already delivered. Disposal
   (`closed()`) waits for pending compensation
   ([D-188](../../decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch)).
@@ -467,7 +491,7 @@ impl Inventory {
 | `weigh_by` | `(Fn(&I) -> u32, u32, OverMaxPolicy)` | none: batches close on size and time only | Unweighted | Weight function, budget per batch, and over-max policy, given together ([weighted batching](./weighted-async-accumulator.md)) |
 | `accumulation_interval` | `Duration` | none | `build()` does not compile without it | Window after the first item |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Up to 1,024 items wait; the next is refused per `overflow` | Queue bound |
-| `max_concurrent_batches` | `usize` | `Undecided` (spec candidate: 1) | One batch at a time — the spec's candidate and the most conservative choice | Batching slots: batches running at once |
+| `max_concurrent_batches` | `usize` | 1, the spec's candidate: the spec itself leaves the default `Undecided` | One batch at a time, the most conservative choice | Batching slots: batches running at once. Zero is refused by `build()` |
 | `overflow` | `Overflow` | `Reject` | `QueueFull` at once | Queue-full behavior |
 | `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | No time limit before a batch | Stage timeouts before a batch |
 | `item_execution_timeout` | `Duration` | not configured | A caller waits for its batch | Settles one caller; never stops the batch |

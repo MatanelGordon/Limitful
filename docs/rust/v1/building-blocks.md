@@ -1,168 +1,180 @@
-# Building blocks: Asyncband inside Limitful
+# Building blocks: what carries each guarantee
 
-This page is for contributors. It says which
-[Apache Asyncband](https://github.com/apache/asyncband) primitive carries which
-Limitful guarantee, and what stays Limitful's own code. Users never see any of
-it: no public signature names an Asyncband type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
+This page is for contributors. It says which part of the crate carries which
+Limitful guarantee, and where [Apache Asyncband](https://github.com/apache/asyncband)
+is used. Users never see any of it: no public signature names an Asyncband
+type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 
-> **Status:** design for the implementation. Every example below compiles
-> against Asyncband 0.8.1 in the [documentation harness](./_dx-harness/README.md).
+> **Status:** describes `rust/main/src` as built. Core uses one Asyncband
+> module, `completion`, in four places: the `closed()` of a controller, of a
+> dynamic group controller and of an accumulator, and the outcome of a shared
+> job. The two examples below compile against Asyncband 0.8.1
+> in the [documentation harness](./_dx-harness/README.md).
 
-## What Limitful uses
+## What carries each guarantee
 
-| Guarantee | Asyncband primitive | Limitful's own part |
+| Guarantee | Carried by | Source |
 | --- | --- | --- |
-| At most `N` in flight; a group's and the global ceiling; `max_concurrent_batches` | `semaphore::Semaphore`, owned permits | Which job gets the next slot: only the queue head waits on the semaphore |
-| A sampled limit changes while jobs run | `Semaphore::reduce_permits`, `Semaphore::release` | The sampler, clamping to `N`, `max_scaling_delta` |
-| `max_queued` and the bounded waiting room | Two semaphores: `try_acquire`, `acquire_owned` | The queue: priority, deadlines, timeouts, cancellation by stage |
-| `close(mode)` and `closed()` | `shutdown`: a request plus a guard held by each job | Drain versus cancel-pending, the grace period, and the escalation in [D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) |
-| One outcome for every coalesced caller; one `flush` result for every flusher | `completion` | The in-flight map and its attach count |
-| One answer per job: `JobHandle`, each accumulator item | `oneshot` | Mapping to `Error<E>` |
-| Tests that gate on events, not sleeps | `latch::Latch` (dev only) | The test cases |
+| At most `N` in flight | A count of running jobs, compared with the limit when a job starts | `engine/gate.rs`, `engine/schedule.rs` |
+| A sampled limit changes while jobs run | The effective limit is a number, clamped to `1..=N` and to `max_scaling_delta` per sample | `engine/schedule.rs` |
+| At most `limit` credits per period; quotas; pacing | Credit accounts, computed when asked and never by a ticking task | `engine/credits.rs`, `engine/window.rs` |
+| One in-flight ceiling shared by several engines | A count plus the engines waiting for a slot, ordered by the submission number of their next job | `engine/ceiling.rs` |
+| `max_queued` and the bounded waiting room | The lengths of the engine's queue and of its list of waiting callers | `engine/schedule.rs` |
+| Priority, first in first out, no starvation | An ordered set by priority and age, with a count of overtakes | `engine/queue.rs` |
+| Stage timeouts, start deadlines, the grace period, sampling | One timer task per engine, started when something becomes due | `engine/timer.rs` |
+| One winner between a start, a timeout and a cancellation | Every change of a job's phase happens under the engine's lock | `engine/ticket.rs` |
+| `close(mode)` | A lifecycle state in the engine | `engine/schedule.rs` |
+| `closed()` | Asyncband `completion` | `engine/mod.rs`, `dynamic/registry.rs`, `accumulator/core.rs` |
+| One outcome for every caller of a shared job | Asyncband `completion`, plus Limitful's map of jobs in flight | `shared.rs` |
+| `JobHandle`: one answer, and a panic raised again | tokio's `JoinHandle` | `spawn.rs` |
+| Cancellation | tokio-util's `CancellationToken` | `run.rs`, `spawn.rs`, `shared.rs` |
+| Events in commit order, one listener call at a time | A queue of pending events per utility | `events.rs` |
+| One limit per key, and a bound on the keys | A map of child engines behind one read-write lock; a key that is being created holds one of the `max_active_groups` places | `dynamic/registry.rs`, `dynamic/creation.rs` |
+| A group with work is never evicted | Only a group with nothing queued, running or waiting, for the whole time to live, may leave, and only when a new key needs its place | `dynamic/registry.rs` |
+| `global_concurrency` across groups | The shared ceiling, one for all child engines | `engine/ceiling.rs` |
+| A batch never exceeds its size or weight bound | A pure function chooses the items of the next batch from the queue and the stored weights | `accumulator/plan.rs` |
+| `max_concurrent_batches` | A count of running batches, under the accumulator's lock | `accumulator/state.rs`, `accumulator/batching.rs` |
+| One result for each caller of a batch | One cell per item, settled once under the accumulator's lock | `accumulator/submit.rs`, `accumulator/correlate.rs` |
+| The accumulation window and the accumulator's timeouts | One timer task per accumulator, started when something becomes due | `accumulator/timer.rs` |
 
-Limitful still needs tokio for timers and `spawn`
+Limitful needs tokio for timers and `spawn`
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
-Asyncband replaces synchronization, not the runtime.
+Asyncband supplies one synchronization primitive, not a runtime.
+
+## The engine
+
+Every controller is a handle to one engine. The engine keeps its whole state
+behind one `std::sync::Mutex`: the gate, the queue, the waiting callers, the
+jobs, the lifecycle state and the timer's next wake-up. The lock is never held
+across an `.await`.
+
+No user code runs while the lock is held. A change collects what it causes
+(wakers, events, the `closed()` completion, a wake-up for the shared ceiling)
+and runs it after unlocking. A sampler is called between two locked steps.
+
+The gate is an enum: slots for a `RateController`, credits for a
+`ThroughputController`. Both share the queue, the timeouts and the lifecycle.
 
 ## Slots
 
-A running job owns one permit and returns it when it ends, whatever way it
-ends. A sampler that lowers the limit while jobs run must not interrupt them.
-`reduce_permits` records the cut as a deficit that returning permits repay, so
-the limit converges as jobs finish:
+A running job is one unit of `in_flight`. A job starts only when `in_flight` is
+below the effective limit, and the count goes down when the job is over,
+whatever way it ends. There are no permits to hand out or to lose.
 
-```rust
-use asyncband::semaphore::Semaphore;
-use std::sync::Arc;
+A sampler that lowers the limit assigns a smaller number. Nothing is
+interrupted: no job starts until enough running jobs have finished. A sampler
+that raises it lets the queue's head start at once.
 
-#[test]
-fn slots_follow_the_sampled_limit() {
-    // RateController::builder(4): four slots. A running job owns one permit.
-    let slots = Arc::new(Semaphore::new(4));
-    let mut running: Vec<_> = (0..4)
-        .map(|_| slots.clone().try_acquire_owned(1).expect("a free slot"))
-        .collect();
-
-    // The sampler lowers the limit to 2 while four jobs run. Nothing is
-    // interrupted: a deficit of 2 is recorded instead.
-    slots.reduce_permits(2);
-    running.truncate(2); // two jobs finish and repay the deficit
-    assert_eq!(slots.available_permits(), 0);
-
-    // The sampler raises the limit to 3: one more slot opens at once.
-    slots.release(1);
-    assert_eq!(slots.available_permits(), 1);
-}
-```
-
-tokio's semaphore can only forget idle permits; [RS-020](./decisions.md#option-a--tokiosync-tokio-util-and-limitfuls-own-code)
-shows the difference.
+The start is one step under the lock: the slot is taken, credits are spent and
+`JobStarted` is queued. Dropping the job after that does not undo it; the slot
+is free again once the work is gone. `Run` declares the work before the
+admission guard, so the work future is dropped first.
 
 ## Admission
 
-The queue is Limitful's: it orders by priority, enforces deadlines and the
-three timeout stages, and reports cancellation by stage. The semaphore's own
-FIFO line never stands in for it. Only the job at the head of the queue waits
-for a slot, so the semaphore never decides who runs next.
+The queue is Limitful's own code. It orders by priority, then by age, and
+starts the oldest job after eight starts in a row that overtook it. Deadlines
+and the three stage timeouts are entries in one ordered set of expiries.
 
-Queue capacity and the waiting room are plain counts, so they are semaphores
-too. A timeout or a dropped caller drops the pending acquire, and Asyncband
-gives the seat back:
+A new job is checked, inserted, and started at once if nothing is ahead of it
+and the gate agrees. Otherwise it enters the queue if there is room. With a
+full queue the overflow policy decides: the job is refused, or its caller
+waits in a list whose length is the waiting room's bound. As room appears,
+waiting callers move into the queue in arrival order.
 
-```rust
-use asyncband::semaphore::{OwnedSemaphorePermit, Semaphore};
-use std::{sync::Arc, time::Duration};
+A job that is queued or waiting holds no slot. Cancelling it, or letting its
+timeout pass, removes it under the lock, so it can never start later.
 
-/// Why a submission was refused, as `Error` reports it.
-#[derive(Debug, PartialEq)]
-enum Refused {
-    QueueFull,
-    WaitingRoomFull,
-    TimedOut,
-}
-
-/// `Overflow::Reject`: one queue entry or an immediate refusal.
-fn admit(queue: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Refused> {
-    queue.clone().try_acquire_owned(1).ok_or(Refused::QueueFull)
-}
-
-/// `Overflow::Wait`: a seat in the bounded waiting room, then a queue entry. A
-/// timeout or a dropped caller drops the pending acquire, which gives the seat back.
-async fn admit_waiting(
-    queue: &Arc<Semaphore>,
-    waiting_room: &Semaphore,
-    pre_admission_timeout: Duration,
-) -> Result<OwnedSemaphorePermit, Refused> {
-    let _seat = waiting_room
-        .try_acquire(1)
-        .ok_or(Refused::WaitingRoomFull)?;
-    tokio::time::timeout(pre_admission_timeout, queue.clone().acquire_owned(1))
-        .await
-        .map_err(|_| Refused::TimedOut)
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_full_queue_refuses_or_waits_in_a_bounded_room() {
-    let queue = Arc::new(Semaphore::new(1)); // max_queued(1)
-    let waiting_room = Semaphore::new(1); // Overflow::Wait { max_waiting: 1 }
-    let _entry = admit(&queue).expect("room in the queue");
-
-    assert_eq!(admit(&queue).err(), Some(Refused::QueueFull));
-    let waited = admit_waiting(&queue, &waiting_room, Duration::from_millis(50)).await;
-    assert_eq!(waited.err(), Some(Refused::TimedOut));
-    assert_eq!(waiting_room.available_permits(), 1); // the seat came back
-}
-```
-
-`acquire(n)` would let one job hold several permits. It is not used for a
-weighted cost: a large request waiting at the head of the semaphore holds up
-every smaller one behind it, which is the starvation problem that keeps
+A weighted concurrency cost is not built: a large job at the head would hold
+back every smaller one, which keeps
 [D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)
-open.
+open. A `RateController` refuses an explicit `cost`.
+
+## Timers
+
+An engine has at most one timer task. It is spawned, on the runtime that
+submitted work, when something becomes due: a stage timeout, a start
+deadline, the moment credits allow the next start, the end of the grace
+period, or the next sample. It sleeps on the controller's `Clock`, holds only
+a weak reference to the engine, and ends when nothing is due. A builder spawns
+nothing.
 
 ## Lifecycle
 
-Each queued or running job holds a clone of the controller's
-`ShutdownGuard`. `close(mode)` requests shutdown and drops the controller's own
-guard. `closed()` resolves when the last guard is gone.
+`close(mode)` moves the engine through named states: `Created`, `Running`,
+`Draining` or `Cancelling`, then `Closed`. A drain may escalate to
+cancel-pending ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse));
+nothing else changes a shutdown that has begun. The grace period is a due time: when it passes,
+running work is told to stop and queued jobs are cancelled. The engine is
+closed when its map of jobs is empty, so no job needs to hold a guard.
 
-Awaiting a `Shutdown` handle requests shutdown. `closed()` must never close the
-controller, so it first waits for the request through a `ShutdownWatch`:
+`closed()` must resolve for every waiter, early or late, and must never close
+the controller itself. That is what `completion` gives: one value for many
+waiters, and a late waiter sees it at once.
 
 ```rust
-use asyncband::shutdown;
+use asyncband::completion;
 
 #[tokio::test]
-async fn closed_waits_for_close_and_for_every_job() {
-    // The controller keeps the first guard; every queued or running job holds a clone.
-    let (shutdown, controller_guard) = shutdown::new();
-    let job_guard = controller_guard.clone();
-    let watch = controller_guard.watch();
-
-    // closed(): never requests shutdown itself. It waits for close(), then for the jobs.
-    let closed = tokio::spawn({
-        let shutdown = shutdown.clone();
-        async move {
-            watch.shutdown_requested().await;
-            shutdown.await;
-        }
+async fn closed_resolves_for_early_and_late_waiters() {
+    // The engine owns the completer. Every `closed()` call waits on the completion.
+    let (closer, closed) = completion::new::<()>();
+    let early = tokio::spawn({
+        let closed = closed.clone();
+        async move { closed.wait().await.is_ok() }
     });
 
-    // close(Shutdown::Drain): request, and let go of the controller's own guard.
-    shutdown.request_shutdown();
-    drop(controller_guard);
-    assert!(!closed.is_finished()); // a job is still running
+    // The last job of a closing engine is gone. The engine takes the completer
+    // under its lock and completes it after unlocking.
+    let _ = closer.complete(());
 
-    drop(job_guard); // the last job finishes
-    closed.await.expect("closed() resolves");
+    assert!(early.await.expect("the waiter ran"));
+    assert!(closed.wait().await.is_ok()); // a late waiter
 }
 ```
 
+## Dynamic groups
+
+A `DynamicGroupController` owns no queue and no slots of its own. Each group is
+an engine like the one behind a `RateController` or a `ThroughputController`,
+created from the policy `configure_group` returns. The groups live in a map
+behind one read-write lock, which is taken before an engine's lock and never
+after one. `configure_group`, listeners, clocks and a key's `Display` are all
+called without it.
+
+Creating a group reserves one of the `max_active_groups` places first, so two
+first jobs for one key create one group, and the bound holds while
+`configure_group` runs. There is no eviction timer: when a new key finds every
+place taken, the group that has been idle longest, and for at least the time to
+live, makes room. If none qualifies, the new key is refused
+([D-122](../../decisions.md#d-122-eviction-never-discards-live-work)).
+
+`global_concurrency` is the shared ceiling of the table above, handed to every
+child engine. `close(mode)` closes every child, and `closed()` is a
+`completion` that resolves when the last child has closed.
+
+## Batches
+
+An `AsyncAccumulator` keeps its queue, its running batches and its due times
+behind one `std::sync::Mutex`, like an engine, and runs nothing of the caller's
+while holding it. A batch closes on its size or weight bound, on its window, on
+`flush()` or on a drain. Which items it takes is decided by a pure function
+over the queue, so a batch cannot exceed its bound by construction, except one
+over-max item running alone under `OverMaxPolicy::RunAlone`.
+
+Each batch runs as a tokio task on the runtime of the latest submission: it
+waits for the injected controller if there is one, calls the batch function
+once, matches the results to the inputs, and calls the compensation function
+for the items whose callers did not receive a result. Every item has a cell of
+its own for its outcome, so one caller leaving never touches the batch or the
+other callers. `closed()` is again a `completion`; it resolves when nothing is
+queued, every batch function has returned and every compensation call has
+finished.
+
 ## Shared outcomes
 
-A coalesced job's outcome goes to every attached caller, including one that
-attaches just before the job ends. `completion` gives one value to many
-waiters, and a late waiter sees it at once:
+The outcome of a shared job goes to every attached caller, including one that
+attaches just before the job ends:
 
 ```rust
 use asyncband::completion;
@@ -184,90 +196,61 @@ async fn every_attached_caller_sees_the_one_outcome() {
 }
 ```
 
-The in-flight map is Limitful's own `Mutex<HashMap<String, Entry>>`. Each entry
-holds a `Completion`, the number of attached callers, and the job's
-cancellation token. Every step takes the lock briefly and never across an
-`.await`:
+The map of jobs in flight is Limitful's own `Mutex<HashMap<String, Entry>>`.
+Each entry holds the job (its `Completion` and its cancellation token) and the
+number of attached callers. Every step takes the lock briefly and never across
+an `.await`:
 
-1. **Call.** If an entry exists for the key, add one caller and clone its
-   `Completion`. Otherwise insert an entry and spawn the job.
-2. **Caller leaves** (cancelled, dropped, or its start deadline passed while the job was queued). Subtract one caller. The last one
-   out removes the entry and cancels the job, following
+1. **Call.** If an entry exists for the key, add one caller. Otherwise insert
+   an entry, submit the job, and run it as a tokio task.
+2. **Caller leaves** (cancelled, dropped, or its start deadline passed while
+   the job was queued). Subtract one caller. The last one out removes the
+   entry and cancels the job, following
    [D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped):
    queued work is removed and running work is dropped.
 3. **Job ends.** Remove the entry if it is still this job's, then publish the
    outcome. A call that arrives after the removal starts a new job: nothing is
    cached.
 
-`OnceMap` and `singleflight` do not fit; see the table below. A completion that
-is abandoned without a value means the job's task panicked, and every attached
-caller panics in turn ([RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)).
-
-## One answer per job
-
-`spawn`'s `JobHandle` and each accumulator item wait for exactly one value, sent
-once. A send fails only when the receiver is gone, which means the caller left:
-
-```rust
-use asyncband::oneshot;
-
-#[tokio::test]
-async fn a_batch_answers_each_item_once() {
-    // One channel per submitted item: the batch task holds the sender, the
-    // caller's `Submit` future holds the receiver.
-    let (sender, receiver) = oneshot::channel::<Result<u32, String>>();
-    tokio::spawn(async move {
-        let _ = sender.send(Ok(7)); // Err only if the caller already gave up
-    });
-    assert_eq!(receiver.await, Ok(Ok(7)));
-}
-```
+A panic in the shared work is caught in its task and published like an
+outcome, and every attached caller panics in turn
+([RS-021](./decisions.md#rs-021-how-does-rust-expose-call-coalescing)). A
+completion that is abandoned without a value means the runtime shut down
+before the job ended; its callers get `Cancelled { stage: Executing }`.
 
 ## Deterministic tests
 
-Limitful's own tests wait for a state, not for time. A latch counts down as
-jobs reach a point, and the test waits for zero:
-
-```rust
-use asyncband::latch::Latch;
-use std::sync::Arc;
-
-#[tokio::test]
-async fn both_jobs_are_running_before_the_assertion() {
-    // A test gate, not a sleep: the test waits until both jobs have started.
-    let started = Arc::new(Latch::new(2));
-    for _ in 0..2 {
-        let started = Arc::clone(&started);
-        tokio::spawn(async move {
-            started.count_down();
-        });
-    }
-    started.wait().await;
-    assert_eq!(started.count(), 0);
-}
-```
+Limitful's own tests wait for a state, not for time. A job is held open with
+a `tokio::sync::oneshot` channel and released by the test, a
+`tokio::sync::Barrier` proves that jobs really run together, and recorded
+events prove the order. Time is tokio's paused clock or a `ManualClock`
+([testing.md](./testing.md#latches-not-sleeps)).
 
 ## Considered and not used
 
+[RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block) planned
+more Asyncband modules than the crate uses. These are the modules that were
+considered, and why the code does without them:
+
 | Module | Why not |
 | --- | --- |
-| `once_map::OnceMap` | No remove-if: the coalescing map and the dynamic group table must drop an entry only while it is idle, in the same step that attaches to it. Worth revisiting for values computed once and kept, such as a per-scope registration in v1.1 |
+| `semaphore` | The queue decides who starts next, so a slot is only ever taken for the queue's head, under the engine's lock. A count does that, and lowering a sampled limit is an assignment. The shared ceiling must serve the oldest submission first across engines, which is not the order in which engines ask |
+| `shutdown` | The engine already knows every job it holds, so it is closed when that map is empty. Shutdown also has two modes, an escalation and a grace period that stops running work, which a request plus guards does not express |
+| `oneshot` | `JobHandle` wraps tokio's `JoinHandle`, which carries the one result and a panic |
+| `once_map::OnceMap` | No remove-if: the map of shared jobs must drop an entry only while no caller is attached, in the same step that attaches to it |
 | `singleflight` | A cancelled leader makes the next caller run its own function again, and errors are not shared. Both break [D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) |
-| `mpsc` | Bounded but FIFO only, and callers waiting in `send` are not bounded: the queue needs priority, deadlines, and a bounded waiting room |
+| `mpsc` | Bounded but first in first out only, and callers waiting in `send` are not bounded: the queue needs priority, deadlines, and a bounded waiting room |
 | `broadcast` | Drops values for slow receivers. Events are synchronous callbacks ([RS-010](./decisions.md#rs-010-how-are-events-delivered)), and a queued subscription must count what it drops ([D-242](../../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)) |
 | `watch` | `Probe` publishes through tokio's `watch` ([RS-013](./decisions.md#rs-013-how-does-probe-publish-its-value)), and comes after v1 |
 | `mutex`, `rwlock` | Every critical section is short and synchronous; `std::sync::Mutex` fits, and an async lock would invite holding it across an `.await` |
-| `event`, `waitgroup` | `Latch` covers the test gates; `waitgroup` is used inside `shutdown`, not directly |
+| `latch`, `event`, `waitgroup` | Only tests would use them, and tokio's `oneshot` and `Barrier` already gate the tests |
 | `pool`, `barrier`, `phaser`, `condvar`, `mpmc`, `spmc`, `blocking`, `once_cell`, `lazy_cell` | No Limitful need |
 
 ## Features
 
 ```toml
 [dependencies]
-asyncband = { version = "0.8", features = ["semaphore", "shutdown", "completion", "oneshot"] }
-
-[dev-dependencies]
-asyncband = { version = "0.8", features = ["latch"] }
+asyncband = { version = "0.8.1", features = ["completion"] }
 ```
 
 Asyncband turns nothing on by default, so each feature is one module. Its MSRV,
@@ -275,13 +258,9 @@ Asyncband turns nothing on by default, so each feature is one module. Its MSRV,
 
 ## If Asyncband goes away
 
-Asyncband is 0.x and incubating at Apache. Limitful pins the minor version and
-upgrades deliberately. Each use has a fallback that changes no public API:
+Asyncband is 0.x and incubating at Apache. Limitful upgrades it deliberately.
+The one use has a fallback that changes no public API:
 
 | Asyncband | Fallback |
 | --- | --- |
-| `semaphore` | `tokio::sync::Semaphore` plus Limitful's own deficit counter |
-| `shutdown` | `tokio_util::task::TaskTracker` plus a request flag |
 | `completion` | `tokio::sync::watch` carrying an `Option<Arc<T>>` |
-| `oneshot` | `tokio::sync::oneshot` |
-| `latch` | `tokio::sync::Barrier` or `Notify` |

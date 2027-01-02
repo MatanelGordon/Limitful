@@ -157,7 +157,25 @@ impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Invalid`] names the first option that cannot be used.
+    /// [`ConfigError::Invalid`] names the first option that cannot be used:
+    ///
+    /// - an `idle_time_to_live` of zero or of `Duration::MAX`;
+    /// - a `max_active_groups` of zero or of `usize::MAX`;
+    /// - a `global_concurrency` of zero.
+    ///
+    /// ```
+    /// use limitful::{ConfigError, DynamicGroupController, GroupPolicy};
+    /// use std::time::Duration;
+    ///
+    /// let never_expires = DynamicGroupController::builder(|_: &u64| {
+    ///     GroupPolicy::rate(8).max_queued(100)
+    /// })
+    /// .idle_time_to_live(Duration::MAX)
+    /// .max_active_groups(5_000)
+    /// .build();
+    /// let option = "idle_time_to_live";
+    /// assert!(matches!(never_expires, Err(ConfigError::Invalid { option: o, .. }) if o == option));
+    /// ```
     pub fn build(self) -> Result<DynamicGroupController<K>, ConfigError> {
         let unbounded = |option, lowest: &str| {
             let reason = format!("must be {lowest}, and no value removes the bound");
