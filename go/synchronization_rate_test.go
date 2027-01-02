@@ -31,7 +31,7 @@ func TestSharedRateNeverExceedsItsRule(t *testing.T) {
 				now = now.Add(time.Duration(random.Int64N(int64(per / 3))))
 				cost := 1 + random.IntN(5)
 				if wait := rate.wait(cost, now); wait > 0 {
-					if early := now.Add(wait - time.Microsecond); wait > time.Microsecond && rate.copy().wait(cost, early) == 0 {
+					if early := now.Add(wait - 1); rate.copy().wait(cost, early) == 0 {
 						t.Fatalf("%s: told to wait %v, but could start earlier", name, wait)
 					}
 					now = now.Add(wait)
@@ -53,7 +53,7 @@ func TestSharedRateNeverExceedsItsRule(t *testing.T) {
 
 func (r *sharedRate) copy() *sharedRate {
 	other := *r
-	other.spends = append([]spendGroup(nil), r.spends...)
+	other.meter = r.meter.clone()
 	return &other
 }
 
@@ -67,7 +67,7 @@ func checkHistory(t *testing.T, name string, strategy ThroughputStrategy, histor
 			allowed := float64(limit)
 			switch strategy.Kind() {
 			case TokenBucketKind:
-				allowed = float64(strategy.Capacity()) + float64(elapsed)/float64(per)*float64(limit) + 1e-3
+				allowed = float64(strategy.Capacity()) + float64(elapsed)/float64(per)*float64(limit)
 			case FixedWindowKind:
 				if s.at/per != history[first].at/per {
 					elapsed = per
@@ -95,7 +95,7 @@ func TestSlidingWindowMemoryIsBounded(t *testing.T) {
 		rate.spend(1, now)
 		now = now.Add(5 * time.Microsecond)
 	}
-	if n := len(rate.spends); n > 2*maxSpends+1 {
+	if n := len(rate.meter.(*slidingWindow).log); n > 2*slidingPrecision+1 {
 		t.Errorf("%d groups remembered", n)
 	}
 	if wait := rate.wait(1, now); wait < first.Add(time.Second).Sub(now) {
@@ -113,13 +113,56 @@ func TestRefundAfterTheCreditsCameBackChangesNothing(t *testing.T) {
 			rate.spend(2, now)
 		}
 		rate.refund(old, now)
-		want := 2.0
+		want := 2
 		if strategy.Kind() != TokenBucketKind {
 			want = 0
 		}
-		if got := rate.available(); got != want {
-			t.Errorf("%v: %v credits available, want %v", strategy.Kind(), got, want)
+		if got := rate.meter.left(now); got != want {
+			t.Errorf("%v: %d credits available, want %v", strategy.Kind(), got, want)
 		}
+	}
+}
+
+// A start that shares an entry of a long sliding log gives back its own part, and
+// nothing when that entry has expired.
+func TestRefundFromALongLog(t *testing.T) {
+	const limit, per = 100_000, time.Second
+	now := time.Unix(1_000, 0)
+	rate := newSharedRate(SynchronizationClaim{Limit: limit, Per: per, Strategy: SlidingWindow()}, now)
+	var starts []rateSpend
+	for range 3 * slidingPrecision {
+		now = now.Add(per / slidingPrecision / 4)
+		starts = append(starts, rate.spend(2, now))
+	}
+	for i, s := range starts {
+		rate.refund(s, now)
+		if got, want := rate.meter.left(now), limit-2*(len(starts)-1-i); got != want {
+			t.Fatalf("%d credits after %d refunds, want %d", got, i+1, want)
+		}
+	}
+	old := rate.spend(2, now)
+	now = now.Add(per / 2)
+	rate.spend(5, now)
+	now = now.Add(per/2 + time.Millisecond)
+	rate.refund(old, now)
+	if got := rate.meter.left(now); got != limit-5 {
+		t.Errorf("%d credits after a late refund, want %d", got, limit-5)
+	}
+}
+
+// What starts without asking may take more than a bucket holds. The bucket is
+// empty then, and never in debt: an outage must not stop the work after it.
+func TestOverdrawnBucketIsEmpty(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	rate := newSharedRate(SynchronizationClaim{Limit: 2, Per: time.Second, Strategy: TokenBucket(2)}, now)
+	rate.spend(2, now)
+	unused := rate.spend(2, now)
+	if wait := rate.wait(1, now); wait != time.Second/2 {
+		t.Errorf("wait %v, want half a second", wait)
+	}
+	rate.refund(unused, now)
+	if left := rate.meter.left(now); left != 0 {
+		t.Errorf("a start that took nothing gave back %d", left)
 	}
 }
 

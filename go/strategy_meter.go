@@ -16,8 +16,12 @@ type meter interface {
 	// fits returns when a job of this cost fits if nothing else starts. Any
 	// time that is not after now means that it fits now.
 	fits(now time.Time, cost int) time.Time
-	// spend counts a job that fits.
-	spend(now time.Time, cost int)
+	// spend counts a start. It may cost more than there is left if it was
+	// decided elsewhere.
+	spend(now time.Time, cost int) spent
+	// refund takes back what spend returned. Credits that have come back by
+	// themselves are not given again.
+	refund(now time.Time, s spent)
 	// left returns the highest cost that fits now.
 	left(now time.Time) int
 	// use returns how much of the limit is in use, as a number of credits.
@@ -25,6 +29,12 @@ type meter interface {
 	// resize changes the limit from now on. What is spent stays spent.
 	resize(now time.Time, limit int)
 	clone() meter
+}
+
+// spent is what one start took from a meter, and the time it counts from.
+type spent struct {
+	at   time.Time
+	cost int
 }
 
 // meter returns a fresh meter for a valid strategy.
@@ -71,9 +81,16 @@ func (w *fixedWindow) fits(now time.Time, cost int) time.Time {
 	return w.start.Add(w.per)
 }
 
-func (w *fixedWindow) spend(now time.Time, cost int) {
+func (w *fixedWindow) spend(now time.Time, cost int) spent {
 	w.roll(now)
 	w.used += cost
+	return spent{now, cost}
+}
+
+func (w *fixedWindow) refund(now time.Time, s spent) {
+	if w.roll(now); !s.at.Before(w.start) {
+		w.used = max(w.used-s.cost, 0)
+	}
 }
 
 func (w *fixedWindow) left(now time.Time) int {
@@ -103,13 +120,8 @@ const slidingPrecision = 1024
 type slidingWindow struct {
 	limit int
 	per   time.Duration
-	log   []logged // oldest first
+	log   []spent // oldest first
 	used  int      // sum of the log
-}
-
-type logged struct {
-	at   time.Time
-	cost int
 }
 
 func (w *slidingWindow) most() int { return w.limit }
@@ -146,23 +158,35 @@ func (w *slidingWindow) fits(now time.Time, cost int) time.Time {
 	return w.log[freed-1].at.Add(w.per)
 }
 
-func (w *slidingWindow) spend(now time.Time, cost int) {
+func (w *slidingWindow) spend(now time.Time, cost int) spent {
 	w.expire(now)
 	w.used += cost
 	if len(w.log) == 0 {
-		w.log = append(w.log, logged{now, cost})
-		return
+		w.log = append(w.log, spent{now, cost})
+		return spent{now, cost}
 	}
 	last := &w.log[len(w.log)-1]
 	after := now.Sub(last.at) // negative while the last step goes on
 	if after <= 0 {
 		last.cost += cost
-		return
+		return spent{last.at, cost}
 	}
 	if step := w.per / slidingPrecision; len(w.log) >= slidingPrecision && step > 0 {
 		now = now.Add(step - 1 - (after-1)%step)
 	}
-	w.log = append(w.log, logged{now, cost})
+	w.log = append(w.log, spent{now, cost})
+	return spent{now, cost}
+}
+
+// refund leaves an entry of zero, because others may share it.
+func (w *slidingWindow) refund(now time.Time, s spent) {
+	w.expire(now)
+	i, found := slices.BinarySearchFunc(w.log, s.at, func(e spent, at time.Time) int { return e.at.Compare(at) })
+	if found {
+		back := min(s.cost, w.log[i].cost)
+		w.log[i].cost -= back
+		w.used -= back
+	}
 }
 
 func (w *slidingWindow) left(now time.Time) int {
@@ -219,9 +243,20 @@ func (b *tokenBucket) fits(now time.Time, cost int) time.Time {
 	return now.Add(divideUp(cost-b.tokens, b.per, b.part, b.limit))
 }
 
-func (b *tokenBucket) spend(now time.Time, cost int) {
+// A bucket cannot hold less than nothing: what a start takes beyond that is not
+// paid for later.
+func (b *tokenBucket) spend(now time.Time, cost int) spent {
 	b.refill(now)
+	cost = min(cost, b.tokens)
 	b.tokens -= cost
+	return spent{now, cost}
+}
+
+func (b *tokenBucket) refund(now time.Time, s spent) {
+	b.refill(now)
+	if b.tokens += s.cost; b.tokens >= b.capacity {
+		b.tokens, b.part = b.capacity, 0
+	}
 }
 
 func (b *tokenBucket) left(now time.Time) int {
