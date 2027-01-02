@@ -20,9 +20,9 @@ use accumulator_support::{
 use futures::poll;
 use limitful::{
     AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, BoxFuture, CancelStage, Clock,
-    ControllerEvent, DynamicGroupController, Error, GroupPolicy, JobOutcome, RateController,
-    RejectReason, Retry, Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
-    TokioClock, accumulator::CompensationReason,
+    ControllerEvent, DynamicGroupController, Error, GroupPolicy, JobOutcome, OverMaxPolicy,
+    Overflow, RateController, RejectReason, Retry, Shutdown, ThroughputController,
+    ThroughputStrategy, TimeoutStage, TokioClock, accumulator::CompensationReason,
 };
 use tokio::time::Instant;
 
@@ -568,4 +568,41 @@ async fn a_withdrawn_wait_does_not_fail_the_batch_after_it() {
     held.finish(()).await;
     assert_eq!(within(all(next), "batch 2").await, doubled([2]));
     assert_eq!(probe.seen.all(), [vec![2]]);
+}
+
+// LC-5, RAA-2: after a panic during an admission, the callers that then enter the queue get a fresh window, as after a refusal
+#[tokio::test(start_paused = true)]
+async fn a_panic_during_an_admission_gives_the_room_a_fresh_window() {
+    let fuse = Fused::default();
+    let limit = RateController::builder(1)
+        .clock(fuse.clone())
+        .build()
+        .unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .weigh_by(|_| 1, 10, OverMaxPolicy::Reject)
+        .accumulation_interval(WINDOW)
+        .max_queued(2)
+        .overflow(Overflow::UnboundedWait)
+        .controller(limit)
+        .build()
+        .unwrap();
+    fuse.0.store(true, Ordering::SeqCst);
+    let origin = Instant::now();
+    let callers: Vec<_> = (1..=4).map(|n| tokio::spawn(acc.submit(n))).collect();
+    tokio::time::sleep(WINDOW + MS).await;
+    fuse.0.store(false, Ordering::SeqCst);
+    let mut ended = Vec::new();
+    for caller in callers {
+        ended.push(within(caller, "a caller").await);
+    }
+    assert!(
+        ended[..2]
+            .iter()
+            .all(|each| each.as_ref().is_err_and(tokio::task::JoinError::is_panic))
+    );
+    let served: Vec<_> = ended.split_off(2).into_iter().map(Result::unwrap).collect();
+    assert_eq!(served, doubled([3, 4]));
+    assert_eq!(origin.elapsed(), 2 * WINDOW);
 }

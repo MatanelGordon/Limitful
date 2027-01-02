@@ -204,6 +204,7 @@ where
             }
         }
         state.withdraw_admission(effects);
+        state.rearm_callers(&self.limits, effects);
         state.watch_room(effects);
         state.close_if_done(effects);
     }

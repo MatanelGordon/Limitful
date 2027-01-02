@@ -386,11 +386,14 @@ them. Two things follow from the controller being yours to close:
   too, as does what a `flush` or a drain covers. A refusal also ends a
   backlog, and gives everything still queued or waiting one fresh accumulation
   window before it is asked for again, so that one busy moment of the
-  controller does not run through the waiting room. Each item gets that once: a
-  controller that still refuses then fails them. A panic in a function behind
-  the controller does the same.
+  controller does not run through the waiting room. A controller that still
+  refuses when that window ends fails them; one that has admitted a batch since
+  the last refusal gives the room a fresh window again. A panic in a function
+  behind the controller does the same.
 - When every queued item leaves while its batch waits for the controller, the
-  wait is withdrawn: no credit is spent, and a drain does not wait for it.
+  wait is withdrawn: no credit is spent, and a drain does not wait for it. The
+  controller reports it as a job that was cancelled while queued
+  (`JobFinished` with `Cancelled`).
 - If the controller **stops a running batch** (its `execution_timeout`, or
   `close(Shutdown::CancelPending)` on the controller), the controller drops
   the batch future. Every caller still waiting gets the controller's error

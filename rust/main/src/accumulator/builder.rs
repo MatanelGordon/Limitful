@@ -343,8 +343,16 @@ where
     /// the controller at a time. The accumulator never closes the controller.
     ///
     /// If the controller refuses a batch, the items of that batch fail with
-    /// its refusal, as does every batch that is due while it goes on refusing;
-    /// items in no batch stay queued. That includes a controller that is only busy: a
+    /// its refusal, as does every batch that is due while it goes on refusing:
+    /// full batches, and what a `flush` or a drain covers. Everything else,
+    /// still queued or waiting for queue room, gets one fresh
+    /// [`accumulation_interval`](Self::accumulation_interval) before it is
+    /// asked for again; a controller that still refuses then fails it, and one
+    /// that has admitted a batch meanwhile earns it another. When every queued
+    /// item leaves while its batch waits, the wait is withdrawn, which the
+    /// controller reports as a job that was cancelled while queued.
+    ///
+    /// A refusal includes a controller that is only busy: a
     /// `QueueFull` or `WaitingRoomFull` of the controller reaches items that
     /// this accumulator had accepted, so give the controller a queue that
     /// holds the batches you let wait. If the controller stops a batch that is
