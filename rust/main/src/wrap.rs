@@ -5,7 +5,10 @@ use std::{
     future::Future,
     marker::PhantomData,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -19,6 +22,22 @@ use crate::{
 };
 
 pub(crate) type KeyFn<I> = Arc<dyn Fn(&I) -> String + Send + Sync>;
+
+/// Whose deduplication keys a key belongs to. Equal keys in different
+/// namespaces are different jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Namespace {
+    /// Every wrapper of this name on the controller.
+    Named(Arc<str>),
+    /// One wrapper without a name, and its clones.
+    Own(u64),
+}
+
+/// A number no other wrapper in this process has.
+fn own_namespace() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Marks a wrapper without a duplicate policy.
 #[derive(Debug, Clone, Copy)]
@@ -118,7 +137,9 @@ pub struct Controlled<I, F, D = Plain> {
     pub(crate) admission: Arc<dyn Admission>,
     pub(crate) name: Option<Arc<str>>,
     pub(crate) f: Arc<F>,
-    key: Option<KeyFn<I>>,
+    /// The key function, and the namespace of its keys while the wrapper has
+    /// no name. Clones share both.
+    key: Option<(KeyFn<I>, u64)>,
     policy: PhantomData<fn() -> D>,
 }
 
@@ -136,7 +157,33 @@ impl<I, F> Controlled<I, F> {
     /// Refuses a call with [`Error::AlreadyQueued`](crate::Error::AlreadyQueued)
     /// while a job with the same key is queued. A running job does not count.
     ///
-    /// Wrappers with the same [`name`](Self::name) on one controller share their keys.
+    /// Keys belong to the wrapper. Wrappers with the same [`name`](Self::name)
+    /// on one controller share their keys, so a wrapper that is made anew for
+    /// every call needs a name to find its duplicates. A wrapper without a
+    /// name shares its keys with its clones only: two unnamed wrappers never
+    /// refuse each other's jobs, whatever their keys.
+    ///
+    /// ```
+    /// use limitful::{Error, RateController};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let limit = RateController::builder(1).build()?;
+    /// let _busy = limit.spawn(std::future::pending::<Result<(), std::io::Error>>());
+    /// let charge = limit
+    ///     .wrap(|order: u32| async move { Ok::<_, std::io::Error>(order) })
+    ///     .deduplicate_by(|order| order.to_string());
+    /// let refund = limit
+    ///     .wrap(|order: u32| async move { Ok::<_, std::io::Error>(order) })
+    ///     .deduplicate_by(|order| order.to_string());
+    ///
+    /// let _queued = charge.spawn(7);
+    /// let again = charge.call(7).await; // the same wrapper, the same key
+    /// assert!(matches!(again, Err(Error::AlreadyQueued { .. })));
+    /// let _other = refund.spawn(7); // another wrapper: not a duplicate
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// A wrapper has one duplicate policy. The wrapper returned here has no
     /// [`share_job_by`](Self::share_job_by), so refusing duplicates and answering
@@ -161,7 +208,7 @@ impl<I, F> Controlled<I, F> {
             admission: self.admission,
             name: self.name,
             f: self.f,
-            key: Some(Arc::new(key)),
+            key: Some((Arc::new(key), own_namespace())),
             policy: PhantomData,
         }
     }
@@ -210,7 +257,9 @@ where
 }
 
 impl<I, F, D> Controlled<I, F, D> {
-    /// Names the operation in events.
+    /// Names the operation in events. The name is also the namespace of the
+    /// wrapper's [`deduplicate_by`](Controlled::deduplicate_by) keys, whether
+    /// it is given before the key function or after it.
     #[must_use]
     pub fn name(mut self, name: impl Into<Arc<str>>) -> Self {
         self.name = Some(name.into());
@@ -221,7 +270,13 @@ impl<I, F, D> Controlled<I, F, D> {
         Request {
             options,
             task_name: self.name.clone(),
-            dedupe: self.key.as_ref().map(|key| key(input)),
+            dedupe: self.key.as_ref().map(|(key, own)| {
+                let namespace = match &self.name {
+                    Some(name) => Namespace::Named(Arc::clone(name)),
+                    None => Namespace::Own(*own),
+                };
+                (namespace, key(input))
+            }),
             callers: None,
         }
     }

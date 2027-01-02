@@ -63,8 +63,9 @@ pub(crate) struct Settings {
 pub(crate) struct Request {
     pub(crate) options: JobOptions,
     pub(crate) task_name: Option<Arc<str>>,
-    /// A queued job with the same name and key makes this one a duplicate.
-    pub(crate) dedupe: Option<String>,
+    /// A queued job with the same key in the same namespace makes this one a
+    /// duplicate.
+    pub(crate) dedupe: Option<DedupeKey>,
     /// The callers of a job that several share. The deadline in `options` may then
     /// refuse the job, but the deadlines and tokens that stop it are theirs.
     pub(crate) callers: Option<Arc<Callers>>,
@@ -123,8 +124,8 @@ struct State {
     in_flight: usize,
     /// When each job's current stage times out.
     expiries: BTreeSet<(Instant, u64)>,
-    /// Names and keys of jobs that have not started, for deduplication, and
-    /// which job holds each.
+    /// Namespaces and keys of jobs that have not started, for deduplication,
+    /// and which job holds each.
     keys: HashMap<DedupeKey, u64>,
     /// When time alone lets the queue's head start.
     eligible_at: Option<Instant>,
@@ -144,7 +145,7 @@ struct State {
     retired: bool,
 }
 
-type DedupeKey = (Option<Arc<str>>, String);
+pub(crate) type DedupeKey = (crate::wrap::Namespace, String);
 
 #[derive(Default)]
 struct Sampling {

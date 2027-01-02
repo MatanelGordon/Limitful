@@ -41,7 +41,6 @@ impl Engine {
         let start_by = options
             .deadline
             .and_then(|deadline| deadline.resolve(state.now));
-        let dedupe = dedupe.map(|key| (task_name.clone(), key));
         // A twin that was cancelled or ran out of time will never run, though its
         // caller may not have taken it out yet: it does not hold the key.
         if let Some(twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {

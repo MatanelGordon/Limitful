@@ -403,6 +403,43 @@ async fn queued_duplicates_are_refused() {
     );
 }
 
+// JO-029, JO-030, R02-1: keys belong to a wrapper. Two wrappers that were given
+// no name do not refuse each other's jobs; a wrapper shares its keys with its
+// clones, and with the wrappers that carry the same name
+#[tokio::test]
+async fn unnamed_wrappers_do_not_share_keys() {
+    let limit = one_slot();
+    let keyed = |label: &'static str| {
+        limit
+            .wrap(move |order: u32| async move { Ok::<_, ()>((label, order)) })
+            .deduplicate_by(u32::to_string)
+    };
+    let (charge, refund) = (keyed("charged"), keyed("refunded"));
+    let held = hold(&limit).await;
+    let charged = charge.spawn(7);
+    // Another function's job with the same key is not a duplicate.
+    let refunded = refund.spawn(7);
+    let twin = Err(Error::AlreadyQueued { key: "7".into() });
+    // The wrapper's own duplicates are, also through a clone.
+    assert_eq!(charge.call(7).await, twin);
+    assert_eq!(charge.clone().call(7).await, twin);
+    assert_eq!(refund.clone().call(7).await, twin);
+
+    // A name given after the key function counts, and joins the wrappers of that name.
+    let named = keyed("named").name("charge");
+    let same_name = limit
+        .wrap(|order: u32| async move { Ok::<_, ()>(("named", order)) })
+        .name("charge")
+        .deduplicate_by(u32::to_string);
+    let first_named = named.spawn(7);
+    assert_eq!(same_name.call(7).await, twin);
+    // A name is not a key of the unnamed: "charge" and the unnamed wrapper are apart.
+    held.finish(()).await;
+    assert_eq!(charged.await, Ok(("charged", 7)));
+    assert_eq!(refunded.await, Ok(("refunded", 7)));
+    assert_eq!(first_named.await, Ok(("named", 7)));
+}
+
 // JO-029 with D-037: a cancelled twin will never run, so it does not block its
 // key, even if its own task has not noticed the cancellation yet
 #[tokio::test]

@@ -191,9 +191,12 @@ impl Db {
 - `deduplicate_by` covers **queued** work only. A duplicate is rejected, never
   attached to the first call's result ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)).
   To attach it instead, [coalesce](#coalesce-concurrent-identical-calls).
-  Keys are namespaced by wrapper name, so two wrappers with equal keys do not
-  collide. Send the same idempotency key downstream: queue deduplication cannot
-  prove a request did not already reach the service.
+  Keys belong to a wrapper, so two wrappers with equal keys do not collide.
+  Wrappers with the same `name` on one controller share their keys. A wrapper
+  without a name shares them with its clones only, so a wrapper that you make
+  anew for every call needs a name to find its duplicates. Send the same
+  idempotency key downstream: queue deduplication cannot prove a request did
+  not already reach the service.
 
 ### Storing a wrapper
 
@@ -205,7 +208,8 @@ use limitful::{Call, Controlled, Error, RateController, Run};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 // 1. Keep the controller handle; wrap where you call. Wrappers are cheap, and
-//    two wrappers with the same name share one deduplication namespace.
+//    two wrappers with the same name share one deduplication namespace. The
+//    name is what joins them: without one, each new wrapper has its own keys.
 pub struct Ledger {
     db: Arc<Db>,
     db_limit: RateController,

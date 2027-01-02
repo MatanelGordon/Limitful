@@ -42,7 +42,7 @@ impl Engine {
         let timer_here = self.timer_here(&request);
         let outcome = self.commit(|engine, state, effects| {
             if state.retired {
-                return Err(request);
+                return Err(Box::new(request));
             }
             Ok(engine.admit(state, effects, request, timer_here))
         });
@@ -52,7 +52,7 @@ impl Engine {
                 ticket: Some(ticket),
                 polling: false,
             })),
-            Err(request) => Entry::Retired(Box::new(request)),
+            Err(request) => Entry::Retired(request),
         }
     }
 
