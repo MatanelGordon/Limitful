@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createDynamicGroupController,
   createGroupedRateController,
   createRateController,
   milliseconds,
@@ -19,8 +20,11 @@ function chances(seed: number) {
 }
 
 /** Grants claims with this chance, and denies the others for a millisecond. */
-function grantSome(scope: ScriptedScope, chance: number): void {
-  const next = chances(7);
+function grantSome(
+  scope: ScriptedScope,
+  chance: number,
+  next = chances(7),
+): void {
   scope.onClaim = (request: SynchronizationClaim) =>
     answerOf(
       next() < chance
@@ -142,6 +146,84 @@ describe("the share of a low priority", () => {
         const fair = own.filter(({ low }) => low).length;
         expect(Math.abs(fair - 10)).toBeLessThanOrEqual(1);
       }
+    },
+  );
+});
+
+// DGC: the limit across dynamic groups counts turns of its own
+describe("the fair turn across dynamic groups", () => {
+  type Call = Readonly<{ id: number; key: string }>;
+
+  /** Groups of one slot each that share one. `scopes` decide for some of them. */
+  function setup(scopes: Readonly<Record<string, ScriptedScope>>) {
+    const clock = new VirtualClock();
+    const controller = createDynamicGroupController<Call>({
+      groupBy: ({ key }) => key,
+      configureGroup: (key) => ({
+        limit: 1,
+        maxQueued: 1_000,
+        ...(scopes[key] && { synchronization: scopes[key] }),
+      }),
+      idleTimeToLive: milliseconds(1_000),
+      maxActiveGroups: 40,
+      globalConcurrency: 1,
+      clock,
+    });
+    const task = new ManualTask();
+    const run = controller.wrap(task.run);
+    return { clock, run, task };
+  }
+
+  it("is not lost if a scope denies the claim that has it", async () => {
+    const denying = new ScriptedScope();
+    denying.onClaim = () =>
+      answerOf({ type: "denied", retry: { type: "when-signalled" } });
+    const { run, task } = setup({ denied: denying });
+    void run({ id: 0, key: "high" });
+    void run({ id: 1, key: "denied" }, { priority: -5 });
+    void run({ id: 2, key: "low" }, { priority: -5 });
+    for (let id = 10; id < 40; id++) {
+      void run({ id, key: "high" }, { priority: 5 });
+    }
+    for (let turn = 0; turn < 12; turn++) {
+      await settle();
+      task.succeedAll();
+    }
+    // Seven starts by priority come after the first, which had no competition.
+    expect(denying.claims).toHaveLength(1);
+    expect(task.started.indexOf(2)).toBe(8);
+  });
+
+  it.each([1, 0.5, 0.25])(
+    "comes once in eight starts if scopes grant %d of the claims",
+    async (chance) => {
+      // So many that at least one of them may ask, or the low one is alone.
+      const keys = Array.from({ length: 30 }, (_, index) => `high${index}`);
+      const next = chances(7);
+      const scopes = Object.fromEntries(
+        keys.map((key) => {
+          const scope = new ScriptedScope();
+          grantSome(scope, chance, next);
+          return [key, scope];
+        }),
+      );
+      const { clock, run, task } = setup(scopes);
+      for (let id = 0; id < 100; id++) {
+        void run({ id, key: "low" }, { priority: -5 });
+      }
+      for (let id = 1_000; id < 2_200; id++) {
+        const key = keys[id % keys.length] ?? "";
+        void run({ id, key }, { priority: 5 });
+      }
+      for (let turn = 0; turn < 6_000 && task.started.length < 400; turn++) {
+        await clock.advance(1);
+        task.succeedAll();
+        await settle();
+      }
+      const first = task.started.slice(0, 400);
+      expect(first).toHaveLength(400);
+      const low = first.filter((id) => id < 1_000).length;
+      expect(Math.abs(low - 50)).toBeLessThanOrEqual(2);
     },
   );
 });
