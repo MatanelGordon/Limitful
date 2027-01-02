@@ -1,5 +1,6 @@
-//! `AsyncAccumulator` across tokio runtimes: what happens to the timer, the
-//! batches and the queued items when a runtime goes away while another lives.
+//! `AsyncAccumulator` across tokio runtimes: what happens to the windows, the
+//! batches and the queued items when a runtime goes away or stands still
+//! while another lives.
 //! Every test leaves paused time between runtimes, so each has a time limit.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -83,9 +84,9 @@ fn a_timer_dropped_before_its_first_poll_does_not_stop_later_windows() {
     });
 }
 
-// R08-1: a caller whose runtime went away before the timer task ran is answered
+// R08-1, RS-009: a caller whose runtime went away is served on the runtime that polls it next: its item was only queued, and nothing queued is lost with a runtime
 #[test]
-fn a_caller_whose_runtime_died_before_the_timer_ran_is_answered() {
+fn a_caller_whose_runtime_died_is_served_where_it_is_polled_next() {
     limited(10, || {
         let probe = Probe::open();
         let acc = windowed(&probe, 10);
@@ -97,10 +98,12 @@ fn a_caller_whose_runtime_died_before_the_timer_ran_is_answered() {
         });
         drop(first);
         runtime(true).block_on(async {
+            let start = Instant::now();
             let outcome = within(orphan, "the caller of the dead runtime").await;
-            assert_eq!(outcome, cancelled(CancelStage::Queued));
+            assert_eq!(outcome, Ok(2));
+            assert!(start.elapsed() <= 20 * MS, "it kept its window");
         });
-        assert_eq!(probe.seen.all().len(), 0, "its item joined no batch");
+        assert_eq!(probe.seen.all(), [vec![1]]);
     });
 }
 
@@ -166,15 +169,13 @@ fn a_live_batch_keeps_its_timeout_when_an_old_runtime_goes() {
     });
 }
 
-// R08-2: an item at the head of the queue whose runtime is gone is cancelled when its batch cannot start there, and the items behind it run on their own runtime
+// R08-2, RS-009: an item at the head of the queue whose runtime is gone does not hold up the batch: it runs on the runtime of a caller that is alive, with that item in it
 #[test]
 fn a_dead_runtime_at_the_head_does_not_take_the_batch_with_it() {
     limited(10, || {
         let probe = Probe::open();
         let acc = windowed(&probe, 10);
         let (gone, live) = (runtime(true), runtime(true));
-        // The timer starts on the live runtime, so nothing of the accumulator
-        // is on the other one when it goes away.
         let first = live.block_on(hand_over(&acc, [1]));
         let mut orphan = gone.block_on(hand_over(&acc, [2]));
         drop(first);
@@ -183,10 +184,88 @@ fn a_dead_runtime_at_the_head_does_not_take_the_batch_with_it() {
         live.block_on(async {
             let outcome = within(behind.remove(0), "the item behind the dead one").await;
             assert_eq!(outcome, Ok(6));
-            let lost = within(orphan.remove(0), "the item of the dead runtime").await;
-            assert_eq!(lost, cancelled(CancelStage::Queued));
+            let kept = within(orphan.remove(0), "the item of the dead runtime").await;
+            assert_eq!(kept, Ok(4));
         });
-        assert_eq!(probe.seen.all(), [vec![3]]);
+        assert_eq!(probe.seen.all(), [vec![2, 3]]);
+    });
+}
+
+// R08-11: a runtime that is alive but not driven holds up nobody else: the window that began with its item ends on time for a caller on another runtime
+#[test]
+fn an_idle_runtime_does_not_hold_the_window_of_another() {
+    limited(10, || {
+        let probe = Probe::open();
+        let acc = windowed(&probe, 10);
+        let (idle, live) = (runtime(true), runtime(true));
+        // Handed over on a runtime that is then left alone: alive, not driven.
+        let mut parked = idle.block_on(hand_over(&acc, [1]));
+        live.block_on(async {
+            let start = Instant::now();
+            let outcome = within(acc.submit(2), "the window on the live runtime").await;
+            assert_eq!(outcome, Ok(4));
+            assert!(start.elapsed() <= 20 * MS, "the window counts from item 1");
+        });
+        assert_eq!(probe.seen.all(), [vec![1, 2]]);
+        // The other caller finds its result when its runtime runs again.
+        assert_eq!(idle.block_on(parked.remove(0)), Ok(2));
+    });
+}
+
+// R08-11, D-187: a batch whose task is on a runtime that stands still keeps its batching slot, and a caller on another runtime still gets its own timeout on time
+#[test]
+fn a_batch_on_a_runtime_that_stands_still_delays_no_timeout_elsewhere() {
+    limited(10, || {
+        let probe = Probe::open();
+        let acc = probe
+            .builder()
+            .max_batch_size(1)
+            .accumulation_interval(20 * MS)
+            .queue_wait_timeout(50 * MS)
+            .build()
+            .unwrap();
+        let (idle, live) = (runtime(true), runtime(true));
+        // The batch of item 1 is started on its runtime, which never runs it.
+        let mut parked = idle.block_on(hand_over(&acc, [1]));
+        live.block_on(async {
+            let start = Instant::now();
+            let outcome = within(acc.submit(2), "the queue-wait timeout").await;
+            let queue_wait = TimeoutStage::QueueWait;
+            assert_eq!(outcome, Err(Error::TimedOut { stage: queue_wait }));
+            assert_eq!(start.elapsed(), 50 * MS);
+        });
+        assert_eq!(acc.snapshot().in_flight_batches, 1, "it keeps its slot");
+        assert_eq!(idle.block_on(parked.remove(0)), Ok(2));
+        live.block_on(async {
+            let outcome = within(acc.submit(3), "the slot is free again").await;
+            assert_eq!(outcome, Ok(6));
+        });
+    });
+}
+
+// RS-009: a `Submit` keeps its item's time only while it is polled; one that is left alone is caught up by the next poll of any caller, and by its own
+#[test]
+fn a_submit_that_is_not_polled_keeps_no_time_and_loses_nothing() {
+    limited(10, || {
+        runtime(true).block_on(async {
+            let probe = Probe::open();
+            let acc = windowed(&probe, 10);
+            let mut alone = acc.submit(1);
+            assert!(poll!(&mut alone).is_pending());
+            tokio::time::sleep(60 * MS).await;
+            assert!(probe.seen.all().is_empty(), "nobody was waiting");
+            // Its window is long over: it runs as soon as it is polled again.
+            let start = Instant::now();
+            assert_eq!(within(alone, "the item that was left alone").await, Ok(2));
+            assert_eq!(start.elapsed(), 0 * MS);
+
+            // A caller that does wait ends the window for the one that does not.
+            let mut alone = acc.submit(3);
+            assert!(poll!(&mut alone).is_pending());
+            assert_eq!(within(acc.submit(4), "the waiting caller").await, Ok(8));
+            assert_eq!(probe.seen.all(), [vec![1], vec![3, 4]]);
+            assert_eq!(alone.await, Ok(6));
+        });
     });
 }
 

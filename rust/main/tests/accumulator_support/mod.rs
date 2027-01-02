@@ -28,8 +28,10 @@ use tokio::{sync::Semaphore, time::Instant};
 #[allow(clippy::unused_async)]
 #[path = "../common/mod.rs"]
 mod common;
+mod kept;
 pub mod signals;
 pub use common::{LateClock, Log, MS, Meter, hold, runtime};
+pub use kept::Kept;
 
 /// Runs `test` on a thread of its own and fails it when it has not ended
 /// within `seconds` of real time. This is only a guard against a hang, for
@@ -222,17 +224,17 @@ impl Events for Log<AccumulatorEvent> {
 }
 
 /// Hands each input over now, in order, and returns the pending futures.
-pub async fn hand_over(acc: &Acc, inputs: impl IntoIterator<Item = u32>) -> Vec<Submit<u32, Boom>> {
+pub async fn hand_over(acc: &Acc, inputs: impl IntoIterator<Item = u32>) -> Vec<Kept> {
     let mut pending = Vec::new();
     for input in inputs {
         let mut submit = acc.submit(input);
         assert!(poll!(&mut submit).is_pending(), "item {input} is accepted");
-        pending.push(submit);
+        pending.push(Kept::new(submit));
     }
     pending
 }
 
-pub async fn all(pending: Vec<Submit<u32, Boom>>) -> Vec<Outcome> {
+pub async fn all<F: Future<Output = Outcome>>(pending: Vec<F>) -> Vec<Outcome> {
     futures::future::join_all(pending).await
 }
 

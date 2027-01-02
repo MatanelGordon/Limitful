@@ -144,7 +144,10 @@ async fn a_compensation_error_that_cannot_be_printed_is_still_announced() {
     let mut pending = pending.into_iter();
     drop(pending.next());
     probe.release(2);
-    assert_eq!(within(pending.next().unwrap(), "the next batch").await, Ok(4));
+    assert_eq!(
+        within(pending.next().unwrap(), "the next batch").await,
+        Ok(4)
+    );
     acc.close(Shutdown::Drain);
     within(acc.closed(), "closing").await;
     let failed = events
@@ -228,7 +231,10 @@ async fn a_panic_names_the_function_that_panicked() {
         .build()
         .unwrap();
     let text = panic_of(tokio::spawn(keyed.submit(13))).await;
-    assert!(text.contains("key function") && text.contains("no key for 13"), "{text}");
+    assert!(
+        text.contains("key function") && text.contains("no key for 13"),
+        "{text}"
+    );
 
     let batch: Acc = AsyncAccumulator::builder(|_: Batch<u32>| async { panic!("no batch today") })
         .max_batch_size(1)
@@ -236,7 +242,10 @@ async fn a_panic_names_the_function_that_panicked() {
         .build()
         .unwrap();
     let text = panic_of(tokio::spawn(batch.submit(1))).await;
-    assert!(text.contains("batch function") && text.contains("no batch today"), "{text}");
+    assert!(
+        text.contains("batch function") && text.contains("no batch today"),
+        "{text}"
+    );
 
     /// An input that cannot be copied for compensation.
     #[derive(Debug)]
@@ -256,5 +265,8 @@ async fn a_panic_names_the_function_that_panicked() {
         .build()
         .unwrap();
     let text = panic_of(tokio::spawn(copied.submit(Unique))).await;
-    assert!(text.contains("`Clone`") && text.contains("there is only one"), "{text}");
+    assert!(
+        text.contains("`Clone`") && text.contains("there is only one"),
+        "{text}"
+    );
 }

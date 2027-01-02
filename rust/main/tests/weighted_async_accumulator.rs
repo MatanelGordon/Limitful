@@ -114,7 +114,11 @@ async fn a_batch_fills_up_to_the_budget_and_carries_the_rest_over() {
             (vec![2], Some(2))
         ]
     );
-    let started: Vec<_> = events.started().into_iter().map(|each| format!("{each:?}")).collect();
+    let started: Vec<_> = events
+        .started()
+        .into_iter()
+        .map(|each| format!("{each:?}"))
+        .collect();
     assert_eq!(started, ["(2, Weight)", "(2, Weight)", "(1, Backlog)"]);
     let bounds: Vec<String> = events
         .all()
@@ -291,6 +295,7 @@ fn contending_batches_never_share_an_item() {
     limited(60, move || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
+            .enable_time()
             .build()
             .unwrap()
             .block_on(contend);

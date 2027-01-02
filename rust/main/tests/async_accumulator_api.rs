@@ -4,10 +4,10 @@
 
 mod accumulator_support;
 
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, sync::Arc, time::Duration};
 
 use accumulator_support::{
-    Acc, Boom, Events, Log, MS, Probe, all, doubled, hand_over, limited, record, runtime,
+    Acc, Boom, Events, Kept, Log, MS, Probe, all, doubled, hand_over, limited, record, runtime,
 };
 use futures::poll;
 use limitful::{
@@ -68,19 +68,31 @@ fn a_queue_smaller_than_a_batch_is_refused_at_build() {
     match sized(10, 4) {
         Err(ConfigError::Invalid { option, reason }) => {
             assert_eq!(option, "max_queued");
-            assert!(reason.contains("max_batch_size") && reason.contains("10"), "{reason}");
+            assert!(
+                reason.contains("max_batch_size") && reason.contains("10"),
+                "{reason}"
+            );
         }
         other => panic!("accepted: {other:?}"),
     }
     assert!(sized(10, 10).is_ok(), "one full batch fits");
     // The default queue of 1,024 is too small for a larger batch as well.
-    let defaulted = probe.builder().max_batch_size(2000).accumulation_interval(MS);
+    let defaulted = probe
+        .builder()
+        .max_batch_size(2000)
+        .accumulation_interval(MS);
     assert_eq!(invalid(defaulted.build()), "max_queued");
     // A weight budget alone puts no number of items on a batch.
     let weighted = probe
         .builder()
         .weigh_by(|_| 1, 5000, limitful::OverMaxPolicy::Reject);
-    assert!(weighted.accumulation_interval(MS).max_queued(4).build().is_ok());
+    assert!(
+        weighted
+            .accumulation_interval(MS)
+            .max_queued(4)
+            .build()
+            .is_ok()
+    );
 }
 
 // R02-5: a second `on_event` adds a listener; the first one stays
@@ -101,6 +113,38 @@ async fn every_listener_given_to_the_builder_is_kept() {
     assert_eq!(first.started().len(), 1);
     assert_eq!(second.started().len(), 1);
     assert_eq!(first.all().len(), second.all().len());
+}
+
+// R02-4, OB-001: `closed` resolves after the last event: no listener is called once it has
+#[tokio::test(start_paused = true)]
+async fn closed_resolves_after_the_last_event() {
+    use futures::FutureExt;
+    let probe = Probe::open();
+    let handle: Arc<std::sync::OnceLock<Acc>> = Arc::default();
+    let (seen, early) = (Log::default(), Log::default());
+    let (sink, closed_early, own) = (seen.clone(), early.clone(), Arc::clone(&handle));
+    let acc = probe
+        .builder()
+        .max_batch_size(4)
+        .accumulation_interval(LONG)
+        .on_event(move |event: &AccumulatorEvent| {
+            sink.push(event.clone());
+            let acc = own.get().unwrap();
+            if acc.closed().now_or_never().is_some() {
+                closed_early.push(event.clone());
+            }
+        })
+        .build()
+        .unwrap();
+    assert!(handle.set(acc.clone()).is_ok());
+    let pending = hand_over(&acc, [1, 2]).await;
+    acc.close(Shutdown::Drain);
+    acc.closed().await;
+    let told = seen.all().len();
+    assert!(early.all().is_empty(), "after `closed`: {:?}", early.all());
+    assert_eq!(all(pending).await, doubled([1, 2]));
+    assert_eq!(seen.all().len(), told, "an event came after `closed`");
+    assert_eq!(seen.terminal(), 2);
 }
 
 // R08-9: handing over and withdrawing weighted items costs the same however many are queued; with a walk of the open batch per item this does not end within the limit
@@ -220,6 +264,31 @@ fn a_submission_outside_tokio_is_refused() {
     assert_eq!(acc.snapshot().queued, 0);
 }
 
+// RS-009, D-116: on a tokio runtime without a time driver the window and the timeouts could not be kept, so the submission is refused
+#[test]
+fn a_runtime_without_timers_refuses_the_submission() {
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(MS)
+        .build()
+        .unwrap();
+    let events = record(&acc);
+    let timeless = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let outcome = timeless.block_on(acc.submit(1));
+    assert!(
+        matches!(&outcome, Err(Error::InvalidJobOptions { reason }) if reason.contains("enable_time")),
+        "{outcome:?}"
+    );
+    assert_eq!(events.all().len(), 1, "one rejection: {:?}", events.all());
+    assert!(probe.seen.all().is_empty());
+    // The same accumulator works on a runtime that keeps time.
+    assert_eq!(runtime(true).block_on(acc.submit(2)), Ok(4));
+}
+
 // A batch id starts with the accumulator's name, which is generated when none is given
 #[tokio::test(start_paused = true)]
 async fn batch_ids_start_with_the_name() {
@@ -296,24 +365,25 @@ async fn events_and_snapshots_follow_a_batch() {
         .unwrap();
     let events = record(&acc);
     let mut pending = Vec::new();
-    for (input, id) in [(1, "a"), (2, "b"), (3, "c")] {
+    // Queued items, the size of the batch they would form, batches in flight:
+    // a full batch beside a free slot is formed in the step that fills it.
+    let steps = [
+        (1, "a", (1, 1, 0)),
+        (2, "b", (0, 0, 1)),
+        (3, "c", (1, 1, 1)),
+        (4, "d", (2, 2, 1)),
+        (5, "e", (3, 2, 1)),
+    ];
+    for (input, id, expected) in steps {
         let mut submit = acc.submit_with(input, JobOptions::new().id(id));
         assert!(poll!(&mut submit).is_pending());
-        pending.push(submit);
+        pending.push(Kept::new(submit));
+        let now = acc.snapshot();
+        let seen = (now.queued, now.current_batch_size, now.in_flight_batches);
+        assert_eq!(seen, expected, "after {id}");
+        assert_eq!((now.current_batch_weight, now.waiting), (None, 0));
     }
-    let queued = acc.snapshot();
-    assert_eq!((queued.queued, queued.current_batch_size), (3, 2));
-    assert_eq!(queued.current_batch_weight, None);
     probe.entered().await;
-    let running = acc.snapshot();
-    assert_eq!(
-        (
-            running.queued,
-            running.current_batch_size,
-            running.in_flight_batches
-        ),
-        (1, 1, 1)
-    );
     probe.release(1);
     assert_eq!(all(pending.drain(..2).collect()).await, doubled([1, 2]));
 
@@ -345,15 +415,18 @@ async fn events_and_snapshots_follow_a_batch() {
         [
             "started orders-1 2 Size",
             "max None 2",
-            "exceeded None c",
             "item a Succeeded",
             "item b Succeeded",
             "finished orders-1 true",
+            // What waited for the slot follows at once, and `e` did not fit.
+            "started orders-2 2 Size",
+            "max None 2",
+            "exceeded None e",
         ]
     );
-    probe.release(1);
+    probe.release(2);
     acc.flush().await;
-    assert_eq!(all(pending).await, doubled([3]));
+    assert_eq!(all(pending).await, doubled([3, 4, 5]));
     assert_eq!(acc.snapshot().in_flight_batches, 0);
 }
 

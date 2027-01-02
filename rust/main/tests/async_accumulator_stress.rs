@@ -26,6 +26,7 @@ use tokio::{sync::Barrier, task::JoinSet};
 fn threads(workers: usize) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .enable_time()
         .build()
         .unwrap()
 }
@@ -60,7 +61,10 @@ async fn caller(acc: Acc, n: u32, round: u32) {
         1 => {
             if poll!(&mut submit).is_pending() {
                 token.cancel();
-                assert!(poll!(&mut submit).is_ready(), "a fired token answers at once");
+                assert!(
+                    poll!(&mut submit).is_ready(),
+                    "a fired token answers at once"
+                );
             }
         }
         flushes => {
@@ -161,7 +165,11 @@ async fn round(mode: Shutdown, with_controller: bool, round: u32) {
     }
     if with_controller {
         let now = limit.snapshot();
-        assert_eq!((now.queued, now.in_flight), (0, 0), "the controller is free");
+        assert_eq!(
+            (now.queued, now.in_flight),
+            (0, 0),
+            "the controller is free"
+        );
     }
 }
 
@@ -219,9 +227,7 @@ fn the_ceiling_on_concurrent_batches_is_reached_and_never_passed() {
                 .max_concurrent_batches(3)
                 .build()
                 .unwrap();
-            let callers: Vec<_> = (0..12_u32)
-                .map(|n| tokio::spawn(acc.submit(n)))
-                .collect();
+            let callers: Vec<_> = (0..12_u32).map(|n| tokio::spawn(acc.submit(n))).collect();
             for (n, caller) in (0..).zip(callers) {
                 assert_eq!(caller.await.unwrap(), Ok(n * 2));
             }

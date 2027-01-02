@@ -212,7 +212,11 @@ async fn a_waiter_that_is_out_of_time_never_enters_the_queue() {
     assert!(poll!(&mut waiter).is_pending());
     clock.jump(11 * MS); // nobody is woken: the timer is late
     drop(queued);
-    assert_eq!(acc.snapshot().queued, 0, "a caller out of time took the room");
+    assert_eq!(
+        acc.snapshot().queued,
+        0,
+        "a caller out of time took the room"
+    );
     // Real time here, so the wait has a limit of its own.
     let outcome = tokio::time::timeout(Duration::from_secs(5), waiter).await;
     assert_eq!(outcome.unwrap(), timed_out(TimeoutStage::PreAdmission));
@@ -264,6 +268,47 @@ async fn flush_during_a_drain_still_waits_for_the_batches() {
     acc.flush().await; // closed: nothing to wait for
 }
 
+// AA-034, AA-035, QA-007: a `Submit` dropped at any point of its wait (for room, in the queue while its window runs, in a running batch) leaves the accumulator consistent, and each item ends once
+#[tokio::test(start_paused = true)]
+async fn a_submit_dropped_at_any_point_leaves_the_accumulator_consistent() {
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(20 * MS)
+        .max_queued(2)
+        .overflow(Overflow::Wait { max_waiting: 2 })
+        .build()
+        .unwrap();
+    let events = record(&acc);
+    let counts = |acc: &Acc| {
+        let now = acc.snapshot();
+        (now.waiting, now.queued, now.in_flight_batches)
+    };
+    let mut running = hand_over(&acc, [1, 2]).await;
+    probe.entered().await;
+    let mut queued = hand_over(&acc, [3, 4]).await;
+    let waiting = hand_over(&acc, [5]).await;
+    assert_eq!(counts(&acc), (1, 2, 1));
+
+    drop(waiting);
+    assert_eq!(counts(&acc), (0, 2, 1));
+    drop(queued.remove(0));
+    assert_eq!(counts(&acc), (0, 1, 1));
+    drop(running.remove(0));
+    assert_eq!(counts(&acc), (0, 1, 1), "the batch runs on for item 2");
+    assert_eq!(probe.meter.current(), 1);
+
+    probe.release(2);
+    assert_eq!(all(running).await, doubled([2]));
+    assert_eq!(all(queued).await, doubled([4]));
+    assert_eq!(probe.seen.all(), [vec![1, 2], vec![4]]);
+    assert_eq!(counts(&acc), (0, 0, 0));
+    assert_eq!(events.terminal(), 5, "{:?}", events.all());
+    acc.close(Shutdown::Drain);
+    acc.closed().await;
+}
+
 // D-179: explicit unbounded waiting takes every caller, and each enters the queue in turn
 #[tokio::test(start_paused = true)]
 async fn unbounded_waiting_takes_every_caller() {
@@ -276,14 +321,18 @@ async fn unbounded_waiting_takes_every_caller() {
         .overflow(Overflow::UnboundedWait)
         .build()
         .unwrap();
+    // The first two fill a batch, which leaves the queue at once; the next
+    // two fill the queue while that batch has the only slot.
     let pending = hand_over(&acc, 1..=9).await;
-    assert_eq!(acc.snapshot().queued, 2, "the queue bound still holds");
+    let now = acc.snapshot();
+    assert_eq!(now.queued, 2, "the queue bound still holds");
+    assert_eq!(now.waiting, 5);
     acc.close(Shutdown::Drain);
     let outcomes = all(pending).await;
-    assert_eq!(outcomes[..2], doubled([1, 2]));
+    assert_eq!(outcomes[..4], doubled(1..=4));
     // A shutdown refuses whoever still waits for room.
-    assert!(outcomes[2..].iter().all(|each| *each == Err(Error::Closed)));
-    assert_eq!(probe.seen.all(), [vec![1, 2]]);
+    assert!(outcomes[4..].iter().all(|each| *each == Err(Error::Closed)));
+    assert_eq!(probe.seen.all(), [vec![1, 2], vec![3, 4]]);
 }
 
 // D-179: waiting callers enter the queue in arrival order as batches make room

@@ -14,6 +14,9 @@ pub enum BatchReason {
     Weight,
     /// The accumulation window of its first item ended.
     Interval,
+    /// It waited for a free batching slot: what is queued while every slot is
+    /// busy starts as soon as one is free, without a window of its own.
+    Backlog,
     /// [`flush`](crate::AsyncAccumulator::flush) was called.
     Flush,
     /// The accumulator is draining.
@@ -125,6 +128,9 @@ pub enum AccumulatorEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AccumulatorSnapshot {
+    /// Callers waiting for room in a full queue, under an
+    /// [`Overflow`](crate::Overflow) mode that waits.
+    pub waiting: usize,
     /// Items in the queue.
     pub queued: usize,
     /// The summed weight of the queued items, with `weigh_by`.
@@ -133,7 +139,7 @@ pub struct AccumulatorSnapshot {
     pub current_batch_size: usize,
     /// The weight of those items, with `weigh_by`.
     pub current_batch_weight: Option<u32>,
-    /// Batches whose batch function is running.
+    /// Batches that are formed and whose batch function has not returned.
     pub in_flight_batches: usize,
     /// Listener calls that panicked.
     pub listener_panics: u64,

@@ -42,9 +42,10 @@ mod core;
 mod correlate;
 mod events;
 mod plan;
+mod signals;
 mod state;
 mod submit;
-mod timer;
+mod undo;
 
 use std::{fmt, future::Future, ops::Deref, sync::Arc};
 
@@ -197,10 +198,29 @@ impl<I> Deref for Batch<I> {
 /// runs until the first item is submitted, and nothing counts down while the
 /// queue is empty.
 ///
-/// An accumulator runs its batches and timers as tokio tasks on the runtime of
-/// the latest submission. If that runtime shuts down, the callers of what was
-/// queued or running are told so with `Cancelled`, and the next submission from
-/// a live runtime continues there.
+/// # Runtimes
+///
+/// An accumulator has no task of its own that keeps time. Each [`Submit`]
+/// future waits for its own item's window and timeouts on the runtime that
+/// polls it, so one caller's timing never depends on another caller's runtime.
+///
+/// Each batch runs as a tokio task on the runtime of a caller that waits for
+/// it: the caller whose poll made the batch due, or else the caller of its
+/// first item. When handles to one accumulator are used from several runtimes,
+/// a batch can hold items of all of them and still runs on one:
+///
+/// - If that runtime shuts down before the batch function is called, the task
+///   starts again on the runtime of another caller of the batch.
+/// - If it shuts down while the batch function runs, the batch cannot be
+///   resumed. Its callers get `Cancelled { stage: Executing }`, and with a
+///   compensation function configured
+///   [`AccumulatorEvent::CompensationFailed`] says that it could not run.
+/// - A runtime that is alive but not driven, such as a `current_thread`
+///   runtime between two `block_on` calls, runs nothing: a batch on it keeps
+///   its batching slot until the runtime is driven again. The timeouts of the
+///   callers on other runtimes still answer them.
+///
+/// Nothing that is only queued is lost with a runtime.
 pub struct AsyncAccumulator<I, T, E>(Arc<Inner<I, T, E>>);
 
 impl<I, T, E> AsyncAccumulator<I, T, E>
@@ -291,8 +311,15 @@ where
     /// # Panics
     ///
     /// A panic of the batch function is raised again in every caller of that
-    /// batch. A panic of the weight function reaches the submitter, whose
-    /// item is not queued.
+    /// batch, and so is a panic of a key function of the correlation or of
+    /// `Clone` of an input; the message names the function. A panic of the
+    /// weight function reaches the submitter, whose item is not queued. The
+    /// destructor of an input that joined no batch runs in its own caller's
+    /// task, so a panic in it stays there.
+    ///
+    /// A [`Submit`] that was accepted on one runtime and is then polled on a
+    /// tokio runtime without a time driver panics there, as
+    /// `tokio::time::sleep` does.
     pub fn submit(&self, input: I) -> Submit<T, E> {
         self.submit_with(input, JobOptions::new())
     }
@@ -339,7 +366,11 @@ where
     ///
     /// A full batch still closes on its bound, so a backlog becomes several
     /// batches. An injected controller still decides when each of them runs.
-    /// With nothing queued, or on a closed accumulator, it returns at once.
+    ///
+    /// It is a barrier for everything handed over before it: a batch that
+    /// already runs with such items is waited for too, also during a drain.
+    /// It returns at once only when nothing handed over so far is queued or
+    /// running, and on a closed accumulator.
     ///
     /// # Cancel safety
     ///

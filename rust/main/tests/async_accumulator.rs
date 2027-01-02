@@ -135,7 +135,11 @@ async fn items_that_waited_for_a_slot_start_when_it_is_free() {
     probe.release(1);
     assert_eq!(all(first).await, doubled([1]));
     probe.entered().await;
-    assert_eq!(start.elapsed(), 25 * MS, "no window for what waited for a slot");
+    assert_eq!(
+        start.elapsed(),
+        25 * MS,
+        "no window for what waited for a slot"
+    );
     probe.release(1);
     assert_eq!(all(waited).await, doubled([2, 3]));
     // The queue was empty and a slot is free: a new window starts.
