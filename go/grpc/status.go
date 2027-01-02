@@ -1,0 +1,69 @@
+package grpc
+
+import (
+	"context"
+	"errors"
+
+	limitful "github.com/MatanelGordon/Limitful/go"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// statusError is an outcome decided by Limitful, as gRPC should see it.
+type statusError struct {
+	status *status.Status
+	cause  error
+}
+
+// Error leaves out the cause: when another interceptor wraps this error, gRPC
+// sends the whole text to the client.
+func (e *statusError) Error() string { return e.status.Err().Error() }
+
+// GRPCStatus is how gRPC finds the status.
+func (e *statusError) GRPCStatus() *status.Status { return e.status }
+
+// Unwrap returns Limitful's own error, for the code on this side.
+func (e *statusError) Unwrap() error { return e.cause }
+
+// toStatus turns the result of a controller into the error gRPC should get.
+// The type switch is on purpose: only a direct result says what Limitful did.
+func toStatus(err error) error {
+	switch e := err.(type) { //nolint:errorlint // see above
+	case nil:
+		return nil
+	case *limitful.TaskError:
+		return toStatus(e.Err)
+	case *limitful.Error:
+		code, text := codeOf(e)
+		return &statusError{status.New(code, text), e}
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	if _, ok := errors.AsType[*limitful.PanicError](err); ok {
+		return &statusError{status.New(codes.Internal, "internal error"), err}
+	}
+	return err
+}
+
+// codeOf goes by the category. The cause may come from the handler, so it
+// counts only where Limitful itself sets it, in a cancellation.
+func codeOf(e *limitful.Error) (codes.Code, string) {
+	switch e.Kind {
+	case limitful.ErrQueueFull, limitful.ErrWaitingRoomFull:
+		return codes.ResourceExhausted, "busy"
+	case limitful.ErrClosed:
+		return codes.Unavailable, "closing"
+	case limitful.ErrTimedOut, limitful.ErrDeadlineUnreachable:
+		return codes.DeadlineExceeded, "expired"
+	case limitful.ErrCancelled:
+		switch {
+		case errors.Is(e.Cause, limitful.ErrClosed):
+			return codes.Unavailable, "closing"
+		case errors.Is(e.Cause, limitful.ErrTimedOut), errors.Is(e.Cause, context.DeadlineExceeded):
+			return codes.DeadlineExceeded, "expired"
+		}
+		return codes.Canceled, "cancelled"
+	}
+	return codes.Unknown, "refused"
+}
