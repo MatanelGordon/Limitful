@@ -93,7 +93,7 @@ class Scheduler:
         self._dispatcher = dispatcher
         self._clock = dispatcher.clock
         self._announce = Announcer(hub, dispatcher.clock, source=source, group=group)
-        self._starter = starter
+        self.starter = starter
         self._accepting = True
         self._ready = ReadyQueue()
         self._waiting: OrderedDict[Job, None] = OrderedDict()
@@ -341,15 +341,21 @@ class Scheduler:
         job.grants = gates
         self._reserved[job] = None
         self._track()
-        if self._starter is None:
+        if self.starter is None:
             self.launch(job)
             return
         try:
-            self._starter(job)
+            self.starter(job)
         except Exception as error:
             # Its own job fails; whoever happened to pump never sees it.
             if job.state is JobState.RESERVED:
                 self._withdraw(job, "failed", error)
+
+    def fail_reserved(self, job: Job, error: Exception) -> None:
+        """End a reserved job that its `starter` cannot launch, with `error`."""
+        if job.state is JobState.RESERVED:
+            self._withdraw(job, "failed", error)
+            self._dispatcher.pump_changed()
 
     def launch(self, job: Job) -> bool:
         """Start a reserved job. False if it is no longer reserved or ran out of time."""

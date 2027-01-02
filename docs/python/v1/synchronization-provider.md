@@ -62,6 +62,11 @@ asyncio.run(main())
 - With a scope, every job asks the scope for permission before it starts and
   releases its claim when it ends (D-204). Denied jobs stay in the local
   bounded queue under the normal rules; waiting for a grant is queue time.
+- Built so far: `RateController` takes any scope. `ThroughputController` takes
+  a loose scope only, holds `limit` divided by the live instances with no per-job
+  call, and refuses `quota`, `minimum_start_spacing` and `TokenBucket` with it
+  (they cannot be divided); an accurate scope raises `ValueError`.
+  `GroupedRateController` and `GroupConfig` do not take a scope yet.
 - Exit order matters. In the quick start the controller exits first (its jobs
   still have the HTTP client), then the client, then the provider; the Redis
   client the application created closes last, in `finally`.

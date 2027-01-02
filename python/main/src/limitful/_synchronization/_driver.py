@@ -1,0 +1,302 @@
+"""What a controller does with a synchronization scope. Read the package docstring first.
+
+`ClaimDriver` is both a gate and the queue's `starter`, which is how one claim at
+a time is made, for the job at the head:
+
+    claims = ClaimDriver(scope, limit=n)
+    ...gates=(concurrency, claims)...
+    claims.follow(scheduler, dispatcher=..., hub=..., source=...)
+    await claims.aclose()          # after the jobs have ended
+
+The gate is closed while a claim is in flight and after a refusal. A claim goes
+back when the gate's own `release` or `cancel` runs, so every way a job can end
+is covered once.
+
+Not imported by the package, which the scheduler itself imports through.
+"""
+
+import asyncio
+import itertools
+import uuid
+from collections.abc import Coroutine, Sequence
+from typing import Any
+
+from .._errors import ControllerClosedError
+from .._events import EventHub, SynchronizationDegraded, SynchronizationRecovered
+from .._options import context_without_job
+from .._scheduler import Blocked, Dispatcher, Request, Scheduler
+from .._scheduler._jobs import Job, JobState
+from .._scheduler._timers import TimerHandle
+from .._snapshots import SyncStatus
+from ._types import (
+    ClaimIdentity,
+    DeniedClaim,
+    GrantedClaim,
+    SynchronizationClaim,
+    SynchronizationScope,
+)
+
+# One controller that claims again at once takes every slot from the others.
+_TURNS_AFTER_RELEASE = 3
+# Between attempts while nothing will signal: an outage, or a failing `wait_changed`.
+_BACKOFF = 1.0
+
+
+class ClaimDriver:
+    """Claim before each launch, release once, and run on a local share in an outage."""
+
+    def __init__(self, scope: SynchronizationScope, *, limit: int) -> None:
+        self._scope = scope
+        self._limit = limit
+        self._incarnation = uuid.uuid4().hex
+        self._reservations = itertools.count(1)
+        self._claiming = False
+        # Refused: closed until a change, a time, or (in an outage) one of our jobs ends.
+        self._blocked = False
+        self._locally = False
+        self._signalled = False
+        self._retry: TimerHandle | None = None
+        self._held: dict[Request, GrantedClaim] = {}
+        # Jobs whose claim never answered, and such claims waiting for the backend.
+        self._uncertain: set[Request] = set()
+        self._unreconciled: list[GrantedClaim] = []
+        # Claims and releases. Nothing here cancels them.
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._releasing: set[asyncio.Task[None]] = set()
+        self._released = False
+        self._watcher: asyncio.Task[None] | None = None
+        self._degraded_since: float | None = None
+
+    def follow(
+        self, queue: Scheduler, *, dispatcher: Dispatcher, hub: EventHub, source: str
+    ) -> None:
+        """Take the queue's reserved jobs; `self` must already be one of its gates."""
+        self._queue = queue
+        self._dispatcher = dispatcher
+        self._clock = dispatcher.clock
+        self._hub = hub
+        self._source = source
+        queue.starter = self._start
+
+    # -- the gate ---------------------------------------------------------------
+
+    def check(self, request: Request, now: float) -> Blocked | None:
+        return Blocked() if self._claiming or self._blocked else None
+
+    def commit(self, request: Request, now: float) -> None:
+        pass  # the claim is made by `_start`, which follows at once
+
+    def release(self, request: Request) -> None:
+        self._give_back(request)
+        if self._blocked and self._locally:
+            self._open()  # the local share has room again; the caller pumps
+
+    def cancel(self, request: Request) -> None:
+        self._give_back(request)
+
+    def earliest_start(
+        self, request: Request, ahead: Sequence[Request], now: float
+    ) -> float | None:
+        return now  # a lower bound; what other instances hold cannot be known
+
+    # -- what can be read -------------------------------------------------------
+
+    def status(self, limit: int) -> SyncStatus:
+        """The scope's status, with the share enforced here out of `limit`."""
+        status = self._scope.status()
+        state = status.state if self._degraded_since is None else "degraded"
+        exact = state == "healthy" and status.mode != "loose"
+        share = limit if exact else min(limit, self._share(status.live_instances))
+        return SyncStatus(status.mode, state, status.live_instances, share)
+
+    async def aclose(self) -> None:
+        """Wait for every claim and release, then stop watching. Never closes the provider."""
+        await self._drain()
+        if self._unreconciled and self._scope.status().state == "healthy":
+            self._reconcile()
+            await self._drain()
+        if self._watcher is not None:
+            self._watcher.cancel()
+            await asyncio.wait((self._watcher,))
+
+    # -- claiming ---------------------------------------------------------------
+
+    def _start(self, job: Job) -> None:
+        self._claiming = True
+        self._spawn(self._claim(job), self._tasks)
+
+    async def _claim(self, job: Job) -> None:
+        await asyncio.sleep(0)  # never inside the pump, whatever the task factory
+        if self._releasing:
+            await asyncio.wait(set(self._releasing))
+        if self._released:
+            self._released = False
+            for _ in range(_TURNS_AFTER_RELEASE):
+                await asyncio.sleep(0)
+        if self._watcher is None or self._watcher.done():
+            self._watcher = asyncio.get_running_loop().create_task(
+                self._watch(), context=context_without_job()
+            )
+            await asyncio.sleep(0)  # it registers before the claim is made
+        if job.state is not JobState.RESERVED:
+            self._claiming = False
+            self._dispatcher.pump()
+            return
+        identity = ClaimIdentity(
+            scope=self._scope.name,
+            instance_incarnation=self._incarnation,
+            controller=self._source,
+            job_id=job.id,
+            reservation=next(self._reservations),
+        )
+        self._signalled = False
+        try:
+            answer = await self._scope.claim(
+                SynchronizationClaim(identity=identity, limit=self._limit)
+            )
+        except (ControllerClosedError, ValueError) as error:
+            # A closed provider or a wiring mistake: running on would ignore the limit.
+            self._claiming = False
+            self._queue.fail_reserved(job, error)
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            self._outage(job, identity, error)
+        except Exception as error:
+            self._outage(job, identity, error)
+        else:
+            self._recover()
+            if isinstance(answer, DeniedClaim):
+                self._denied(job, answer)
+            else:
+                self._granted(job, answer)
+        self._dispatcher.pump()
+
+    def _granted(self, job: Job, granted: GrantedClaim) -> None:
+        self._claiming = False
+        if job.state is JobState.RESERVED:
+            self._held[job] = granted
+            self._queue.launch(job)  # if its time ran out, `cancel` gives the claim back
+        else:
+            self._send(granted)  # withdrawn while the claim was in flight
+
+    def _denied(self, job: Job, denial: DeniedClaim) -> None:
+        self._claiming = False
+        if job.state is JobState.RESERVED:
+            if not self._signalled:
+                self._block(denial.retry_in, locally=False)
+            self._queue.unreserve(job)
+
+    def _outage(self, job: Job, identity: ClaimIdentity, error: BaseException) -> None:
+        self._claiming = False
+        self._degrade(error)
+        uncertain = GrantedClaim(identity=identity)
+        share = self._share(self._scope.status().live_instances)
+        if job.state is JobState.RESERVED and self._queue.in_flight < share:
+            self._held[job] = uncertain
+            self._uncertain.add(job)
+            self._queue.launch(job)
+            return
+        self._unreconciled.append(uncertain)
+        if job.state is JobState.RESERVED:
+            self._block(_BACKOFF, locally=True)
+            self._queue.unreserve(job)
+
+    def _share(self, live_instances: int) -> int:
+        return max(1, self._limit // max(1, live_instances))
+
+    def _block(self, retry_in: float | None, *, locally: bool) -> None:
+        self._open()
+        self._blocked = True
+        self._locally = locally
+        if retry_in is not None:
+            self._retry = self._dispatcher.timers.call_at(
+                self._clock.now() + retry_in, self._try_again
+            )
+
+    def _open(self) -> None:
+        self._blocked = False
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
+
+    def _try_again(self) -> None:
+        self._open()
+        self._dispatcher.pump()
+
+    # -- releasing ----------------------------------------------------------------
+
+    def _give_back(self, request: Request) -> None:
+        claim = self._held.pop(request, None)
+        if claim is None:
+            return
+        if request in self._uncertain:
+            self._uncertain.discard(request)
+            if self._degraded_since is not None or self._scope.status().state != "healthy":
+                self._unreconciled.append(claim)
+                return
+        self._send(claim)
+
+    def _send(self, claim: GrantedClaim) -> None:
+        self._spawn(self._release(claim), self._tasks, self._releasing)
+
+    async def _release(self, claim: GrantedClaim) -> None:
+        await asyncio.sleep(0)
+        try:
+            await self._scope.release(claim)
+        except Exception as error:  # never the caller's problem (D-199); sent again later
+            self._degrade(error)
+            self._unreconciled.append(claim)
+        else:
+            self._released = True
+
+    def _reconcile(self) -> None:
+        pending, self._unreconciled = self._unreconciled, []
+        for claim in pending:
+            self._send(claim)
+
+    # -- health and changes -------------------------------------------------------
+
+    def _degrade(self, error: BaseException) -> None:
+        if self._degraded_since is not None:
+            return
+        self._degraded_since = now = self._clock.now()
+        if self._hub.has_listeners:
+            reason = f"the scope call failed: {type(error).__name__}"
+            live = self._scope.status().live_instances
+            self._hub.emit(
+                SynchronizationDegraded(self._source, now, self._scope.name, reason, live)
+            )
+
+    def _recover(self) -> None:
+        since, self._degraded_since = self._degraded_since, None
+        if since is not None and self._hub.has_listeners:
+            now = self._clock.now()
+            self._hub.emit(SynchronizationRecovered(self._source, now, now - since))
+        if self._unreconciled and self._scope.status().state == "healthy":
+            self._reconcile()
+
+    async def _watch(self) -> None:
+        """One wait for one change. The next claim arms the next one."""
+        try:
+            await self._scope.wait_changed()
+        except Exception:
+            await self._clock.sleep_until(self._clock.now() + _BACKOFF)
+        self._signalled = True
+        if self._unreconciled and self._scope.status().state == "healthy":
+            self._reconcile()
+        if self._blocked:
+            self._try_again()
+
+    # -- tasks ------------------------------------------------------------------
+
+    def _spawn(self, work: Coroutine[Any, Any, None], *owners: "set[asyncio.Task[None]]") -> None:
+        task = asyncio.get_running_loop().create_task(work, context=context_without_job())
+        for owned in owners:
+            owned.add(task)
+            task.add_done_callback(owned.discard)
+
+    async def _drain(self) -> None:
+        while self._tasks:
+            await asyncio.wait(set(self._tasks))
