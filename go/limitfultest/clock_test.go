@@ -85,6 +85,16 @@ func TestTimeNeverMovesBackwards(t *testing.T) {
 	clock.Advance(time.Second) // still usable
 }
 
+func TestANilFunctionIsRefused(t *testing.T) {
+	clock := limitfultest.NewManualClock(start)
+	defer func() {
+		if recover() == nil || clock.Pending() != 0 {
+			t.Errorf("scheduled a nil function, pending %d", clock.Pending())
+		}
+	}()
+	clock.AfterFunc(time.Second, nil)
+}
+
 func TestManualClockIsSafeForConcurrentUse(t *testing.T) {
 	clock := limitfultest.NewManualClock(start)
 	var group sync.WaitGroup
