@@ -771,8 +771,13 @@ pub fn watch_batches(acc: &AsyncAccumulator<u64, Vec<u8>, BlobError>) -> limitfu
 
 pub fn depth(acc: &AsyncAccumulator<u64, Vec<u8>, BlobError>) -> (usize, usize, usize, usize) {
     let s = acc.snapshot();
-    // Callers waiting for room, queued items, the batch forming now, batches formed and not returned.
-    (s.waiting, s.queued, s.current_batch_size, s.in_flight_batches)
+    // Waiting for queue room, queued, in the batch that is forming, batches not yet returned.
+    (
+        s.waiting,
+        s.queued,
+        s.current_batch_size,
+        s.in_flight_batches,
+    )
 }
 
 // --- application types assumed by this example ---
