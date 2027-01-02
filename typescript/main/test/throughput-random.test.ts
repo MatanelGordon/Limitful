@@ -12,6 +12,7 @@ import { randomFrom } from "./support/random.js";
 import { item, type Item } from "./support/tasks.js";
 import { FIXED, SLIDING } from "./support/throughput.js";
 import { VirtualClock } from "./support/virtual-clock.js";
+import { seedList, seedTimeout } from "./support/hardening-seeds.js";
 
 type Random = (below: number) => number;
 
@@ -240,13 +241,17 @@ class MeterModel {
 }
 
 // TC-017: whatever the updates and refunds, a limit counts every start it should
-it("lets no start through too early under random updates and refunds", () => {
-  for (let seed = 1; seed <= 500; seed++) {
-    const model = new MeterModel(seed);
-    for (let step = 0; step < 120; step++) model.step();
-    model.rest();
-  }
-});
+it(
+  "lets no start through too early under random updates and refunds",
+  () => {
+    for (const seed of seedList(500)) {
+      const model = new MeterModel(seed);
+      for (let step = 0; step < 120; step++) model.step();
+      model.rest();
+    }
+  },
+  seedTimeout(500),
+);
 
 /** Every start is due at a whole millisecond, so no timer is late. */
 function wholeRule(random: Random) {
@@ -355,7 +360,7 @@ describe("random queues", () => {
     "start a call when estimated, and refuse no deadline it could meet: %s",
     async (_, ruleOf, hasDeadlines, latestAfter) => {
       const seen = { refused: 0, accepted: 0, estimated: 0 };
-      for (let seed = 1; seed <= 100; seed++) {
+      for (const seed of seedList(100)) {
         const free = await queueOf(seed, ruleOf, hasDeadlines);
         const estimate = free.controller.estimateStart(free.call);
         const { queued } = free.controller.snapshot();
@@ -393,6 +398,7 @@ describe("random queues", () => {
       // Every kind of answer was really put to the test.
       expect(Math.min(...Object.values(seen))).toBeGreaterThan(20);
     },
+    seedTimeout(100),
   );
 
   it.each([
@@ -402,7 +408,7 @@ describe("random queues", () => {
   ] as const)(
     "refuse no deadline if a late timer can expire a queued call first: %s",
     async (_, ruleOf) => {
-      for (let seed = 1; seed <= 150; seed++) {
+      for (const seed of seedList(150)) {
         const free = await queueOf(seed, ruleOf, true);
         const calledAt = free.clock.now();
         void free.run(item(1_000), free.call);
@@ -418,5 +424,6 @@ describe("random queues", () => {
         expect(await result, `seed ${seed}`).toMatchObject({ ok: true });
       }
     },
+    seedTimeout(150),
   );
 });

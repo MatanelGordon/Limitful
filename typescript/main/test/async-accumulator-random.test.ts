@@ -4,6 +4,7 @@ import { setupBatches } from "./support/batches.js";
 import { countedSignal } from "./support/counted-signal.js";
 import { recordEvents } from "./support/tasks.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
+import { seedList } from "./support/hardening-seeds.js";
 
 const randomFrom = (seed: number) => {
   let state = seed;
@@ -29,7 +30,7 @@ const ENDINGS = new Set([
 ]);
 
 describe("random traffic", () => {
-  const seeds = Array.from({ length: 24 }, (_, index) => index + 1);
+  const seeds = seedList(24);
 
   // AA-017, AA-020, WAA-003, WAA-007, WAA-009, INV-3, INV-7
   it.each(seeds)(
