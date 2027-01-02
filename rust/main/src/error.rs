@@ -87,7 +87,8 @@ pub enum Error<E> {
         /// The batch function's error.
         error: Arc<E>,
     },
-    /// Every retry attempt failed.
+    /// Retrying ended after these failed attempts: no attempt was left, or the
+    /// last failure is one that [`Retry`](crate::Retry) does not repeat.
     RetryExhausted {
         /// One error per attempt, oldest first.
         errors: Vec<Error<E>>,

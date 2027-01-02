@@ -10,7 +10,9 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::{CancelStage, Clock, ConfigError, Error, JobOptions, TokioClock};
+use crate::{
+    CancelStage, Clock, ConfigError, Error, JobOptions, StartDeadline, TimeoutStage, TokioClock,
+};
 
 /// What a failure means for whoever decides to repeat or slow down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,22 +40,7 @@ impl OutcomeClass {
     }
 }
 
-/// Where a repeated attempt goes in a controller's queue.
-///
-/// It takes effect through [`Attempt::job_options`]. Jobs that wait are never
-/// starved: the queue's own rule still holds ([`JobOptions::priority`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RetryPriority {
-    /// Ahead of other queued work.
-    Full,
-    /// Behind other queued work.
-    None,
-    /// Ahead with this probability, from `0.0` to `1.0`, and behind otherwise.
-    Probabilistic(f64),
-}
-
 /// What a backoff function sees after a failed attempt.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct RetryContext<'a, E> {
     /// The attempt that failed. The first one is `1`.
@@ -62,6 +49,40 @@ pub struct RetryContext<'a, E> {
     pub error: &'a Error<E>,
     /// Time since the first attempt began.
     pub elapsed: Duration,
+    random: Option<&'a RandomFn>,
+}
+
+impl<E> RetryContext<'_, E> {
+    /// A random number from `0.0` up to, but not including, `1.0`, for spreading
+    /// waits out (jitter). Every call draws a new one.
+    ///
+    /// It comes from [`Retry::random`] when that is set, so a test can fix it.
+    ///
+    /// ```
+    /// use limitful::Retry;
+    /// use std::time::Duration;
+    ///
+    /// // 100 ms, then 200 ms, each shortened by up to half.
+    /// let policy = Retry::<std::io::Error>::with_backoff(|context| {
+    ///     let full = Duration::from_millis(100) * context.attempt;
+    ///     full.mul_f64(1.0 - context.random() / 2.0)
+    /// });
+    /// # let _ = policy;
+    /// ```
+    #[must_use]
+    pub fn random(&self) -> f64 {
+        self.random.map_or_else(random, |draw| draw())
+    }
+}
+
+impl<E: fmt::Debug> fmt::Debug for RetryContext<'_, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetryContext")
+            .field("attempt", &self.attempt)
+            .field("error", &self.error)
+            .field("elapsed", &self.elapsed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One execution of the operation.
@@ -73,8 +94,8 @@ pub struct Attempt {
 }
 
 impl Attempt {
-    /// The options given to [`Retry::run_with`], with the priority this attempt has
-    /// by [`Retry::retry_priority`]. Pass them on to the controller.
+    /// The options given to [`Retry::run_with`]. Pass them on to the controller, so
+    /// that the token and the deadline reach this attempt.
     #[must_use]
     pub fn job_options(&self) -> JobOptions {
         self.options.clone()
@@ -105,16 +126,18 @@ pub enum RetryEvent<'a, E> {
         /// Time since the first attempt began.
         elapsed: Duration,
     },
-    /// Every attempt that could be made failed.
+    /// No attempt is left: the attempts, the schedule or the deadline ran out.
     Exhausted {
         /// How many attempts were made.
         attempts: u32,
         /// Time since the first attempt began.
         elapsed: Duration,
     },
-    /// The last failure is one that is not repeated.
+    /// Retrying ended on a failure that is not repeated, on the caller's
+    /// cancellation, or on a deadline that had passed before the first attempt.
     Stopped {
-        /// The failure, which the caller receives.
+        /// What ended the operation. After earlier failures the caller receives it
+        /// last in [`Error::RetryExhausted`].
         error: &'a Error<E>,
     },
 }
@@ -131,6 +154,7 @@ type BackoffFn<E> = Arc<dyn Fn(&RetryContext<'_, E>) -> Duration + Send + Sync>;
 type Schedule = Box<dyn Iterator<Item = Duration> + Send>;
 type ClassifyFn<E> = Arc<dyn Fn(&Error<E>) -> OutcomeClass + Send + Sync>;
 type HookFn<E> = Arc<dyn Fn(&RetryEvent<'_, E>) + Send + Sync>;
+type RandomFn = dyn Fn() -> f64 + Send + Sync;
 
 enum Backoff<E> {
     Fixed(Duration),
@@ -173,13 +197,19 @@ impl<E> Clone for Backoff<E> {
 /// ```
 ///
 /// By default only your own failure, [`Error::Task`], is repeated.
-/// [`classify`](Self::classify) replaces that rule. Some outcomes always end the
-/// operation, and `classify` never sees them: [`Cancelled`](Error::Cancelled),
+/// [`classify`](Self::classify) replaces that rule, and may also repeat a refusal
+/// or a timeout of a controller. Some outcomes always end the operation, and
+/// `classify` never sees them: [`Cancelled`](Error::Cancelled),
 /// [`Closed`](Error::Closed), [`DeadlineUnreachable`](Error::DeadlineUnreachable),
 /// [`InvalidJobOptions`](Error::InvalidJobOptions),
 /// [`InvalidGroupConfiguration`](Error::InvalidGroupConfiguration),
-/// [`UnmatchedGroup`](Error::UnmatchedGroup), [`AlreadyQueued`](Error::AlreadyQueued)
-/// and [`ContractViolation`](Error::ContractViolation).
+/// [`ContractViolation`](Error::ContractViolation), and the
+/// [`TimedOut`](Error::TimedOut) of an attempt that missed the deadline given to
+/// [`run_with`](Self::run_with).
+///
+/// A single failure that is not repeated is returned as it is. After earlier
+/// failures the result is [`Error::RetryExhausted`] with every error, and the one
+/// that ended the operation is last.
 ///
 /// Your `classify`, backoff and event functions run on the task that awaits the
 /// operation, and a panic in one of them unwinds into it.
@@ -187,8 +217,7 @@ pub struct Retry<E> {
     attempts: u32,
     backoff: Backoff<E>,
     classify: Option<ClassifyFn<E>>,
-    priority: Option<RetryPriority>,
-    random: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    random: Option<Arc<RandomFn>>,
     clock: Arc<dyn Clock>,
     hook: Option<HookFn<E>>,
 }
@@ -231,7 +260,6 @@ impl<E> Retry<E> {
             attempts: 3,
             backoff,
             classify: None,
-            priority: None,
             random: None,
             clock: Arc::new(TokioClock),
             hook: None,
@@ -274,23 +302,19 @@ impl<E> Retry<E> {
         self
     }
 
-    /// Gives repeated attempts a place in the queue of their own. When not set, they
-    /// queue like the first one.
-    #[must_use]
-    pub fn retry_priority(mut self, priority: RetryPriority) -> Self {
-        self.priority = Some(priority);
-        self
-    }
-
-    /// Replaces the random numbers, from `0.0` up to `1.0`, behind
-    /// [`RetryPriority::Probabilistic`].
+    /// Replaces the source of [`RetryContext::random`]. `random` returns numbers
+    /// from `0.0` up to, but not including, `1.0`; a test gives fixed ones to make
+    /// jitter exact.
+    ///
+    /// It does not reach a [schedule](Self::with_backoff_schedule), which draws
+    /// its own numbers.
     #[must_use]
     pub fn random(mut self, random: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
         self.random = Some(Arc::new(random));
         self
     }
 
-    /// Waits on `clock` instead of tokio's.
+    /// Reads the time and waits on `clock` instead of tokio's.
     #[must_use]
     pub fn clock(mut self, clock: impl Clock) -> Self {
         self.clock = Arc::new(clock);
@@ -304,14 +328,30 @@ impl<E> Retry<E> {
         self
     }
 
-    /// Runs the operation until it succeeds, fails for good, or the attempts run out.
+    /// Runs the operation until it succeeds, fails for good, or no attempt is left.
     ///
     /// `work` makes a new future for every attempt.
     ///
+    /// The returned future is `Send` when `work`, its futures and `T` are `Send` and
+    /// `E` is `Send + Sync`. It needs `Sync` because the errors kept between
+    /// attempts can share the error of a batch ([`Error::BatchFailed`]).
+    ///
     /// # Errors
     ///
-    /// [`Error::RetryExhausted`] holds the error of every attempt once no attempt is
-    /// left. A failure that is not repeated is returned as it is.
+    /// [`Error::RetryExhausted`] holds the error of every attempt, oldest first,
+    /// once no attempt is left, and also when a failure that is not repeated
+    /// follows earlier ones. A single failure that is not repeated is returned as
+    /// it is.
+    ///
+    /// # Panics
+    ///
+    /// If a wait begins outside a tokio runtime with time enabled, because the
+    /// default clock waits on tokio's timer. A clock given to
+    /// [`clock`](Self::clock) is used instead, and a policy that never waits needs
+    /// neither.
+    ///
+    /// A panic in `work` or in your `classify`, backoff or event function unwinds
+    /// into the caller.
     ///
     /// # Cancel safety
     ///
@@ -326,14 +366,29 @@ impl<E> Retry<E> {
     /// [`run`](Self::run) with options for the whole operation.
     ///
     /// The cancellation token ends a wait at once, and with
-    /// [`Attempt::job_options`] it reaches the running attempt too. A
-    /// [`StartDeadline::at`](crate::StartDeadline::at) is one budget: no attempt
-    /// starts after it, and a wait that would end after it is not begun. A
-    /// [`within`](crate::StartDeadline::within) counts for each attempt by itself.
+    /// [`Attempt::job_options`] it reaches the running attempt too.
+    ///
+    /// A [`StartDeadline::at`] is one budget: no attempt starts after it, and a
+    /// wait that would end after it is not begun. A
+    /// [`within`](StartDeadline::within) counts for each attempt by itself. Missing
+    /// either is never repeated: when an attempt times out before it started and
+    /// its deadline has passed by then, the operation ends. The deadline is read on
+    /// this policy's [`clock`](Self::clock).
     ///
     /// # Errors
     ///
-    /// Like [`run`](Self::run), and [`Error::Cancelled`] when the token fires.
+    /// Like [`run`](Self::run), and:
+    ///
+    /// - [`Error::Cancelled`] when the token fires. It is returned as it is, also
+    ///   after earlier failures.
+    /// - [`Error::DeadlineUnreachable`] when an `at` deadline has passed before
+    ///   the first attempt. Nothing runs.
+    /// - [`Error::RetryExhausted`] with the errors so far when an `at` deadline
+    ///   ends retrying later.
+    ///
+    /// # Panics
+    ///
+    /// Like [`run`](Self::run).
     ///
     /// # Cancel safety
     ///
@@ -347,9 +402,8 @@ impl<E> Retry<E> {
         Fut: Future<Output = Result<T, Error<E>>>,
     {
         let began = self.clock.now();
-        let elapsed = || self.clock.now().saturating_duration_since(began);
         let token = options.cancellation.clone().unwrap_or_default();
-        let last_start = options.deadline.and_then(crate::StartDeadline::instant);
+        let last_start = options.deadline.and_then(StartDeadline::instant);
         let mut schedule = match &self.backoff {
             Backoff::Scheduled(schedule) => Some(schedule()),
             Backoff::Fixed(_) | Backoff::Computed(_) => None,
@@ -359,25 +413,36 @@ impl<E> Retry<E> {
             if token.is_cancelled() {
                 break;
             }
-            let options = self.options_for(attempt, &options);
+            let now = self.clock.now();
+            if last_start.is_some_and(|last_start| now > last_start) {
+                let elapsed = now.saturating_duration_since(began);
+                return Err(self.out_of_time(errors, attempt - 1, elapsed));
+            }
+            // This attempt's own deadline: the budget, or a new `within`.
+            let deadline = options.deadline.and_then(|deadline| deadline.resolve(now));
+            let options = options.clone();
             let error = match work(Attempt { attempt, options }).await {
                 Ok(value) => {
+                    let elapsed = self.clock.now().saturating_duration_since(began);
                     self.emit(RetryEvent::Succeeded {
                         attempts: attempt,
-                        elapsed: elapsed(),
+                        elapsed,
                     });
                     return Ok(value);
                 }
                 Err(error) => error,
             };
-            let class = self.class_of(&error);
-            let context = RetryContext {
-                attempt,
-                error: &error,
-                elapsed: elapsed(),
-            };
-            let elapsed = context.elapsed;
+            let now = self.clock.now();
+            let elapsed = now.saturating_duration_since(began);
+            let missed_deadline = deadline.is_some_and(|deadline| now >= deadline);
+            let class = self.class_of(&error, missed_deadline);
             let wait = if class.repeats() && attempt < self.attempts {
+                let context = RetryContext {
+                    attempt,
+                    error: &error,
+                    elapsed,
+                    random: self.random.as_deref(),
+                };
                 self.wait_after(&context, schedule.as_mut(), last_start)
             } else {
                 None
@@ -391,7 +456,12 @@ impl<E> Retry<E> {
             });
             if !class.repeats() {
                 self.emit(RetryEvent::Stopped { error: &error });
-                return Err(error);
+                let by_caller = matches!(error, Error::Cancelled { .. }) && token.is_cancelled();
+                if errors.is_empty() || by_caller {
+                    return Err(error);
+                }
+                errors.push(error);
+                return Err(Error::RetryExhausted { errors });
             }
             errors.push(error);
             let Some(wait) = wait else {
@@ -410,38 +480,47 @@ impl<E> Retry<E> {
         Err(error)
     }
 
-    fn options_for(&self, attempt: u32, options: &JobOptions) -> JobOptions {
-        let options = options.clone();
-        let ahead = match self.priority {
-            Some(_) if attempt == 1 => return options,
-            None => return options,
-            Some(RetryPriority::Full) => true,
-            Some(RetryPriority::None) => false,
-            Some(RetryPriority::Probabilistic(chance)) => self.draw() < chance,
+    /// The result when the `at` deadline has passed before an attempt could start.
+    fn out_of_time(&self, errors: Vec<Error<E>>, attempts: u32, elapsed: Duration) -> Error<E> {
+        if errors.is_empty() {
+            let error = Error::DeadlineUnreachable;
+            self.emit(RetryEvent::Stopped { error: &error });
+            return error;
+        }
+        self.emit(RetryEvent::Exhausted { attempts, elapsed });
+        Error::RetryExhausted { errors }
+    }
+
+    /// `missed_deadline`: the attempt's own deadline had passed when it failed.
+    fn class_of(&self, error: &Error<E>, missed_deadline: bool) -> OutcomeClass {
+        let terminal = match error {
+            Error::Cancelled { .. }
+            | Error::Closed
+            | Error::DeadlineUnreachable
+            | Error::InvalidJobOptions { .. }
+            | Error::InvalidGroupConfiguration { .. }
+            | Error::ContractViolation { .. } => true,
+            // A controller reports a missed deadline like its own queue timeouts.
+            Error::TimedOut {
+                stage: TimeoutStage::PreAdmission | TimeoutStage::QueueWait,
+            } => missed_deadline,
+            Error::TimedOut {
+                stage: TimeoutStage::Execution,
+            }
+            | Error::QueueFull
+            | Error::WaitingRoomFull
+            | Error::AlreadyQueued { .. }
+            | Error::UnmatchedGroup { .. }
+            | Error::GroupCapacityReached { .. }
+            | Error::BatchFailed { .. }
+            | Error::RetryExhausted { .. }
+            | Error::Task(_) => false,
         };
-        options.priority(if ahead { i32::MAX } else { i32::MIN })
-    }
-
-    fn draw(&self) -> f64 {
-        self.random.as_ref().map_or_else(random, |random| random())
-    }
-
-    fn class_of(&self, error: &Error<E>) -> OutcomeClass {
-        match (error, &self.classify) {
-            (
-                Error::Cancelled { .. }
-                | Error::Closed
-                | Error::DeadlineUnreachable
-                | Error::InvalidJobOptions { .. }
-                | Error::InvalidGroupConfiguration { .. }
-                | Error::UnmatchedGroup { .. }
-                | Error::AlreadyQueued { .. }
-                | Error::ContractViolation { .. },
-                _,
-            ) => OutcomeClass::Ignore,
-            (error, Some(classify)) => classify(error),
-            (Error::Task(_), None) => OutcomeClass::TransientFailure,
-            (_, None) => OutcomeClass::Ignore,
+        match (&self.classify, error) {
+            _ if terminal => OutcomeClass::Ignore,
+            (Some(classify), error) => classify(error),
+            (None, Error::Task(_)) => OutcomeClass::TransientFailure,
+            (None, _) => OutcomeClass::Ignore,
         }
     }
 
@@ -501,7 +580,6 @@ impl<E> Clone for Retry<E> {
             attempts: self.attempts,
             backoff: self.backoff.clone(),
             classify: self.classify.clone(),
-            priority: self.priority,
             random: self.random.clone(),
             clock: Arc::clone(&self.clock),
             hook: self.hook.clone(),
@@ -519,7 +597,6 @@ impl<E> fmt::Debug for Retry<E> {
         f.debug_struct("Retry")
             .field("attempts", &self.attempts)
             .field("backoff", backoff)
-            .field("retry_priority", &self.priority)
             .finish_non_exhaustive()
     }
 }

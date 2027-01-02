@@ -1,24 +1,31 @@
 //! RD: what `Retry` repeats, how long it waits and what it reports.
+//! The caller's deadline and what a retried operation needs are in `retry_safety.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    pin::pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use common::{Log, Meter, hold, ok};
+use common::{Log, MS, Meter, hold, ok};
 use futures::poll;
 use limitful::{
     CancelStage, CancellationToken, ConfigError, Error, JobOptions, ManualClock, OutcomeClass,
-    RateController, Retry, RetryEvent, RetryPriority, StartDeadline, TimeoutStage,
+    RateController, Retry, RetryEvent, TimeoutStage,
 };
 use tokio::time::Instant;
 
 const SECOND: Duration = Duration::from_secs(1);
+const QUEUE_WAIT: TimeoutStage = TimeoutStage::QueueWait;
 
-type Outcome = Result<u32, Error<&'static str>>;
+type Outcome<E = &'static str> = Result<u32, Error<E>>;
 
 /// Runs `policy` over these outcomes in order; returns the result and when each attempt began.
-async fn replay(policy: &Retry<&'static str>, outcomes: Vec<Outcome>) -> (Outcome, Vec<u128>) {
+async fn replay<E>(policy: &Retry<E>, outcomes: Vec<Outcome<E>>) -> (Outcome<E>, Vec<u128>) {
     let zero = Instant::now();
     let mut began = Vec::new();
     let mut outcomes = outcomes.into_iter();
@@ -39,6 +46,28 @@ fn failed(n: usize) -> Vec<Outcome> {
 fn exhausted(n: usize) -> Outcome {
     let errors = vec![Error::Task("down"); n];
     Err(Error::RetryExhausted { errors })
+}
+
+/// A hook that writes every event to `events`, a failed attempt as `attempt class next_delay`.
+fn noting(events: &Log<String>) -> impl Fn(&RetryEvent<'_, &'static str>) + Send + Sync + 'static {
+    let sink = events.clone();
+    move |event| match event {
+        RetryEvent::AttemptFailed {
+            attempt,
+            class,
+            next_delay,
+            ..
+        } => sink.push(format!("{attempt} {class:?} {next_delay:?}")),
+        other => sink.push(format!("{other:?}")),
+    }
+}
+
+/// A classifier that repeats `Task("down")` and declines every other failure.
+fn only_down(error: &Error<&'static str>) -> OutcomeClass {
+    match error {
+        Error::Task("down") => OutcomeClass::TransientFailure,
+        _ => OutcomeClass::CallerError,
+    }
 }
 
 // RD-001, RD-004, RD-010, RD-021: three attempts, 100 ms apart, all errors kept
@@ -63,13 +92,12 @@ async fn one_attempt_never_waits() {
 #[tokio::test(start_paused = true)]
 async fn a_first_success_waits_for_nothing_and_reports_no_failure() {
     let events = Log::default();
-    let sink = events.clone();
-    let policy = Retry::new().on_event(move |event| sink.push(format!("{event:?}")));
+    let policy = Retry::new().on_event(noting(&events));
     assert_eq!(replay(&policy, vec![Ok(1)]).await, (Ok(1), vec![0]));
     assert_eq!(events.all(), ["Succeeded { attempts: 1, elapsed: 0ns }"]);
 }
 
-// RD-005, RD-011: every way to wait
+// RD-005, RD-011: every way to wait. Rust's backoff sees the attempt, its error and the time so far
 #[tokio::test(start_paused = true)]
 async fn waits_are_fixed_computed_or_scheduled() {
     let fixed = Retry::with_delay(SECOND);
@@ -93,12 +121,36 @@ async fn waits_are_fixed_computed_or_scheduled() {
     }
 }
 
-// RD-006, RD-008: terminal outcomes end it, and `classify` is never asked
+// RD-011, RS-015: jitter drawn from the context follows the injected source
+#[tokio::test(start_paused = true)]
+async fn an_injected_random_source_makes_jitter_exact() {
+    let draws = Mutex::new([0.25, 0.5].into_iter());
+    let policy = Retry::with_backoff(|context| SECOND.mul_f64(context.random()))
+        .random(move || draws.lock().unwrap().next().expect("one draw per wait"));
+    assert_eq!(
+        replay(&policy, failed(3)).await,
+        (exhausted(3), vec![0, 250, 750])
+    );
+}
+
+// RS-015: without an injected source a draw is still from 0.0 up to, not including, 1.0
+#[tokio::test(start_paused = true)]
+async fn the_default_random_source_stays_in_range() {
+    let policy = Retry::with_backoff(|context| {
+        let draw = context.random();
+        assert!((0.0..1.0).contains(&draw), "{draw}");
+        Duration::ZERO
+    })
+    .attempts(50);
+    assert_eq!(replay(&policy, failed(50)).await.0, exhausted(50));
+}
+
+// RD-008: terminal outcomes end it, and `classify` is never asked
 #[tokio::test(start_paused = true)]
 async fn terminal_outcomes_are_never_repeated() {
     let asked = Log::default();
     let sink = asked.clone();
-    let policy = Retry::new().classify(move |_| {
+    let policy = Retry::<&str>::new().classify(move |_| {
         sink.push(());
         OutcomeClass::Throttled
     });
@@ -109,8 +161,6 @@ async fn terminal_outcomes_are_never_repeated() {
         Error::Closed,
         Error::DeadlineUnreachable,
         Error::InvalidJobOptions { reason: reason() },
-        Error::UnmatchedGroup { group: reason() },
-        Error::AlreadyQueued { key: reason() },
         Error::ContractViolation { reason: reason() },
         Error::InvalidGroupConfiguration {
             group: reason(),
@@ -123,14 +173,18 @@ async fn terminal_outcomes_are_never_repeated() {
     assert_eq!(asked.all().len(), 0);
 }
 
-// RD-022, RD-023 as D-250 decided them: pressure is not repeated unless asked for
+// RD-022, RD-023 as D-250 decided them: refusals and timeouts are repeated only when asked for
 #[tokio::test(start_paused = true)]
 async fn refusals_are_repeated_only_when_opted_in() {
-    let stage = TimeoutStage::Execution;
     for error in [
         Error::QueueFull,
         Error::WaitingRoomFull,
-        Error::TimedOut { stage },
+        Error::TimedOut { stage: QUEUE_WAIT },
+        Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        },
+        Error::AlreadyQueued { key: "k".into() },
+        Error::UnmatchedGroup { group: "g".into() },
         Error::GroupCapacityReached {
             max_active_groups: 1,
         },
@@ -141,37 +195,52 @@ async fn refusals_are_repeated_only_when_opted_in() {
         },
     ] {
         let once = replay(&Retry::new(), vec![Err(error.clone())]).await;
-        assert_eq!(once.0, Err(error.clone()));
+        assert_eq!(once, (Err(error.clone()), vec![0]));
         let opted_in = Retry::new().classify(|_| OutcomeClass::Overloaded);
         let (result, began) = replay(&opted_in, vec![Err(error), Ok(5)]).await;
         assert_eq!((result, began.len()), (Ok(5), 2));
     }
 }
 
-// RD-009, RD-012: a declined failure is returned as it is, and every step is announced
+// D-250: a duplicate is an admission refusal, so a classifier may wait for its twin to start
 #[tokio::test(start_paused = true)]
-async fn a_declined_failure_stops_at_once() {
+async fn admission_refusals_can_be_opted_in() {
+    let limit = RateController::builder(1).build().unwrap();
+    let held = hold(&limit).await;
+    let send = limit
+        .wrap(|n: u32| async move { Ok::<_, &str>(n) })
+        .deduplicate_by(ToString::to_string);
+    let twin = send.spawn(1);
+    let duplicate = Error::AlreadyQueued { key: "1".into() };
+    assert_eq!(Retry::new().run(|| send.call(1)).await, Err(duplicate));
+
+    let mut attempts = 0;
+    let policy = Retry::new().classify(|error| match error {
+        Error::AlreadyQueued { .. } => OutcomeClass::TransientFailure,
+        _ => OutcomeClass::CallerError,
+    });
+    let retried = policy.run(|| {
+        attempts += 1;
+        send.call(1)
+    });
+    let release = async {
+        tokio::time::sleep(50 * MS).await;
+        held.finish(()).await;
+        twin.await.unwrap();
+    };
+    let (retried, ()) = tokio::join!(retried, release);
+    assert_eq!((retried, attempts), (Ok(1), 2));
+}
+
+// RD-009, RD-012: a declined failure stops at once, with the errors gathered so far
+#[tokio::test(start_paused = true)]
+async fn a_declined_failure_keeps_the_errors_gathered_so_far() {
     let events = Log::default();
-    let sink = events.clone();
-    let policy = Retry::new()
-        .classify(|error| match error {
-            Error::Task("bad request") => OutcomeClass::CallerError,
-            _ => OutcomeClass::TransientFailure,
-        })
-        .on_event(move |event| match event {
-            RetryEvent::AttemptFailed {
-                attempt,
-                class,
-                next_delay,
-                ..
-            } => {
-                sink.push(format!("{attempt} {class:?} {next_delay:?}"));
-            }
-            other => sink.push(format!("{other:?}")),
-        });
+    let policy = Retry::new().classify(only_down).on_event(noting(&events));
     let outcomes = vec![Err(Error::Task("down")), Err(Error::Task("bad request"))];
     let (result, began) = replay(&policy, outcomes).await;
-    assert_eq!(result, Err(Error::Task("bad request")));
+    let errors = vec![Error::Task("down"), Error::Task("bad request")];
+    assert_eq!(result, Err(Error::RetryExhausted { errors }));
     assert_eq!(began, [0, 100]);
     assert_eq!(
         events.all(),
@@ -183,13 +252,39 @@ async fn a_declined_failure_stops_at_once() {
     );
 }
 
-// RD-007
+// RD-009: the failure that stops retrying arrives alone, or last behind the earlier ones
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_stops_retrying_is_alone_or_last() {
+    let declined = Error::Task("bad request");
+    let policy = Retry::new().classify(only_down);
+    let alone = replay(&policy, vec![Err(declined.clone())]).await;
+    assert_eq!(alone, (Err(declined), vec![0]));
+
+    // Not repeated by default; terminal; cancelled by someone else, as this policy has no token;
+    // and a timeout that is no deadline of the caller.
+    let stage = CancelStage::Queued;
+    for stopping in [
+        Error::QueueFull,
+        Error::Closed,
+        Error::Cancelled { stage },
+        Error::TimedOut { stage: QUEUE_WAIT },
+    ] {
+        let outcomes = vec![Err(Error::Task("down")), Err(stopping.clone())];
+        let (result, began) = replay(&Retry::new(), outcomes).await;
+        let errors = vec![Error::Task("down"), stopping];
+        assert_eq!(result, Err(Error::RetryExhausted { errors }));
+        assert_eq!(began, [0, 100]);
+    }
+}
+
+// RD-007: also after an earlier failure, the caller's cancellation is a plain `Cancelled`
 #[tokio::test(start_paused = true)]
 async fn cancelling_ends_a_wait_at_once() {
     let zero = Instant::now();
     let token = CancellationToken::new();
     let options = JobOptions::new().cancellation(token.clone());
-    let policy = Retry::with_delay(SECOND * 60);
+    let events = Log::default();
+    let policy = Retry::with_delay(SECOND * 60).on_event(noting(&events));
     let retrying = policy.run_with(options, |_| async { Err::<(), _>(Error::Task("down")) });
     let cancel = async {
         tokio::time::sleep(SECOND).await;
@@ -199,6 +294,60 @@ async fn cancelling_ends_a_wait_at_once() {
     let stage = CancelStage::PreAdmission;
     assert_eq!(result, Err(Error::Cancelled { stage }));
     assert_eq!(zero.elapsed(), SECOND);
+    assert_eq!(
+        events.all(),
+        [
+            "1 TransientFailure Some(60s)",
+            "Stopped { error: Cancelled { stage: PreAdmission } }",
+        ]
+    );
+}
+
+// RD-006, RD-008: the token reaches a running attempt, first or later, and nothing repeats it
+#[tokio::test]
+async fn a_token_reaches_a_running_attempt() {
+    for fails_first in [false, true] {
+        let clock = ManualClock::new();
+        let limit = RateController::builder(1).build().unwrap();
+        let token = CancellationToken::new();
+        let options = JobOptions::new().cancellation(token.clone());
+        let asked = Log::default();
+        let sink = asked.clone();
+        let policy = Retry::<&str>::new()
+            .clock(clock.clone())
+            .classify(move |error| {
+                sink.push(error.clone());
+                OutcomeClass::Throttled
+            });
+        let attempts = Cell::new(0);
+        let mut run = pin!(policy.run_with(options, |attempt| {
+            attempts.set(attempts.get() + 1);
+            let fails = fails_first && attempt.attempt == 1;
+            limit.run_with(attempt.job_options(), async move {
+                if fails {
+                    return Err("down");
+                }
+                std::future::pending::<Result<(), &str>>().await
+            })
+        }));
+        assert!(poll!(run.as_mut()).is_pending());
+        if fails_first {
+            clock.advance(SECOND).await;
+            assert!(poll!(run.as_mut()).is_pending());
+        }
+        assert_eq!(limit.snapshot().in_flight, 1);
+        token.cancel();
+        let stage = CancelStage::Executing;
+        assert_eq!(run.await, Err(Error::Cancelled { stage }));
+        assert_eq!(limit.snapshot().in_flight, 0);
+        assert_eq!(attempts.get(), 1 + usize::from(fails_first));
+        let repeated = vec![Error::Task("down"); usize::from(fails_first)];
+        assert_eq!(
+            asked.all(),
+            repeated,
+            "`classify` never sees a cancellation"
+        );
+    }
 }
 
 // RD-013, RD-014: no slot is held during a wait, and each attempt takes a new one
@@ -211,19 +360,24 @@ async fn a_wait_holds_no_slot() {
     let mut retrying =
         pin!(policy.run(|| limit.run(attempts.measure(async { Err::<(), _>("down") }))));
     assert!(poll!(retrying.as_mut()).is_pending());
-    assert_eq!(limit.snapshot().in_flight, 0);
+    assert_eq!(
+        (limit.snapshot().in_flight, attempts.current()),
+        (0, 0),
+        "the first attempt is over and the wait holds nothing"
+    );
     let held = hold(&limit).await;
     clock.advance(SECOND).await;
     assert!(poll!(retrying.as_mut()).is_pending());
     assert_eq!(
-        limit.snapshot().queued,
-        1,
+        (limit.snapshot().queued, attempts.current()),
+        (1, 0),
         "the second attempt queues like anyone"
     );
     held.finish(()).await;
     assert!(poll!(retrying.as_mut()).is_pending());
     clock.advance(SECOND).await;
     assert!(matches!(retrying.await, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
+    assert_eq!(attempts.peak(), 1, "attempts run one after the other");
 }
 
 // D-261: the other order holds one slot for the whole operation
@@ -241,101 +395,88 @@ async fn a_retry_inside_a_controller_holds_one_slot() {
     clock.advance(SECOND).await;
     let error = job.await.map_err(Error::flatten).unwrap_err();
     assert!(matches!(error, Error::RetryExhausted { .. }));
-}
-
-// An absolute deadline is one budget; a relative one restarts for every attempt
-#[tokio::test(start_paused = true)]
-async fn an_absolute_deadline_ends_retrying() {
-    let run = async |deadline| {
-        let mut attempts = 0;
-        let options = JobOptions::new().deadline(deadline);
-        let policy = Retry::with_delay(SECOND).attempts(5);
-        let zero = Instant::now();
-        let result = policy
-            .run_with(options, |_| {
-                attempts += 1;
-                async { Err::<(), _>(Error::Task("down")) }
-            })
-            .await;
-        assert!(
-            matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == attempts)
-        );
-        (attempts, zero.elapsed())
-    };
-    // The third start would be exactly on time; the fourth would be late.
-    let at = StartDeadline::at(Instant::now() + SECOND * 2);
-    assert_eq!(run(at).await, (3, SECOND * 2));
-    assert_eq!(
-        run(StartDeadline::within(SECOND / 2)).await,
-        (5, SECOND * 4)
-    );
-}
-
-// RD-017 to RD-019 are blocked; this is Rust's documented choice
-#[tokio::test]
-async fn a_repeated_attempt_may_move_in_the_queue() {
-    for (priority, draw, expected) in [
-        (RetryPriority::Full, 0.0, ["retry", "other"]),
-        (RetryPriority::None, 0.0, ["other", "retry"]),
-        (RetryPriority::Probabilistic(0.5), 0.25, ["retry", "other"]),
-        (RetryPriority::Probabilistic(0.5), 0.75, ["other", "retry"]),
-    ] {
-        let clock = ManualClock::new();
-        let limit = RateController::builder(1).build().unwrap();
-        let policy = Retry::new()
-            .clock(clock.clone())
-            .retry_priority(priority)
-            .random(move || draw);
-        let order = Log::default();
-        let note = |name: &'static str| {
-            let order = order.clone();
-            async move {
-                order.push(name);
-                Ok::<_, &str>(())
-            }
-        };
-        let retrying = policy.run_with(JobOptions::new(), |attempt| {
-            let note = note("retry");
-            let first = attempt.attempt == 1;
-            limit.run_with(attempt.job_options(), async move {
-                if first { Err("down") } else { note.await }
-            })
-        });
-        let mut retrying = pin!(retrying);
-        assert!(poll!(retrying.as_mut()).is_pending());
-        let held = hold(&limit).await;
-        let before = (expected[0] == "retry").then(|| limit.spawn(note("other")));
-        clock.advance(SECOND).await;
-        assert!(poll!(retrying.as_mut()).is_pending());
-        let after = before.unwrap_or_else(|| limit.spawn(note("other")));
-        held.finish(()).await;
-        let (retried, other) = tokio::join!(retrying, after);
-        assert_eq!((retried, other), (Ok(()), Ok(())));
-        assert_eq!(order.all(), expected);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_default_random_source_spreads_out() {
-    let limit = RateController::builder(1).build().unwrap();
-    let policy = Retry::<&str>::with_delay(Duration::ZERO)
-        .attempts(2)
-        .retry_priority(RetryPriority::Probabilistic(0.5));
-    let mut ahead = 0;
-    for _ in 0..400 {
-        let result = policy
-            .run_with(JobOptions::new(), |attempt| {
-                let ahead_now = format!("{:?}", attempt.job_options()).contains("2147483647");
-                ahead += usize::from(ahead_now);
-                async { Err::<(), _>(Error::Task("down")) }
-            })
-            .await;
-        assert!(result.is_err());
-    }
-    assert!((100..300).contains(&ahead), "{ahead} of 400");
     limit.run(ok()).await.unwrap();
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum StoreError {
+    Unavailable,
+    Rejected,
+}
+
+/// The classifier of the recipe for writes in `docs/rust/v1/retry-decorator.md`.
+fn write_policy() -> Retry<StoreError> {
+    Retry::with_delay(SECOND)
+        .attempts(5)
+        .classify(|error| match error {
+            Error::Task(StoreError::Unavailable) | Error::QueueFull => {
+                OutcomeClass::TransientFailure
+            }
+            _ => OutcomeClass::CallerError,
+        })
+}
+
+/// The check of the same recipe: did some attempt start without its result reaching us?
+fn write_may_have_happened(error: &Error<StoreError>) -> bool {
+    match error {
+        Error::Cancelled {
+            stage: CancelStage::Executing,
+        }
+        | Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        } => true,
+        Error::RetryExhausted { errors } => errors.iter().any(write_may_have_happened),
+        _ => false,
+    }
+}
+
+// RD-009, D-017: the page's recipe for writes finds an attempt whose reply was lost
+#[tokio::test(start_paused = true)]
+async fn the_write_recipe_reports_an_unknown_outcome() {
+    let unavailable = Error::Task(StoreError::Unavailable);
+    let rejected = Error::Task(StoreError::Rejected);
+    let timed_out = Error::TimedOut {
+        stage: TimeoutStage::Execution,
+    };
+    let dropped = Error::Cancelled {
+        stage: CancelStage::Executing,
+    };
+    for (errors, unknown) in [
+        (vec![timed_out.clone()], true),
+        (vec![unavailable.clone(), timed_out], true),
+        (vec![unavailable.clone(), dropped], true),
+        (vec![rejected.clone()], false),
+        (vec![unavailable.clone(), rejected], false),
+        (vec![Error::QueueFull; 5], false),
+    ] {
+        let attempts = errors.len();
+        let outcomes = errors.into_iter().map(Err).collect();
+        let (result, began) = replay(&write_policy(), outcomes).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (write_may_have_happened(&error), began.len()),
+            (unknown, attempts),
+            "{error:?}"
+        );
+    }
+
+    // A cancellation during a wait says nothing of earlier attempts. That is safe here, because
+    // this policy repeats only failures after which nothing was written.
+    let token = CancellationToken::new();
+    let options = JobOptions::new().cancellation(token.clone());
+    let policy = write_policy();
+    let retrying = policy.run_with(options, |_| async { Err::<(), _>(unavailable.clone()) });
+    let cancel = async {
+        tokio::time::sleep(SECOND / 2).await;
+        token.cancel();
+    };
+    let (result, ()) = tokio::join!(retrying, cancel);
+    let stage = CancelStage::PreAdmission;
+    assert_eq!(result, Err(Error::Cancelled { stage }));
+    assert!(!write_may_have_happened(&result.unwrap_err()));
+}
+
+// D-010: `attempts` counts the first execution, so zero is not a number of attempts
 #[test]
 fn zero_attempts_are_refused() {
     let refused = Retry::<()>::new().try_attempts(0);
@@ -348,15 +489,4 @@ fn zero_attempts_are_refused() {
     ));
     assert!(Retry::<()>::new().try_attempts(2).is_ok());
     assert!(std::panic::catch_unwind(|| Retry::<()>::new().attempts(0)).is_err());
-}
-
-#[test]
-fn a_retried_operation_can_be_spawned() {
-    fn send<T: Send>(_: &T) {}
-    let (limit, policy) = (
-        RateController::builder(1).build().unwrap(),
-        Retry::<String>::new(),
-    );
-    send(&policy.run(|| limit.run(async { Ok::<_, String>(()) })));
-    send(&Retry::<String>::with_backoff_schedule(|| [SECOND].into_iter()).run(|| async { Ok(()) }));
 }
