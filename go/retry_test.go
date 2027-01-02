@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,22 +23,6 @@ func failing(calls *int, err error) func(context.Context) error {
 		*calls++
 		return err
 	}
-}
-
-// oneSlot is a minimal Controller that refuses a job when its slot is taken
-// and wraps failures the way every Limitful controller does.
-type oneSlot struct{ inFlight, starts atomic.Int32 }
-
-func (s *oneSlot) Do(ctx context.Context, fn func(context.Context) error) error {
-	if !s.inFlight.CompareAndSwap(0, 1) {
-		return &limitful.Error{Kind: limitful.ErrQueueFull}
-	}
-	defer s.inFlight.Store(0)
-	s.starts.Add(1)
-	if err := fn(ctx); err != nil {
-		return &limitful.TaskError{Err: err}
-	}
-	return nil
 }
 
 // RD-001: three attempts mean three executions in total.
@@ -71,7 +54,7 @@ func TestRetryRunsOutOfAttempts(t *testing.T) {
 	})
 }
 
-// RD-021: D-249 gives three attempts, 100 ms apart, without jitter.
+// D-249: three attempts, 100 ms apart, without jitter.
 func TestRetryDefaults(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
@@ -132,6 +115,8 @@ func TestCancellationDuringAnAttemptEndsTheRetry(t *testing.T) {
 		"ordinary error": errRetryOffline,
 		"queue full":     &limitful.Error{Kind: limitful.ErrQueueFull},
 		"closed":         limitful.ErrClosed,
+		"gate's report":  &limitful.Error{Kind: limitful.ErrCancelled, Stage: limitful.Queued, Cause: stop},
+		"panic":          &limitful.TaskError{Err: &limitful.PanicError{Value: "boom"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
@@ -152,12 +137,42 @@ func TestCancellationDuringAnAttemptEndsTheRetry(t *testing.T) {
 	}
 }
 
-func TestACancellationReportedByTheGateIsNotWrappedAgain(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	reported := &limitful.Error{Kind: limitful.ErrCancelled, Stage: limitful.Queued, JobID: "job-7"}
-	err := limitful.RetryDo(ctx, func(context.Context) error { cancel(); return reported })
-	if err != error(reported) {
-		t.Errorf("got %v", err)
+// Whoever notices the cancellation first, the earlier errors stay reachable.
+func TestACancellationKeepsEveryAttempt(t *testing.T) {
+	c := newRate(t, 1)
+	defer c.Close(limitful.Drain)
+	for name, second := range map[string]func(context.Context) error{
+		"gate":     func(ctx context.Context) error { return c.Do(ctx, mustNotRun(t)) },
+		"function": func(context.Context) error { return errors.New("second") },
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		err := limitful.RetryDo(ctx, func(ctx context.Context) error {
+			if calls++; calls == 1 {
+				return errRetryOffline
+			}
+			cancel()
+			return second(ctx)
+		}, limitful.WithDelay(0))
+		wantRefusal(t, err, limitful.ErrCancelled, limitful.Executing)
+		if !errors.Is(err, errRetryOffline) || !strings.Contains(err.Error(), "failed attempts: 2") {
+			t.Errorf("%s noticed: %v", name, err)
+		}
+	}
+}
+
+// A failure that is never retried is returned as it is on any attempt.
+func TestALaterTerminalErrorIsUnchanged(t *testing.T) {
+	closed := &limitful.Error{Kind: limitful.ErrClosed}
+	calls := 0
+	err := limitful.RetryDo(t.Context(), func(context.Context) error {
+		if calls++; calls == 1 {
+			return errRetryOffline
+		}
+		return closed
+	}, limitful.WithDelay(0))
+	if calls != 2 || err != error(closed) {
+		t.Errorf("calls %d, error %v", calls, err)
 	}
 }
 
@@ -215,8 +230,8 @@ func TestRetryWithADoneContextNeverRuns(t *testing.T) {
 	}
 }
 
-// RD-023, RD-022: what is retried by default, what a predicate may add, and
-// what it may not (D-250).
+// D-250: what is retried by default, what a predicate may add, and what it may
+// not.
 func TestWhichFailuresAreRetried(t *testing.T) {
 	refusal := func(kind error) error { return &limitful.Error{Kind: kind} }
 	task := func(err error) error { return &limitful.TaskError{Err: err} }
@@ -376,24 +391,116 @@ func TestRetryWaitsOnTheGivenClock(t *testing.T) {
 // RD-014: every attempt is admitted again.
 func TestEveryAttemptTakesItsOwnSlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		gate := &oneSlot{}
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		seen := &recorder{}
+		c := newRate(t, 1, limitful.WithObserver(seen.observe))
+		defer c.Close(limitful.Drain)
 		done := make(chan error, 1)
 		go func() {
-			done <- limitful.RetryDo(t.Context(), func(ctx context.Context) error {
-				return gate.Do(ctx, func(context.Context) error { return errRetryOffline })
-			}, limitful.WithDelay(time.Minute))
+			done <- limitful.RetryDo(t.Context(), func(ctx context.Context) error { return c.Do(ctx, alwaysOffline) },
+				limitful.WithDelay(time.Minute), limitful.WithClock(clock))
 		}()
-		for want := int32(1); want <= 2; want++ {
+		for want := 1; want <= 2; want++ {
 			synctest.Wait() // the retry is now in its wait
-			if gate.inFlight.Load() != 0 || gate.starts.Load() != want {
-				t.Fatalf("in flight %d, starts %d, want 0 and %d", gate.inFlight.Load(), gate.starts.Load(), want)
+			if n := c.Snapshot().InFlight; n != 0 {
+				t.Fatalf("%d in flight during the wait", n)
 			}
-			time.Sleep(time.Minute)
+			if n := len(seen.of(limitful.ItemComplete)); n != want {
+				t.Fatalf("%d jobs, want %d", n, want)
+			}
+			clock.Advance(time.Minute)
 		}
-		if err := <-done; !errors.Is(err, limitful.ErrRetryExhausted) || gate.starts.Load() != 3 {
-			t.Errorf("starts %d, error %v", gate.starts.Load(), err)
+		if err := <-done; !errors.Is(err, limitful.ErrRetryExhausted) || len(seen.of(limitful.ItemComplete)) != 3 {
+			t.Errorf("error %v", err)
 		}
 	})
+}
+
+// D-261: the other way round is accepted too, and holds one slot throughout.
+func TestARetryInsideAControllerHoldsOneSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		seen := &recorder{}
+		c := newRate(t, 1, limitful.WithObserver(seen.observe))
+		defer c.Close(limitful.Drain)
+		done := submit(t.Context(), c, func(ctx context.Context) error {
+			return limitful.RetryDo(ctx, alwaysOffline, limitful.WithDelay(time.Minute), limitful.WithClock(clock))
+		})
+		for range 2 {
+			synctest.Wait()
+			if n := c.Snapshot().InFlight; n != 1 {
+				t.Errorf("%d in flight during the wait, want 1", n)
+			}
+			clock.Advance(time.Minute)
+		}
+		err := <-done
+		if _, ok := err.(*limitful.TaskError); !ok || !errors.Is(err, limitful.ErrRetryExhausted) {
+			t.Errorf("got %v", err)
+		}
+		if n := len(seen.of(limitful.ItemComplete)); n != 1 {
+			t.Errorf("%d jobs, want 1", n)
+		}
+	})
+}
+
+// D-016: where a retry goes in the queue of a busy controller, behind three
+// jobs of the highest priority or ahead of them.
+func TestRetryPriorityInAQueue(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		options []limitful.RetryOption
+		first   bool
+	}{
+		{"default", nil, false},
+		{"none", []limitful.RetryOption{limitful.WithRetryPriority(limitful.RetryPriorityNone)}, false},
+		{"full", []limitful.RetryOption{limitful.WithRetryPriority(limitful.RetryPriorityFull)}, true},
+		{"drawn", []limitful.RetryOption{limitful.WithRetryPriority(limitful.RetryPriorityProbabilistic(0.5)),
+			limitful.WithRandom(func() float64 { return 0.49 })}, true},
+		{"not drawn", []limitful.RetryOption{limitful.WithRetryPriority(limitful.RetryPriorityProbabilistic(0.5)),
+			limitful.WithRandom(func() float64 { return 0.5 })}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clock := limitfultest.NewManualClock(time.Unix(0, 0))
+				c := newRate(t, 1)
+				var order []string
+				calls := 0
+				retried := make(chan error, 1)
+				go func() {
+					retried <- limitful.RetryDo(t.Context(), func(ctx context.Context) error {
+						return c.Do(ctx, func(context.Context) error {
+							if calls++; calls == 1 {
+								return errRetryOffline
+							}
+							order = append(order, "retry")
+							return nil
+						})
+					}, append(test.options, limitful.WithClock(clock))...)
+				}()
+				synctest.Wait()
+				blocker := hold(t.Context(), c)
+				for i := range 3 {
+					submitWith(t.Context(), c, limitful.JobOptions{Priority: 5}, func(context.Context) error {
+						order = append(order, fmt.Sprint("new ", i))
+						return nil
+					})
+					synctest.Wait()
+				}
+				clock.Advance(time.Second)
+				synctest.Wait()
+				blocker.finish(nil)
+				wantNil(t, <-retried)
+				c.Close(limitful.Drain)
+				want := []string{"new 0", "new 1", "new 2", "retry"}
+				if test.first {
+					want = []string{"retry", "new 0", "new 1", "new 2"}
+				}
+				if !slices.Equal(order, want) {
+					t.Errorf("got %v, want %v", order, want)
+				}
+			})
+		})
+	}
 }
 
 func TestAPanicInTheFunctionIsNotRetried(t *testing.T) {
@@ -454,6 +561,10 @@ func TestInvalidRetryNeverRuns(t *testing.T) {
 	if _, err := limitful.Retry[int](t.Context(), nil); !errors.Is(err, limitful.ErrInvalidConfig) {
 		t.Errorf("nil function: %v", err)
 	}
+	var none context.Context
+	if err := limitful.RetryDo(none, failing(&calls, nil)); !errors.Is(err, limitful.ErrInvalidConfig) || calls != 0 {
+		t.Errorf("nil context: %v", err)
+	}
 }
 
 func TestExponentialBackoff(t *testing.T) {
@@ -474,6 +585,9 @@ func TestExponentialBackoff(t *testing.T) {
 		{1, longest, 64, longest},
 		{longest, longest, 9, longest},
 		{1000, 100, 1, 100},
+		{1000, 0, 1, 1000},
+		{1000, 0, 3, 4000},
+		{1000, -1, math.MaxInt, longest},
 		{0, 100, math.MaxInt, 0},
 		{-5, 100, 3, 0},
 	} {

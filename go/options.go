@@ -61,7 +61,8 @@ func WithClock(clock Clock) TimedOption {
 
 // WithObserver calls observe synchronously for every event, outside every
 // lock. Calls may be concurrent and a slow observer delays the work it
-// observes. A panic in it is contained.
+// observes. A panic in it is contained and reported to the subscriptions as a
+// [Failed] event. Without a subscription nobody hears of it.
 func WithObserver(observe func(Event)) ObservedOption {
 	return option{"WithObserver", notNil(observe), func(c *config) { c.observer = observe }}
 }
@@ -270,7 +271,11 @@ func WithOnAttempt(fn func(Attempt)) RetryPolicyOption {
 	return option{"WithOnAttempt", notNil(fn), func(c *config) { c.onAttempt = fn }}
 }
 
-// WithRetryPriority sets how readily a retry is admitted before new work.
+// WithRetryPriority sets how readily a retry goes ahead of the jobs queued in
+// the controller that the retried function calls. Every eighth start still goes
+// to the oldest queued job. The first attempt, and retries or jobs that the
+// function starts itself, have their own priority. Without a controller it has
+// no effect.
 func WithRetryPriority(priority RetryPriority) RetryPolicyOption {
 	return option{"WithRetryPriority", priority.problem(), func(c *config) { c.retryPriority = priority }}
 }
