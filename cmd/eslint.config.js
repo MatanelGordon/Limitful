@@ -3,7 +3,7 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  { ignores: ['dist/', 'wasm/', 'engine/', 'node_modules/', 'scripts/'] },
+  { ignores: ['dist/', 'wasm/', 'engine/', 'node_modules/', 'scripts/', 'test/fixtures/'] },
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,
   {
