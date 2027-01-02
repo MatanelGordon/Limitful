@@ -187,7 +187,8 @@ Limitful installs no signal handler and no `atexit` hook. The guide has a
 ## Also included
 
 - `capture(awaitable)` returns `Ok` or `Err` in place of raising.
-- `adaptive=` on `RateController` and `ThroughputController`, off by default.
+- `adaptive=` on `RateController`, `ThroughputController` and a dynamic group's
+  `GroupConfig`, off by default.
 - `subscribe` for events and `snapshot()` for counts.
 - `Probe` and `ProbeScheduler` for periodic measurements.
 - `limitful.sync.LoopThread` to call from synchronous code.
@@ -199,13 +200,14 @@ Limitful installs no signal handler and no `atexit` hook. The guide has a
   [recipes page](https://github.com/MatanelGordon/Limitful/blob/master/docs/python/v1/parallel-workers.md)
   shows what to do instead.
 - **No OpenTelemetry extra.**
-- **No adaptive limits on group controllers**, dynamic or static.
+- **No adaptive limits on `GroupedRateController`.**
 - **No `map` on `GroupedRateController` or `DynamicGroupController`.** Use `wrap`
   with `group_by` and a `TaskGroup`.
 - **Shared limits across processes are partial.** With `synchronization=`,
-  `RateController` takes any scope and `ThroughputController` only a loose one
-  (each process takes its share of the limit); the group controllers refuse it.
-  An exact shared throughput limit is not built.
+  `RateController` and `GroupedRateController` take one and
+  `ThroughputController` only a loose one (each process takes its share of the
+  limit); `DynamicGroupController` refuses it. An exact shared throughput limit
+  is not built.
 - **No persistence.** Queued work lives in memory and is lost if the process dies.
 
 ## License
