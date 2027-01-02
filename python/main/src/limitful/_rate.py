@@ -33,6 +33,8 @@ from ._scheduler import (
     task_name_of,
 )
 from ._snapshots import RateControllerSnapshot, SyncStatus
+from ._synchronization import RATE_CAPABILITIES, SynchronizationScope, require_capabilities
+from ._synchronization._driver import ClaimDriver
 from ._time import Clock
 
 T = TypeVar("T")
@@ -55,6 +57,7 @@ class RateControllerOptions:
     graceful_shutdown_period: float | timedelta | None
     adaptive: AdaptiveCapacityPolicy[Any] | None
     classify: Callable[[Exception], OutcomeClass] | None
+    synchronization: SynchronizationScope | None
     clock: Clock | None
     name: str | None
 
@@ -64,6 +67,12 @@ class RateController(QueueController):
 
     With `adaptive=`, the policy moves the limit that is enforced, never above
     `concurrency`; `classify` tells it what each failure meant.
+
+    With `synchronization=`, the limit is shared through that scope: a job starts
+    only once the scope has granted it, and waits in the queue until then. If the
+    backend fails, this controller runs on its share of `concurrency`. The scope's
+    provider is borrowed and never closed. With `adaptive=` too, claims still name
+    `concurrency`, and the adapted limit holds this process only.
 
     Do not await `aclose` from inside one of its own jobs: without a grace period
     the drain would wait for that job, which is waiting for the drain.
@@ -81,6 +90,7 @@ class RateController(QueueController):
         graceful_shutdown_period: float | timedelta | None = None,
         adaptive: AdaptiveCapacityPolicy[Any] | None = None,
         classify: Callable[[Exception], OutcomeClass] | None = None,
+        synchronization: SynchronizationScope | None = None,
         clock: Clock | None = None,
         name: str | None = None,
     ) -> None:
@@ -92,6 +102,10 @@ class RateController(QueueController):
             queue_wait_timeout=queue_wait_timeout,
             execution_timeout=execution_timeout,
         )
+        claims = None
+        if synchronization is not None:
+            require_capabilities(synchronization, RATE_CAPABILITIES, utility="RateController")
+            claims = ClaimDriver(synchronization, limit=concurrency)
         engine = build_engine(adaptive, ceiling=concurrency, classify=classify)
         if engine is not None:
             for message in engine.check():
@@ -107,6 +121,7 @@ class RateController(QueueController):
             graceful_shutdown_period=graceful_shutdown_period,
             adaptive=adaptive,
             classify=classify,
+            synchronization=synchronization,
             clock=clock,
             name=name,
         )
@@ -116,8 +131,11 @@ class RateController(QueueController):
             clock=clock,
             graceful_shutdown_period=graceful_shutdown_period,
             settings=settings,
-            gates=(self._concurrency,),
+            gates=(self._concurrency,) if claims is None else (self._concurrency, claims),
         )
+        self._claims = claims
+        if claims is not None:
+            claims.follow(self._queue, dispatcher=self._dispatcher, hub=self._hub, source=self.name)
         self._adaptive: AdaptiveDriver | None = None
         if engine is not None:
             gate, queue = self._concurrency, self._queue
@@ -139,6 +157,11 @@ class RateController(QueueController):
     def _begin_close(self, mode: CloseMode) -> None:
         with nullcontext() if self._adaptive is None else self._adaptive.closing():
             super()._begin_close(mode)
+
+    async def _wait_closed(self) -> None:
+        await super()._wait_closed()
+        if self._claims is not None:
+            await self._claims.aclose()
 
     @property
     def options(self) -> RateControllerOptions:
@@ -231,7 +254,11 @@ class RateController(QueueController):
             waiting_for_queue=queue.waiting_for_queue,
             max_queued=queue.settings.max_queued,
             totals=queue.totals(),
-            synchronization=SyncStatus("local", "healthy", 1, limit),
+            synchronization=(
+                SyncStatus("local", "healthy", 1, limit)
+                if self._claims is None
+                else self._claims.status(limit)
+            ),
             concurrency=self._options.concurrency,
             effective_concurrency=limit,
         )
