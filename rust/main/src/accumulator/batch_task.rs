@@ -192,7 +192,7 @@ where
             let outcome = || Raw::Stopped(unplaced.clone());
             Some(state.abandon(limits, claim.batch, &outcome, effects))
         } else {
-            state.release(limits, id);
+            state.release(id);
             if let Some(upto) = tried {
                 state.refuse_upto(upto, &unplaced, effects);
             }
@@ -433,7 +433,7 @@ where
     fn refused(&self, refusal: &Refusal) {
         let limits = &self.inner.limits;
         self.inner.commit_here(|state, effects| {
-            state.release(limits, self.id);
+            state.release(self.id);
             state.refuse_batch(limits, refusal, effects);
             *lock(&self.stage) = Stage::Done;
         });
@@ -451,7 +451,7 @@ where
                 state.panic_admission(limits, self.id, &message, effects);
             }),
             // Whatever is still due starts again, on a runtime that is left.
-            Stage::Admitting { .. } => inner.commit(|state, _| state.release(limits, self.id)),
+            Stage::Admitting { .. } => inner.commit(|state, _| state.release(self.id)),
             // Nothing of the batch has run: it starts again elsewhere.
             Stage::Ready(claim) => {
                 let stage = Arc::new(Mutex::new(Stage::Ready(claim)));

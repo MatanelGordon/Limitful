@@ -164,11 +164,13 @@ where
         self.slots_held = self.slots_held.saturating_sub(1);
     }
 
-    /// Gives back the batching slot of a task that formed no batch.
-    pub(super) fn release(&mut self, limits: &Limits, task: u64) {
+    /// Gives back the batching slot of a task that formed no batch. No batch
+    /// has run in it, so nothing queued has waited for one: it marks no
+    /// backlog, and what is not due yet waits for its window.
+    pub(super) fn release(&mut self, task: u64) {
         if self.admitting.as_ref().is_some_and(|(id, _)| *id == task) {
             self.admitting = None;
-            self.free_slot(limits);
+            self.slots_held = self.slots_held.saturating_sub(1);
         }
     }
 
@@ -188,7 +190,7 @@ where
             self.admitting = None;
             Some(claim)
         } else {
-            self.release(limits, task);
+            self.release(task);
             None
         }
     }
@@ -357,7 +359,7 @@ where
                 effects.progress = true;
             }
         }
-        self.release(limits, task);
+        self.release(task);
     }
 
     /// Fails the queued items up to number `upto` with `refusal`: their batch

@@ -368,7 +368,10 @@ them. Two things follow from the controller being yours to close:
   busy: its `QueueFull` or `WaitingRoomFull` reaches items that the
   accumulator had accepted, also during a drain. Give a shared controller a
   queue (or `Overflow::Wait`) that has room for one waiting batch next to its
-  other work.
+  other work. Items in no due batch are not touched: they wait for their
+  window as before. Every batch that is already due still asks in turn, so
+  while the controller goes on refusing, each full batch in a long queue fails
+  too, as does what a `flush` or a drain covers.
 - If the controller **stops a running batch** (its `execution_timeout`, or
   `close(Shutdown::CancelPending)` on the controller), the controller drops
   the batch future. Every caller still waiting gets the controller's error

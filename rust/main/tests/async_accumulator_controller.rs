@@ -26,6 +26,8 @@ use limitful::{
 use tokio::time::Instant;
 
 const LONG: Duration = Duration::from_secs(60);
+/// A window shorter than the time limit of `within`.
+const WINDOW: Duration = Duration::from_secs(10);
 
 fn timed_out(stage: TimeoutStage) -> Result<u32, Error<Boom>> {
     Err(Error::TimedOut { stage })
@@ -307,4 +309,50 @@ async fn a_panic_during_an_admission_ends_that_batch_once() {
     assert_eq!(acc.snapshot().in_flight_batches, 0);
     acc.close(Shutdown::Drain);
     within(acc.closed(), "the drain").await;
+}
+
+// R11-6, AA-021: a refusal fails the batch that was refused, not the items behind it whose window has not ended
+#[tokio::test(start_paused = true)]
+async fn a_refusal_leaves_the_items_of_no_batch_queued() {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(10)
+        .accumulation_interval(WINDOW)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let mut pending = hand_over(&acc, 1..=15).await;
+    let behind = pending.split_off(10);
+    let refused = within(all(pending), "the refused batch").await;
+    assert!(refused.iter().all(|each| *each == Err(Error::QueueFull)));
+    assert_eq!(acc.snapshot().queued, 5, "items 11 to 15 wait for a batch");
+    held.finish(()).await;
+    let ran = within(all(behind), "the window").await;
+    assert_eq!(ran, doubled(11..=15));
+    assert_eq!(probe.seen.all(), [vec![11, 12, 13, 14, 15]]);
+}
+
+// R11-6, D-047: a task that is admitted and finds nothing due gives its slot back without starting what is queued before its window ends
+#[tokio::test(start_paused = true)]
+async fn an_admission_that_finds_nothing_due_leaves_the_window_running() {
+    let limit = RateController::builder(1).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(WINDOW)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let origin = Instant::now();
+    let mut pending = hand_over(&acc, [1, 2]).await;
+    drop(pending.pop());
+    held.finish(()).await;
+    let first = within(all(pending), "the window").await;
+    assert_eq!(first, doubled([1]));
+    assert_eq!(origin.elapsed(), WINDOW);
 }
