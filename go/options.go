@@ -69,6 +69,10 @@ func WithObserver(observe func(Event)) ObservedOption {
 // WithSynchronization shares the limit with every instance that uses the same
 // scope. Construction fails when the scope lacks a capability the utility
 // needs.
+//
+// A claim carries a limit or a rate and nothing else, so a throughput
+// controller refuses it together with [WithQuota], [WithMinimumStartSpacing]
+// and [WithSmooth]: each instance would enforce those on its own.
 func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 	return option{"WithSynchronization", notNil(scope), func(c *config) { c.scope = scope }}
 }
