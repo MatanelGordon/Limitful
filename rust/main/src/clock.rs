@@ -14,7 +14,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::Instant;
+use tokio::{
+    runtime::{Handle, Id},
+    time::Instant,
+};
 
 use crate::events::drop_quietly;
 
@@ -135,6 +138,10 @@ pub(crate) struct SleepCheck {
     /// The clock made a sleep where tokio could not: it needs none of tokio's
     /// timers, and is not asked again.
     needs_no_tokio_timer: AtomicBool,
+    /// The latest runtime on which the clock could not wait. Asking is a panic
+    /// that is caught, but the application's panic hook sees it, so that
+    /// runtime is not asked again.
+    cannot_wait: Mutex<Option<Id>>,
 }
 
 impl SleepCheck {
@@ -149,14 +156,26 @@ impl SleepCheck {
         if self.needs_no_tokio_timer.load(Ordering::Relaxed) {
             return true;
         }
+        let runtime = Handle::try_current().ok().map(|handle| handle.id());
+        if runtime.is_some() && *self.cannot_wait() == runtime {
+            return false;
+        }
         if makes(|| drop(tokio::time::sleep_until(Instant::now()))) {
             return true;
         }
         let alone = makes(|| drop(clock.sleep_until(clock.now())));
         if alone {
             self.needs_no_tokio_timer.store(true, Ordering::Relaxed);
+        } else if runtime.is_some() {
+            *self.cannot_wait() = runtime;
         }
         alone
+    }
+
+    fn cannot_wait(&self) -> MutexGuard<'_, Option<Id>> {
+        self.cannot_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -394,6 +413,46 @@ impl Drop for ManualSleep {
                 let mut time = self.clock.used();
                 time.sleepers.remove(&(self.until, id))
             };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    /// A clock on tokio's timers that counts the waits it is asked for.
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl Clock for Counting {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            TokioClock.sleep_until(until)
+        }
+    }
+
+    // Each way to ask is a panic, which reaches the application's panic hook, so
+    // a runtime that cannot wait is asked only once
+    #[test]
+    fn a_runtime_that_cannot_wait_is_asked_once() {
+        let (check, clock) = (SleepCheck::default(), Counting::default());
+        for runtimes in 1..=2 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async {
+                for _ in 0..3 {
+                    assert!(!check.can_sleep(&clock));
+                }
+            });
+            assert_eq!(clock.0.load(Ordering::Relaxed), runtimes);
         }
     }
 }
