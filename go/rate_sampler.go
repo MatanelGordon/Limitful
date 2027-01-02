@@ -108,10 +108,12 @@ func (s *sampler) apply(ctx context.Context, desired int, err error) {
 		return
 	}
 	desired = min(max(desired, 1), s.maximum)
-	previous, delta := s.slots.limit, e.config.maxScalingDelta
-	current := previous + min(max(desired-previous, -delta), delta)
-	s.desired, s.slots.limit = desired, current
-	s.adjusted = s.adjusted || current != previous
+	previous, delta := s.slots.inForce(), e.config.maxScalingDelta
+	step := min(max(desired-s.slots.limit, -delta), delta)
+	s.desired = desired
+	s.slots.limit += step
+	s.adjusted = s.adjusted || step != 0
+	current := s.slots.inForce()
 	queued := e.queue.len
 	e.pump(e.config.clock.Now(), &fx)
 	e.Unlock()
@@ -132,11 +134,10 @@ func (s *sampler) snapshot() WorkerSnapshot {
 		CapacitySnapshot: CapacitySnapshot{
 			Nominal: s.maximum, Effective: s.slots.limit, Minimum: 1, Maximum: s.maximum,
 		},
-		Workers:        s.slots.limit,
 		DesiredWorkers: s.desired,
 	}
 	if s.adjusted {
 		snapshot.Reason = "sample"
 	}
-	return snapshot
+	return s.slots.adapt(snapshot)
 }

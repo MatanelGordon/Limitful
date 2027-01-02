@@ -98,6 +98,8 @@ type engine struct {
 	group   string
 	config  *config
 
+	adaptation *adaptation // hears how jobs end, or nil
+
 	queue   jobQueue
 	waiting jobList // callers outside a full queue
 	running jobList // jobs whose function has not returned
