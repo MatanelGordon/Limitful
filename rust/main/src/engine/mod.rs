@@ -23,7 +23,7 @@ mod window;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::{Future, poll_fn},
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -211,6 +211,9 @@ struct Effects {
     closed: Option<Completer<()>>,
     /// Jobs started under this hold of the lock.
     starts: usize,
+    /// The job submitted under this hold of the lock. If it starts here, it
+    /// never waited.
+    newcomer: Option<u64>,
     /// More jobs can start: they do under the next hold, which follows at once.
     more: bool,
     /// Timer tasks to start.
@@ -393,8 +396,8 @@ impl Engine {
         }
     }
 
-    /// When a caller of `closed` has to look: at the end of the grace period,
-    /// after which nothing starts, or without one when a job runs out of time.
+    /// When a caller of `closed` has to look: when a job runs out of time, or
+    /// at the end of the grace period, after which nothing starts.
     fn shutdown_due(&self) -> Option<Instant> {
         let due = {
             let state = self.lock();
@@ -402,8 +405,10 @@ impl Engine {
                 state.phase,
                 ControllerState::Draining | ControllerState::Cancelling
             );
-            let expiry = || state.expiries.first().map(|&(at, _)| at);
-            closing.then(|| state.abort_at.or_else(expiry)).flatten()
+            let expiry = state.expiries.first().map(|&(at, _)| at);
+            closing
+                .then(|| schedule::earliest(state.abort_at, expiry))
+                .flatten()
         };
         due.filter(|_| self.times_here())
     }
@@ -593,6 +598,15 @@ impl Engine {
         if effects.closing {
             shielded(|| self.closing.notify_waiters());
         }
+        // Before any listener can run: a free slot waits for none of them. A
+        // child that closes has its end announced by the dynamic controller
+        // right below.
+        let woken = match &self.ceiling {
+            Some(ceiling) if effects.wake_ceiling => {
+                catch_unwind(AssertUnwindSafe(|| ceiling.wake()))
+            }
+            _ => Ok(()),
+        };
         if let Some(closer) = effects.closed {
             // Behind every event so far, so that `closed` resolves only once the
             // listeners have seen everything, whichever thread delivers it.
@@ -601,8 +615,10 @@ impl Engine {
             });
             self.tell_parent_closed();
         }
-        if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {
-            ceiling.wake();
+        // Another group's clock may have panicked while it was offered the
+        // slot. It goes on only now: the shutdown must be told all the same.
+        if let Err(panic) = woken {
+            resume_unwind(panic);
         }
         (result, effects.more)
     }
@@ -613,17 +629,17 @@ impl Engine {
             .push(|| event(Arc::clone(&self.settings.name), state.now));
     }
 
-    /// [`announce`](Self::announce) for a job that starts: `wake`, if the job
-    /// is asleep, happens once the listeners were told. Returns `wake` if
-    /// there is no listener to wait for.
+    /// [`announce`](Self::announce) for a job that had to wait and starts: it
+    /// runs only once the listeners were told. Returns who to wake if there is
+    /// no listener to wait for.
     fn announce_start(
         &self,
         state: &State,
-        wake: Option<Waker>,
+        job: Arc<Ticket>,
         event: impl FnOnce(Arc<str>, Instant) -> ControllerEvent,
     ) -> Option<Waker> {
         let event = || event(Arc::clone(&self.settings.name), state.now);
-        self.hub.push_start(event, wake)
+        self.hub.push_start(event, job)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

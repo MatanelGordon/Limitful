@@ -5,15 +5,24 @@
 
 mod accumulator_support;
 
-use std::time::Duration;
+use std::{
+    future::Future,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use accumulator_support::{
-    Acc, Builder, Events, LateClock, MS, Probe, all, doubled, hand_over, hold, record, within,
+    Acc, Builder, Events, LateClock, MS, Probe, all, doubled, hand_over, hold, limited, record,
+    within,
 };
 use futures::poll;
 use limitful::{
-    BatchReason, CancelStage, CancellationToken, Error, JobOptions, OverMaxPolicy, Overflow,
-    RateController, Set, StartDeadline,
+    BatchReason, BoxFuture, CancelStage, CancellationToken, Clock, Error, JobOptions,
+    OverMaxPolicy, Overflow, RateController, Set, Shutdown, StartDeadline, TokioClock,
 };
 use tokio::time::Instant;
 
@@ -154,7 +163,7 @@ async fn a_flush_lets_the_waiting_callers_in_at_once() {
     assert_eq!(all(pending).await, doubled(1..=3));
 }
 
-// R2S-3: a caller waiting for room keeps the window of the full queue itself, and does not depend on the queued callers being polled
+// R2S-3: a caller waiting for room keeps a window itself, and does not depend on the queued callers being polled
 #[tokio::test(start_paused = true)]
 async fn a_waiter_keeps_the_window_of_a_queue_whose_callers_are_not_polled() {
     let probe = Probe::open();
@@ -187,7 +196,8 @@ async fn a_waiter_keeps_the_deadline_of_a_queued_caller_that_is_not_polled() {
     let start = Instant::now();
     let third = within(weighted.submit(3), "the caller that waits for room").await;
     assert_eq!(third, Ok(6));
-    assert_eq!(start.elapsed(), 5 * MS + WINDOW);
+    // It entered at 5 ms, and its window counts from when it was handed over.
+    assert_eq!(start.elapsed(), WINDOW);
 }
 
 // R2S-2, D-179: queued items that have timed out take neither queue room nor a place in the waiting room from what arrives next
@@ -208,7 +218,7 @@ async fn an_expired_queue_makes_room_before_the_next_caller_is_judged() {
     assert_eq!(counts(&acc), (2, 0, 1));
 }
 
-// R2S-3, D-180: the controller admits a batch that turns out to be all cancelled; the caller waiting for room gets in
+// R2S-3, D-180: a guard, which also held before the fix. The controller admits a batch that turns out to be all cancelled; the caller waiting for room gets in
 #[tokio::test(start_paused = true)]
 async fn a_waiter_gets_in_when_an_admitted_batch_is_all_cancelled() {
     let limit = RateController::builder(1).build().unwrap();
@@ -236,7 +246,7 @@ async fn a_waiter_gets_in_when_an_admitted_batch_is_all_cancelled() {
     assert_eq!(probe.seen.all(), [vec![3]]);
 }
 
-// R2S-2, AA-021: a refused batch leaves room, and the callers waiting for it are answered too
+// R2S-2, AA-021: a guard, which also held before the fix. A refused batch leaves room, and the callers waiting for it are answered too
 #[tokio::test(start_paused = true)]
 async fn a_refused_batch_lets_the_waiting_callers_in() {
     let limit = RateController::builder(1).max_queued(0).build().unwrap();
@@ -254,4 +264,179 @@ async fn a_refused_batch_lets_the_waiting_callers_in() {
     // Items 1 to 4 make full batches. Item 5 gets its window before it asks.
     assert_eq!(start.elapsed(), WINDOW);
     assert_eq!(counts(&acc), (0, 0, 0));
+}
+
+// ACK-1: a caller behind others that wait for room is answered although none of the callers ahead of it is polled
+#[tokio::test(start_paused = true)]
+async fn a_caller_behind_unpolled_waiters_is_answered() {
+    let probe = Probe::open();
+    let acc = under_weight(&probe).build().unwrap();
+    let mut left_alone = [acc.submit(1), acc.submit(2), acc.submit(3)];
+    for submit in &mut left_alone {
+        assert!(poll!(submit).is_pending());
+    }
+    assert_eq!(counts(&acc), (2, 1, 0));
+    let start = Instant::now();
+    let fourth = within(acc.submit(4), "the caller behind the head waiter").await;
+    assert_eq!(fourth, Ok(8));
+    assert_eq!(start.elapsed(), WINDOW);
+    assert_eq!(all(left_alone.into()).await, doubled(1..=3));
+}
+
+// ACK-1, D-047: one that arrives later is served when its own window ends, not at some later one
+#[tokio::test(start_paused = true)]
+async fn a_later_caller_behind_unpolled_waiters_waits_one_window() {
+    let probe = Probe::open();
+    let acc = under_weight(&probe).build().unwrap();
+    let mut left_alone = [acc.submit(1), acc.submit(2), acc.submit(3)];
+    for submit in &mut left_alone {
+        assert!(poll!(submit).is_pending());
+    }
+    tokio::time::sleep(WINDOW * 2 / 5).await;
+    let start = Instant::now();
+    let fourth = within(acc.submit(4), "the later caller").await;
+    assert_eq!(fourth, Ok(8));
+    assert_eq!(start.elapsed(), WINDOW);
+}
+
+// ACK-1: a caller whose window has ended while it waits for room behind a busy slot sleeps until it is woken
+#[test]
+fn a_waiter_past_its_window_behind_a_busy_slot_does_not_spin() {
+    limited(30, || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let probe = Probe::gated();
+            let acc = under_weight(&probe).build().unwrap();
+            let running = hand_over(&acc, [1, 2]).await;
+            probe.entered().await;
+            let queued = hand_over(&acc, [3, 4]).await;
+            let polls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&polls);
+            let submit = acc.submit(5);
+            let waiter = tokio::spawn(async move {
+                let mut submit = pin!(submit);
+                std::future::poll_fn(|cx| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    submit.as_mut().poll(cx)
+                })
+                .await
+            });
+            tokio::time::sleep(LONG).await;
+            let polled = polls.load(Ordering::SeqCst);
+            assert!(polled <= 3, "polled {polled} times while nothing changed");
+            probe.release(3);
+            assert_eq!(within(waiter, "the waiter").await.unwrap(), Ok(10));
+            assert_eq!(all(running).await, doubled([1, 2]));
+            assert_eq!(all(queued).await, doubled([3, 4]));
+        });
+    });
+}
+
+/// Tokio's clock, counting the waits it is asked for.
+#[derive(Clone, Default)]
+struct Counting(Arc<AtomicUsize>);
+
+impl Clock for Counting {
+    fn now(&self) -> Instant {
+        TokioClock.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        TokioClock.sleep_until(until)
+    }
+}
+
+const CROWD: u32 = 4000;
+
+/// Submits a crowd to a queue of two and returns the outcomes, how long they
+/// took and how many waits they asked for.
+async fn crowd(builder: Builder<Set, Set>) -> (Vec<accumulator_support::Outcome>, Duration, usize) {
+    let waits = Counting::default();
+    let acc: Acc = builder
+        .overflow(Overflow::UnboundedWait)
+        .clock(waits.clone())
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let callers: Vec<_> = (0..CROWD).map(|n| tokio::spawn(acc.submit(n))).collect();
+    let all = futures::future::join_all(callers);
+    let ended = tokio::time::timeout(Duration::from_secs(1_000_000), all).await;
+    let outcomes = ended.expect("HUNG: the crowd").into_iter();
+    let outcomes = outcomes.map(Result::unwrap).collect();
+    (outcomes, start.elapsed(), waits.0.load(Ordering::SeqCst))
+}
+
+// ACK-1: thousands of callers waiting for room, with a slot to spare, cost one wait each and one window in all
+#[tokio::test(start_paused = true)]
+async fn a_crowd_of_waiters_costs_one_wait_each() {
+    let probe = Probe::open();
+    let (outcomes, elapsed, waits) = crowd(under_weight(&probe).max_concurrent_batches(2)).await;
+    assert_eq!(outcomes, doubled(0..CROWD));
+    assert_eq!(elapsed, WINDOW);
+    assert!(waits <= 2 * CROWD as usize, "{waits} waits");
+}
+
+// ACK-1, AA-021: the same when the controller refuses every batch, which ends no backlog early for it
+#[tokio::test(start_paused = true)]
+async fn a_crowd_of_waiters_before_a_refusing_controller_costs_one_wait_each() {
+    let limit = RateController::builder(1).build().unwrap();
+    limit.close(Shutdown::Drain);
+    let probe = Probe::open();
+    let (outcomes, elapsed, waits) = crowd(under_weight(&probe).controller(limit)).await;
+    assert!(outcomes.iter().all(|each| *each == Err(Error::Closed)));
+    assert_eq!(elapsed, WINDOW);
+    assert!(waits <= 2 * CROWD as usize, "{waits} waits");
+}
+
+// ACK-2, JO-012: a queued item behind the head that is past its deadline gives its place to the waiting caller at that moment
+#[tokio::test(start_paused = true)]
+async fn a_waiter_takes_the_place_of_an_item_behind_the_head_that_times_out() {
+    let probe = Probe::open();
+    let acc = under_weight(&probe).build().unwrap();
+    let mut first = acc.submit(1);
+    let deadline = JobOptions::new().deadline(StartDeadline::within(5 * MS));
+    let mut second = acc.submit_with(2, deadline);
+    assert!(poll!(&mut first).is_pending());
+    assert!(poll!(&mut second).is_pending());
+    let third = tokio::spawn(acc.submit(3));
+    tokio::time::sleep(100 * MS).await;
+    assert_eq!(counts(&acc), (2, 0, 0));
+    assert_eq!(within(third, "the caller of item 3").await.unwrap(), Ok(6));
+}
+
+/// Tokio's clock with timers that fire one millisecond late, as real ones may.
+struct Tardy;
+
+impl Clock for Tardy {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        TokioClock.sleep_until(until + MS)
+    }
+}
+
+// ACK-2, QA-013: with a late timer, a waiter does not time out although a place has been free since before its timeout
+#[tokio::test(start_paused = true)]
+async fn a_late_timer_does_not_time_out_a_waiter_beside_room() {
+    let probe = Probe::open();
+    let acc = under_weight(&probe)
+        .pre_admission_timeout(8 * MS)
+        .clock(Tardy)
+        .build()
+        .unwrap();
+    let mut first = acc.submit(1);
+    let deadline = JobOptions::new().deadline(StartDeadline::within(5 * MS));
+    let mut second = acc.submit_with(2, deadline);
+    assert!(poll!(&mut first).is_pending());
+    assert!(poll!(&mut second).is_pending());
+    let third = tokio::spawn(acc.submit(3));
+    let got = within(third, "the caller of item 3").await;
+    assert_eq!(got.unwrap(), Ok(6));
 }

@@ -1,11 +1,11 @@
 //! Who still wants a job that several callers share.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{Effects, Engine, Job, Place, State, schedule::earliest};
+use super::{Effects, Engine, Job, Place, State, Watch, schedule::earliest};
 use crate::{CancelCause, Error, JobOutcome, TimeoutStage};
 
 /// The callers attached to one shared job, each with a deadline and a token of
@@ -14,7 +14,11 @@ use crate::{CancelCause, Error, JobOutcome, TimeoutStage};
 /// The engine reads it under its own lock, so nothing here calls out, and no
 /// lock of the engine is ever taken while this one is held.
 #[derive(Default)]
-pub(crate) struct Callers(Mutex<Inner>);
+pub(crate) struct Callers {
+    inner: Mutex<Inner>,
+    /// A look at the job, once the engine took it in.
+    watch: OnceLock<Watch>,
+}
 
 #[derive(Default)]
 struct Inner {
@@ -25,6 +29,8 @@ struct Inner {
     patient: usize,
     /// The engine took the job out. Nobody joins it any more.
     over: bool,
+    /// The first caller's deadline was refused while others had joined.
+    first_turned_away: bool,
 }
 
 struct Caller {
@@ -43,6 +49,17 @@ pub(super) enum Wanted {
 }
 
 impl Callers {
+    /// A look at the job, if the engine took it in.
+    pub(crate) fn watch(&self) -> Option<&Watch> {
+        self.watch.get()
+    }
+
+    /// Notes the accepted job. The engine calls it before any listener hears
+    /// of the job, so that a call made on hearing of it finds where it is.
+    pub(super) fn accepted(&self, watch: Watch) {
+        let _ = self.watch.set(watch);
+    }
+
     /// Adds a caller and returns its number, or `None` if the job is over.
     pub(crate) fn attach(
         &self,
@@ -126,6 +143,27 @@ impl Callers {
         }
     }
 
+    /// The first caller's deadline cannot be met. With others attached, that
+    /// caller alone leaves and this returns true: the job is then taken in
+    /// without its deadline. With nobody else, the job is over as it is
+    /// refused, decided at once so that nobody joins in between.
+    pub(super) fn turn_first_away(&self) -> bool {
+        let mut inner = self.lock();
+        if inner.attached.iter().all(|(number, _)| *number == 0) {
+            inner.over = true;
+            return false;
+        }
+        // It attached with a deadline, so it was never among the patient ones.
+        inner.attached.retain(|(number, _)| *number != 0);
+        inner.first_turned_away = true;
+        true
+    }
+
+    /// Whether the first caller was turned away for its deadline.
+    pub(crate) fn first_turned_away(&self) -> bool {
+        self.lock().first_turned_away
+    }
+
     /// The engine took the job out, or refused it. Call it before that is
     /// announced, so that a call made on hearing of it does not join.
     pub(crate) fn end(&self) {
@@ -133,7 +171,7 @@ impl Callers {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -257,5 +295,32 @@ mod tests {
         drop(revocable);
         assert!(!searched(), "it left");
         drop((plain, running));
+    }
+
+    // QA-006: dropping stale jobs asks first and walks the queue only if one can
+    // be there. A cancelled job that is left out of that record stays
+    #[test]
+    fn a_queue_with_nothing_revocable_is_not_walked() {
+        let settings = QueueOptions::new(1).settings("owner".into(), None);
+        let gate = Gate::Slots {
+            limit: 1,
+            effective: 1,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let engine = Engine::new(settings, gate, clock, Hub::new(None), None, None);
+        let admit = |options| Arc::clone(&engine).admit(request(options));
+        let _running = admit(JobOptions::new()).ok();
+        let token = CancellationToken::new();
+        let _queued = admit(JobOptions::new().cancellation(token.clone())).ok();
+        token.cancel();
+        let mut effects = Effects::default();
+        let mut state = engine.lock();
+        let seq = state.queue.head().expect("one job is queued");
+        state.revocable.remove(&seq);
+        assert!(!engine.drop_stale(&mut state, &mut effects));
+        assert_eq!(state.queue.len(), 1);
+        state.revocable.insert(seq);
+        assert!(engine.drop_stale(&mut state, &mut effects));
+        assert_eq!(state.queue.len(), 0);
     }
 }

@@ -72,9 +72,10 @@ impl Db {
   cancelled, dropped or times out
   ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)).
   One that was waiting while every batching slot was busy is part of the
-  backlog. The caller at the head of the waiting room also keeps the window of
-  the batch at the head of the queue, so a queue whose own callers are not
-  polled does not hold it there.
+  backlog. An item's accumulation window counts from the moment it is handed
+  over, also when it has to wait for room first: after a whole window it goes
+  with the next free slot. So every waiting caller keeps its own window, and a
+  caller that is polled is served although the ones ahead of it are not.
 - Outcomes are positional by default: the `Vec` must have exactly one result
   per item, in order; anything else fails the batch with
   `Error::ContractViolation` ([D-181](../../decisions.md#d-181-batch-correlation-mismatches-fail-the-whole-batch-by-default)).

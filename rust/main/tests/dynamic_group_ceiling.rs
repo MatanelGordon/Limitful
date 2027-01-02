@@ -588,22 +588,23 @@ fn the_global_ceiling_holds_and_empties_under_pressure() {
     });
 }
 
-/// A listener that stops the thread which announces the start of job "slow",
-/// until it is told to go on.
+/// A listener that stops the thread which delivers the event it picks, until it
+/// is told to go on.
 struct Busy {
     entered: mpsc::Receiver<()>,
     go: mpsc::Sender<()>,
 }
 
 impl Busy {
-    fn listen(tenants: &DynamicGroupController<Key>) -> Self {
+    fn listen(
+        tenants: &DynamicGroupController<Key>,
+        busy_with: fn(&ControllerEvent) -> bool,
+    ) -> Self {
         let (enter, entered) = mpsc::channel();
         let (go, wait) = mpsc::channel::<()>();
         let (enter, wait) = (Mutex::new(enter), Mutex::new(wait));
         let listener = move |event: &ControllerEvent| {
-            let slow = matches!(event, ControllerEvent::JobStarted { job_id, .. }
-                if job_id.to_string() == "slow");
-            if slow {
+            if busy_with(event) {
                 enter.lock().unwrap().send(()).unwrap();
                 let _ = wait.lock().unwrap().recv_timeout(PATIENCE / 4);
             }
@@ -611,6 +612,14 @@ impl Busy {
         tenants.subscribe(listener).detach();
         Self { entered, go }
     }
+}
+
+fn start_of_slow(event: &ControllerEvent) -> bool {
+    matches!(event, ControllerEvent::JobStarted { job_id, .. } if job_id.to_string() == "slow")
+}
+
+fn end_of_first(event: &ControllerEvent) -> bool {
+    matches!(event, ControllerEvent::JobFinished { job_id, .. } if job_id.to_string() == "first")
 }
 
 /// A job that has been submitted and has not ended.
@@ -621,14 +630,16 @@ fn submitted(job: impl Future<Output = Result<(), Error<Infallible>>> + Send + '
 }
 
 // DGC-018, OB-001: a listener that is busy holds back later events, never the
-// hand-on of the global slots. One free slot goes to the job that waits for it
-// while the thread that passed the slots on is still in the listener
+// hand-on of the global slots. The thread that passes a slot on tells the start
+// first; while it is busy with the end that freed the slot, the job that got it
+// runs to its end elsewhere, and the slot goes on to the next one
 #[test]
 fn a_busy_listener_does_not_stop_the_ceiling() {
     within(PATIENCE, || {
         let tenants = tenants::<Key>(8).global_concurrency(1).build().unwrap();
-        let busy = Busy::listen(&tenants);
-        let first = submitted(tenants.run("a", forever()));
+        let busy = Busy::listen(&tenants, end_of_first);
+        let options = JobOptions::new().id("first");
+        let first = submitted(tenants.run_with("a", options, forever()));
         let slow = JobOptions::new().id("slow");
         let mut slow = submitted(tenants.run_with("b", slow, ok()));
         let _next = submitted(tenants.run("c", forever()));
@@ -642,26 +653,102 @@ fn a_busy_listener_does_not_stop_the_ceiling() {
     });
 }
 
-// DGC-018: nor does it stop newcomers. With two free slots, the job that waits
-// and a new one both start while the listener is busy
+// DGC-018, D-268: nor does it stop the other slots or newcomers while it is
+// busy with the start of one job, which waits for it. The job that waits for a
+// slot and a new one both start meanwhile
 #[test]
 fn a_busy_listener_does_not_stop_newcomers() {
     within(PATIENCE, || {
-        let tenants = tenants::<Key>(8).global_concurrency(2).build().unwrap();
-        let busy = Busy::listen(&tenants);
+        let tenants = tenants::<Key>(8).global_concurrency(3).build().unwrap();
+        let busy = Busy::listen(&tenants, start_of_slow);
         let first = submitted(tenants.run("a", forever()));
         let second = submitted(tenants.run("e", forever()));
+        let third = submitted(tenants.run("f", forever()));
         let slow = JobOptions::new().id("slow");
         let mut slow = submitted(tenants.run_with("b", slow, ok()));
         let _next = submitted(tenants.run("c", forever()));
         let ending = thread::spawn(move || drop(first));
         busy.entered.recv().unwrap();
-        assert_eq!((&mut slow).now_or_never(), Some(Ok(())));
+        assert_eq!(tenants.group("b").snapshot().in_flight, 1);
+        assert_eq!(
+            (&mut slow).now_or_never(),
+            None,
+            "it ran before it was told"
+        );
         drop(second);
+        drop(third);
         let _late = submitted(tenants.run("d", forever()));
         let started = ["c", "d"].map(|key| tenants.group(key).snapshot().in_flight);
-        assert_eq!(started, [1, 1], "with both slots free");
+        assert_eq!(started, [1, 1], "with two slots free");
         busy.go.send(()).unwrap();
         ending.join().unwrap();
+        assert_eq!((&mut slow).now_or_never(), Some(Ok(())));
     });
+}
+
+/// Holds the only slot while `submit` queues jobs, then lets them all run and
+/// returns the ids of the named ones in the order they started.
+async fn turns(submit: impl AsyncFnOnce(&DynamicGroupController<Key>)) -> Vec<String> {
+    let tenants = tenants::<Key>(8).global_concurrency(1).build().unwrap();
+    let holder = hold_in(&tenants.group("holder")).await;
+    let events = record(&tenants);
+    submit(&tenants).await;
+    holder.finish(()).await;
+    tenants.close(Shutdown::Drain);
+    tenants.closed().await;
+    let named = |event: &ControllerEvent| match event {
+        ControllerEvent::JobStarted { job_id, .. } => Some(job_id.to_string()),
+        _ => None,
+    };
+    events.all().iter().filter_map(named).collect()
+}
+
+/// Queues one job under `id` in the group of `key`.
+fn queue(tenants: &DynamicGroupController<Key>, key: Key, id: &str, priority: i32) {
+    let options = JobOptions::new().id(id).priority(priority);
+    tenants.group(key).spawn_with(options, ok()).detach();
+}
+
+// DGC-018, D-186: priority picks which job of a group takes the group's turn.
+// The turn is that of the oldest job waiting there, so an urgent job does not
+// send its group behind the work that others submitted in the meantime
+#[tokio::test]
+async fn an_urgent_job_keeps_the_turn_of_its_group() {
+    let order = turns(async |tenants| {
+        queue(tenants, "a", "a-old", 0);
+        queue(tenants, "b", "b0", 0);
+        queue(tenants, "b", "b1", 0);
+        queue(tenants, "a", "a-urgent", 10);
+    })
+    .await;
+    assert_eq!(order, ["a-urgent", "a-old", "b0", "b1"]);
+}
+
+// DGC-018, D-186: nor does it move its group ahead of an older job of another
+#[tokio::test]
+async fn an_urgent_job_does_not_overtake_an_older_group() {
+    let order = turns(async |tenants| {
+        queue(tenants, "b", "b0", 0);
+        queue(tenants, "a", "a-low", 0);
+        queue(tenants, "a", "a-urgent", 10);
+    })
+    .await;
+    assert_eq!(order, ["b0", "a-urgent", "a-low"]);
+}
+
+// DGC-018: when the job that gave a group its turn leaves, the turn is that of
+// the next oldest job there
+#[tokio::test]
+async fn a_cancelled_job_takes_its_turn_with_it() {
+    let order = turns(async |tenants| {
+        let token = CancellationToken::new();
+        let options = JobOptions::new().id("a-old").cancellation(token.clone());
+        let old = tenants.group("a").spawn_with(options, ok());
+        queue(tenants, "b", "b0", 0);
+        queue(tenants, "a", "a-urgent", 10);
+        token.cancel();
+        assert!(old.await.is_err());
+    })
+    .await;
+    assert_eq!(order, ["b0", "a-urgent"]);
 }

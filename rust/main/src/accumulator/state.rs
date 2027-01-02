@@ -50,8 +50,9 @@ pub(super) struct Entry<I, T, E> {
     pub(super) slot: Arc<Slot<T, E>>,
     /// The runtime the item was handed over on. Its batch can run there.
     pub(super) runtime: Handle,
-    /// When the item entered the queue. Its accumulation window starts here.
-    pub(super) enqueued_at: Instant,
+    /// When the item was handed over. Its accumulation window starts here, also
+    /// when it has to wait for queue room first.
+    pub(super) handed_over_at: Instant,
     /// When its own window ends, until its caller has seen that moment.
     pub(super) window_at: Option<Instant>,
     pub(super) start_by: Option<Instant>,
@@ -265,8 +266,8 @@ where
             weight: arrival.weight,
             slot: arrival.slot,
             runtime,
-            enqueued_at: self.now,
-            window_at: None,
+            handed_over_at: self.now,
+            window_at: self.now.checked_add(limits.interval),
             start_by: arrival.start_by,
             expiry: None,
             cancellation: arrival.cancellation,
@@ -286,8 +287,6 @@ where
         effects: &mut Effects<I>,
     ) -> u64 {
         let seq = seq.unwrap_or_else(|| self.number());
-        entry.enqueued_at = self.now;
-        entry.window_at = self.now.checked_add(limits.interval);
         let timeout = limits
             .queue_wait_timeout
             .and_then(|limit| self.now.checked_add(limit));
@@ -338,7 +337,9 @@ where
         if let Some(at) = entry.expiry {
             self.timers.insert((at, Due::Item(seq)));
         }
-        effects.wakers.extend(entry.slot.schedule(entry.expiry));
+        effects
+            .wakers
+            .extend(entry.slot.schedule(self.waiting_due(&entry)));
         self.waiting.insert(seq, entry);
         seq
     }
@@ -372,19 +373,25 @@ where
         !self.waiting.is_empty() && self.queue.len() < limits.max_queued
     }
 
-    /// The caller at the head of the waiting room also waits for the next
-    /// moment at which time alone makes room: the end of the window of the
-    /// batch at the head of the queue, or the head item's own timeout. The
-    /// queued callers, who watch those too, may not be polled.
+    /// The next moment a caller that waits for room has to look by itself: its
+    /// own timeout, and the end of its own window. Everything ahead of it was
+    /// handed over earlier, so at that end the batch at the head of the queue
+    /// is due too: no caller depends on the ones ahead of it being polled.
+    fn waiting_due(&self, entry: &Entry<I, T, E>) -> Option<Instant> {
+        let window = entry.window_at.filter(|at| *at > self.now);
+        earliest(entry.expiry, window)
+    }
+
+    /// The caller at the head of the waiting room also waits for the earliest
+    /// moment at which anything ends: a queued item that times out makes room
+    /// for it, and that item's own caller may not be polled.
     pub(super) fn watch_room(&self, effects: &mut Effects<I>) {
         let Some(first) = self.waiting.values().next() else {
             return;
         };
-        let head = self.queue.keys().next();
-        let room = head.and_then(|&seq| self.wake_at(seq));
-        effects
-            .wakers
-            .extend(first.slot.schedule(earliest(first.expiry, room)));
+        let next = self.timers.first().map(|(at, _)| *at);
+        let due = earliest(self.waiting_due(first), next);
+        effects.wakers.extend(first.slot.schedule(due));
     }
 
     pub(super) fn take_waiting(&mut self, seq: u64) -> Option<Entry<I, T, E>> {
@@ -468,6 +475,13 @@ where
     /// over if that was it: from now on only a free batching slot is missing.
     pub(super) fn woke(&mut self, seq: u64, effects: &mut Effects<I>) {
         let now = self.now;
+        if let Some(entry) = self.waiting.get(&seq) {
+            // The moment it saw is over: left in place, it would be looked at
+            // again and again.
+            let due = self.waiting_due(entry);
+            effects.wakers.extend(entry.slot.schedule(due));
+            return;
+        }
         let Some(entry) = self.queue.get_mut(&seq) else {
             return;
         };

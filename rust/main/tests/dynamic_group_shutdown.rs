@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Context,
     thread,
     time::Duration,
 };
@@ -407,4 +408,176 @@ fn a_panicking_key_leaves_no_event_undelivered() {
     ARMED.store(false, Ordering::SeqCst);
     tenants.close(Shutdown::Drain);
     assert!(tenants.closed().now_or_never().is_some());
+}
+
+/// Notes that it was woken.
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl Woken {
+    fn yet(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Polls `job` once, to be told when it has something to do.
+    fn watch(self: &Arc<Self>, job: &mut Job) {
+        let waker = futures::task::waker(Arc::clone(self));
+        let polled = job.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+    }
+}
+
+impl futures::task::ArcWake for Woken {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.0.store(true, Ordering::SeqCst);
+    }
+}
+
+// DGC-018, D-268: a slot that a group's last job gives back is passed on before
+// any listener is called, also in a drain, where that group then closes and
+// its end is announced
+#[test]
+fn a_freed_slot_is_passed_on_before_the_listeners_of_a_closing_group() {
+    for drain in [false, true] {
+        let tenants = DynamicGroupController::builder(|_: &Key| GroupPolicy::rate(1).max_queued(1))
+            .idle_time_to_live(TTL)
+            .max_active_groups(4)
+            .global_concurrency(1)
+            .build()
+            .unwrap();
+        let woken = Arc::new(Woken::default());
+        let (flag, seen) = (Arc::clone(&woken), Log::default());
+        let noted = seen.clone();
+        tenants
+            .subscribe(move |event| {
+                if matches!(event, ControllerEvent::JobFinished { .. }) {
+                    noted.push(flag.yet());
+                }
+            })
+            .detach();
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut first = waiting(tenants.run("a", async move {
+            let _ = gate.await;
+            Ok(())
+        }));
+        let mut second = waiting(tenants.run("b", forever()));
+        woken.watch(&mut second);
+        if drain {
+            tenants.close(Shutdown::Drain);
+        }
+        open.send(()).unwrap();
+        assert_eq!((&mut first).now_or_never(), Some(Ok(())));
+        assert_eq!(seen.all(), [true], "drain = {drain}");
+    }
+}
+
+// DGC-023, D-268: every group is told to close before any listener is called,
+// so a listener that waits for one of them does not stop the others from
+// hearing of the shutdown
+#[test]
+fn every_group_is_told_to_close_before_a_listener_runs() {
+    let tenants = DynamicGroupController::builder(|_: &Key| GroupPolicy::rate(1).max_queued(1))
+        .idle_time_to_live(TTL)
+        .max_active_groups(4)
+        .build()
+        .unwrap();
+    let _running = ["a", "b"].map(|key| waiting(tenants.run(key, forever())));
+    let cancelled = [Arc::new(Woken::default()), Arc::new(Woken::default())];
+    let mut queued = [
+        waiting(tenants.run("a", forever())),
+        waiting(tenants.run("b", forever())),
+    ];
+    for (woken, job) in cancelled.iter().zip(&mut queued) {
+        woken.watch(job);
+    }
+    let (flags, seen) = (cancelled.clone(), Log::default());
+    let noted = seen.clone();
+    tenants
+        .subscribe(move |event| {
+            if matches!(event, ControllerEvent::JobFinished { .. }) {
+                noted.push(flags.iter().all(|woken| woken.yet()));
+            }
+        })
+        .detach();
+    tenants.close(Shutdown::CancelPending);
+    assert_eq!(seen.all(), [true, true]);
+}
+
+// DGC-023: `close` wakes the callers of `closed` with no lock held, so a waker
+// may read the controller
+#[test]
+fn close_wakes_the_callers_of_closed_with_no_lock_held() {
+    struct Reads(DynamicGroupController<Key>);
+    impl futures::task::ArcWake for Reads {
+        fn wake_by_ref(this: &Arc<Self>) {
+            let _ = this.0.snapshot();
+        }
+    }
+    within(PATIENCE, || {
+        let tenants = DynamicGroupController::builder(a_second_of_grace::<Key>)
+            .idle_time_to_live(TTL)
+            .max_active_groups(4)
+            .build()
+            .unwrap();
+        let waker = futures::task::waker(Arc::new(Reads(tenants.clone())));
+        let mut closed = std::pin::pin!(tenants.closed());
+        let mut cx = Context::from_waker(&waker);
+        assert!(closed.as_mut().poll(&mut cx).is_pending());
+        tenants.close(Shutdown::Drain);
+        assert!(closed.as_mut().poll(&mut cx).is_ready());
+    });
+}
+
+/// A clock that can be told to panic when it is read.
+#[derive(Clone)]
+struct Breaks(ManualClock, Arc<AtomicBool>);
+
+impl Clock for Breaks {
+    fn now(&self) -> Instant {
+        assert!(
+            !self.1.load(Ordering::SeqCst),
+            "the clock panics on purpose"
+        );
+        self.0.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        self.0.sleep_until(until)
+    }
+}
+
+// DGC-034: a group that is offered a freed global slot and panics in its own
+// clock does not keep the shutdown from ending: the group that freed the slot
+// still says that it is closed
+#[test]
+fn closed_resolves_although_a_group_offered_the_slot_panicked() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let clock = Breaks(ManualClock::new(), Arc::clone(&broken));
+    let tenants = DynamicGroupController::builder(move |key: &Key| {
+        let group = GroupPolicy::rate(1).max_queued(10);
+        match *key {
+            "broken" => group.clock(clock.clone()),
+            _ => group,
+        }
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(8)
+    .global_concurrency(1)
+    .clock(ManualClock::new())
+    .build()
+    .unwrap();
+    let (open, gate) = tokio::sync::oneshot::channel::<()>();
+    let mut running = waiting(tenants.run("a", async move {
+        let _ = gate.await;
+        Ok(())
+    }));
+    let queued = waiting(tenants.run("broken", ok()));
+    tenants.close(Shutdown::Drain);
+    broken.store(true, Ordering::SeqCst);
+    open.send(()).unwrap();
+    let ended = catch_unwind(AssertUnwindSafe(|| (&mut running).now_or_never()));
+    broken.store(false, Ordering::SeqCst);
+    assert!(ended.is_err(), "the panic reaches the caller");
+    drop((running, queued));
+    assert_eq!(tenants.closed().now_or_never(), Some(()));
 }

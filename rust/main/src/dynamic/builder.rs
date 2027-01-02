@@ -141,8 +141,9 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     /// Bounds the jobs in flight across all groups together. Not set by
     /// default, and then the groups' own limits add up.
     ///
-    /// When groups compete for it, the job that was submitted first starts
-    /// next, whichever group it belongs to.
+    /// When groups compete for it, the next start goes to the group whose
+    /// oldest waiting job was submitted first. Which job of that group starts
+    /// is the group's own order, so `priority` counts within a group only.
     pub fn global_concurrency(mut self, global_concurrency: usize) -> Self {
         self.global_concurrency = Some(global_concurrency);
         self
@@ -165,6 +166,9 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     ///
     /// Call it once per listener: each call adds one, and they are called in
     /// the order they were added.
+    ///
+    /// The controller's timer tasks call them too, for a timed start, a timeout
+    /// or a sample. While a listener runs on one, that task times nothing.
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
         self.listeners.push(Arc::new(listener));
         self
