@@ -488,6 +488,7 @@ def test_no_strategy_switch_forgets_what_the_last_period_started(seed: int) -> N
     gate = gate_of(current, limit=limit)
     now, anchor = 0.0, 0.0
     history: list[tuple[float, int]] = []  # when, cost
+    held: list[tuple[Job, tuple[float, int]]] = []  # started, not yet launched or ended
 
     def recent(since: float) -> int:
         return sum(cost for when, cost in history if when > since)
@@ -508,14 +509,25 @@ def test_no_strategy_switch_forgets_what_the_last_period_started(seed: int) -> N
         if gate.check(job, now) is not None:
             continue
         gate.commit(job, now)
-        gate.release(job)
         history.append((now, cost))
+        held.append((job, history[-1]))
         if isinstance(current, SlidingWindow):
             assert recent(now - 1.0) <= limit, (now, history)
         elif isinstance(current, FixedWindow):
             opened = anchor + math.floor(now - anchor)
-            held = sum(c for when, c in history if when >= opened)
-            assert held <= limit, (now, history)
+            in_window = sum(c for when, c in history if when >= opened)
+            assert in_window <= limit, (now, history)
+        # Some launch and some are withdrawn; a withdrawn one never happened.
+        while held and rng.random() < 0.5:
+            ended, entry = held.pop(rng.randrange(len(held)))
+            if rng.random() < 0.6:
+                gate.release(ended)
+                continue
+            gate.cancel(ended)
+            for position in range(len(history) - 1, -1, -1):
+                if history[position] is entry:  # a switch from a bucket replaces them
+                    del history[position]
+                    break
 
 
 def test_the_estimate_drops_jobs_ahead_that_will_have_left_the_queue() -> None:
