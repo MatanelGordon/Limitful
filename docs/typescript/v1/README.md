@@ -138,6 +138,7 @@ Limitful decides when your function may **start**. It does not create threads.
 | --- | --- |
 | `limitful` | Controllers, retry, accumulators, probes, adaptive limits, in-memory synchronization, results, events |
 | `@limitful/neverthrow` | Conversion to and from neverthrow results: `asResultAsync`, `asResult` and `fromResult` |
+| `@limitful/node` | Closes controllers on process signals in Node.js. Not available yet |
 | `@limitful/redis` | Synchronization through Redis. Not available yet |
 
 An OpenTelemetry package is not available yet. Until then,

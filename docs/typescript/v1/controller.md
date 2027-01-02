@@ -411,6 +411,7 @@ has ended. You can call it again safely.
 | Running tasks, no `gracefulShutdownPeriod` | Finish | Signals abort at once |
 | Running tasks, with one | Signals abort when it ends | Signals abort when it ends |
 
+- Without a period, a drain waits for as long as the work takes.
 - When the period of a drain ends, calls that are still queued are cancelled too.
 - Callers that wait for queue room, and `map` items that are not submitted yet,
   are cancelled in both modes.
@@ -420,6 +421,44 @@ has ended. You can call it again safely.
 - `gracefulShutdownPeriod` belongs to the controller and has no default.
 - `close({ signal })` lets you stop waiting. You then get `close-cancelled`, and
   the controller goes on closing.
+
+### Stop on a process signal
+
+Limitful never listens for process signals, so it works the same in a browser. In
+Node.js, your application decides what each signal does:
+
+| Signal | Recommended |
+| --- | --- |
+| `SIGTERM`, from a deploy or a stop | Drain with a grace period |
+| `SIGINT`, from Ctrl+C | Drain. A second press is `cancel-pending` |
+| `SIGABRT` | Nothing. You cannot rely on it |
+
+```ts
+const controller = createRateController({
+  concurrency: 8,
+  gracefulShutdownPeriod: seconds(10),
+});
+
+async function stop(mode: "drain" | "cancel-pending") {
+  await controller.close({ mode });
+  process.exit();
+}
+
+let presses = 0;
+process.on("SIGTERM", () => void stop("drain"));
+process.on("SIGINT", () => {
+  presses++;
+  void stop(presses === 1 ? "drain" : "cancel-pending");
+});
+```
+
+A handler replaces the default of Node.js, which is to exit. End the process
+yourself, as `stop` does, after you have closed everything else, such as your server.
+
+The grace period belongs to the controller, so here it also applies to `SIGINT`. Keep
+it shorter than the time your platform waits before it kills the process.
+
+The package `@limitful/node` will do the same for you. It is not available yet.
 
 ## Options every controller takes
 

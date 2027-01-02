@@ -121,3 +121,9 @@ declare module "piscina" {
     run(task: unknown, options: { signal: AbortSignal }): Promise<unknown>;
   }
 }
+
+/** The part of Node.js that the examples use. */
+declare const process: {
+  on(signal: "SIGINT" | "SIGTERM", listener: () => void): void;
+  exit(): never;
+};

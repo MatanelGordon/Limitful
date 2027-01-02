@@ -234,7 +234,8 @@ const log = createAsyncAccumulator(writeLines, {
 await log.close().orThrow();
 ```
 
-- `drain`, the default, sends what is queued and waits for all batches.
+- `drain`, the default, sends what is queued and waits for all batches, without a
+  `gracefulShutdownPeriod` for as long as they take.
 - `cancel-pending` cancels queued items. Running batches see their signal abort,
   at once or when the `gracefulShutdownPeriod` ends.
 - When the period of a drain ends, queued items are cancelled and running batches

@@ -74,6 +74,7 @@ These Ready cases have no TypeScript test:
 - QA-024 is about deadlines that Go keeps apart from cancellation.
 - SP-012, SP-022, SP-023, SP-031 through SP-034 and the RDS cases need a provider with
   a backend.
+- LC-012 needs `@limitful/node`, which is not available yet. LC-013 has no test.
 - OB-007 and OB-012: the package has no sample event and no queued subscription.
 - OB-009, OB-011, ER-006, QA-006 and WAA-016 have no test that names them.
 
