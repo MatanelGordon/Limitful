@@ -6,6 +6,7 @@ import type {
   SynchronizationScope,
   ThroughputRule,
 } from "limitful";
+import { valueOf } from "../../../main/test/support/synchronization-conformance.js";
 
 export const ms = (value: number): Duration => value as Duration;
 
@@ -48,10 +49,10 @@ export const slidingRule = (limit: number, per: number): ThroughputRule => ({
 
 export const throughput = (
   rule: ThroughputRule,
-  { cost = 1, epoch = 1 } = {},
+  { controllerId = "controller", cost = 1, epoch = 1 } = {},
 ): SynchronizationClaim => ({
   type: "throughput",
-  identity: nextIdentity(),
+  identity: { ...nextIdentity(), controllerId },
   cost,
   rule,
   epoch,
@@ -60,7 +61,7 @@ export const throughput = (
 export const ask = async (
   scope: SynchronizationScope,
   request: SynchronizationClaim,
-): Promise<ClaimDecision> => (await scope.claim(request, { signal })).orThrow();
+): Promise<ClaimDecision> => valueOf(await scope.claim(request, { signal }));
 
 /** Claims, and expects to be granted. */
 export async function take(
@@ -75,7 +76,7 @@ export async function take(
 export const giveBack = async (
   scope: SynchronizationScope,
   claim: GrantedClaim,
-): Promise<void> => (await scope.release(claim, { signal })).orThrow();
+): Promise<void> => valueOf(await scope.release(claim, { signal }));
 
 /** Claims until the scope denies, and returns what it granted. */
 export async function takeAll(

@@ -111,6 +111,8 @@ export function createRedisSynchronization(
     instances: () => membership.instances,
     claim: (name, request) => scopes.get(name).claim(request),
     release: async (name, claim) => scopes.get(name).release(claim),
+    forgetRule: (name, controllerId) =>
+      scopes.get(name).forgetRule(controllerId),
     onChange: (name, listener) => scopes.get(name).onChange(listener),
     synchronize: async () => {
       await settleAll(scopes.all().map((scope) => scope.synchronize()));

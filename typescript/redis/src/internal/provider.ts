@@ -32,6 +32,7 @@ export type ProviderParts<Mode extends "accurate" | "loose"> = Readonly<{
     request: SynchronizationClaim,
   ) => Promise<ClaimDecision | undefined>;
   release: (scope: string, claim: GrantedClaim) => Promise<void>;
+  forgetRule: (scope: string, controllerId: string) => void;
   onChange: (scope: string, listener: () => void) => () => void;
   synchronize: () => Promise<void>;
   healthChanged: () => void;
@@ -126,8 +127,11 @@ export function createProvider<Mode extends "accurate" | "loose">(
         name,
         mode,
         capabilities,
-        claim: (request) => toLimitfulPromise(claim(name, request)),
-        release: (granted) => toLimitfulPromise(release(name, granted)),
+        claim: (request) => claim(name, request),
+        release: (granted) => release(name, granted),
+        forgetRule: (controllerId) => {
+          if (closing === undefined) parts.forgetRule(name, controllerId);
+        },
         snapshot,
         onChange: (listener) => parts.onChange(name, listener),
       });

@@ -80,6 +80,7 @@ export function createLooseRedisSynchronization(
     instances: () => scopes.instances,
     claim: (name, request) => scopes.claim(name, request),
     release: (name, claim) => scopes.release(name, claim),
+    forgetRule: (name, controllerId) => scopes.forgetRule(name, controllerId),
     onChange: (name, listener) => scopes.onChange(name, listener),
     // The heartbeat itself is all that Redis has to know.
     synchronize: () => Promise.resolve(),

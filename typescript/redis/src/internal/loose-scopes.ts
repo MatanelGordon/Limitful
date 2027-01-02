@@ -5,15 +5,14 @@ import type {
   InMemorySynchronization,
   SynchronizationClaim,
 } from "limitful";
-import { Listeners } from "./listeners.js";
 import type { Membership } from "./membership.js";
+import { valueOf } from "./results.js";
 
 /** In-memory limits, divided by a number of processes that is sampled now and then. */
 export class LooseScopes {
   readonly #membership: Membership;
   readonly #local: InMemorySynchronization;
   readonly #resampleEvery: Duration;
-  readonly #shareListeners = new Listeners();
   #sample: Readonly<{ instances: number; at: number }> | undefined;
   #isClosed = false;
 
@@ -40,11 +39,11 @@ export class LooseScopes {
     const before = this.instances;
     this.#resampleIfDue();
     // A share that has grown is news to every waiting job, not just this one.
-    if ((this.instances ?? 0) < (before ?? 0)) this.#shareListeners.signal();
+    if ((this.instances ?? 0) < (before ?? 0)) this.#local.shareChanged();
     const answer = await this.#local
       .scope(name)
       .claim(request, { signal: NEVER });
-    const decision = answer.orThrow();
+    const decision = valueOf(answer);
     if (decision.type === "granted") {
       const coordinated = this.#membership.health === "healthy";
       return { type: "granted", claim: { ...decision.claim, coordinated } };
@@ -65,18 +64,17 @@ export class LooseScopes {
   }
 
   onChange(name: string, listener: () => void): () => void {
-    const stopLocal = this.#local.scope(name).onChange(listener);
-    const stopShare = this.#shareListeners.add(listener);
-    return () => {
-      stopLocal();
-      stopShare();
-    };
+    return this.#local.scope(name).onChange(listener);
+  }
+
+  forgetRule(name: string, controllerId: string): void {
+    this.#local.scope(name).forgetRule(controllerId);
   }
 
   healthChanged(): void {
     // Back from an outage, the divisor of before it is no longer worth keeping.
     if (this.#membership.health === "healthy") this.#resample();
-    this.#shareListeners.signal();
+    this.#local.shareChanged();
   }
 
   async close(): Promise<void> {

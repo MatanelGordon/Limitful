@@ -4,6 +4,7 @@ import {
   type InMemoryScope,
   type ThroughputRule,
 } from "limitful";
+import { valueOf } from "../../../main/test/support/synchronization-conformance.js";
 import type { VirtualClock } from "../../../main/test/support/virtual-clock.js";
 import type {
   RedisAdapter,
@@ -22,6 +23,8 @@ export class FakeRedis {
   /** Sorted sets by key. */
   readonly sets = new Map<string, Map<string, number>>();
   readonly #rates = new Map<string, InMemoryScope>();
+  /** Starts that the rates were asked for, by ID. */
+  readonly #starts = new Map<string, GrantedClaim>();
   readonly calls: RedisOperation[] = [];
   /** How far the server's clock is ahead of every process. */
   serverOffset = 3_600_000;
@@ -131,9 +134,8 @@ export class FakeRedis {
     }
   }
 
-  /** Knows sliding windows only. */
   async #rate(key: string, args: readonly string[]): Promise<RedisReply> {
-    const [operation, epoch, wire = "", , ...operands] = args;
+    const [operation, , ...rest] = args;
     const limit =
       this.#rates.get(key) ??
       createInMemorySynchronization({
@@ -143,37 +145,94 @@ export class FakeRedis {
         },
       }).scope("rate");
     this.#rates.set(key, limit);
-    const [, max, per] = wire.split("|").map(Number);
-    const claimOf = (id: string, cost: string): GrantedClaim => ({
-      coordinated: true,
-      request: {
-        type: "throughput",
-        identity: { controllerId: id, jobId: id, reservation: 1 },
-        cost: Number(cost),
-        rule: {
-          limit: max,
-          per,
-          strategy: { type: "sliding-window" },
-        } as ThroughputRule,
-        epoch: Number(epoch),
-      },
-    });
-    const [id = "", cost = ""] = operands;
-    if (operation === "claim") {
-      const { request } = claimOf(id, cost);
-      const decision = (await limit.claim(request, { signal })).orThrow();
-      if (decision.type === "granted") return [1, 0];
-      return [0, decision.retry.type === "after" ? decision.retry.delay : -1];
-    }
-    const size = operation === "record" ? 3 : 2;
-    for (let index = 0; index < operands.length; index += size) {
-      const claim = claimOf(
-        operands[index] as string,
-        operands[index + 1] as string,
-      );
-      if (operation === "record") limit.adopt(claim);
-      if (operation === "refund") void limit.release(claim, { signal });
+    switch (operation) {
+      case "claim": {
+        const { request } = claimOf(...(rest as ClaimOperands));
+        this.#starts.set(rest[3] as string, { request, coordinated: true });
+        const decision = valueOf(await limit.claim(request, { signal }));
+        if (decision.type === "granted") return [1, 0];
+        return [0, decision.retry.type === "after" ? decision.retry.delay : -1];
+      }
+      case "record": {
+        const [controller = "", epoch = "", wire = "", ...starts] = rest;
+        for (const [id = "", cost = ""] of chunk(starts, 3)) {
+          const start = claimOf(controller, epoch, wire, id, cost);
+          this.#starts.set(id, start);
+          limit.adopt(start);
+        }
+        break;
+      }
+      case "refund":
+        for (const [id = ""] of chunk(rest, 2)) {
+          const start = this.#starts.get(id);
+          if (start !== undefined) void limit.release(start, { signal });
+        }
+        break;
+      case "forget":
+        for (const [controller = ""] of chunk(rest, 2)) {
+          limit.forgetRule(controller);
+        }
+        break;
     }
     return [1, 0];
   }
 }
+
+const claimOf = (
+  controllerId: string,
+  epoch: string,
+  wire: string,
+  id: string,
+  cost: string,
+): GrantedClaim => {
+  return {
+    coordinated: true,
+    request: {
+      type: "throughput",
+      // Claims are told apart by their ID. Only rules need the controller.
+      identity: { controllerId, jobId: id, reservation: id as never },
+      cost: Number(cost),
+      rule: decodeRule(wire),
+      epoch: Number(epoch),
+    },
+  };
+};
+
+/** The inverse of `encodeRule`. */
+function decodeRule(wire: string): ThroughputRule {
+  const [kind, limit, per, capacity, initialTokens, spacing, smooth, ...rest] =
+    wire.split("|");
+  const [type, quotaCapacity, initialCredits, credits, every] = rest;
+  return {
+    limit: Number(limit),
+    per: Number(per),
+    strategy:
+      kind === "token"
+        ? {
+            type: "token-bucket",
+            capacity: Number(capacity),
+            initialTokens: Number(initialTokens),
+          }
+        : { type: `${kind}-window` },
+    minimumStartSpacing: Number(spacing),
+    smooth: smooth === "1",
+    ...(type === "none"
+      ? {}
+      : {
+          quota: {
+            type,
+            capacity: Number(quotaCapacity),
+            initialCredits: Number(initialCredits),
+            credits: Number(credits),
+            every: Number(every),
+          },
+        }),
+  } as ThroughputRule;
+}
+
+type ClaimOperands = [string, string, string, string, string];
+
+const chunk = (list: readonly string[], size: number): string[][] =>
+  Array.from({ length: list.length / size }, (_, index) =>
+    list.slice(index * size, (index + 1) * size),
+  );

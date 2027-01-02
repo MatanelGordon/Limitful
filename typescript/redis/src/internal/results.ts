@@ -2,7 +2,14 @@ import {
   LimitfulException,
   type LimitfulPromise,
   type LimitfulResult,
+  type Result,
 } from "limitful";
+
+/** The value, or an exception with the error as its cause. */
+export function valueOf<T>(result: Result<T, object>): T {
+  if (result.ok) return result.value;
+  throw new LimitfulException(result.error);
+}
 
 export const succeed = <T>(value: T): LimitfulResult<T, never> =>
   withOrThrow({ ok: true as const, value }, () => value);

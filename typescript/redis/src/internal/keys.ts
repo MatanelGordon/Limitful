@@ -12,7 +12,7 @@ export type Keys = Readonly<{
   /** Claims of one group, and of all groups of the scope. */
   groupedClaims: (scope: string, group: string) => readonly [string, string];
   /** State and reservation log of a scope's throughput limit. */
-  rate: (scope: string) => readonly [string, string];
+  rate: (scope: string) => readonly [string, string, string];
 }>;
 
 export function keysFor(prefix: string): Keys {
@@ -24,7 +24,11 @@ export function keysFor(prefix: string): Keys {
       `${tagged(scope)}:group:${group}`,
       `${tagged(scope)}:groups`,
     ],
-    rate: (scope) => [`${tagged(scope)}:rate`, `${tagged(scope)}:rate:log`],
+    rate: (scope) => [
+      `${tagged(scope)}:rate`,
+      `${tagged(scope)}:rate:log`,
+      `${tagged(scope)}:rate:rules`,
+    ],
   });
 }
 

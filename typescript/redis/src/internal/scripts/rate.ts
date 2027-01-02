@@ -3,30 +3,31 @@ import { defineScript } from "./script.js";
 /**
  * Every operation on a shared throughput limit.
  *
- * KEYS: state hash, reservation log. They share a hash tag.
- * ARGV: operation, epoch, rule, lease in ms, then operands:
- * - `claim`, id, cost: returns {1, 0} when granted, or {0, wait in ms}. A wait
- *   of -1 means that time alone will not free the credits.
- * - `record`, then id, cost, age in ms per start: counts starts that already
- *   happened, also above the limit.
+ * KEYS: state hash, reservation log, rules hash. They share a hash tag.
+ * ARGV: operation, lease in ms, then what the operation needs:
+ * - `claim`, controller, epoch, rule, id, cost: returns {1, 0} when granted, or
+ *   {0, wait in ms}. A wait of -1 means that time alone will not free credits.
+ * - `record`, controller, epoch, rule, then id, cost, age in ms per start:
+ *   counts starts that already happened, also above the limit.
  * - `refund`, then id, cost per start: takes back starts that did not happen.
- * - `touch`: a live process still uses this rule.
+ * - `touch`, then controller, epoch, rule each: these controllers are alive.
+ * - `forget`, then controller, epoch each: these rules no longer apply.
  *
  * The log is a sorted set of reservations by server time in microseconds. It
  * makes repeats harmless and is the sliding window. `used` in the state is a
  * sum over the log that saves reading all of it for every start.
  *
- * One rule governs the scope at a time. A newer epoch replaces it at once. Any
- * other rule replaces it only when no live process uses it any more, so an
- * outdated process cannot raise the limit.
+ * The rules hash has the newest rule of every live controller and the end of
+ * its lease. The strictest of them decides. Epoch 0 stands for a controller
+ * that is gone, whose rule is not added.
  */
 export const RATE = defineScript(
   "rate",
-  "0588ee9f2120862896c199107d9b1859e713f76a",
+  "1c1e0eb023e4a7b0639619a0c500b481e3fa850b",
   `
 local STATE, LOG = KEYS[1], KEYS[2]
-local operation, epoch, wire = ARGV[1], tonumber(ARGV[2]), ARGV[3]
-local lease = tonumber(ARGV[4]) * 1000
+local RULES = KEYS[3]
+local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
 -- How long a reservation is remembered after it stopped counting.
 local REMEMBERED = 10 * 1000 * 1000
 
@@ -41,6 +42,7 @@ local function parse(rule)
   local number = function(index) return tonumber(part[index]) end
   return {
     kind = part[1], limit = number(2), per = number(3) * 1000,
+    perMs = number(3), spacingMs = number(6), everyMs = number(12),
     capacity = number(4), initial = number(5),
     spacing = number(6) * 1000, smooth = part[7] == '1',
     quota = part[8], quotaCapacity = number(9), quotaInitial = number(10),
@@ -48,8 +50,8 @@ local function parse(rule)
   }
 end
 
-local FIELDS = { 'epoch', 'seen', 'time', 'start', 'used', 'held', 'edge',
-  'full', 'tip', 'last', 'paced', 'balance', 'applied' }
+local FIELDS = { 'checked', 'time', 'start', 'used', 'held', 'edge', 'full',
+  'filled', 'last', 'paced', 'balance', 'applied', 'quoted' }
 
 local function load()
   local raw = redis.call('HMGET', STATE, 'rule', unpack(FIELDS))
@@ -94,7 +96,7 @@ local function advanceWindow(rule)
       local expired = redis.call('ZRANGEBYSCORE', LOG,
         '(' .. text(state.edge), text(edge))
       for _, entry in ipairs(expired) do
-        state.used = state.used - tonumber(string.match(entry, '^%a|(%d+)|'))
+        state.used = state.used - tonumber(string.match(entry, '^%a|([^|]+)|'))
       end
       state.edge = edge
     end
@@ -118,6 +120,24 @@ local function advanceQuota(rule)
   end
 end
 
+-- The highest cost that can start at once.
+local function most(rule)
+  local cost = rule.kind == 'token' and rule.capacity or rule.limit
+  if rule.quota ~= 'none' then cost = math.min(cost, rule.quotaCapacity) end
+  return cost
+end
+
+-- The strictest rule lets the fewest jobs of cost 1 start over time, and among
+-- equal ones the fewest at once. The same as isStricter in the limitful package.
+local function strictness(rule)
+  local speed = math.min(rule.limit / rule.perMs, 1 / rule.spacingMs)
+  if rule.quota == 'refill' or rule.quota == 'reset' then
+    speed = math.min(speed, rule.quotaCredits / rule.everyMs)
+  end
+  local paced = rule.smooth or rule.spacing > 0
+  return speed, paced and 1 or most(rule)
+end
+
 local function available(rule)
   if rule.kind == 'token' then
     local filling = state.full - now
@@ -129,7 +149,7 @@ local function available(rule)
 end
 
 local function startQuota(rule)
-  state.applied = now
+  state.applied, state.quoted = now, now
   state.balance = rule.quota == 'reset' and rule.quotaCredits
     or rule.quotaInitial
 end
@@ -137,7 +157,7 @@ end
 local function begin(rule)
   state = { start = now, used = 0, held = 0, edge = now - rule.per,
     full = now + (rule.capacity - rule.initial) * perToken(rule),
-    tip = 0, last = 0, paced = 0 }
+    filled = now, last = 0, paced = 0 }
   redis.call('DEL', LOG)
   startQuota(rule)
 end
@@ -148,7 +168,7 @@ local function holdSliding(missing)
   local entries = redis.call('ZRANGEBYSCORE', LOG,
     '(' .. text(state.edge), '+inf', 'WITHSCORES')
   for index = 1, #entries, 2 do
-    local cost = string.match(entries[index], '^h|(%d+)|')
+    local cost = string.match(entries[index], '^h|([^|]+)|')
     if cost then
       cost = tonumber(cost)
       local kept = math.min(cost, missing)
@@ -174,9 +194,17 @@ local function heldSliding()
   local entries = redis.call('ZRANGEBYSCORE', LOG,
     '(' .. text(state.edge), '+inf')
   for _, entry in ipairs(entries) do
-    held = held + tonumber(string.match(entry, '^h|(%d+)|') or 0)
+    held = held + tonumber(string.match(entry, '^h|([^|]+)|') or 0)
   end
   return held
+end
+
+-- The clock may have stood still since the last start. This moves that start to
+-- the time before the change that happens now.
+local function closeLog()
+  for _, entry in ipairs(redis.call('ZRANGEBYSCORE', LOG, text(now), '+inf')) do
+    redis.call('ZADD', LOG, text(now - 1), entry)
+  end
 end
 
 -- Starts already made keep counting, and a higher limit gives no credit for
@@ -194,23 +222,25 @@ local function change(old, rule)
     spent = state.used
   end
   if rule.kind == 'token' then
-    local tokens = math.min(open, rule.capacity)
-    state.full = now + (rule.capacity - tokens) * perToken(rule)
-    state.tip, state.used, state.held = 0, 0, 0
+    if old.kind ~= 'token' or old.limit ~= rule.limit or old.per ~= rule.per
+      or old.capacity ~= rule.capacity then
+      local tokens = math.min(open, rule.capacity)
+      state.full = now + (rule.capacity - tokens) * perToken(rule)
+      state.filled = now
+      closeLog()
+    end
+    state.used, state.held = 0, 0
   else
     if old.kind ~= rule.kind then
       -- Only how much was spent is known, and not when. All of it is held.
       state.start, state.used, state.held, state.edge = now, 0, 0, now - 1
-      -- The clock may have stood still since the last start.
-      for _, entry in ipairs(redis.call('ZRANGEBYSCORE', LOG, text(now), '+inf')) do
-        redis.call('ZADD', LOG, text(now - 1), entry)
-      end
+      closeLog()
     end
     advanceWindow(rule)
     local known = state.used
     if rule.kind == 'sliding' then known = known - heldSliding() end
     spent = math.max(spent, known)
-    open = math.floor(math.min(open, rule.limit - spent) + 1e-9)
+    open = math.min(open, rule.limit - spent)
     local missing = math.max(0, rule.limit - known - math.max(0, open))
     if rule.kind == 'sliding' then
       holdSliding(missing)
@@ -225,68 +255,140 @@ local function change(old, rule)
   end
   state.balance = math.min(state.balance, rule.quotaCapacity)
   if rule.quota ~= old.quota or rule.quotaEvery ~= old.quotaEvery then
-    state.applied = now
+    state.applied, state.quoted = now, now
+  elseif rule.quotaCapacity ~= old.quotaCapacity
+    or rule.quotaCredits ~= old.quotaCredits then
+    state.quoted = now
   end
 end
 
-if operation == 'touch' and (not state or state.rule ~= wire) then
-  return { 0, 0 }
+local haveRulesChanged = false
+
+-- Adds the rule of a live controller, or extends its lease.
+local function keep(controller, epoch, wire, isLeaseExtended)
+  if epoch == 0 then return end
+  local known = redis.call('HGET', RULES, controller)
+  if known then
+    local knownEpoch, knownWire = string.match(known, '^(%d+)|%d+|(.*)$')
+    if tonumber(knownEpoch) >= epoch then
+      if not isLeaseExtended then return end
+      epoch, wire = tonumber(knownEpoch), knownWire
+    else
+      haveRulesChanged = true
+    end
+  else
+    haveRulesChanged = true
+  end
+  redis.call('HSET', RULES, controller, string.format('%d|%.0f|%s', epoch,
+    now + lease, wire))
 end
 
-local governing
-if not state then
-  governing = parse(wire)
-  begin(governing)
-  state.rule, state.epoch, state.seen = wire, epoch, now
-elseif state.rule == wire then
-  governing = parse(wire)
-  state.epoch, state.seen = math.max(state.epoch, epoch), now
-elseif epoch > state.epoch or now - state.seen > lease then
-  governing = parse(wire)
-  change(parse(state.rule), governing)
-  state.rule, state.epoch, state.seen = wire, epoch, now
-else
-  governing = parse(state.rule)
+-- The strictest rule of all live controllers, or nil if there is none. Among
+-- equally strict ones, the rule in force stays.
+local function strictest()
+  local best, bestSpeed, bestCost
+  local all = redis.call('HGETALL', RULES)
+  for index = 1, #all, 2 do
+    local ends, wire = string.match(all[index + 1], '^%d+|(%d+)|(.*)$')
+    if tonumber(ends) < now then
+      redis.call('HDEL', RULES, all[index])
+    elseif wire ~= best then
+      local speed, cost = strictness(parse(wire))
+      if not best or speed < bestSpeed
+        or (speed == bestSpeed and (cost < bestCost
+          or (cost == bestCost and state and wire == state.rule))) then
+        best, bestSpeed, bestCost = wire, speed, cost
+      end
+    end
+  end
+  return best
 end
+
+local offered
+if operation == 'claim' or operation == 'record' then
+  offered = ARGV[5]
+  keep(ARGV[3], tonumber(ARGV[4]), offered, false)
+elseif operation == 'touch' then
+  for index = 3, #ARGV, 3 do
+    keep(ARGV[index], tonumber(ARGV[index + 1]), ARGV[index + 2], true)
+  end
+elseif operation == 'forget' then
+  for index = 3, #ARGV, 2 do
+    local known = redis.call('HGET', RULES, ARGV[index])
+    -- A newer rule may have overtaken this call.
+    if known
+      and tonumber(string.match(known, '^%d+')) <= tonumber(ARGV[index + 1]) then
+      redis.call('HDEL', RULES, ARGV[index])
+      -- The next start decides, because it may bring the rule that follows.
+      if state then state.checked = 0 end
+    end
+  end
+end
+
+-- Looking for expired leases now and then is enough. Credits are given back
+-- under the rule that took them, so that is not the time to look.
+local isCheckDue = state and operation ~= 'forget' and operation ~= 'refund'
+  and (now - state.checked) * 4 >= lease
+if state and (haveRulesChanged or isCheckDue) then
+  local wire = strictest()
+  if wire and wire ~= state.rule then
+    change(parse(state.rule), parse(wire))
+    state.rule = wire
+  end
+  state.checked = now
+elseif not state and offered then
+  local wire = strictest() or offered
+  begin(parse(wire))
+  state.rule, state.checked = wire, now
+end
+if not state then
+  redis.call('PEXPIRE', RULES, ARGV[2])
+  return { 1, 0 }
+end
+local governing = parse(state.rule)
 state.time = now
 advanceWindow(governing)
 advanceQuota(governing)
 
 local function member(id, cost) return 's|' .. cost .. '|' .. id end
 
--- The time at which the start fits, 0 for now, or nil if time will not help.
+-- The time at which the start fits, 0 for now, or nil if time will not help. A
+-- cost that can never fit at once starts when nothing else counts.
 local function eligible(cost)
   local rule, at = governing, 0
   if rule.kind == 'token' then
-    at = state.full - (rule.capacity - cost) * perToken(rule)
+    at = state.full
+      - math.max(0, rule.capacity - cost) * perToken(rule)
     -- A microsecond absorbs rounding, which is far smaller.
     if at <= now + 1 then at = 0 end
   else
     local total = state.used + state.held
-    if total > 0 and total + cost > rule.limit then
+    if total > 0 and total + cost > rule.limit + 1e-9 then
       if rule.kind == 'fixed' then
         at = state.start + rule.per
       else
         local oldest = redis.call('ZRANGEBYSCORE', LOG,
           '(' .. text(state.edge), '+inf', 'WITHSCORES',
-          'LIMIT', 0, total + cost - rule.limit)
+          'LIMIT', 0, math.ceil(total + cost - rule.limit) + 8)
         for index = 1, #oldest, 2 do
-          total = total - tonumber(string.match(oldest[index], '^%a|(%d+)|'))
+          total = total - tonumber(string.match(oldest[index], '^%a|([^|]+)|'))
           at = tonumber(oldest[index + 1]) + rule.per
-          if total <= 0 or total + cost <= rule.limit then break end
+          if total <= 0 or total + cost <= rule.limit + 1e-9 then break end
         end
       end
     end
   end
-  local missing = rule.quota == 'none' and 0 or cost - state.balance
-  if missing > 0 then
-    if rule.quota == 'refill' then
-      at = math.max(at, state.applied
-        + math.ceil(missing / rule.quotaCredits) * rule.quotaEvery)
-    elseif rule.quota == 'reset' and cost <= rule.quotaCredits then
-      at = math.max(at, state.applied + rule.quotaEvery)
-    else
-      return nil
+  if rule.quota ~= 'none' then
+    local needed = math.min(cost, rule.quotaCapacity)
+    if rule.quota == 'reset' then
+      needed = math.min(needed, rule.quotaCredits)
+    end
+    local missing = needed - state.balance
+    if missing > 0 then
+      if rule.quota == 'manual' then return nil end
+      local times = rule.quota == 'reset' and 1
+        or math.ceil(missing / rule.quotaCredits)
+      at = math.max(at, state.applied + times * rule.quotaEvery)
     end
   end
   return math.max(at, state.paced, state.last + rule.spacing)
@@ -295,9 +397,7 @@ end
 local function spend(id, cost, at)
   local rule = governing
   if rule.kind == 'token' then
-    local refill = cost * perToken(rule)
-    state.full = math.max(state.full, at) + refill
-    state.tip = at + refill
+    state.full = math.max(state.full, at) + cost * perToken(rule)
   elseif counts(rule, at) then
     state.used = state.used + cost
   end
@@ -308,8 +408,55 @@ local function spend(id, cost, at)
   state.last = math.max(state.last, at)
   -- Kept as a time, so that a changed rule cannot cut the pause short.
   local pause = math.max(rule.spacing, rule.smooth and cost * perToken(rule) or 0)
+  if cost > most(rule)
+    or (rule.quota == 'reset' and cost > rule.quotaCredits) then
+    -- What does not fit at once is paid for with time.
+    pause = math.max(pause, cost * perToken(rule))
+    if rule.quota == 'refill' or rule.quota == 'reset' then
+      pause = math.max(pause, cost / rule.quotaCredits * rule.quotaEvery)
+    end
+  end
   state.paced = math.max(state.paced, at + pause)
   redis.call('ZADD', LOG, text(at), member(id, text(cost)))
+end
+
+-- Calls 'visit' with the cost and time of every start since 'from'.
+local function eachStart(from, visit)
+  local starts = redis.call('ZRANGEBYSCORE', LOG, text(from), '+inf',
+    'WITHSCORES')
+  for index = 1, #starts, 2 do
+    local cost = string.match(starts[index], '^s|(%d+)|')
+    if cost then visit(tonumber(cost), tonumber(starts[index + 1])) end
+  end
+end
+
+-- Credits that would have overflowed do not come back. So both refunds leave at
+-- least what the later starts took from a limit that was full at that time.
+
+local function refundTokens(cost, at)
+  local least, speed = 0, perToken(governing)
+  eachStart(at, function(other, time)
+    least = math.max(least, time) + other * speed
+  end)
+  state.full = math.max(state.full - cost * speed, least)
+end
+
+local function refundRefills(cost, at)
+  local every, credits = governing.quotaEvery, governing.quotaCredits
+  local missing, last = 0, at
+  local function refillUntil(time)
+    local times = math.floor((time - state.applied) / every)
+      - math.floor((last - state.applied) / every)
+    missing = math.max(0, missing - times * credits)
+    last = time
+  end
+  eachStart(at, function(other, time)
+    refillUntil(time)
+    missing = missing + other
+  end)
+  refillUntil(now)
+  local before = governing.quotaCapacity - state.balance
+  state.balance = governing.quotaCapacity - math.max(before - cost, missing)
 end
 
 local function refund(id, cost)
@@ -318,23 +465,24 @@ local function refund(id, cost)
   if not at then return end
   at = tonumber(at)
   redis.call('ZREM', LOG, entry)
+  -- What was spent under another rule is already part of the current state.
   if rule.kind == 'token' then
-    -- Tokens that would have overflowed a full bucket do not come back.
-    local refill = cost * perToken(rule)
-    local latest = state.tip == at + refill
-    state.full = math.max(state.full - refill, latest and 0 or state.tip)
+    if at >= state.filled then refundTokens(cost, at) end
   elseif counts(rule, at) then
     state.used = math.max(0, state.used - cost)
   end
-  if rule.quota ~= 'none'
-    and (rule.quota ~= 'reset' or at >= state.applied) then
-    state.balance = math.min(rule.quotaCapacity, state.balance + cost)
+  if rule.quota ~= 'none' and at >= state.quoted then
+    if rule.quota == 'refill' then
+      refundRefills(cost, at)
+    elseif rule.quota == 'manual' or at >= state.applied then
+      state.balance = math.min(rule.quotaCapacity, state.balance + cost)
+    end
   end
 end
 
 local reply = { 1, 0 }
 if operation == 'claim' then
-  local id, cost = ARGV[5], tonumber(ARGV[6])
+  local id, cost = ARGV[6], tonumber(ARGV[7])
   if not redis.call('ZSCORE', LOG, member(id, text(cost))) then
     local at = eligible(cost)
     if at == nil then
@@ -347,14 +495,14 @@ if operation == 'claim' then
     end
   end
 elseif operation == 'record' then
-  for index = 5, #ARGV, 3 do
+  for index = 6, #ARGV, 3 do
     local id, cost = ARGV[index], tonumber(ARGV[index + 1])
     if not redis.call('ZSCORE', LOG, member(id, text(cost))) then
       spend(id, cost, now - math.floor(tonumber(ARGV[index + 2]) * 1000))
     end
   end
 elseif operation == 'refund' then
-  for index = 5, #ARGV, 2 do refund(ARGV[index], tonumber(ARGV[index + 1])) end
+  for index = 3, #ARGV, 2 do refund(ARGV[index], tonumber(ARGV[index + 1])) end
 end
 
 local forgotten = now - REMEMBERED
@@ -388,6 +536,7 @@ end
 local ttl = text(math.ceil(lasts / 1000) + 1)
 redis.call('PEXPIRE', STATE, ttl)
 redis.call('PEXPIRE', LOG, ttl)
+redis.call('PEXPIRE', RULES, ttl)
 return reply
 `,
 );

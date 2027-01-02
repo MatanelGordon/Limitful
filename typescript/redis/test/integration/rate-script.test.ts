@@ -4,9 +4,11 @@ import {
   type Duration,
   type GrantedClaim,
   type SynchronizationClaim,
+  type SynchronizationScope,
   type ThroughputRule,
 } from "limitful";
 import { describe, expect, it } from "vitest";
+import { valueOf } from "../../../main/test/support/synchronization-conformance.js";
 import { VirtualClock } from "../../../main/test/support/virtual-clock.js";
 import { encodeRule } from "../../src/internal/rule-wire.js";
 import { RATE } from "../../src/internal/scripts/rate.js";
@@ -29,6 +31,8 @@ type ThroughputClaim = Extract<
   Readonly<{ type: "throughput" }>
 >;
 
+const LEASE = "45000";
+
 const waitOf = (decision: ClaimDecision): number => {
   if (decision.type === "granted") return 0;
   const { retry } = decision;
@@ -41,18 +45,18 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
   // The time travels in an extra key, so that Redis compiles the script once.
   const source = RATE.source.replace(
     "redis.call('TIME')",
-    () => "{ string.match(KEYS[3], '(%d+):(%d+)$') }",
+    () => "{ string.match(KEYS[4], '(%d+):(%d+)$') }",
   );
 
   /** Runs the real script, with the server clock replaced by `clock`. */
   const scriptAt = (clock: VirtualClock, prefix: string) => {
-    const keys = [`{${prefix}}:rate`, `{${prefix}}:rate:log`];
-    return async (operation: string, epoch: number, ...rest: string[]) => {
+    const keys = ["", ":log", ":rules"].map((end) => `{${prefix}}:rate${end}`);
+    return async (operation: string, ...rest: (string | number)[]) => {
       const now = clock.now();
       const time = `{${prefix}}:${Math.floor(now / 1_000)}:${(now % 1_000) * 1_000}`;
       return (await redis.client.eval(source, {
         keys: [...keys, time],
-        arguments: [operation, String(epoch), ...rest],
+        arguments: [operation, LEASE, ...rest.map(String)],
       })) as [number, number];
     };
   };
@@ -99,10 +103,16 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
   };
   const all = Object.entries(rules);
 
+  type Controller = { id: string; rule: ThroughputRule; epoch: number };
+
   /** Applies the same random history to the script and to the in-memory limit. */
   const compare = async (
     seed: number,
-    pick: (step: number) => [ThroughputRule, number],
+    controllers: readonly Controller[],
+    change?: (
+      step: number,
+      model: SynchronizationScope,
+    ) => Controller | undefined,
   ) => {
     const random = randomFrom(seed);
     const clock = new VirtualClock();
@@ -113,32 +123,37 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     const replies: Promise<unknown>[] = [];
     const expectations: unknown[] = [];
     for (let step = 0; step < 120; step++) {
-      const [rule, epoch] = pick(step);
+      const changed = change?.(step, model);
+      if (changed !== undefined) {
+        replies.push(run("forget", changed.id, changed.epoch - 1));
+        expectations.push(expect.anything());
+      }
       if (random(8) === 0 && granted.length > 0) {
-        // Only starts that did not happen are refunded, and those are recent.
-        const claim = granted.pop() as GrantedClaim;
-        const spent = claim.request as ThroughputClaim;
-        const id = String(spent.identity.reservation);
-        const wire = [encodeRule(spent.rule), "60000"];
-        replies.push(
-          run("refund", spent.epoch, ...wire, id, String(spent.cost)),
-        );
+        const index = random(3) === 0 ? random(granted.length) : -1;
+        const [claim] = granted.splice(index, 1) as [GrantedClaim];
+        const { cost, identity } = claim.request as ThroughputClaim;
+        replies.push(run("refund", identity.reservation, cost));
         expectations.push(expect.anything());
         await model.release(claim, { signal });
       } else {
+        const { epoch, id, rule } = controllers[
+          random(controllers.length)
+        ] as Controller;
+        // More than some rule allows at once is the subject of another test.
         const cost = 1 + random(3);
         const request: SynchronizationClaim = {
           type: "throughput",
-          identity: { controllerId: "c", jobId: "j", reservation: step },
+          identity: { controllerId: id, jobId: "j", reservation: step },
           cost,
           rule,
           epoch,
         };
-        const expected = (await model.claim(request, { signal })).orThrow();
-        const wire = [encodeRule(rule), "60000", String(step), String(cost)];
+        const expected = valueOf(await model.claim(request, { signal }));
         const label = `seed ${seed}, step ${step}, cost ${cost}`;
         replies.push(
-          run("claim", epoch, ...wire).then((reply) => [label, ...reply]),
+          run("claim", id, epoch, encodeRule(rule), step, cost).then(
+            (reply) => [label, ...reply],
+          ),
         );
         expectations.push([
           label,
@@ -152,27 +167,97 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     expect(await Promise.all(replies)).toEqual(expectations);
   };
 
+  const fixed = rules["fixed"] as ThroughputRule;
+  const sliding = rules["sliding"] as ThroughputRule;
+
   // SP-029, RDS-022
   it.each(all)("decides like the in-memory limit: %s", async (_, rule) => {
-    for (const seed of [1, 2, 3]) await compare(seed, () => [rule, 1]);
+    for (const seed of [1, 2, 3]) {
+      await compare(seed, [{ id: "a", rule, epoch: 1 }]);
+    }
   });
 
   // SP-015
-  it("carries spent credits through rule changes like the in-memory limit", async () => {
+  it("follows the strictest rule like the in-memory limit", async () => {
     for (const seed of [4, 5, 6, 7, 8, 9]) {
       const random = randomFrom(seed * 31);
-      let current: [ThroughputRule, number] = [
-        rules["fixed"] as ThroughputRule,
-        1,
-      ];
-      await compare(seed, (step) => {
-        if (step % 15 === 14) {
-          const [, base] = all[random(all.length)] as [string, ThroughputRule];
-          const limit = 3 + random(6);
-          current = [{ ...base, limit }, current[1] + 1];
-        }
-        return current;
+      const controllers = ["a", "b", "c"].map((id) => ({
+        id,
+        rule: fixed,
+        epoch: 1,
+      }));
+      await compare(seed, controllers, (step, model) => {
+        if (step % 9 !== 8) return undefined;
+        const [, base] = all[random(all.length)] as [string, ThroughputRule];
+        const changed = controllers[random(3)] as Controller;
+        changed.rule = { ...base, limit: 3 + random(6) };
+        changed.epoch++;
+        model.forgetRule(changed.id);
+        return changed;
       });
+    }
+  });
+
+  // SP-015
+  it("forgets the rule of a dead controller when its lease ends", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const strict = encodeRule({ ...sliding, limit: 1 });
+    const loose = encodeRule(sliding);
+    expect(await run("claim", "dead", 9, strict, "1", 1)).toEqual([1, 0]);
+    expect(await run("claim", "live", 1, loose, "2", 1)).toEqual([0, 100]);
+    clock.skip(40_000);
+    await run("touch", "live", 1, loose);
+    expect(await run("claim", "live", 1, loose, "3", 1)).toEqual([1, 0]);
+    expect(await run("claim", "live", 1, loose, "4", 1)).toEqual([0, 100]);
+    clock.skip(20_000);
+    await run("touch", "live", 1, loose);
+    clock.skip(100);
+    expect(await run("claim", "live", 1, loose, "5", 5)).toEqual([1, 0]);
+  });
+
+  it("does not lose a newer rule to a call that was overtaken", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const strict = encodeRule({ ...sliding, limit: 1 });
+    await run("claim", "a", 2, strict, "1", 1);
+    await run("claim", "b", 1, encodeRule(sliding), "2", 1);
+    await run("forget", "a", 1);
+    clock.skip(100);
+    expect(await run("claim", "b", 1, encodeRule(sliding), "3", 1)).toEqual([
+      1, 0,
+    ]);
+    expect(await run("claim", "b", 1, encodeRule(sliding), "4", 1)).toEqual([
+      0, 100,
+    ]);
+  });
+
+  it("starts a job that costs more than the strictest rule allows at once", async () => {
+    const quota = {
+      type: "refill",
+      capacity: 2,
+      initialCredits: 2,
+      credits: 1,
+      every: ms(100),
+    } as const;
+    for (const rule of [
+      { ...sliding, limit: 2 },
+      { ...fixed, limit: 2 },
+      { ...sliding, limit: 2, strategy: { type: "token-bucket", capacity: 2 } },
+      { ...sliding, quota },
+    ] satisfies ThroughputRule[]) {
+      const clock = new VirtualClock();
+      const run = scriptAt(clock, redis.prefix());
+      await run("claim", "a", 1, encodeRule(rule), "1", 1);
+      const claim = async (id: string) =>
+        run("claim", "b", 1, encodeRule({ ...sliding, limit: 9 }), id, 6);
+      const [, wait] = await claim("2");
+      expect(wait).toBeGreaterThan(0);
+      clock.skip(wait);
+      expect(await claim("3")).toEqual([1, 0]);
+      // It is paid for with time: six credits at the speed of the rule.
+      const [, pause] = await run("claim", "a", 1, encodeRule(rule), "4", 1);
+      expect(pause).toBeGreaterThanOrEqual(6 * 50);
     }
   });
 });

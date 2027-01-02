@@ -100,7 +100,7 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     });
 
     const keys = await redis.client.keys(`${prefix}:*`);
-    expect(keys).toHaveLength(5);
+    expect(keys).toHaveLength(6);
     for (const key of keys) {
       expect(await redis.client.pTTL(key)).toBeGreaterThan(0);
     }

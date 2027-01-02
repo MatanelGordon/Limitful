@@ -46,6 +46,18 @@ const startProcess = (options: Partial<RedisSynchronizationOptions> = {}) => {
 const claimsOf = (scope = "vendor") =>
   redis.sets.get(`limitful:claims:${scope}`)?.size ?? 0;
 
+/** What the calls of one throughput operation said about each controller. */
+const rulesOf = (operation: "touch" | "forget"): string[][] =>
+  redis.calls
+    .filter(({ args }) => args[0] === operation)
+    .flatMap(({ args }) => {
+      const size = operation === "touch" ? 3 : 2;
+      const operands = args.slice(2);
+      return Array.from({ length: operands.length / size }, (_, index) =>
+        operands.slice(index * size, (index + 1) * size),
+      );
+    });
+
 /** Two processes that know of each other. */
 const startPair = async (
   options: Partial<RedisSynchronizationOptions> = {},
@@ -199,34 +211,67 @@ describe("RedisSynchronization while Redis is healthy", () => {
   });
 
   // SP-012, SP-015
-  it("keeps the newest rule in force only while a controller uses it", async () => {
-    const scope = startProcess().synchronization.scope("rate");
-    const stop = scope.onChange(() => {});
-    await take(scope, throughput(slidingRule(1, 1_000), { epoch: 7 }));
+  it("keeps the newest rule of every open controller in force", async () => {
+    const { scope } = startProcess();
+    const strict = { controllerId: "a", epoch: 7 };
+    await take(scope, throughput(slidingRule(1, 1_000), strict));
+    await ask(scope, throughput(slidingRule(9, 1_000), { controllerId: "b" }));
     // A job that started to ask before the rule changed.
-    await ask(scope, throughput(slidingRule(9, 1_000), { epoch: 6 }));
+    await ask(
+      scope,
+      throughput(slidingRule(9, 1_000), { ...strict, epoch: 6 }),
+    );
     await clock.advance(10_000);
-    expect(touches()).toEqual(["7"]);
-
-    stop();
-    await clock.advance(20_000);
-    expect(touches()).toEqual(["7"]);
-    // The next controller in this process counts its rules from 1 again.
-    scope.onChange(() => {});
-    await take(scope, throughput(slidingRule(9, 1_000), { epoch: 1 }));
-    await clock.advance(10_000);
-    expect(touches()).toEqual(["7", "1"]);
+    expect(rulesOf("touch")).toEqual([
+      [
+        expect.stringMatching(/\|a$/),
+        "7",
+        expect.stringMatching(/^sliding\|1\|/),
+      ],
+      [
+        expect.stringMatching(/\|b$/),
+        "1",
+        expect.stringMatching(/^sliding\|9\|/),
+      ],
+    ]);
   });
 
-  it("lets a new controller replace one that stays open unused", async () => {
-    const scope = startProcess().synchronization.scope("rate");
-    scope.onChange(() => {});
-    await take(scope, throughput(slidingRule(1, 1_000), { epoch: 7 }));
-    await clock.advance(50_000);
-    await take(scope, throughput(slidingRule(9, 1_000), { epoch: 1 }));
+  // SP-015
+  it("tells Redis once that a rule is gone", async () => {
+    const { scope, signals } = startProcess();
+    const old = { controllerId: "a", epoch: 2 };
+    scope.forgetRule("a");
+    await take(scope, throughput(slidingRule(1, 60_000), old));
+    await ask(scope, throughput(slidingRule(9, 60_000), { controllerId: "b" }));
+    scope.forgetRule("a");
+    scope.forgetRule("a");
+    await settle();
+    expect(rulesOf("forget")).toEqual([[expect.stringMatching(/\|a$/), "2"]]);
+    expect(signals.count).toBe(1);
+
+    // An answer that comes late does not bring the rule back.
+    await ask(scope, throughput(slidingRule(1, 60_000), old));
+    expect(redis.calls.at(-1)?.args[3]).toBe("0");
+    await clock.advance(10_000);
+    expect(rulesOf("touch")).toHaveLength(1);
+    await ask(scope, throughput(slidingRule(1, 60_000), { ...old, epoch: 3 }));
     redis.calls.length = 0;
     await clock.advance(10_000);
-    expect(touches()).toEqual(["1"]);
+    expect(rulesOf("touch")).toHaveLength(2);
+  });
+
+  it("leaves a forgotten rule to its lease if Redis is away", async () => {
+    const { events, scope } = startProcess();
+    await take(scope, throughput(slidingRule(1, 60_000)));
+    redis.isDown = true;
+    scope.forgetRule("controller");
+    await settle();
+    expect(events.map(({ type }) => type)).toEqual(["degraded"]);
+    redis.isDown = false;
+    redis.calls.length = 0;
+    await clock.advance(10_000);
+    expect(events.map(({ type }) => type)).toEqual(["degraded", "recovered"]);
+    expect(rulesOf("touch")).toEqual([]);
   });
 
   it("signals after a release if a claim was denied", async () => {
@@ -562,12 +607,6 @@ describe("closing RedisSynchronization", () => {
     expect(await takeAll(scope, () => concurrency(3))).toHaveLength(2);
   });
 });
-
-/** The epochs of the rules that heartbeats kept in force. */
-const touches = () =>
-  redis.calls
-    .filter(({ args }) => args[0] === "touch")
-    .map(({ args }) => args[1]);
 
 const createHealthcheck = () =>
   createRedisHealthcheck({ adapter: redis.adapter(), clock });
