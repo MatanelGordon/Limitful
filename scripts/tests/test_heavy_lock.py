@@ -386,6 +386,16 @@ class SwitchAndCaps(LockCase):
         "shown = {name: os.environ.get(name) for name in names}\n"
         "if hasattr(os, 'sched_getaffinity'): shown['cpus'] = len(os.sched_getaffinity(0))\n"
         "if hasattr(os, 'getpriority'): shown['nice'] = os.getpriority(os.PRIO_PROCESS, 0)\n"
+        "if os.name == 'nt':\n"
+        "    import ctypes\n"
+        "    kernel = ctypes.WinDLL('kernel32')\n"
+        "    kernel.GetCurrentProcess.restype = ctypes.c_void_p\n"
+        "    kernel.GetPriorityClass.argtypes = [ctypes.c_void_p]\n"
+        "    kernel.GetProcessAffinityMask.argtypes = [ctypes.c_void_p] * 3\n"
+        "    me, own, system = kernel.GetCurrentProcess(), ctypes.c_size_t(), ctypes.c_size_t()\n"
+        "    kernel.GetProcessAffinityMask(me, ctypes.byref(own), ctypes.byref(system))\n"
+        "    shown['cpus'] = bin(own.value).count('1')\n"
+        "    shown['priority'] = kernel.GetPriorityClass(me)\n"
         "print(json.dumps(shown))\n"
     )
 
@@ -424,6 +434,8 @@ class SwitchAndCaps(LockCase):
             self.assertEqual(half, shown["cpus"])
         if "nice" in shown:
             self.assertGreaterEqual(shown["nice"], 10)
+        if not POSIX:
+            self.assertEqual(0x4000, shown["priority"])  # below normal
 
     def test_the_caps_can_be_overridden(self):
         shown = self.shown(LIMITFUL_LOCK_JOBS="1", GOMAXPROCS="7", GOFLAGS="-mod=readonly")
