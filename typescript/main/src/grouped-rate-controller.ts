@@ -93,9 +93,9 @@ export interface GroupedRateController<
 /**
  * Creates a controller with a separate limit and queue for each group.
  *
- * With `globalConcurrency`, all groups also share one limit. The call that has
- * waited longest then goes first, and a group that is full does not hold up the
- * others.
+ * With `globalConcurrency`, all groups also share one limit. The call with the
+ * highest priority then goes first, and among equals the one that has waited
+ * longest. A group that is full does not hold up the others.
  */
 export function createGroupedRateController<
   Input extends object,

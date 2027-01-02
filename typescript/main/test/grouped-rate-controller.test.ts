@@ -135,6 +135,75 @@ describe("limits", () => {
     expect(started).toContain(-1);
   });
 
+  // JO-011 with three groups: one that is full for long must not take every fair turn
+  it.each([undefined, 3])(
+    "does not starve a low priority among three groups, globally %s",
+    async (globalConcurrency) => {
+      const clock = new VirtualClock();
+      const one = { concurrency: 1 };
+      const controller = createGroupedRateController({
+        groups: { slow: one, busy: one, other: one },
+        groupBy: ({ tier }: Request) => tier as "slow",
+        globalConcurrency,
+        clock,
+      });
+      const started: number[] = [];
+      const run = controller.wrap(
+        ({ id, tier }: Request) =>
+          new Promise<void>((resolve) => {
+            started.push(id);
+            const time = { slow: 1e9, busy: 10, other: 70 }[tier] ?? 0;
+            clock.setTimer(resolve, time);
+          }),
+      );
+      void run({ id: 1, tier: "slow" });
+      void run({ id: 2, tier: "slow" });
+      void run({ id: 100, tier: "busy" });
+      void run({ id: 101, tier: "busy" }, { priority: -5 });
+      await clock.advance(5);
+      for (let id = 0; id < 400; id++) {
+        void run({ id: 1_000 + id, tier: "busy" }, { priority: 5 });
+        void run({ id: 2_000 + id, tier: "other" });
+      }
+      await clock.advance(1_000);
+      const ofBusy = started.filter(
+        (id) => id === 100 || id === 101 || (id >= 1_000 && id < 2_000),
+      );
+      expect(ofBusy).toHaveLength(101);
+      expect(ofBusy.indexOf(101)).toBeGreaterThan(0);
+      expect(ofBusy.indexOf(101)).toBeLessThanOrEqual(16);
+    },
+  );
+
+  it("still prefers priority in many full groups", async () => {
+    const clock = new VirtualClock();
+    const names = Array.from({ length: 40 }, (_, index) => `g${index}`);
+    const controller = createGroupedRateController({
+      groups: Object.fromEntries(
+        names.map((name) => [name, { concurrency: 1 }]),
+      ),
+      groupBy: ({ tier }: Request) => tier,
+      clock,
+    });
+    const started: boolean[] = [];
+    const run = controller.wrap(
+      ({ id }: Request) =>
+        new Promise<void>((resolve) => {
+          started.push(id === 1);
+          clock.setTimer(resolve, 10);
+        }),
+    );
+    for (const tier of names) {
+      for (let turn = 0; turn < 20; turn++) void run({ id: 0, tier });
+      for (let turn = 0; turn < 20; turn++) {
+        void run({ id: 1, tier }, { priority: 3 });
+      }
+    }
+    await clock.advance(150);
+    const urgent = started.slice(names.length).filter(Boolean).length;
+    expect(urgent / (started.length - names.length)).toBeGreaterThan(0.7);
+  });
+
   it("starts at once in a free group right after a job of it ended", async () => {
     const { controller, run, task } = setup();
     void run(free(1));

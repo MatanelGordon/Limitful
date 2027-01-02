@@ -1,4 +1,4 @@
-import type { Clock } from "../clock.js";
+import type { Clock, ClockTimer } from "../clock.js";
 import type {
   CloseOptions,
   ControllerSnapshot,
@@ -92,8 +92,8 @@ export class Scheduler {
   #drainScheduled = false;
   /** Something ended since queued jobs were last looked at. */
   #isStale = false;
-  /** Waits for other work on the event loop before starting more. */
-  #yielding = false;
+  /** Set while other work on the event loop goes first, before more jobs start. */
+  #pause: ClockTimer | undefined;
   #wakeUp: TimeEntry | undefined;
 
   constructor(options: SchedulerOptions) {
@@ -367,7 +367,6 @@ export class Scheduler {
       !this.#pumping &&
       lane.queued === 0 &&
       lane.waiting.length === 0 &&
-      !this.#yielding &&
       lane.blockedUntil(cost) <= now &&
       this.#options.gate.eligibleAt(lane.index, cost, now) <= now &&
       // Jobs of other lanes may be about to take the capacity that just freed.
@@ -425,7 +424,7 @@ export class Scheduler {
       // A late timer must not let an expired job start.
       this.timers.runDue();
       this.#admitWaiting();
-      if (this.#yielding) return Infinity;
+      if (this.#pause !== undefined) return Infinity;
       const now = this.now;
       const next = this.#order.next(this.lanes, this.#options.gate, now);
       if (next.job === undefined) return next.wakeAt;
@@ -435,9 +434,8 @@ export class Scheduler {
       }
       if (budget-- <= 0) {
         // Its own clock timer: an entry in `timers` would be due at the next pump.
-        this.#yielding = true;
-        this.#options.clock.setTimer(() => {
-          this.#yielding = false;
+        this.#pause = this.#options.clock.setTimer(() => {
+          this.#pause = undefined;
           this.wake();
         }, 0);
         return Infinity;
@@ -448,7 +446,7 @@ export class Scheduler {
 
   #start(job: Job, now: number): void {
     const lane = this.#laneOf(job);
-    this.#order.countStart(job, this.lanes);
+    this.#order.countStart(job, lane);
     job.list?.remove(job);
     if (this.#claims !== undefined) {
       job.stage = "claiming";
@@ -675,6 +673,7 @@ export class Scheduler {
       if (job.settled) return;
       job.stage = "queued";
       lane.restore(job);
+      this.#order.returnTurn(job, lane);
       return;
     }
     job.grant = permission.grant;
@@ -755,6 +754,7 @@ export class Scheduler {
     }
     this.#claims?.disconnect();
     this.timers.clear();
+    this.#pause?.cancel();
     this.#enter("closed");
     this.#closed.settle(succeed(undefined));
   }
