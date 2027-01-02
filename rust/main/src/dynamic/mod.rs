@@ -5,6 +5,8 @@ mod builder;
 mod creation;
 mod policy;
 mod registry;
+mod shutdown;
+mod sweep;
 
 use std::{fmt, future::Future, hash::Hash, sync::Arc, time::Duration};
 
@@ -135,12 +137,38 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// Starts a controller whose groups get the policy `configure_group`
     /// returns for their key.
     ///
-    /// `configure_group` is called once for each group that is created, and
-    /// again for a key whose group was evicted. It is also called, creating
-    /// nothing, when [`can_start_now`](DynamicGroup::can_start_now) or
+    /// `configure_group` is called once for each group that is created: on the
+    /// first submission for a key, and again for a key whose group was evicted.
+    /// A key that it refuses, or whose policy cannot be used, gets no group, so
+    /// it is asked again on that key's every submission. It is also called,
+    /// creating nothing, when [`can_start_now`](DynamicGroup::can_start_now) or
     /// [`estimated_start_at`](DynamicGroup::estimated_start_at) asks about a key
-    /// that has no group. It is called with no lock held, so it must be quick
-    /// and do no I/O, and it must not submit work for the key it is asked about.
+    /// that has no group, and when a shared call
+    /// ([`share_job_by`](crate::Controlled::share_job_by)) is the first to
+    /// reach such a key, to learn which clock the group will read.
+    ///
+    /// It must be quick and do no I/O. It is called with no lock held, so work
+    /// for keys that have a group never waits for it, but other first
+    /// submissions for the same key block their thread until it returns, and
+    /// then use the group it made.
+    ///
+    /// It may use the controller for other keys. A submission made from inside
+    /// it never waits for a group that is being configured, though: for the key
+    /// it is asked about, or for a key that another thread is configuring at
+    /// that moment, the submission is refused with
+    /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration).
+    ///
+    /// Only a key with a usable policy can make an idle group leave: at the
+    /// group limit, a key that is refused, or for which `configure_group`
+    /// panics, evicts nobody.
+    ///
+    /// # Panics
+    ///
+    /// The builder itself does not panic. If `configure_group` panics later,
+    /// the panic reaches the caller whose submission asked it: the future of
+    /// [`run`](Self::run) when it is polled, or
+    /// [`spawn`](DynamicGroup::spawn) itself, which submits at once. No group
+    /// is created, and the controller stays usable.
     ///
     /// It returns a [`RateGroup`] or a [`ThroughputGroup`] whose `max_queued` is
     /// set, or a [`GroupPolicy`]. A closure whose arms return different kinds

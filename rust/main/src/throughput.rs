@@ -511,6 +511,28 @@ impl ThroughputController {
     /// job could no longer start by waiting: it costs more than the new limit,
     /// bucket or quota ever holds, or more than a [`Quota::Reset`] resets to.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{ThroughputController, ThroughputStrategy, ThroughputUpdate, UpdateError};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (second, strategy) = (Duration::from_secs(1), ThroughputStrategy::FixedWindow);
+    /// let pace = ThroughputController::builder(100, second, strategy).build()?;
+    ///
+    /// // The provider raised the limit. A new controller is at generation 1.
+    /// let raised = ThroughputUpdate::new(200, second, strategy).expected_generation(1);
+    /// assert_eq!(pace.update(raised.clone()).await?, 2);
+    ///
+    /// // The same update again was made for a generation that is gone.
+    /// let stale = pace.update(raised).await;
+    /// assert_eq!(stale, Err(UpdateError::StaleGeneration { current: 2 }));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Cancel safety
     ///
     /// The change is made in the first poll, so a dropped future that was never
@@ -576,7 +598,41 @@ impl ThroughputController {
     ///
     /// # Errors
     ///
-    /// Every error leaves the balance as it was.
+    /// Every error leaves the balance as it was:
+    ///
+    /// - [`QuotaAdjustmentError::NoQuota`]: the controller has no quota.
+    /// - [`QuotaAdjustmentError::InsufficientBalance`]:
+    ///   [`QuotaAdjustment::Subtract`] asked for more than the balance holds.
+    /// - [`QuotaAdjustmentError::Closed`]: the controller is closed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{Quota, QuotaAdjustment, QuotaAdjustmentError};
+    /// use limitful::{ThroughputController, ThroughputStrategy};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let prepaid = Quota::Manual {
+    ///     capacity: 1_000,
+    ///     initial_credits: 0,
+    /// };
+    /// let strategy = ThroughputStrategy::FixedWindow;
+    /// let sms = ThroughputController::builder(10, Duration::from_secs(1), strategy)
+    ///     .quota(prepaid)
+    ///     .build()?;
+    ///
+    /// // The customer bought 500 messages.
+    /// assert_eq!(sms.adjust_quota(QuotaAdjustment::Add(500)).await?, 500);
+    ///
+    /// // `Subtract` takes all of it or nothing.
+    /// let refund = sms.adjust_quota(QuotaAdjustment::Subtract(600)).await;
+    /// assert_eq!(refund, Err(QuotaAdjustmentError::InsufficientBalance { balance: 500 }));
+    /// assert_eq!(sms.snapshot().quota_balance, Some(500));
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Cancel safety
     ///
@@ -757,7 +813,18 @@ impl ThroughputBuilder {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Invalid`] names the first option that cannot be used.
+    /// [`ConfigError::Invalid`] names the first option that cannot be used:
+    ///
+    /// - a `limit` of zero;
+    /// - a `per` of zero, or one too long to count in nanoseconds (about 584
+    ///   years);
+    /// - a token bucket with a `capacity` of zero, or with more
+    ///   [`Start::Tokens`] than its `capacity`;
+    /// - a `minimum_start_spacing`, a timeout or a grace period of zero;
+    /// - a quota with a `capacity`, `credits` or `every` of zero, or with a
+    ///   starting balance above its `capacity`;
+    /// - `pre_admission_timeout` with `Overflow::Reject`, under which nobody
+    ///   waits.
     pub fn build(self) -> Result<ThroughputController, ConfigError> {
         self.credits.check()?;
         self.queue.check()?;

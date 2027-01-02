@@ -20,7 +20,7 @@ are cheap `Clone` handles, work runs inline in your task (borrowing works, no
 
 ```toml
 [dependencies]
-limitful = "1"
+limitful = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 

@@ -1,0 +1,136 @@
+//! Closing a dynamic controller: every group is told, and the last one to
+//! finish closes the controller.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+};
+
+use asyncband::completion::Completer;
+use tokio::time::Instant;
+
+use super::registry::{Creation, Group, Owner};
+use crate::{ControllerState, DynamicKey, Shutdown};
+
+/// What the end of a shutdown leaves to be done with no lock held.
+struct Finished<K> {
+    closer: Option<Completer<()>>,
+    /// The groups, to be dropped with whatever their policies owned.
+    groups: HashMap<K, Group>,
+    /// The controller's hold on itself. It goes last: nothing may use the
+    /// controller after it.
+    keep: Option<Arc<Owner<K>>>,
+}
+
+impl<K: DynamicKey> Owner<K> {
+    /// Begins shutdown in every group and returns at once.
+    pub(super) fn close(&self, mode: Shutdown) {
+        let now = self.config.clock.now();
+        let (engines, finished) = {
+            let mut guard = self.creation();
+            let creation = &mut *guard;
+            let phase = self.live().phase;
+            let (target, first) = match (phase, mode) {
+                (ControllerState::Created | ControllerState::Running, Shutdown::Drain) => {
+                    (ControllerState::Draining, true)
+                }
+                (ControllerState::Created | ControllerState::Running, Shutdown::CancelPending) => {
+                    (ControllerState::Cancelling, true)
+                }
+                (ControllerState::Draining, Shutdown::CancelPending) => {
+                    (ControllerState::Cancelling, false)
+                }
+                _ => return,
+            };
+            // No group is added from here on: that needs the lock held here,
+            // and finds the new phase.
+            let engines: Vec<_> = {
+                let live = self.live();
+                let groups = live.groups.values();
+                groups.map(|group| Arc::clone(&group.engine)).collect()
+            };
+            if target == ControllerState::Cancelling {
+                // The children are told one after the other, and a slot that one
+                // gives back must not start a job in the next. So all of them stop
+                // starting first, and a start that was under way is over, and
+                // announced, before the shutdown is.
+                self.cancelling.store(true, Ordering::SeqCst);
+                for engine in &engines {
+                    engine.settle();
+                }
+            }
+            self.enter(target, now);
+            let nothing_to_wait_for = first && engines.is_empty();
+            if first && !nothing_to_wait_for {
+                creation.closing = engines.len();
+                // Jobs hold their child, not the controller. It stays until the
+                // last child has reported, so that the end is announced even if
+                // the application lets go of every handle first.
+                creation.keep = self.me.upgrade();
+            }
+            let finished = nothing_to_wait_for.then(|| self.finish(creation, now));
+            (engines, finished)
+        };
+        // Each child tells `child_closed` when it is done, perhaps during this call.
+        for engine in engines {
+            engine.close(mode);
+        }
+        self.end(finished);
+    }
+
+    /// A child finished its shutdown. The last one closes the controller.
+    pub(super) fn child_closed(&self) {
+        let now = self.config.clock.now();
+        let finished = {
+            let mut guard = self.creation();
+            let creation = &mut *guard;
+            match creation.closing.checked_sub(1) {
+                Some(0) => Some(self.finish(creation, now)),
+                Some(left) => {
+                    creation.closing = left;
+                    None
+                }
+                None => None,
+            }
+        };
+        self.end(finished);
+    }
+
+    pub(super) async fn closed(&self) {
+        // The completer lives in `self`, so it cannot be abandoned while we wait.
+        let _ = self.closed.wait().await;
+    }
+
+    /// Every child has closed. Call it with `creation` held and `live` not.
+    fn finish(&self, creation: &mut Creation<K>, now: Instant) -> Finished<K> {
+        self.enter(ControllerState::Closed, now);
+        creation.closing = 0;
+        creation.sweep.clear();
+        creation.throughput_groups = 0;
+        creation.rate_slots = 0;
+        Finished {
+            closer: creation.closer.take(),
+            groups: std::mem::take(&mut self.live_mut().groups),
+            keep: creation.keep.take(),
+        }
+    }
+
+    /// Delivers what a step of the shutdown announced and, if it was the last
+    /// step, resolves `closed()`. Call it with no lock held.
+    fn end(&self, finished: Option<Finished<K>>) {
+        let (closer, groups, keep) = match finished {
+            Some(finished) => (finished.closer, Some(finished.groups), finished.keep),
+            None => (None, None, None),
+        };
+        drop(groups);
+        if let Some(closer) = closer {
+            // Behind the last event, so that `closed()` resolves only once the
+            // listeners have seen everything, whichever thread delivers.
+            self.config.hub.push_then(move || {
+                let _ = closer.complete(());
+            });
+        }
+        self.config.hub.deliver();
+        drop(keep);
+    }
+}

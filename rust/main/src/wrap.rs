@@ -296,9 +296,10 @@ where
     ///
     /// # Errors
     ///
-    /// As [`RateController::run`](crate::RateController::run), and
-    /// [`Error::AlreadyQueued`](crate::Error::AlreadyQueued) from a wrapper
-    /// with [`deduplicate_by`](Controlled::deduplicate_by).
+    /// The future resolves to what the controller's `run` resolves to. After
+    /// [`deduplicate_by`](Self::deduplicate_by) it also resolves to
+    /// [`Error::AlreadyQueued`](crate::Error::AlreadyQueued) while a job with
+    /// the same key is queued.
     pub fn call(&self, input: I) -> Run<Call<I, F, Fut>> {
         self.call_with(input, JobOptions::new())
     }
@@ -307,7 +308,10 @@ where
     ///
     /// # Errors
     ///
-    /// As [`call`](Self::call).
+    /// Like [`call`](Self::call). Options the controller cannot honor resolve
+    /// to [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions), and a
+    /// deadline that cannot be met to
+    /// [`Error::DeadlineUnreachable`](crate::Error::DeadlineUnreachable).
     pub fn call_with(&self, input: I, options: JobOptions) -> Run<Call<I, F, Fut>> {
         let request = self.request(&input, options);
         let work = Call::new(Arc::clone(&self.f), input);
@@ -317,6 +321,10 @@ where
     /// Calls the function as a task of its own. The job is submitted before
     /// this returns, and the function is called in that task when the job
     /// starts, so the function and its input must be `Send + 'static`.
+    ///
+    /// # Errors
+    ///
+    /// The [`JobHandle`] resolves to what [`call`](Self::call) resolves to.
     ///
     /// # Panics
     ///
@@ -333,6 +341,11 @@ where
     }
 
     /// [`spawn`](Self::spawn) with job options.
+    ///
+    /// # Errors
+    ///
+    /// The [`JobHandle`] resolves to what [`call_with`](Self::call_with)
+    /// resolves to.
     ///
     /// # Panics
     ///
