@@ -282,12 +282,15 @@ export class ClaimDesk {
     this.#tell("disconnect", this.#stopListening);
   }
 
-  #tell(operation: "forget-rule" | "disconnect", call: () => void): void {
+  #tell(operation: "forget-rule" | "disconnect", call: () => unknown): void {
+    const fail = (error: unknown): void => this.#fail(operation, error);
     this.#effects.push(() => {
       try {
-        call();
+        // A type check lets an async method pass for a `void` one.
+        const returned = call();
+        if (returned instanceof Promise) returned.catch(fail);
       } catch (error) {
-        this.#fail(operation, error);
+        fail(error);
       }
     });
   }

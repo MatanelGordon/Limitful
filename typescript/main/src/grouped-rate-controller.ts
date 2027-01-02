@@ -15,6 +15,7 @@ import {
   readQueueOptions,
 } from "./internal/options.js";
 import { readScope } from "./internal/synchronization/read-scope.js";
+import { textOf } from "./internal/user-values.js";
 import {
   requireFunction,
   requireInteger,
@@ -171,7 +172,7 @@ export function createGroupedRateController<
         }
         return (
           laneByName.get(group as string) ??
-          fallback ?? { type: "unmatched-group", jobId, group: String(group) }
+          fallback ?? { type: "unmatched-group", jobId, group: textOf(group) }
         );
       },
       laneOf: (call) => laneByName.get((call as GroupAdmission<Group>).group),

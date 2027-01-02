@@ -26,6 +26,7 @@ import { cancelled } from "./outcomes.js";
 import type { CallIdentity } from "./reporter.js";
 import type { Scheduler } from "./scheduler.js";
 import { createAbortCallbacks } from "./shared-signals.js";
+import { textOf } from "./user-values.js";
 import { requireFunction } from "./validate.js";
 
 /** The queue one call goes to. */
@@ -381,7 +382,7 @@ function readDuplicatePolicy<Input extends object>(
           ? { ok: true, value }
           : { ok: false, reason: `${option} must return a string.` };
       } catch (error) {
-        return { ok: false, reason: `${option} threw: ${String(error)}` };
+        return { ok: false, reason: `${option} threw: ${textOf(error)}` };
       }
     },
   };
