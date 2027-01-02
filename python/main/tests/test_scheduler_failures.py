@@ -11,8 +11,8 @@ from typing import Any, cast
 import pytest
 from _core_helpers import Bench, Rig, clean_loop, finished  # noqa: F401
 
-from limitful import RateController, TimedOutError
-from limitful._scheduler import ConcurrencyGate, Job, QueueSettings
+from limitful import QueueFullError, RateController, TimedOutError
+from limitful._scheduler import ConcurrencyGate, Job, Query, QueueSettings
 from limitful.testing import ManualClock, settle
 
 
@@ -101,4 +101,32 @@ async def test_a_raising_starter_fails_its_job_and_frees_the_gates(clock: Manual
         await rig.calls[0]
     assert (scheduler.queued, gate.in_use, scheduler.idle) == (0, 0, True)
     assert [event.outcome for event in finished(rig.events.events)] == ["failed"]
+    await rig.close()
+
+
+async def test_reserved_jobs_do_not_fill_the_queue_while_slots_are_free(
+    clock: ManualClock,
+) -> None:
+    claimed: list[Job] = []
+    rig = Rig(clock)
+    gate = ConcurrencyGate(5)
+    scheduler = rig.scheduler(
+        "q", gate, settings=QueueSettings(max_queued=2), starter=claimed.append
+    )
+    bench = Bench()
+    for n in range(5):
+        assert scheduler.can_start_now(Query())
+        rig.submit(scheduler, partial(bench.job, str(n)))
+    assert scheduler.queued == 5
+    for n in range(2):
+        rig.submit(scheduler, partial(bench.job, f"ready{n}"))
+    assert not scheduler.can_start_now(Query())  # and the next one is refused
+    with pytest.raises(QueueFullError):
+        rig.submit(scheduler, partial(bench.job, "over"))
+    bench.release_all()
+    for _ in range(8):  # each round launches what the freed slots reserved
+        for job in list(claimed):
+            scheduler.launch(job)
+        await settle()
+    assert (scheduler.queued, scheduler.in_flight) == (0, 0)
     await rig.close()

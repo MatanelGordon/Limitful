@@ -153,8 +153,10 @@ class Scheduler:
 
     def can_start_now(self, query: Request) -> bool:
         """Whether a submission would start at once. Reserves nothing."""
-        if not self._accepting or self._ready.has_ahead(query.priority):
+        if not self._accepting or self._waiting or self._ready.has_ahead(query.priority):
             return False
+        if len(self._ready) >= self.settings.max_queued:
+            return False  # it would be refused, or held outside the queue
         gates = (*self._dispatcher.gates, *self.gates)
         return first_refusal(gates, query, self._clock.now()) is None
 
@@ -217,13 +219,15 @@ class Scheduler:
                 "deadline-unreachable",
                 DeadlineUnreachableError(source=self.source),
             )
-        if self._waiting or self.queued >= self.settings.max_queued:
+        # Only ready jobs fill the queue. A reserved one already holds its capacity,
+        # so the total stays within `max_queued` plus what the gates grant.
+        if self._waiting or len(self._ready) >= self.settings.max_queued:
             # An expired entry may still hold a place, and waiters go in first.
             self._dispatcher.touch(self)
             self._dispatcher.pump_changed()
             if not self._accepting:
                 self._refuse_closed(task_name, job_id)  # a listener of that pump closed us
-        direct = not self._waiting and self.queued < self.settings.max_queued
+        direct = not self._waiting and len(self._ready) < self.settings.max_queued
         if direct:
             self._enqueue(job, now)
         else:
@@ -303,7 +307,7 @@ class Scheduler:
     def admit_waiting(self) -> list[Job]:
         """Move waiting callers into free places and return those admitted."""
         admitted: list[Job] = []
-        while self._waiting and self.queued < self.settings.max_queued:
+        while self._waiting and len(self._ready) < self.settings.max_queued:
             job = next(iter(self._waiting))
             now = self._clock.now()
             if (stage := self._overdue(job, now)) is not None:
