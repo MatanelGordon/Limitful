@@ -56,6 +56,8 @@ export type SchedulerOptions = Readonly<{
   gate: Gate;
   lanes: readonly LaneOptions[];
   events: EventHub<Readonly<{ type: string }>>;
+  /** Given to schedulers whose events and tasks must keep one common order. */
+  effects?: Effects | undefined;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
   /** What each start and end is announced as, next to the common events. */
@@ -81,7 +83,7 @@ export class Scheduler {
   /** Due times of this controller. All of them share one clock timer. */
   readonly timers: TimeQueue;
   readonly #options: SchedulerOptions;
-  readonly #effects = new Effects();
+  readonly #effects: Effects;
   readonly #order = new StartOrder();
   readonly #running = new Set<Job>();
   readonly #reporter: Reporter;
@@ -108,6 +110,7 @@ export class Scheduler {
 
   constructor(options: SchedulerOptions) {
     this.#options = options;
+    this.#effects = options.effects ?? new Effects();
     this.#reporter = new Reporter(
       options.controllerId,
       () => options.clock.now(),
@@ -637,6 +640,10 @@ export class Scheduler {
     for (const lane of this.lanes) {
       while (lane.hasRoom && lane.waiting.first !== undefined) {
         const job = lane.waiting.first;
+        if (job.isAborted) {
+          this.#cancel(job, "caller");
+          continue;
+        }
         lane.waiting.remove(job);
         this.timers.remove(job.timer);
         job.timer = undefined;

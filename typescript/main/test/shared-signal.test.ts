@@ -95,3 +95,77 @@ describe.each([
     expect(source.snapshot().totals.cancelled).toBe(4);
   });
 });
+
+/** Six calls that share two jobs, of which one runs. */
+const setupSharers = () => {
+  const controller = createRateController({
+    concurrency: 1,
+    clock: new VirtualClock(),
+  });
+  const task = new ManualTask();
+  const run = controller.wrap(task.run, {
+    shareJobBy: ({ id }) => String(Math.floor(id / 3)),
+  });
+  const shared = countedSignal();
+  const { signal } = shared;
+  return {
+    controller,
+    results: [0, 1, 2, 3, 4, 5].map((id) => run(item(id), { signal })),
+    shared,
+    task,
+  };
+};
+
+describe("one signal for many callers of shared jobs", () => {
+  it("has one listener, which leaves with the last caller", async () => {
+    const { results, shared, task } = setupSharers();
+    expect(shared.added()).toBe(1);
+    task.succeed(0);
+    await settle();
+    expect(shared.removed()).toBe(0);
+    task.succeed(3);
+    expect((await Promise.all(results)).every((it) => it.ok)).toBe(true);
+    expect(shared.removed()).toBe(1);
+  });
+
+  // INV-7
+  it("cancels every caller, and a job with its last one", async () => {
+    const { controller, results, shared, task } = setupSharers();
+    shared.abort.abort("enough");
+    for (const [id, result] of (await Promise.all(results)).entries()) {
+      expect(result).toMatchObject({
+        error: {
+          type: "cancelled",
+          reason: "caller",
+          stage: id < 3 ? "executing" : "queued",
+        },
+      });
+    }
+    expect(controller.snapshot().totals.cancelled).toBe(2);
+    expect(task.started).toEqual([0]);
+    expect(shared.removedAfterAbort()).toBe(0);
+  });
+
+  it("leaves out callers that are gone once their turn comes", async () => {
+    const { controller, results, shared } = setupSharers();
+    controller.subscribe((event) => {
+      if (event.type === "job-finished") {
+        void controller.close({ mode: "cancel-pending" });
+      }
+    });
+    shared.abort.abort();
+    expect(
+      (await Promise.all(results)).map((it) =>
+        it.ok || it.error.type !== "cancelled" ? it : it.error.reason,
+      ),
+    ).toEqual([
+      "caller",
+      "caller",
+      "caller",
+      "shutdown",
+      "shutdown",
+      "shutdown",
+    ]);
+    expect(controller.snapshot().totals.cancelled).toBe(2);
+  });
+});

@@ -23,17 +23,23 @@ export class Effects {
     this.flush();
   }
 
+  /** Runs all effects, also after one that throws, which only a broken clock makes it do. */
   flush(): void {
     if (this.#flushing || this.#changes > 0) return;
     this.#flushing = true;
-    try {
-      while (this.#pending.length > 0) {
-        const batch = this.#pending;
-        this.#pending = [];
-        for (const effect of batch) effect();
+    const failures: unknown[] = [];
+    while (this.#pending.length > 0) {
+      const batch = this.#pending;
+      this.#pending = [];
+      for (const effect of batch) {
+        try {
+          effect();
+        } catch (error) {
+          failures.push(error);
+        }
       }
-    } finally {
-      this.#flushing = false;
     }
+    this.#flushing = false;
+    if (failures.length > 0) throw failures[0];
   }
 }

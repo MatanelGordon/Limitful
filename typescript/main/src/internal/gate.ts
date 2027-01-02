@@ -23,7 +23,9 @@ export interface Gate {
   release(lane: number, cost: number): void;
   /**
    * A copy of the current state to try starts on. Left out if starts do not
-   * depend on time. `atCeiling` uses the highest limit adaptation may ever set.
+   * depend on time. `atCeiling` uses the highest limit adaptation may ever set,
+   * and only has to tell the earliest time at which a job could start. Without
+   * it, undefined means that the time cannot be told.
    */
-  trial?(now: number, atCeiling?: boolean): GateTrial;
+  trial?(now: number, atCeiling?: boolean): GateTrial | undefined;
 }

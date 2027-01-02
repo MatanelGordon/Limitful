@@ -39,6 +39,12 @@ export type PolicySource = Readonly<{
   policyOf: (key: string) => GroupPolicy;
 }>;
 
+/** Settings of the controller that the policy of a group is compared with. */
+type Surroundings = Readonly<{
+  globalConcurrency: number | undefined;
+  idleTimeToLive: Duration;
+}>;
+
 /** Reads `configureGroup`. A table is checked and copied at once, a function is kept. */
 export function readPolicySource<Input extends object, Key extends string>(
   {
@@ -48,7 +54,7 @@ export function readPolicySource<Input extends object, Key extends string>(
     DynamicGroupControllerOptions<Input, Key>,
     "configureGroup" | "unknownGroup"
   >,
-  globalConcurrency: number | undefined,
+  surroundings: Surroundings,
 ): PolicySource {
   if (!Array.isArray(configureGroup)) {
     requireFunction("configureGroup, if it is not a table,", configureGroup);
@@ -61,7 +67,7 @@ export function readPolicySource<Input extends object, Key extends string>(
     return {
       warnings: [],
       has: () => true,
-      policyOf: (key) => readGroupPolicy(resolve(key), "", globalConcurrency),
+      policyOf: (key) => readGroupPolicy(resolve(key), "", surroundings),
     };
   }
   if (unknownGroup !== undefined && unknownGroup.type !== "reject") {
@@ -84,10 +90,7 @@ export function readPolicySource<Input extends object, Key extends string>(
     if (table.has(key)) {
       throw new TypeError(`configureGroup lists "${key}" more than once.`);
     }
-    table.set(
-      key,
-      readGroupPolicy(row.config, `${path}config.`, globalConcurrency),
-    );
+    table.set(key, readGroupPolicy(row.config, `${path}config.`, surroundings));
   }
   return {
     warnings: Array.from(table.values(), (it) => it.warnings).flat(),
@@ -112,7 +115,7 @@ const THROUGHPUT_ONLY = [
 function readGroupPolicy(
   given: unknown,
   path: string,
-  globalConcurrency = Infinity,
+  { globalConcurrency = Infinity, idleTimeToLive }: Surroundings,
 ): GroupPolicy {
   if (typeof given !== "object" || given === null) {
     throw new TypeError(
@@ -162,8 +165,29 @@ function readGroupPolicy(
             },
           ]
         : []),
+      ...(limit.type === "throughput"
+        ? outlivingWarnings(limit.rule, idleTimeToLive, path)
+        : []),
     ],
   };
+}
+
+/** Warnings about starts that count for longer than an idle group is meant to live. */
+function outlivingWarnings(
+  { per, quota }: ThroughputRule,
+  idleTimeToLive: Duration,
+  path: string,
+): readonly ConfigurationWarning[] {
+  const periods = [
+    ["per", per],
+    ["quota.every", quota?.type === "manual" ? 0 : (quota?.every ?? 0)],
+  ] as const;
+  return periods
+    .filter(([, period]) => period > idleTimeToLive)
+    .map(([option, period]) => ({
+      code: "group-outlives-idle-time",
+      message: `${path}${option} is ${period} ms, which is longer than idleTimeToLive, ${idleTimeToLive} ms. An idle group is kept until its past starts no longer count, and takes one of the maxActiveGroups until then.`,
+    }));
 }
 
 function readLimit(

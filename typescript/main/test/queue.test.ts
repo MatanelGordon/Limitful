@@ -128,6 +128,34 @@ describe("queue and admission", () => {
     expect(task.started).toEqual([1, 2]);
   });
 
+  // QA-007
+  it("does not queue a waiting caller whose signal has aborted", async () => {
+    const { controller, run, task } = setup({
+      maxQueued: 1,
+      overflow: wait(5),
+    });
+    const { events } = recordEvents(controller);
+    const [first, second] = [new AbortController(), new AbortController()];
+    // Makes room, and looks at the queue, before the controller hears of it.
+    second.signal.addEventListener("abort", () => {
+      first.abort();
+      void run(item(4), { id: "4" });
+    });
+    void run(item(1), { id: "1" });
+    void run(item(2), { id: "2", signal: first.signal });
+    const waiting = run(item(3), { id: "3", signal: second.signal });
+    second.abort();
+    expect(await waiting).toMatchObject({
+      error: { type: "cancelled", stage: "pre-admission", reason: "caller" },
+    });
+    expect(
+      events.flatMap((it) => (it.type === "job-queued" ? it.jobId : [])),
+    ).toEqual(["2", "4"]);
+    task.succeed(1);
+    await settle();
+    expect(task.started).toEqual([1, 4]);
+  });
+
   // QA-008: an expired queue wait removes the job for good
   // QA-012, JO-021: every job ends exactly once
   it("times out a queued job exactly at its deadline", async () => {

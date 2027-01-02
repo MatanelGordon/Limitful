@@ -2,6 +2,7 @@ import type { Gate } from "../gate.js";
 import { Heap, type HeapEntry } from "../heap.js";
 import type { Lane } from "../lane.js";
 import type { Scheduler } from "../scheduler.js";
+import type { GateTrial } from "../start-order.js";
 
 /** Every eighth slot goes to the group with the oldest job, so none starves. */
 const FAIR_TURN_INTERVAL = 8;
@@ -190,6 +191,18 @@ export class Member implements Gate {
     if (this.#limit.isTurnOf(this)) return at;
     this.#limit.enter(this);
     return Infinity;
+  }
+
+  /** When a slot will be free is not known, so the own limit only gives the earliest time. */
+  trial(now: number, atCeiling?: boolean): GateTrial | undefined {
+    const trial = atCeiling ? this.#policy.trial?.(now, true) : undefined;
+    return (
+      trial && {
+        isLowerBound: true,
+        eligibleAt: (cost, at) => trial.eligibleAt(cost, at),
+        spend: (cost, at) => trial.spend(cost, at),
+      }
+    );
   }
 
   reserve(lane: number, cost: number, now: number): void {

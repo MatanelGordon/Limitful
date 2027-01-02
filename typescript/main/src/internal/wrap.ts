@@ -40,6 +40,8 @@ export type Refusal = Readonly<{ ok: false; error: CallError }>;
 /** Where one call belongs. It is found once per call and opened when the call is submitted. */
 export type Route = Readonly<{
   ok: true;
+  /** The name of the group, where there are groups. */
+  group?: string | undefined;
   open: () => Destination | Refusal;
   /** The queue's room, or undefined if submitting is the way to find out. */
   room: () => RoomSource | undefined;
@@ -113,8 +115,9 @@ function control<
 
   const submit = (call: Call): void => {
     const { id, input } = call;
+    let group: string | undefined;
     const refuse = (error: CallError): void => {
-      host.report({ id, name }, error);
+      host.report({ id, name, group }, error);
       call.onLeftQueue?.();
       call.settle({ ok: false, error });
     };
@@ -125,6 +128,7 @@ function control<
       return refuse(libraryError({ type: "controller-closed", jobId: id }));
     }
     const route = call.route ?? host.route(input, id);
+    group = groupOf(route);
     if (!route.ok) return refuse(route.error);
     // Selectors are user code. None may run between opening a queue and submitting to it.
     const key = keyOf?.read(input as Readonly<Input>);
@@ -184,7 +188,7 @@ function control<
       key: `${lane}:${key.value}`,
       id,
       name,
-      group: scheduler.lanes[lane]?.options.group,
+      group,
       lane,
       options: call.options,
       scheduler,
@@ -236,7 +240,9 @@ function control<
           submit({ ...entry, options: shared, onLeftQueue }),
         abandon: (entry, reason) => {
           const error = cancelled(entry.id, "pre-admission", reason);
-          host.report({ id: entry.id, name }, error);
+          entry.route ??= host.route(entry.input, entry.id);
+          const group = groupOf(entry.route);
+          host.report({ id: entry.id, name, group }, error);
           entry.settle({ ok: false, error });
         },
       },
@@ -262,6 +268,12 @@ function control<
     mapWithIds,
     acceptsPriority: keyOf?.mode !== "share",
   });
+}
+
+/** The group a call belongs to, also if it cannot go there. */
+function groupOf(route: Route | Refusal): string | undefined {
+  if (route.ok) return route.group;
+  return "group" in route.error ? route.error.group : undefined;
 }
 
 const metadata = ({ cost, priority, signal, startDeadline }: CallOptions) => ({

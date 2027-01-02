@@ -73,11 +73,14 @@ export function createScheduledController<
   const { scheduler } = enforced;
   const maxCost = (): number | undefined => limit.maxCost?.();
   const { router } = options;
-  const routes = scheduler.lanes.map(({ index, room }): Route => ({
-    ok: true,
-    open: () => ({ ok: true, scheduler, lane: index, maxCost: maxCost() }),
-    room: () => room,
-  }));
+  const routes = scheduler.lanes.map(
+    ({ index, options: { group }, room }): Route => ({
+      ok: true,
+      group,
+      open: () => ({ ok: true, scheduler, lane: index, maxCost: maxCost() }),
+      room: () => room,
+    }),
+  );
   const host: Host = {
     createJobId: createIdSource("job"),
     accepting: () => scheduler.accepting,

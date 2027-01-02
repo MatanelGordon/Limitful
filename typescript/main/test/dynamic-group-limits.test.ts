@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { milliseconds } from "../src/index.js";
+import {
+  type DynamicThroughputGroup,
+  milliseconds,
+  seconds,
+  startWithin,
+} from "../src/index.js";
+import { manualPolicy } from "./support/adaptive.js";
 import {
   call,
   perSecond,
@@ -213,6 +219,61 @@ describe("the limit across groups", () => {
     });
     await Promise.all([1, 2, 3, 4].map((id) => run(call(id, `t${id}`))));
     expect(started).toEqual([1, 2, 3, 4]);
+  });
+});
+
+const slow = (): DynamicThroughputGroup => ({
+  ...perSecond(1),
+  per: seconds(10),
+});
+const within = (ms: number) => ({
+  startDeadline: startWithin(milliseconds(ms)),
+});
+
+describe("a start deadline under the limit across groups", () => {
+  // DGC-018, DGC-032
+  it.each<[string, () => DynamicThroughputGroup]>([
+    ["plain", slow],
+    ["adaptive", () => ({ ...slow(), adaptive: manualPolicy().policy })],
+  ])(
+    "is refused at once if the %s group itself cannot meet it",
+    async (_, configureGroup) => {
+      const { controller, run, task } = setup({
+        configureGroup,
+        globalConcurrency: 5,
+      });
+      void run(call(1));
+      const unreachable = { error: { type: "deadline-unreachable" } };
+      expect(await run(call(2), within(9_999))).toMatchObject(unreachable);
+      // When a slot is free by then is not known, so there is no estimate.
+      expect(controller.estimateStart({ group: "a" }).type).toBe("unknown");
+      void run(call(3));
+      expect(await run(call(4), within(19_999))).toMatchObject(unreachable);
+      void run(call(5), within(20_001));
+      expect(controller.snapshot().queued).toBe(2);
+      expect(task.started).toEqual([1]);
+    },
+  );
+
+  it("is not refused if a call ahead may still leave the queue", async () => {
+    const { clock, run, task } = setup({
+      configureGroup: (key) => (key === "a" ? slow() : rate()),
+      globalConcurrency: 1,
+    });
+    void run(call(1));
+    task.succeed(1);
+    await settle();
+    void run(call(2, "b"));
+    // It could start after 10 s, but "b" has the only slot until 12 s.
+    const leaving = run(call(3), within(11_000));
+    const last = run(call(4), within(15_000));
+    await clock.advance(12_000);
+    expect(await leaving).toMatchObject({ error: { type: "timed-out" } });
+    task.succeed(2);
+    await settle();
+    expect(task.started).toEqual([1, 2, 4]);
+    task.succeed(4);
+    expect((await last).ok).toBe(true);
   });
 });
 

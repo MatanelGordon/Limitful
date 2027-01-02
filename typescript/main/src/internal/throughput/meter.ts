@@ -104,12 +104,15 @@ export class ThroughputMeter {
 
   /** When a new meter for the same rule would allow nothing that this one does not. */
   freshAt(now: number): number {
-    const quota = this.rule.quota;
-    const initial =
+    const { quota, strategy } = this.rule;
+    const initialCredits =
       quota?.type === "reset" ? quota.credits : (quota?.initialCredits ?? 0);
+    const initialTokens =
+      (strategy.type === "token-bucket" ? strategy.initialTokens : undefined) ??
+      this.#strategy.maxCost;
     return Math.max(
-      this.#strategy.eligibleAt(this.#strategy.maxCost, now),
-      this.#quota?.eligibleAt(initial, now) ?? -Infinity,
+      this.#strategy.eligibleAt(initialTokens, now),
+      this.#quota?.eligibleAt(initialCredits, now) ?? -Infinity,
       this.#pacedUntil,
       this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
     );
