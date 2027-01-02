@@ -669,3 +669,72 @@ async def test_a_callers_own_controller_is_accepted_and_runs_the_batch(
 
 async def test_a_run_whose_signature_cannot_be_read_is_accepted(kind: Kind) -> None:
     make(kind, Batch(), clock=ManualClock(), controller=_unreadable_signature())
+
+
+class _UnreadableRun:
+    """`run` can be called, but reading its signature fails."""
+
+    name = "unreadable-run"
+
+    @property
+    def __signature__(self) -> object:
+        raise NameError("name 'Callable' is not defined")
+
+    async def __call__(self, fn: Callable[[], Awaitable[T]], /) -> T:
+        return await fn()
+
+
+async def test_a_signature_that_fails_to_read_does_not_fail_construction(kind: Kind) -> None:
+    controller = SimpleNamespace(name="unreadable", run=_UnreadableRun())
+
+    make(kind, Batch(), clock=ManualClock(), controller=controller)
+
+
+# Compiled apart, without this module's imports: an unquoted annotation naming a
+# type-only import can be defined from Python 3.14 on, and reading it raises.
+_DEFERRED = """
+class Deferred:
+    name = "deferred"
+
+    async def run(self, fn: Callable[[], Awaitable[object]]) -> object:
+        return await fn()
+
+
+class DeferredNeedsGroup:
+    name = "deferred-needs-group"
+
+    async def run(self, fn: Callable[[], Awaitable[object]], *, group: str) -> object:
+        return await fn()
+"""
+
+
+def _deferred(name: str) -> object:
+    namespace: dict[str, Any] = {"__name__": "deferred_controllers"}
+    exec(compile(_DEFERRED, "<deferred>", "exec", dont_inherit=True), namespace)  # noqa: S102
+    return namespace[name]()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="annotations are deferred from 3.14")
+async def test_a_controller_with_type_only_annotations_is_accepted(kind: Kind) -> None:
+    acc = make(kind, Batch(), clock=ManualClock(), size=1, controller=_deferred("Deferred"))
+
+    (task,) = await start(acc, "a")
+
+    assert task.result() == "A"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="annotations are deferred from 3.14")
+async def test_type_only_annotations_do_not_hide_a_run_a_batch_cannot_call(kind: Kind) -> None:
+    with pytest.raises(TypeError, match=r"DeferredNeedsGroup\.run.*'group'"):
+        make(kind, Batch(), clock=ManualClock(), controller=_deferred("DeferredNeedsGroup"))
+
+
+class _BrokenRun:
+    @property
+    def run(self) -> object:
+        raise RuntimeError("not connected")
+
+
+async def test_a_run_that_cannot_be_read_is_refused_with_a_type_error(kind: Kind) -> None:
+    with pytest.raises(TypeError, match=r"_BrokenRun\.run.*not connected"):
+        make(kind, Batch(), clock=ManualClock(), controller=_BrokenRun())
