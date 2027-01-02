@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 )
 
 type shareJobBy[I any] struct{ key func(I) string }
@@ -95,8 +94,7 @@ type sharedJob[O any] struct {
 	key    string
 	id     string
 	cancel context.CancelCauseFunc
-	// track is nil until the job has reached its engine.
-	track atomic.Pointer[job]
+	track  jobTrack
 
 	callers int // guarded by sharing.mu
 
@@ -172,6 +170,10 @@ func (s *sharing[O]) run(ctx context.Context, j *sharedJob[O], fn func(context.C
 // follow brings in the outcome of j after an observer has ended the submission.
 // The engine's job, if there is one, goes on regardless.
 func (j *sharedJob[O]) follow(ctx context.Context, r *result[O]) {
+	if refusal := j.track.refusal.Load(); refusal != nil {
+		j.err = refusal
+		return
+	}
 	t := j.track.Load()
 	if t == nil {
 		j.err = &TaskError{Err: errGoexit}
@@ -245,7 +247,7 @@ func (s *sharing[O]) wait(ctx context.Context, j *sharedJob[O]) (O, error) {
 func (j *sharedJob[O]) stage() (Stage, bool) {
 	t := j.track.Load()
 	if t == nil {
-		return Queued, true
+		return Queued, j.track.refusal.Load() == nil
 	}
 	t.engine.Lock()
 	defer t.engine.Unlock()

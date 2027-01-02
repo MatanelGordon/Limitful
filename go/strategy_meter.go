@@ -132,6 +132,10 @@ func (w *slidingWindow) expire(now time.Time) {
 func (w *slidingWindow) fits(now time.Time, cost int) time.Time {
 	w.expire(now)
 	cost = min(cost, w.limit)
+	if last := len(w.log) - 1; cost == w.limit && last >= 0 {
+		// It needs an empty window. Every group that goes idle asks for this.
+		return w.log[last].at.Add(w.per)
+	}
 	free, freed := w.limit-w.used, 0 // entries that have to expire
 	for ; cost > free && freed < len(w.log); freed++ {
 		free += w.log[freed].cost

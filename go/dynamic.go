@@ -11,8 +11,9 @@ import (
 // DynamicGroupController gives every key its own limit and its own queue, for
 // keys that are known only at run time, such as tenants, API keys or addresses.
 // A key gets its group with its first job. A group that has been without work
-// for the idle time to live is removed when the controller is next used; one
-// with queued or running work never is.
+// for the idle time to live is removed when the controller is next used, or
+// instead of its next sample if it has a [WithSample] function. One with queued
+// or running work never is.
 //
 // The limits of the groups add up. [WithGlobalConcurrency] bounds the jobs
 // running in all groups together, as it does for a [GroupedRateController].
@@ -42,11 +43,8 @@ func NewDynamicGroupController[I any, K comparable](groupBy func(I) K, group Gro
 	if err != nil {
 		return nil, err
 	}
-	c.shared, err = group.under(c.owner.config)
-	if err == nil {
-		_, err = c.shared.newGate()
-	}
-	if err != nil {
+	c.shared = group
+	if _, err := group.newGate(c.owner.config); err != nil {
 		return nil, within("group", err)
 	}
 	if group.kind == concurrencyGroup {
@@ -131,18 +129,11 @@ func (c *DynamicGroupController[I, K]) submit(ctx context.Context, input I, s su
 		return c.owner.refuse(s, fmt.Sprint(key), &Error{Kind: ErrGroupCapacityReached})
 	}
 	defer g.pins.Add(-1)
-	if isNew {
-		c.create(g)
-	}
-	c.groups.announce(evicted)
+	c.prepare(g, isNew, evicted)
 	select {
 	case <-g.ready:
-	default:
-		select {
-		case <-g.ready:
-		case <-ctx.Done():
-			return c.owner.refuse(s, fmt.Sprint(key), &Error{Kind: ErrCancelled, Stage: Queued, Cause: causeOf(ctx)})
-		}
+	case <-ctx.Done():
+		return c.owner.refuse(s, fmt.Sprint(key), &Error{Kind: ErrCancelled, Stage: Queued, Cause: causeOf(ctx)})
 	}
 	if g.err != nil {
 		return c.owner.refuse(s, g.name, &Error{Kind: ErrGroupResolutionFailed, Cause: g.err})
@@ -164,6 +155,16 @@ func (c *DynamicGroupController[I, K]) keyOf(input I) (key K, err error) {
 	return key, err
 }
 
+// prepare announces the evicted groups and then, if g is new, creates it.
+func (c *DynamicGroupController[I, K]) prepare(g *dynamicGroup[K], isNew bool, evicted []string) {
+	if isNew {
+		// Deferred, because an observer may leave through runtime.Goexit, and the
+		// key's other jobs wait for the group.
+		defer c.create(g)
+	}
+	c.groups.announce(evicted)
+}
+
 // create makes the group that acquire has just reserved ready, or fails it. The
 // policy is caller code and so is formatting the key: no lock is held.
 func (c *DynamicGroupController[I, K]) create(g *dynamicGroup[K]) {
@@ -177,14 +178,13 @@ func (c *DynamicGroupController[I, K]) create(g *dynamicGroup[K]) {
 		g.name = fmt.Sprint(g.key)
 		policy = c.shared
 		if c.configure != nil {
-			var err error
-			if policy, err = c.configure(g.key).under(c.owner.config); err != nil {
-				return within("configureGroup", err)
-			}
+			policy = c.configure(g.key)
 		}
 		var err error
-		gate, err = policy.newGate()
-		return err
+		if gate, err = policy.newGate(c.owner.config); err != nil {
+			return within("configureGroup", err)
+		}
+		return nil
 	})
 }
 

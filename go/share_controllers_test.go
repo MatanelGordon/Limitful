@@ -1,6 +1,8 @@
 package limitful_test
 
 import (
+	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -10,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -55,20 +58,40 @@ var sharedControllers = map[string]sharedController{
 	}},
 }
 
+// askAgain returns an observer that calls lookup for key once, when a job fails
+// with kind, and says what it got. Its call gives up after an hour, so a test
+// fails instead of hanging when the call waits for the job it is told about.
+func askAgain(t *testing.T, kind error, key string, lookup func() *lookup) (observe func(limitful.Event), again func() error) {
+	var called atomic.Bool
+	got := errors.New("the observer did not call")
+	observe = func(e limitful.Event) {
+		if e.Kind == limitful.ItemComplete && errors.Is(e.Err, kind) && called.CompareAndSwap(false, true) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+			defer cancel()
+			_, got = lookup().call(ctx, key)
+		}
+	}
+	return observe, func() error { return got }
+}
+
 // JO-031, JO-036: a job can be shared through every controller of the package,
 // and a shutdown refuses a call that could still join.
+// JO-033: an observer that hears of the refusal and calls again is refused too.
 func TestShareThroughEveryController(t *testing.T) {
 	for name, controller := range sharedControllers {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var events recorder
-				c, shut := controller.make(t, events.observe)
-				l := share(c)
+				var l *lookup
+				askAgain, again := askAgain(t, limitful.ErrClosed, "a", func() *lookup { return l })
+				c, shut := controller.make(t, func(e limitful.Event) { events.observe(e); askAgain(e) })
+				l = share(c)
 				first, second := l.start(t.Context(), "a"), l.start(t.Context(), "a")
 				go shut(limitful.Drain)
 				synctest.Wait()
 				_, err := l.call(t.Context(), "a")
 				wantRefusal(t, err, limitful.ErrClosed, "")
+				wantRefusal(t, again(), limitful.ErrClosed, "")
 				l.release <- answer{value: "x"}
 				wantAnswer(t, first, "x")
 				wantAnswer(t, second, "x")
@@ -86,6 +109,56 @@ func TestShareThroughEveryController(t *testing.T) {
 						t.Errorf("joined %+v, but the job was %+v", joined[0], e)
 					}
 				}
+			})
+		})
+	}
+}
+
+// JO-033: the same for a job that a grouping controller refuses before it
+// reaches any queue. Nobody is held up, and the next call starts afresh.
+func TestShareOfAJobWithoutAGroup(t *testing.T) {
+	static := func(match func(string) bool) func(*testing.T, limitful.ObservedOption) (limitful.JobController, func(limitful.ShutdownMode)) {
+		return func(t *testing.T, observer limitful.ObservedOption) (limitful.JobController, func(limitful.ShutdownMode)) {
+			c := newGrouped(t, []limitful.Group[string]{limitful.NewGroup("a", 1, match)}, observer)
+			return c.For("b"), c.Close
+		}
+	}
+	for name, test := range map[string]struct {
+		kind error
+		make func(*testing.T, limitful.ObservedOption) (limitful.JobController, func(limitful.ShutdownMode))
+	}{
+		"no match":    {limitful.ErrUnmatchedGroup, static(input("a"))},
+		"match fails": {limitful.ErrGroupMatcherFailed, static(func(string) bool { panic("boom") })},
+		"no room": {limitful.ErrGroupCapacityReached, func(t *testing.T, observer limitful.ObservedOption) (limitful.JobController, func(limitful.ShutdownMode)) {
+			c := newTenants(t, slotsFor(1), 24*time.Hour, 1, observer)
+			wantNil(t, c.For("a").Do(t.Context(), nothing))
+			return c.For("b"), c.Close
+		}},
+		"no policy": {limitful.ErrGroupResolutionFailed, func(t *testing.T, observer limitful.ObservedOption) (limitful.JobController, func(limitful.ShutdownMode)) {
+			none := func(string) limitful.GroupConfig { return limitful.GroupConfig{} }
+			c, err := limitful.NewDynamicGroupControllerFunc(sameKey, none, time.Minute, 1, observer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.For("b"), c.Close
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var l *lookup
+				observe, again := askAgain(t, test.kind, "k", func() *lookup { return l })
+				c, shut := test.make(t, limitful.WithObserver(observe))
+				l = share(c)
+				begin := time.Now()
+				for range 2 {
+					_, err := l.call(t.Context(), "k")
+					wantRefusal(t, err, test.kind, "")
+				}
+				wantRefusal(t, again(), test.kind, "")
+				if waited := time.Since(begin); waited != 0 {
+					t.Errorf("the callers were held up for %v", waited)
+				}
+				shut(limitful.Drain)
 			})
 		})
 	}

@@ -27,7 +27,7 @@ func (e *engine) run(j *job) {
 		}()
 	}
 	if timeout := e.config.executionTimeout; timeout > 0 {
-		stop := e.config.clock.AfterFunc(timeout, func() { cancel(ErrTimedOut) })
+		stop := e.clock.AfterFunc(timeout, func() { cancel(ErrTimedOut) })
 		defer stop()
 	}
 	err = protect(func() error { return j.fn(j.work) })
@@ -54,7 +54,7 @@ func (e *engine) finish(j *job, err error) {
 	outcome, discarded := j.outcome(err)
 	var fx effects
 	e.Lock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	ran := now.Sub(j.since)
 	e.running.remove(j)
 	e.load.InFlight--

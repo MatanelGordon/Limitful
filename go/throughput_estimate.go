@@ -103,6 +103,9 @@ type queueWalk struct {
 
 func newQueueWalk(queue *jobQueue, band int) *queueWalk {
 	w := &queueWalk{band: band, starts: queue.starts}
+	if queue.len == 0 {
+		return w
+	}
 	for i := range queue.bands {
 		w.heads[i] = queue.bands[i].first
 	}

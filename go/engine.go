@@ -64,8 +64,9 @@ type domain struct {
 	stopGrace func() bool
 
 	// obligations counts everything Close waits for: one for each outcome that
-	// has not been delivered and one for each function that has not returned.
-	// It grows only under the lock and, once closing, only while it is not zero.
+	// has not been delivered, one for each function that has not returned and one
+	// for each event about credits that is still to come. It grows only under the
+	// lock and, once closing, only while it is not zero.
 	obligations sync.WaitGroup
 }
 
@@ -98,6 +99,7 @@ type engine struct {
 	hub     *eventHub
 	group   string
 	config  *config
+	clock   Clock // of config, or else the owner's
 
 	adaptation *adaptation // hears how jobs end, or nil
 
@@ -112,16 +114,20 @@ type engine struct {
 	stopWake func() bool
 
 	claim claim // on the domain's ceiling
-	// emptied, if set, is called under the lock when the last job has left.
-	emptied func()
-	active  bool // a job has come since emptied was last called
+
+	active bool // whether the engine holds jobs
+	// activity, if set, hears under the lock when active changes.
+	activity func(active bool)
 }
 
 // newEngine adds an engine to d, whose lock is held unless nobody else has it
 // yet.
 func newEngine(d *domain, g gate, c *config, hub *eventHub, group string) *engine {
 	credits, _ := g.(creditGate)
-	e := &engine{domain: d, gate: g, credits: credits, config: c, hub: hub, group: group}
+	e := &engine{domain: d, gate: g, credits: credits, config: c, clock: c.clock, hub: hub, group: group}
+	if e.clock == nil {
+		e.clock = d.config.clock
+	}
 	if c.sample != nil {
 		if s, ok := g.(*slots); ok {
 			e.sampler = newSampler(e, s)
@@ -160,6 +166,14 @@ func (fx *effects) apply() {
 	defer fx.settled.each(func(j *job) {
 		close(j.done)
 		j.engine.obligations.Done()
+	})
+	// The jobs that the next two events are about may be over by now, so Close
+	// waits for the events themselves.
+	defer fx.delayed.each(func(j *job) { j.engine.obligations.Done() })
+	defer fx.started.each(func(j *job) {
+		if j.engine.credits != nil {
+			j.engine.obligations.Done()
+		}
 	})
 	fx.started.each((*job).announceSpent)
 	fx.delayed.each(func(j *job) {
@@ -214,9 +228,7 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 		deadline: s.options.Deadline,
 		done:     make(chan struct{}),
 	}
-	if s.track != nil {
-		s.track.Store(j)
-	}
+	s.track.set(j)
 	if goesFirst(ctx) {
 		j.band = frontBand
 	}
@@ -245,7 +257,7 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 	e.Lock()
 	defer e.Unlock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	j.since = now
 	if e.closing {
 		j.state, j.err = jobFinished, &Error{Kind: ErrClosed}
@@ -259,7 +271,7 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 		e.settle(j, jobFinished, refusal, now, &fx)
 		return fx, true
 	}
-	e.active = true
+	e.setActive(true)
 	if e.queue.len == 0 && !e.ceiling.full() && e.gate.check(now, j.cost).ready {
 		e.start(j, now, &fx)
 		return fx, true
@@ -350,6 +362,7 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 				if !answer.at.IsZero() {
 					j.delay = answer.at.Sub(now)
 				}
+				e.obligations.Add(1)
 				fx.delayed.add(j)
 			}
 			return nil, answer.at
@@ -363,6 +376,7 @@ func (e *engine) start(j *job, now time.Time, fx *effects) {
 	e.gate.take(now, j.cost)
 	if e.credits != nil {
 		j.left = e.credits.left(now)
+		e.obligations.Add(1) // for the event about them
 	}
 	j.state, j.since = jobRunning, now
 	e.running.add(j)
@@ -407,9 +421,17 @@ func (e *engine) pump(now time.Time, fx *effects) {
 			e.startFront(j, now, fx)
 		}
 	}
-	if e.emptied != nil && e.active && e.empty() {
-		e.active = false
-		e.emptied()
+	if e.empty() {
+		e.setActive(false)
+	}
+}
+
+func (e *engine) setActive(active bool) {
+	if e.active != active {
+		e.active = active
+		if e.activity != nil {
+			e.activity(active)
+		}
 	}
 }
 
@@ -424,7 +446,7 @@ func (e *engine) settle(j *job, state jobState, err error, now time.Time, fx *ef
 func (e *engine) cancel(j *job, cause error) {
 	var fx effects
 	e.Lock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	switch j.state {
 	case jobWaiting:
 		e.withdraw(j)
@@ -460,7 +482,7 @@ func (e *engine) canStart(options JobOptions) (time.Time, bool) {
 	}
 	e.Lock()
 	defer e.Unlock()
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	late := !options.Deadline.IsZero() && now.After(options.Deadline)
 	return now, !e.closing && !late && e.queue.len == 0 && !e.ceiling.full() && e.gate.check(now, cost).ready
 }
