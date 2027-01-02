@@ -19,7 +19,7 @@ func (e *engine) run(j *job) {
 	err := errGoexit
 	// Deferred, because runtime.Goexit skips everything else.
 	defer func() { e.finish(j, err) }()
-	if e.credits != nil {
+	if e.credits != nil && !e.hub.silent() {
 		e.hub.emit(Event{
 			Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
 		})
