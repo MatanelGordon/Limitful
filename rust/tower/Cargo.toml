@@ -18,7 +18,7 @@ tower = { workspace = true, features = ["util"] }
 [dev-dependencies]
 axum = { version = "0.8", default-features = false }
 futures.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 tower = { workspace = true, features = ["buffer", "limit", "load-shed", "timeout", "util"] }
 
 [lints]

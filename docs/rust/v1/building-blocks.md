@@ -33,10 +33,10 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | One limit per key, and a bound on the keys | A map of child engines behind one read-write lock; a key that is being created holds one of the `max_active_groups` places | `dynamic/registry.rs`, `dynamic/creation.rs` |
 | A group with work is never evicted | Only a group with nothing queued, running or waiting, for the whole time to live, may leave, and only when a new key needs its place | `dynamic/registry.rs` |
 | `global_concurrency` across groups | The shared ceiling, one for all child engines | `engine/ceiling.rs` |
-| A batch never exceeds its size or weight bound | A pure function chooses the items of the next batch from the queue and the stored weights | `accumulator/plan.rs` |
+| A batch never exceeds its size or weight bound | The size and weight of the batch that is forming are kept as items come and go, from the stored weights, by pure steps that a test checks against a walk of the queue | `accumulator/plan.rs` |
 | `max_concurrent_batches` | A count of running batches, under the accumulator's lock | `accumulator/state.rs`, `accumulator/batching.rs` |
 | One result for each caller of a batch | One cell per item, settled once under the accumulator's lock | `accumulator/submit.rs`, `accumulator/correlate.rs` |
-| The accumulation window and the accumulator's timeouts | One timer task per accumulator, started when something becomes due | `accumulator/timer.rs` |
+| The accumulation window and the accumulator's timeouts | No timer task: each `Submit` future waits for its own item's moments on the runtime that polls it, with the alarm that a job's future uses, and every step under the lock first catches up with what is over | `engine/alarm.rs`, `accumulator/submit.rs`, `accumulator/signals.rs` |
 
 Limitful needs tokio for timers and `spawn`
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
@@ -187,11 +187,15 @@ child engine. `close(mode)` closes every child, and `closed()` is a
 An `AsyncAccumulator` keeps its queue, its running batches and its due times
 behind one `std::sync::Mutex`, like an engine, and runs nothing of the caller's
 while holding it. A batch closes on its size or weight bound, on its window, on
-`flush()` or on a drain. Which items it takes is decided by a pure function
-over the queue, so a batch cannot exceed its bound by construction, except one
+`flush()` or on a drain, and what waited for a batching slot starts when one is
+free. Which items it takes is kept as a running size and weight, so a batch
+cannot exceed its bound by construction, except one
 over-max item running alone under `OverMaxPolicy::RunAlone`.
 
-Each batch runs as a tokio task on the runtime of the latest submission: it
+Each batch runs as a tokio task on a runtime that is being driven when the
+batch becomes due, or else on the runtime of its first item; a task that has
+not called the batch function moves to another caller's runtime when its own
+shuts down. It
 waits for the injected controller if there is one, calls the batch function
 once, matches the results to the inputs, and calls the compensation function
 for the items whose callers did not receive a result. Every item has a cell of

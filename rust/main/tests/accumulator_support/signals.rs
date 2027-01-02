@@ -203,8 +203,8 @@ pub async fn a_controller_gates_each_batch(bound: Bound) {
     );
     assert_eq!(
         limit.snapshot().queued,
-        3,
-        "one job per batch waits its turn"
+        1,
+        "one batch asks the controller at a time"
     );
 
     held.finish(()).await;

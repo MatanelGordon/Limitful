@@ -5,7 +5,7 @@
 //! them after unlocking.
 
 mod admitted;
-mod alarm;
+pub(crate) mod alarm;
 mod callers;
 mod ceiling;
 mod credits;
@@ -437,9 +437,18 @@ impl Engine {
         })
     }
 
-    /// Starts what the shared ceiling now has room for.
+    /// Starts what may start now.
     fn resume(&self) {
         self.commit(Self::pump);
+    }
+
+    /// [`resume`](Self::resume) for the shared ceiling, which is passing its
+    /// slots on. No listener is called here: one that is busy would keep every
+    /// group waiting for the free slots. Whoever woke the ceiling delivers once
+    /// it is done.
+    fn resume_for_ceiling(&self) {
+        let _hold = self.hub.hold();
+        self.resume();
     }
 
     /// Applies whatever is overdue. Whoever waited for a moment of the engine

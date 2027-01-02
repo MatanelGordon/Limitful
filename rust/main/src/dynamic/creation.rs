@@ -113,10 +113,12 @@ enum Step {
     Wait(Arc<Pending>),
     /// This thread creates it, and room is held for it.
     Create(Arc<Pending>),
-    Full {
-        active_groups: usize,
-    },
+    /// Every group is in use. The refusal is counted and announced.
+    Full,
     Closed,
+    /// The key has no child and this thread is inside `configure_group`,
+    /// which is never asked again from inside itself.
+    Nested,
 }
 
 /// What became of a child that was ready to be added.
@@ -126,8 +128,8 @@ enum Added {
     /// Shutdown began while the caller's code ran.
     Closed(Group),
     /// The idle group it counted on got work meanwhile, and no other is idle.
-    /// With the number of groups that exist.
-    Full(Group, usize),
+    /// The refusal is counted and announced.
+    Full(Group),
 }
 
 impl<K: DynamicKey> Owner<K> {
@@ -141,24 +143,20 @@ impl<K: DynamicKey> Owner<K> {
                 return found;
             }
             let now = self.config.clock.now();
-            let outcome = match self.begin(key, now) {
+            // Printing a key is the caller's code: it runs before the lock.
+            let label = key.to_string();
+            let outcome = match self.begin(key, &label, now) {
                 // A creation delivers its events once the child exists: a
                 // listener that submits work for this key must not find it
                 // half made.
-                Step::Create(pending) => return self.create(key, pending),
+                Step::Create(pending) => return self.create(key, label, pending),
                 Step::Live(engine) => Ok(engine),
                 Step::Closed => Err(Error::Closed),
-                Step::Full { active_groups } => Err(self.full(key, now, active_groups)),
-                // The thread that creates the child may itself be waiting for
-                // this one, inside its own `configure_group`.
-                Step::Wait(_) if Configuring::is_under_way() => {
-                    Err(Error::InvalidGroupConfiguration {
-                        group: key.to_string(),
-                        reason: "`configure_group` submitted work for a key that is being \
-                                 configured: its own, or one that another thread is configuring"
-                            .into(),
-                    })
-                }
+                Step::Full => Err(self.full()),
+                Step::Nested => Err(Error::InvalidGroupConfiguration {
+                    group: label,
+                    reason: "`configure_group` submitted work for a key that has no group".into(),
+                }),
                 Step::Wait(pending) => {
                     self.config.hub.deliver();
                     pending.wait();
@@ -177,10 +175,16 @@ impl<K: DynamicKey> Owner<K> {
         (self.config.configure)(key)
     }
 
+    /// [`ask`](Self::ask) for a query, which has no answer to give from inside
+    /// `configure_group`: asking it again there could recurse without end.
+    pub(super) fn ask_for_query(&self, key: &K) -> Option<GroupPolicy> {
+        (!Configuring::is_under_way()).then(|| self.ask(key))
+    }
+
     /// Finds the child of `key`, or holds room for a new one: a free group
     /// slot, or else the place of an idle group, which stays until the new
     /// child exists.
-    fn begin(&self, key: &K, now: Instant) -> Step {
+    fn begin(&self, key: &K, label: &str, now: Instant) -> Step {
         let mut guard = self.creation();
         let creation = &mut *guard;
         let (phase, found, groups) = {
@@ -199,17 +203,23 @@ impl<K: DynamicKey> Owner<K> {
         if let Some(engine) = found {
             return Step::Live(engine);
         }
+        // The thread that creates the child may itself be waiting for this one,
+        // inside its own `configure_group`: such a thread does not wait.
+        let nested = Configuring::is_under_way();
         if let Some(other) = creation.creating.get(key) {
-            return Step::Wait(Arc::clone(&other.pending));
+            return if nested {
+                Step::Nested
+            } else {
+                Step::Wait(Arc::clone(&other.pending))
+            };
         }
         let mut stands_on = None;
         if creation.used(groups) >= self.config.max_active_groups {
             stands_on = self.evictable(creation, now);
             if stands_on.is_none() {
                 creation.refusals += 1;
-                return Step::Full {
-                    active_groups: groups,
-                };
+                self.announce_full(label, now, groups);
+                return Step::Full;
             }
         }
         let pending = Arc::new(Pending::default());
@@ -224,7 +234,12 @@ impl<K: DynamicKey> Owner<K> {
 
     /// Asks `configure_group` and adds the child, with no lock held while the
     /// caller's code runs.
-    fn create(&self, key: &K, pending: Arc<Pending>) -> Result<Arc<Engine>, Refusal> {
+    fn create(
+        &self,
+        key: &K,
+        label: String,
+        pending: Arc<Pending>,
+    ) -> Result<Arc<Engine>, Refusal> {
         // Gives the room back and wakes the waiting threads however this ends,
         // a panic in `configure_group` included.
         let reservation = Reservation {
@@ -232,7 +247,6 @@ impl<K: DynamicKey> Owner<K> {
             key,
             pending,
         };
-        let label = key.to_string();
         let policy = self.ask(key);
         let blueprint = match policy.blueprint() {
             Ok(Some(blueprint)) => blueprint,
@@ -254,7 +268,7 @@ impl<K: DynamicKey> Owner<K> {
         let outcome = match added {
             Added::Live(_evicted) => Ok(engine),
             Added::Closed(_unused) => Err(Error::Closed),
-            Added::Full(_unused, active_groups) => Err(self.full(key, now, active_groups)),
+            Added::Full(_unused) => Err(self.full()),
         };
         self.config.hub.deliver();
         outcome
@@ -284,7 +298,8 @@ impl<K: DynamicKey> Owner<K> {
             evicted = self.evict_one(creation, now);
             if evicted.is_none() {
                 creation.refusals += 1;
-                return Added::Full(group, groups);
+                self.announce_full(&group.label, now, groups);
+                return Added::Full(group);
             }
         }
         match group.concurrency {
@@ -309,17 +324,22 @@ impl<K: DynamicKey> Owner<K> {
         Added::Live(evicted)
     }
 
-    /// Announces that `key` found every group in use, and returns the refusal.
-    fn full(&self, key: &K, now: Instant, active_groups: usize) -> Refusal {
+    /// Queues the event for a key that found every group in use. Call it with
+    /// `creation` held, where the refusal is counted: a shutdown that follows
+    /// is then announced after it.
+    fn announce_full(&self, label: &str, now: Instant, active_groups: usize) {
         let config = &self.config;
         config.hub.push(|| ControllerEvent::GroupCapacityReached {
             controller_id: Arc::clone(&config.name),
             occurred_at: now,
-            group: key.to_string(),
+            group: label.to_owned(),
             active_groups,
         });
+    }
+
+    fn full(&self) -> Refusal {
         Error::GroupCapacityReached {
-            max_active_groups: config.max_active_groups,
+            max_active_groups: self.config.max_active_groups,
         }
     }
 

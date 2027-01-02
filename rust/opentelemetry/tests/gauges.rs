@@ -6,7 +6,11 @@ mod common;
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use common::{attrs, gauge, sdk};
@@ -245,13 +249,15 @@ async fn the_guard_keeps_a_dropped_controller_until_it_is_dropped_itself() {
     assert_eq!(sdk.collect(), BTreeMap::new());
 }
 
-// Review R09-3: a detached observation releases the controller at the first
-// collection after it has closed
+// Review R09-3, R09b-1: a detached observation ends at the first collection
+// after the controller has closed. The collection drops nothing: the set's next
+// call of the caller's lets go of the controller (`release.rs` has each of them)
 #[tokio::test]
 async fn a_detached_observation_releases_the_controller_once_it_has_closed() {
     let sdk = sdk();
     let (limit, alive) = tracked(2);
-    payments(&sdk).observe_rate(&limit).detach();
+    let metrics = payments(&sdk);
+    metrics.observe_rate(&limit).detach();
     assert_eq!(sdk.collect(), gauges(0, 0, 2));
 
     limit.close(Shutdown::Drain);
@@ -259,6 +265,7 @@ async fn a_detached_observation_releases_the_controller_once_it_has_closed() {
     drop(limit);
 
     assert_eq!(sdk.collect(), BTreeMap::new());
+    drop(metrics);
     assert!(alive.upgrade().is_none());
 }
 
@@ -310,4 +317,59 @@ async fn separately_made_sets_with_equal_attributes_are_not_summed() {
     let exported = &sdk.collect()["limitful.effective_concurrency"];
     let one_of_them = [8, 4].map(|one| gauge([(attrs([("component", "payments")]), one)]));
     assert!(one_of_them.contains(exported), "{exported:?}");
+}
+
+// Review R09b-2. The limit that the docs of `observe_rate` state: a set cannot
+// tell two handles of one controller apart, so a controller observed twice
+// through one set is in every sum twice. Core has no public identity of a
+// controller that the set could compare
+#[tokio::test]
+async fn a_controller_observed_twice_through_one_set_is_counted_twice() {
+    let sdk = sdk();
+    let metrics = payments(&sdk);
+    let limit = RateController::builder(8).build().unwrap();
+    let first = metrics.observe_rate(&limit);
+    // A clone is the same set.
+    let _second = metrics.clone().observe_rate(&limit);
+    assert_eq!(sdk.collect(), gauges(0, 0, 16));
+
+    drop(first);
+    assert_eq!(sdk.collect(), gauges(0, 0, 8));
+}
+
+/// How often a controller's sampler is called in the hour after the caller's
+/// last handle is dropped, the controller never closed.
+async fn samples_after_the_last_handle(observe: impl FnOnce(&RateController)) -> usize {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let limit = RateController::builder(4)
+        .concurrency_sampler(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .build()
+        .unwrap();
+    // The sampler starts with the first job.
+    limit.run(async { Ok::<_, Infallible>(()) }).await.unwrap();
+    observe(&limit);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(calls.load(Ordering::SeqCst) > 0, "the sampler runs");
+
+    drop(limit);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    calls.load(Ordering::SeqCst) - before
+}
+
+// Review R09b-3. The exception that the crate docs state to "changes telemetry
+// and nothing else": an observation holds its controller, so one that is dropped
+// and never closed lives on, and its sampler is still called
+#[tokio::test(start_paused = true)]
+async fn an_observation_keeps_the_sampler_of_a_dropped_controller_running() {
+    let sdk = sdk();
+    let metrics = payments(&sdk);
+    assert_eq!(samples_after_the_last_handle(|_| {}).await, 0);
+    let observed = samples_after_the_last_handle(|limit| metrics.observe_rate(limit).detach());
+    assert!(observed.await > 0);
 }

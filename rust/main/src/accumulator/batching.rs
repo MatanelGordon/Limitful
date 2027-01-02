@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tokio::time::Instant;
+use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -11,8 +11,8 @@ use super::{
     compensation::CompensationReason,
     correlate::Raw,
     plan::Planned,
-    state::{Due, Effects, Entry, Limits, State, outcome_of},
-    submit::{Settled, Slot},
+    state::{Due, Effects, Launch, Limits, State, Work, earliest, fired, outcome_of},
+    submit::{Late, Settled, Slot},
 };
 use crate::{CancelCause, CancelStage, ControllerState, Error, JobId, JobOutcome, error::Refusal};
 
@@ -22,9 +22,11 @@ pub(super) struct Member<T, E> {
     pub(super) job_id: JobId,
     /// `Some` until the caller has its outcome.
     pub(super) slot: Option<Arc<Slot<T, E>>>,
+    /// The runtime the item was handed over on.
+    pub(super) runtime: Handle,
 }
 
-/// A batch whose batch function has been called and has not returned.
+/// A batch that is formed and whose batch function has not returned.
 pub(super) struct Running<T, E> {
     pub(super) id: Arc<str>,
     pub(super) started: Instant,
@@ -46,21 +48,6 @@ pub(super) struct Claim<I> {
     pub(super) total_weight: Option<u32>,
 }
 
-/// The batch at the head of the queue and whether it may close now.
-pub(super) struct Next {
-    pub(super) planned: Planned,
-    pub(super) reason: Option<BatchReason>,
-    window_ends: Option<Instant>,
-}
-
-/// Whether another batch task should start.
-enum Readiness {
-    Now,
-    /// When the head item's window ends.
-    At(Instant),
-    Idle,
-}
-
 /// What a finished batch leaves for compensation: the outcomes of the items
 /// whose callers did not receive them.
 pub(super) struct Leftover<T, E> {
@@ -72,167 +59,180 @@ pub(super) struct Leftover<T, E> {
     pub(super) _orphans: Vec<Raw<T, E>>,
 }
 
+/// Asked for each result that goes to a caller who still waits, with the
+/// item's position in its batch, its id and the batch's id: what it returns
+/// stays with the result until the caller has read it.
+pub(super) type Keep<'a, T, E> = &'a mut dyn FnMut(usize, &JobId, &Arc<str>) -> Option<Late<T, E>>;
+
 impl<I, T, E> State<I, T, E> {
-    /// The batch that starts at item `from`, or at the head of the queue.
-    pub(super) fn next_batch(&self, limits: &Limits, from: Option<u64>) -> Option<Next> {
-        let rest = match from {
-            Some(seq) => self.queue.range(seq..),
-            None => self.queue.range(..),
-        };
-        let (&head_seq, head) = rest.clone().next()?;
-        let sized = from
-            .is_none()
-            .then(|| limits.bounds.plan_sized(self.queue.len()))
-            .flatten();
-        let mut planned = sized.unwrap_or_else(|| {
-            limits
-                .bounds
-                .plan(rest.clone().map(|(_, entry)| entry.weight))
-        });
+    /// What the next batch would take from the queue now.
+    pub(super) fn open_batch(&self) -> Planned {
+        let whole = self.open.planned();
+        let head = self.queue.first_key_value().map(|(seq, _)| *seq);
+        let flushed = head.is_some_and(|head| self.flush_upto.is_some_and(|upto| head <= upto));
+        // A flush takes what was handed over before it, and no more.
+        let part = self.open.flushed();
+        if whole.full.is_none() && flushed && part.count > 0 {
+            part
+        } else {
+            whole
+        }
+    }
+}
+
+impl<I, T, E> State<I, T, E>
+where
+    I: Send + 'static,
+{
+    /// The batch at the head of the queue and why it may start now, if it may.
+    pub(super) fn next(&self, limits: &Limits) -> Option<(BatchReason, Planned)> {
+        let (&head_seq, head) = self.queue.first_key_value()?;
+        let whole = self.open.planned();
+        let covers = |upto: Option<u64>| upto.is_some_and(|upto| head_seq <= upto);
         let window_ends = head.enqueued_at.checked_add(limits.interval);
-        let flushed = self.flush_upto.filter(|upto| head_seq <= *upto);
-        let reason = if planned.full.is_some() {
-            planned.full
-        } else if let Some(upto) = flushed {
-            // A flush takes what was handed over before it, and no more.
-            let before = rest.take_while(|(seq, _)| **seq <= upto);
-            let (count, weight) = before.fold((0, 0_u32), |(count, weight), (_, entry)| {
-                (count + 1, weight.saturating_add(entry.weight))
-            });
-            planned.count = count;
-            planned.weight = weight;
-            Some(BatchReason::Flush)
+        if let Some(full) = whole.full {
+            Some((full, whole))
+        } else if covers(self.flush_upto) {
+            Some((BatchReason::Flush, self.open_batch()))
         } else if self.phase == ControllerState::Draining {
-            Some(BatchReason::Shutdown)
+            Some((BatchReason::Shutdown, whole))
         } else if window_ends.is_some_and(|at| at <= self.now) {
-            Some(BatchReason::Interval)
+            Some((BatchReason::Interval, whole))
+        } else if covers(self.backlog_upto) {
+            // It waited for a batching slot, so it does not wait for a window.
+            Some((BatchReason::Backlog, whole))
         } else {
             None
-        };
-        Some(Next {
-            planned,
-            reason,
-            window_ends,
-        })
-    }
-
-    /// Whether the queue holds a batch that no started task will take.
-    fn readiness(&self, limits: &Limits) -> Readiness {
-        let mut from = None;
-        for _ in 0..self.admitting.len() {
-            let Some(next) = self.next_batch(limits, from) else {
-                return Readiness::Idle;
-            };
-            if next.reason.is_none() {
-                return Readiness::Idle;
-            }
-            let mut rest = match from {
-                Some(seq) => self.queue.range(seq..),
-                None => self.queue.range(..),
-            };
-            match rest.nth(next.planned.count) {
-                Some((seq, _)) => from = Some(*seq),
-                None => return Readiness::Idle,
-            }
-        }
-        match self.next_batch(limits, from) {
-            None => Readiness::Idle,
-            Some(next) if next.reason.is_some() => Readiness::Now,
-            Some(next) => next.window_ends.map_or(Readiness::Idle, Readiness::At),
         }
     }
 
     /// Takes a batching slot for each batch that is due, while slots are free.
-    pub(super) fn launch(&mut self, limits: &Limits, effects: &mut Effects<I>) {
-        self.window_at = None;
-        if self.runtime.is_none() {
-            return;
-        }
+    ///
+    /// Without a controller the batch is formed here, in the step that finds it
+    /// due. With one, a task asks the controller first and the items stay
+    /// queued meanwhile; one such task waits at a time.
+    ///
+    /// `preferred` is the runtime of a caller that is being polled right now,
+    /// if this step comes from one: a runtime that is certainly being driven.
+    pub(super) fn launch(
+        &mut self,
+        limits: &Limits,
+        preferred: Option<&Handle>,
+        effects: &mut Effects<I>,
+    ) {
         while self.slots_held < limits.max_concurrent {
-            match self.readiness(limits) {
-                Readiness::Now => {
-                    self.tasks_started += 1;
-                    let admission = CancellationToken::new();
-                    self.admitting.insert(self.tasks_started, admission.clone());
-                    self.slots_held += 1;
-                    effects.launches.push((self.tasks_started, admission));
-                }
-                Readiness::At(at) => {
-                    self.window_at = Some(at);
+            if limits.gated {
+                if self.admitting.is_some() || self.next(limits).is_none() {
                     return;
                 }
-                Readiness::Idle => return,
+                let Some(head) = self.queue.values().next() else {
+                    return;
+                };
+                let runtime = preferred.unwrap_or(&head.runtime).clone();
+                let admission = CancellationToken::new();
+                self.tasks_started += 1;
+                self.admitting = Some((self.tasks_started, admission.clone()));
+                self.slots_held += 1;
+                effects.launches.push(Launch {
+                    task: self.tasks_started,
+                    runtime,
+                    work: Work::Admit(admission),
+                });
+                return;
+            }
+            let Some((claim, head)) = self.form(limits, effects) else {
+                return;
+            };
+            self.tasks_started += 1;
+            self.slots_held += 1;
+            effects.launches.push(Launch {
+                task: self.tasks_started,
+                runtime: preferred.cloned().unwrap_or(head),
+                work: Work::Run(claim),
+            });
+        }
+    }
+
+    /// Gives back a batching slot. What is queued at that moment while no slot
+    /// was free has waited for this one: it is a backlog, and starts at once.
+    fn free_slot(&mut self, limits: &Limits) {
+        if self.slots_held >= limits.max_concurrent {
+            if let Some((last, _)) = self.queue.last_key_value() {
+                self.backlog_upto = Some(*last);
             }
         }
+        self.slots_held = self.slots_held.saturating_sub(1);
     }
 
     /// Gives back the batching slot of a task that formed no batch.
-    pub(super) fn release(&mut self, task: u64) {
-        if self.admitting.remove(&task).is_some() {
-            self.slots_held = self.slots_held.saturating_sub(1);
+    pub(super) fn release(&mut self, limits: &Limits, task: u64) {
+        if self.admitting.as_ref().is_some_and(|(id, _)| *id == task) {
+            self.admitting = None;
+            self.free_slot(limits);
         }
     }
 
-    /// Forms the batch that is due now, for the task whose turn it is. With
-    /// nothing due, the task's slot is given back.
+    /// Forms the batch that is due now for the task that the controller has
+    /// admitted. With nothing due, the task's slot is given back.
     pub(super) fn claim(
         &mut self,
         limits: &Limits,
         task: u64,
         effects: &mut Effects<I>,
     ) -> Option<Claim<I>> {
+        if self.admitting.as_ref().is_none_or(|(id, _)| *id != task) {
+            return None;
+        }
+        if let Some((claim, _)) = self.form(limits, effects) {
+            // The slot stays with the batch.
+            self.admitting = None;
+            Some(claim)
+        } else {
+            self.release(limits, task);
+            None
+        }
+    }
+
+    /// Forms the batch that is due now, if one is. Returns it with the runtime
+    /// of its first item.
+    fn form(&mut self, limits: &Limits, effects: &mut Effects<I>) -> Option<(Claim<I>, Handle)> {
         loop {
-            let due = self
-                .next_batch(limits, None)
-                .and_then(|next| Some((next.reason?, next)));
-            let Some((reason, next)) = due else {
-                self.release(task);
-                return None;
-            };
+            let (reason, planned) = self.next(limits)?;
             // A token that fired is honoured here, even if its caller has not
             // been polled since: a cancelled item joins no batch.
-            let fired = |entry: &Entry<I, T, E>| {
-                let token = entry.cancellation.as_ref();
-                token.is_some_and(CancellationToken::is_cancelled)
-            };
-            let members = self.queue.iter().take(next.planned.count);
+            let members = self.queue.iter().take(planned.count);
             let cancelled: Vec<u64> = members
                 .filter_map(|(seq, entry)| fired(entry).then_some(*seq))
                 .collect();
             if cancelled.is_empty() {
-                self.admitting.remove(&task);
-                return Some(self.start_batch(limits, &next, reason));
+                return self.start_batch(limits, planned, reason, effects);
             }
             for seq in cancelled {
-                self.drop_cancelled(seq, effects);
+                if let Some(entry) = self.take_queued(seq) {
+                    let refusal = Refusal::Cancelled {
+                        stage: CancelStage::Queued,
+                    };
+                    self.answer(entry, refusal, CancelCause::Caller, effects);
+                }
             }
         }
     }
 
     /// Removes the planned items from the queue and makes them a running batch.
-    fn start_batch(&mut self, limits: &Limits, next: &Next, reason: BatchReason) -> Claim<I> {
+    fn start_batch(
+        &mut self,
+        limits: &Limits,
+        planned: Planned,
+        reason: BatchReason,
+        effects: &mut Effects<I>,
+    ) -> Option<(Claim<I>, Handle)> {
+        let carried_from = self.queue.len() > planned.count && planned.exceeded;
+        let taken = self.take_head(planned.count);
+        let head = taken.first().map(|(_, entry)| entry.runtime.clone())?;
         self.batches_formed += 1;
         let batch = self.batches_formed;
         let id: Arc<str> = format!("{}-{batch}", limits.name).into();
-        let size = next.planned.count;
-        let weight = limits.bounds.weight.map(|_| next.planned.weight);
-        let mut inputs = Vec::with_capacity(size);
-        let mut members = Vec::with_capacity(size);
-        while members.len() < size {
-            let Some(seq) = self.queue.first_key_value().map(|(seq, _)| *seq) else {
-                break;
-            };
-            let Some(entry) = self.take_queued(seq) else {
-                break;
-            };
-            self.located.insert(seq, (batch, members.len()));
-            members.push(Member {
-                seq,
-                job_id: entry.job_id,
-                slot: Some(entry.slot),
-            });
-            inputs.push(entry.input);
-        }
+        let weight = limits.bounds.weight.map(|_| planned.weight);
         let callers_expire = limits
             .item_execution_timeout
             .and_then(|limit| self.now.checked_add(limit));
@@ -243,18 +243,33 @@ impl<I, T, E> State<I, T, E> {
             .extend(callers_expire.map(|at| (at, Due::Callers(batch))));
         self.timers
             .extend(expires.map(|at| (at, Due::Batch(batch))));
+        // From now on each caller waits for the batch's timeouts, if it has any.
+        let due = earliest(callers_expire, expires);
 
+        let mut inputs = Vec::with_capacity(taken.len());
+        let mut members = Vec::with_capacity(taken.len());
+        for (seq, entry) in taken {
+            self.located.insert(seq, (batch, members.len()));
+            effects.wakers.extend(entry.slot.schedule(due));
+            members.push(Member {
+                seq,
+                job_id: entry.job_id,
+                slot: Some(entry.slot),
+                runtime: entry.runtime,
+            });
+            inputs.push(entry.input);
+        }
         let size = members.len();
         self.hub.push(|| AccumulatorEvent::BatchStarted {
             batch_id: id.to_string(),
             size,
             reason,
         });
-        if next.planned.full.is_some() {
+        if planned.full.is_some() {
             self.hub
                 .push(|| AccumulatorEvent::MaxBatch { weight, size });
         }
-        if let (true, Some(carried)) = (next.planned.exceeded, self.queue.values().next()) {
+        if let (true, Some(carried)) = (carried_from, self.queue.values().next()) {
             self.hub.push(|| AccumulatorEvent::BatchExceeded {
                 weight,
                 carried_over: carried.job_id.clone(),
@@ -275,22 +290,30 @@ impl<I, T, E> State<I, T, E> {
                 expires,
             },
         );
-        Claim {
+        let claim = Claim {
             batch,
             inputs,
             token,
             total_weight: weight,
-        }
+        };
+        Some((claim, head))
     }
 
-    /// Removes the queued item `seq`, whose token has fired, before it can join a batch.
-    fn drop_cancelled(&mut self, seq: u64, effects: &mut Effects<I>) {
-        if let Some(entry) = self.take_queued(seq) {
-            let refusal = Refusal::Cancelled {
-                stage: CancelStage::Queued,
-            };
-            self.answer(entry, refusal, CancelCause::Caller, effects);
-        }
+    /// Where else the task of batch `batch` can start: the runtime of its
+    /// member at `position`, with that item's number.
+    pub(super) fn member_runtime(&self, batch: u64, position: usize) -> Option<(u64, Handle)> {
+        let members = &self.running.get(&batch)?.members;
+        let member = members.get(position)?;
+        Some((member.seq, member.runtime.clone()))
+    }
+
+    /// Where else a task that asks the controller can start: the runtime of the
+    /// queued item at `position` of the batch it would form, with that item's
+    /// number.
+    pub(super) fn queued_runtime(&self, position: usize) -> Option<(u64, Handle)> {
+        let mut planned = self.queue.iter().take(self.open.planned().count);
+        let (seq, entry) = planned.nth(position)?;
+        Some((*seq, entry.runtime.clone()))
     }
 
     /// Fails the batch at the head of the queue with `refusal`: the controller
@@ -301,16 +324,18 @@ impl<I, T, E> State<I, T, E> {
         refusal: &Refusal,
         effects: &mut Effects<I>,
     ) {
-        let Some(next) = self.next_batch(limits, None) else {
+        let Some((_, planned)) = self.next(limits) else {
             return;
         };
-        if next.reason.is_none() {
-            return;
+        for (_, entry) in self.take_head(planned.count) {
+            self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
         }
-        for _ in 0..next.planned.count {
-            let Some(seq) = self.queue.first_key_value().map(|(seq, _)| *seq) else {
-                return;
-            };
+    }
+
+    /// Fails the queued items up to number `upto` with `refusal`: their batch
+    /// is due, and each of them was handed over on a runtime that is gone.
+    pub(super) fn refuse_upto(&mut self, upto: u64, refusal: &Refusal, effects: &mut Effects<I>) {
+        while let Some(seq) = self.queue.keys().next().copied().filter(|seq| *seq <= upto) {
             if let Some(entry) = self.take_queued(seq) {
                 self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
             }
@@ -319,14 +344,18 @@ impl<I, T, E> State<I, T, E> {
 
     /// Delivers a finished batch's outcomes and frees its slot. Returns what was
     /// produced for callers that had already left.
+    ///
+    /// `keep` is asked for each result that goes to a caller who still waits:
+    /// what it returns stays with that result until the caller has read it.
     pub(super) fn finish_batch(
         &mut self,
+        limits: &Limits,
         batch: u64,
         results: Vec<Raw<T, E>>,
         ok: bool,
+        keep: Keep<'_, T, E>,
         effects: &mut Effects<I>,
     ) -> Leftover<T, E> {
-        self.slots_held = self.slots_held.saturating_sub(1);
         effects.progress = true;
         let Some(running) = self.running.remove(&batch) else {
             return Leftover {
@@ -336,6 +365,7 @@ impl<I, T, E> State<I, T, E> {
                 _orphans: results,
             };
         };
+        self.free_slot(limits);
         if let Some(at) = running.callers_expire {
             self.timers.remove(&(at, Due::Callers(batch)));
         }
@@ -363,10 +393,16 @@ impl<I, T, E> State<I, T, E> {
                 };
                 reason = Some(reason.map_or(stopped, |old| old.max(stopped)));
             }
+            // What the batch did for this caller is undone if the result is
+            // never read; what is kept for compensation below already is.
+            let late = match kept {
+                None => keep(position, &member.job_id, &running.id),
+                Some(_) => None,
+            };
             let job_id = member.job_id.clone();
             self.hub
                 .push(|| AccumulatorEvent::ItemFinished { job_id, outcome });
-            effects.wakers.extend(slot.settle(settled));
+            effects.wakers.extend(slot.settle_keeping(settled, late));
             items.extend(kept.map(|raw| (position, member.job_id, raw)));
         }
         let duration = self.now.saturating_duration_since(running.started);
@@ -383,20 +419,21 @@ impl<I, T, E> State<I, T, E> {
         }
     }
 
-    /// The task that ran this batch was dropped with its runtime. The batch
-    /// ends here for every caller still waiting.
-    pub(super) fn abandon(&mut self, batch: u64, effects: &mut Effects<I>) {
-        let stopped = Refusal::Cancelled {
-            stage: CancelStage::Executing,
-        };
+    /// The task that ran this batch is gone without an outcome. The batch ends
+    /// here for every caller still waiting, each with what `outcome` returns.
+    pub(super) fn abandon(
+        &mut self,
+        limits: &Limits,
+        batch: u64,
+        outcome: &dyn Fn() -> Raw<T, E>,
+        effects: &mut Effects<I>,
+    ) -> Leftover<T, E> {
         let size = self
             .running
             .get(&batch)
             .map_or(0, |each| each.members.len());
-        let results = (0..size).map(|_| Raw::Stopped(stopped.clone())).collect();
-        // No runtime is left to run a compensation on, and a stopped batch
-        // leaves no results behind.
-        let _ = self.finish_batch(batch, results, false, effects);
+        let results = (0..size).map(|_| outcome()).collect();
+        self.finish_batch(limits, batch, results, false, &mut |_, _, _| None, effects)
     }
 }
 

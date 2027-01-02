@@ -84,6 +84,12 @@ impl Embeddings {
 - Peek, read weight, check budget, commit, and remove happen as one atomic
   step under the accumulator's lock, outside any user code
   ([D-053](../../decisions.md#d-053-the-weighted-admission-sequence-must-be-atomic)).
+  The size and weight of the batch that is forming are kept up to date as
+  items come and go, so handing an item over costs the same however many are
+  queued.
+- With a `max_batch_size` next to the weight budget, `max_queued` must be at
+  least that size, as for an unweighted accumulator. A weight budget alone is
+  not compared with `max_queued`: how many items fit depends on their weights.
 
 ## Recipes
 
@@ -450,7 +456,8 @@ async fn batches_fill_up_to_the_weight_budget_and_never_past_it() -> anyhow::Res
     let results = futures::future::join_all([4, 4, 4, 6, 2].map(|w| acc.submit(w))).await;
     assert!(results.iter().all(Result::is_ok));
     // 4+4 closes when the third 4 does not fit (it leads the next batch); 4+6 fills the budget
-    // exactly; the lone 2 goes when the 5 ms window ends. Proves batching *and* the bound (INV-9).
+    // exactly; the lone 2 waited for the one batching slot, so it follows at once (D-046,
+    // `BatchReason::Backlog`) and not after a 5 ms window. Proves batching *and* the bound (INV-9).
     assert_eq!(*batches.lock().unwrap(), vec![8, 10, 2]);
     Ok(())
 }

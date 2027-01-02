@@ -82,9 +82,8 @@ an opaque account id first, and limit on that id.
   that it refuses or whose policy is invalid; it must be pure, cheap,
   synchronous, and do no I/O. It also runs, creating nothing, when
   `can_start_now` or `estimated_start_at` asks about a key that has no group
-  ([queries](#queries-and-snapshots)), and when a
-  [shared call](./controller.md#coalesce-concurrent-identical-calls) is the
-  first to reach such a key, to learn which clock the group will read.
+  and could have one ([queries](#queries-and-snapshots)). It is not asked
+  about a new key at the group limit or after `close`.
 - `configure_group` is called with no lock held, so work for keys that have a
   group never waits for it. Other first submissions **for the same key** do
   wait: they block their thread, not only their task, until it returns, and
@@ -92,12 +91,13 @@ an opaque account id first, and limit on that id.
   panic reaches the caller that triggered it (`run(..).await`, or `spawn`
   itself, which submits at once), nothing is created or evicted, and the
   waiting submissions ask again.
-- `configure_group` may use the controller for other keys, but a submission
-  made from inside it never waits for a group that is being configured: for
-  the key it is asked about, or for a key that another thread is configuring
-  at that moment, the submission fails with `InvalidGroupConfiguration`. Two
-  threads that configure each other's key would otherwise wait for each other
-  for ever.
+- `configure_group` may use the controller for other keys, and that may create
+  their groups. Work for a key that is still being configured is refused with
+  `InvalidGroupConfiguration` instead of waiting for it. Inside it,
+  `can_start_now` and `estimated_start_at` for a key with no group do not ask it,
+  and answer `false` and `None`. Do not make it wait for another thread that uses
+  the controller for the same key (a thread it starts and joins, say): that
+  thread waits for the group, and neither ever returns.
 - The two constructors return different builder types (`RateGroup`,
   `ThroughputGroup`). A closure whose arms return both needs a common type:
   annotate it `|key: &K| -> GroupPolicy` and end each arm with `.into()`, or
@@ -170,7 +170,9 @@ an opaque account id first, and limit on that id.
   ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)).
 - `close` begins shutdown in every group. Once it has begun it runs to its
   end, and the `Closed` state is announced to listeners, also if the
-  application drops every handle before the last job is done.
+  application drops every handle before the last job is done. A panic in a
+  group's clock during `close` reaches the caller after every other group has
+  been told; call `close` again for the one that was left out.
 - Without `global_concurrency`, 5,000 tenants × 8 slots is 40,000 possible
   in-flight jobs, and a throughput child has no concurrency bound at all. The
   snapshot reports this exposure honestly.
@@ -634,7 +636,8 @@ creates nothing.
 key's child. For a key with no group they answer what a new group would: they
 ask `configure_group` for the key's policy, and say "now" only if a group
 could be created (a free slot, or a group that is evictable), the policy is
-valid, and the global ceiling has room. They create and evict nothing.
+valid, and the global ceiling has room. They create and evict nothing. From
+inside `configure_group` they do not ask it, and answer `false` and `None`.
 
 `GroupCapacityReached { active_groups }` carries the number of groups that
 exist at the refusal. It is `max_active_groups`, or fewer while other groups

@@ -21,7 +21,9 @@
 //!
 //! # Metrics
 //!
-//! Every metric has a `component` label: the name you pass in.
+//! Every metric has a `component` label: the name you pass in. Give each
+//! controller its own: the gauges of one `component` hold the values of one
+//! controller, the one recorded last.
 //!
 //! | Name | Kind | Unit | Recorded | Other labels |
 //! | --- | --- | --- | --- | --- |
@@ -164,6 +166,19 @@ pub fn controller_listener(
 /// The snapshot is recorded as it is. For a closed controller that is no job in
 /// flight and none queued, while `limitful_effective_concurrency` keeps the
 /// capacity the controller had.
+///
+/// The loop owns a handle, and a handle keeps a controller alive. So the loop
+/// ends when the controller has closed, not when you drop your own handles: a
+/// controller that is dropped and never closed lives on in the loop, which
+/// goes on recording it. Close the controller, or abort the returned
+/// `JoinHandle`.
+///
+/// # One controller for each `component`
+///
+/// A gauge holds one value for each `component`, so the last snapshot recorded
+/// under a `component` wins. Two controllers that share one overwrite each
+/// other's gauges, while their counters and histograms, which come from
+/// events, add up. Give each controller a `component` of its own.
 pub fn record_rate_snapshot(component: &str, snapshot: &RateSnapshot) {
     describe_gauge!(IN_FLIGHT, Unit::Count, "Jobs running now");
     describe_gauge!(QUEUED, Unit::Count, "Jobs waiting in the queue now");
