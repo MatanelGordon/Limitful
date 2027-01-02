@@ -7,8 +7,7 @@
 //! a caller's outcome never depends on another runtime being alive or driven.
 
 use std::{
-    convert::Infallible,
-    panic::catch_unwind,
+    panic::{catch_unwind, resume_unwind},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
@@ -22,9 +21,11 @@ use super::{
     correlate::Correlation,
     state::{Admission, Arrival, Effects, Limits, State},
     submit::{Entered, Home, Slot},
+    undo::CatchUnwind,
 };
 use crate::{
-    BoxFuture, Clock, Error, JobId, JobOptions, RejectReason, Shutdown, error::Refusal, events::Hub,
+    BoxFuture, Clock, Controller, Error, JobId, JobOptions, RejectReason, Shutdown, error::Refusal,
+    events::Hub,
 };
 
 pub(super) type BatchFn<I, T, E> =
@@ -36,11 +37,48 @@ pub(super) type Weigh<I> = Box<dyn Fn(&I) -> u32 + Send + Sync>;
 pub(super) type Gate<T, E> = Box<
     dyn Fn(
             JobOptions,
-            BoxFuture<'static, Result<Ran<T, E>, Infallible>>,
+            BoxFuture<'static, Ran<T, E>>,
         ) -> BoxFuture<'static, Result<Ran<T, E>, Refusal>>
         + Send
         + Sync,
 >;
+
+/// The panic of a batch, on its way through the controller.
+struct BatchPanic(Arc<str>);
+
+/// A [`Gate`] into `controller`. The controller sees how the call ended: a
+/// batch that returned `Err` is a failed job, and one that panicked is a
+/// panicked job.
+pub(super) fn gate<T, E>(controller: impl Controller) -> Gate<T, E>
+where
+    T: Send + 'static,
+    E: Send + Sync + 'static,
+{
+    Box::new(move |options, work| {
+        let judged = async move {
+            match work.await {
+                // Raised again, without a second report from the panic hook.
+                Ran::Panicked(message) => resume_unwind(Box::new(BatchPanic(message))),
+                ran @ Ran::Returned(Err(_)) => Err(ran),
+                ran => Ok(ran),
+            }
+        };
+        let job = controller.run_with(options, judged);
+        Box::pin(async move {
+            match CatchUnwind::new(Box::pin(job)).await {
+                Ok(Ok(ran) | Err(Error::Task(ran))) => Ok(ran),
+                // Only `Task` carries the work's own value, and it is matched
+                // above: what is left is the controller's refusal.
+                Ok(Err(refusal)) => Err(refusal.map_task(&mut |_| Error::Closed)),
+                Err(panic) => match panic.downcast::<BatchPanic>() {
+                    Ok(batch) => Ok(Ran::Panicked(batch.0)),
+                    // The controller's own: the task ends with it.
+                    Err(panic) => resume_unwind(panic),
+                },
+            }
+        })
+    })
+}
 
 /// The caller's functions. They are only ever called with no lock held.
 pub(super) struct Parts<I, T, E> {

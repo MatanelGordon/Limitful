@@ -355,6 +355,10 @@ uses the controller but never closes it, so close it yourself after the
 accumulator has drained. Do not combine `.controller(..)` with a retry inside
 the batch function ([Composition](#composition)).
 
+The controller sees how each batch call ended: a batch function that returns
+`Err` is a failed job of the controller, and one that panics a panicked job. A
+per-item `Err` in an `Ok` batch is not a failure of the call.
+
 A batch is formed when the controller admits it, and one batch asks the
 controller at a time. While the controller makes
 a batch wait, its items are still queued: they count toward `max_queued`, and

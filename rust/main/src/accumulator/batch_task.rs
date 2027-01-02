@@ -7,7 +7,6 @@
 //! when its runtime shut down cannot be resumed, so its callers are told.
 
 use std::{
-    convert::Infallible,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -224,7 +223,7 @@ where
                 let options = JobOptions::new().cancellation(admission);
                 gate(options, Box::pin(work)).await
             }
-            _ => work.await.map_err(|never| match never {}),
+            _ => Ok(work.await),
         };
         let formed = match &mut *lock(&self.stage) {
             Stage::Running(formed) => Some((
@@ -281,13 +280,13 @@ where
 
     /// What runs inside the controller's admission: take the batch, call the
     /// batch function, and wait for it.
-    fn work(&self) -> impl Future<Output = Result<Ran<T, E>, Infallible>> + Send + 'static {
+    fn work(&self) -> impl Future<Output = Ran<T, E>> + Send + 'static {
         let inner = Arc::clone(&self.inner);
         let stage = Arc::clone(&self.stage);
         let id = self.id;
         async move {
             let Some(claim) = Self::take_batch(&inner, &stage, id) else {
-                return Ok(Ran::Nothing);
+                return Ran::Nothing;
             };
             // From here on it is the caller's code, and it may panic.
             let parts = &inner.parts;
@@ -297,14 +296,14 @@ where
             }));
             let copies = match copies {
                 Ok(copies) => copies,
-                Err(panic) => return Ok(Ran::Panicked(describe("`Clone` of an input", panic))),
+                Err(panic) => return Ran::Panicked(describe("`Clone` of an input", panic)),
             };
             let keys = catch_unwind(AssertUnwindSafe(|| {
                 parts.correlation.input_keys(&claim.inputs)
             }));
             let keys = match keys {
                 Ok(keys) => keys,
-                Err(panic) => return Ok(Ran::Panicked(describe(KEY_FUNCTION, panic))),
+                Err(panic) => return Ran::Panicked(describe(KEY_FUNCTION, panic)),
             };
             if let Stage::Running(formed) = &mut *lock(&stage) {
                 formed.copies = copies;
@@ -314,12 +313,12 @@ where
             let batch = Batch::new(claim.inputs, claim.token, claim.total_weight);
             let call = match catch_unwind(AssertUnwindSafe(|| (parts.batch)(batch))) {
                 Ok(call) => call,
-                Err(panic) => return Ok(Ran::Panicked(describe(BATCH_FUNCTION, panic))),
+                Err(panic) => return Ran::Panicked(describe(BATCH_FUNCTION, panic)),
             };
-            Ok(match CatchUnwind::new(call).await {
+            match CatchUnwind::new(call).await {
                 Ok(returned) => Ran::Returned(returned),
                 Err(panic) => Ran::Panicked(describe(BATCH_FUNCTION, panic)),
-            })
+            }
         }
     }
 

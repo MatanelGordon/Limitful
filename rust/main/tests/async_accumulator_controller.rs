@@ -19,9 +19,10 @@ use accumulator_support::{
 };
 use futures::poll;
 use limitful::{
-    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, DynamicGroupController,
-    Error, GroupPolicy, JobOutcome, RateController, RejectReason, Retry, Shutdown,
-    ThroughputController, ThroughputStrategy, TimeoutStage, accumulator::CompensationReason,
+    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, ControllerEvent,
+    DynamicGroupController, Error, GroupPolicy, JobOutcome, RateController, RejectReason, Retry,
+    Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
+    accumulator::CompensationReason,
 };
 use tokio::time::Instant;
 
@@ -355,4 +356,53 @@ async fn an_admission_that_finds_nothing_due_leaves_the_window_running() {
     let first = within(all(pending), "the window").await;
     assert_eq!(first, doubled([1]));
     assert_eq!(origin.elapsed(), WINDOW);
+}
+
+// R11-7, AA-021: the injected controller sees how the batch call ended: a batch that returned `Err` is a failed job, one that panicked a panicked job
+#[tokio::test(start_paused = true)]
+async fn the_controller_sees_the_outcome_of_the_batch() {
+    let limit = RateController::builder(1).build().unwrap();
+    let outcomes = Log::<JobOutcome>::default();
+    let sink = outcomes.clone();
+    limit
+        .subscribe(move |event| {
+            if let ControllerEvent::JobFinished { outcome, .. } = event {
+                sink.push(*outcome);
+            }
+        })
+        .detach();
+    let acc: Acc = AsyncAccumulator::builder(|batch: Batch<u32>| async move {
+        match batch.first() {
+            Some(1) => Err(Boom("the database is down")),
+            Some(2) => panic!("a bug in the batch function"),
+            _ => Ok(batch.iter().map(|_| Err(Boom("one item"))).collect()),
+        }
+    })
+    .max_batch_size(1)
+    .accumulation_interval(MS)
+    .controller(limit.clone())
+    .build()
+    .unwrap();
+
+    let failed = within(acc.submit(1), "the failed batch").await;
+    assert!(
+        matches!(failed, Err(Error::BatchFailed { .. })),
+        "{failed:?}"
+    );
+    let panicked = within(tokio::spawn(acc.submit(2)), "the panicked batch").await;
+    let panic = panicked.unwrap_err().into_panic();
+    let text = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(text.contains("a bug in the batch function"), "{text}");
+    let item = within(acc.submit(3), "the item's own failure").await;
+    assert_eq!(item, Err(Error::Task(Boom("one item"))));
+
+    assert_eq!(
+        outcomes.all(),
+        [
+            JobOutcome::Failed,
+            JobOutcome::Panicked,
+            JobOutcome::Succeeded
+        ]
+    );
+    assert_eq!(limit.snapshot().in_flight, 0);
 }
