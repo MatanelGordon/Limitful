@@ -184,9 +184,10 @@ does not know, so it needs the option `RESP: 2` there.
   controller closes or a dynamic group is evicted. If Redis is away then, it is told
   after the recovery. After a crash a rule goes with its lease.
 - What a rule has spent of a quota stays when the rule goes, until the quota is
-  whole again. A rule with the same quota (`capacity`, `credits` and `every`) goes on
-  with what was left. A `manual` quota never comes back by itself, so it is kept only
-  as long as the rest of the state.
+  whole again. Rules with the same quota (`capacity`, `credits` and `every`) share it,
+  in whatever order they join and leave: a new one has no more left than any of the
+  others, and the others go on with what a leaving one had left. A `manual` quota
+  never comes back by itself, so it is kept only as long as the rest of the state.
 - A token bucket that takes over from a window counts every earlier start of the
   scope as made with the last one. It may therefore begin with fewer tokens than the
   in-memory limit, at worst empty, and never with more.

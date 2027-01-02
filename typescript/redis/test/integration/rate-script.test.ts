@@ -11,9 +11,9 @@ import { randomFrom } from "../../../main/test/support/random.js";
 import { valueOf } from "../../../main/test/support/synchronization-conformance.js";
 import { VirtualClock } from "../../../main/test/support/virtual-clock.js";
 import { encodeRule } from "../../src/internal/rule-wire.js";
-import { RATE } from "../../src/internal/scripts/rate.js";
 import { item } from "../support/claims.js";
 import { REDIS_URL, useRedis } from "../support/real-redis.js";
+import { scriptAt as runnerOf } from "../support/script-at.js";
 
 const ms = (value: number) => value as Duration;
 const { signal } = new AbortController();
@@ -22,8 +22,6 @@ type ThroughputClaim = Extract<
   SynchronizationClaim,
   Readonly<{ type: "throughput" }>
 >;
-
-const LEASE = "45000";
 
 const rulesKey = (prefix: string) => `{${prefix}}:rate:rules`;
 
@@ -39,24 +37,8 @@ const each = (count: number) => ({ script: count, memory: count });
 describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
   const redis = useRedis();
 
-  // The time travels in an extra key, so that Redis compiles the script once.
-  const source = RATE.source.replace(
-    "redis.call('TIME')",
-    () => "{ string.match(KEYS[4], '(%d+):(%d+)$') }",
-  );
-
-  /** Runs the real script, with the server clock replaced by `clock`. */
-  const scriptAt = (clock: VirtualClock, prefix: string) => {
-    const keys = ["", ":log", ":rules"].map((end) => `{${prefix}}:rate${end}`);
-    return async (operation: string, ...rest: (string | number)[]) => {
-      const now = clock.now();
-      const time = `{${prefix}}:${Math.floor(now / 1_000)}:${(now % 1_000) * 1_000}`;
-      return (await redis.client.eval(source, {
-        keys: [...keys, time],
-        arguments: [operation, LEASE, ...rest.map(String)],
-      })) as [number, number];
-    };
-  };
+  const scriptAt = (clock: VirtualClock, prefix: string) =>
+    runnerOf(redis.client, clock, prefix);
 
   const rules: Record<string, ThroughputRule> = {
     fixed: { limit: 5, per: ms(100), strategy: { type: "fixed-window" } },

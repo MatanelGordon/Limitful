@@ -271,3 +271,155 @@ describe("a quota of a rule that no controller has anymore", () => {
     expect(await claim("x", "batch-2", batch)).toBe("denied");
   });
 });
+
+const withQuota = (quota: Quota): ThroughputRule => ({
+  limit: 100,
+  per: seconds(1),
+  strategy: { type: "sliding-window" },
+  quota,
+});
+
+/** A scope, and how to ask it many times with a second before each. */
+const sharedScope = () => {
+  const base = setup();
+  const take = async (
+    id: string,
+    rule: ThroughputRule,
+    cost = 1,
+    epoch = 1,
+  ) => {
+    const claim = { type: "throughput", cost, rule, epoch } as const;
+    const { type } = await base.ask(claimOf(claim, id));
+    return type === "granted" ? cost : 0;
+  };
+  const drain = async (id: string, rule: ThroughputRule, epoch = 1) => {
+    let granted = 0;
+    for (let i = 0; i < 30; i++) {
+      base.clock.skip(1_000);
+      granted += await take(id, rule, 1, epoch);
+    }
+    return granted;
+  };
+  return { ...base, take, drain };
+};
+
+describe("a quota that rules of a scope share", () => {
+  const DAY = 86_400_000;
+  const every = minutes(1_440);
+  const daily: Quota = { type: "reset", capacity: 10, credits: 10, every };
+  const quotas: Quota[] = [
+    daily,
+    { type: "refill", capacity: 10, initialCredits: 10, credits: 10, every },
+    { type: "manual", capacity: 10, initialCredits: 10 },
+  ];
+  const online: ThroughputRule = {
+    limit: 11,
+    per: seconds(60),
+    strategy: { type: "sliding-window" },
+  };
+  // SP-015: a rolling deploy with a changed limit
+  it.each(quotas)(
+    "stays spent when the new rule joins before the old one leaves: $type",
+    async (quota) => {
+      const { drain, scope, take } = sharedScope();
+      const before = withQuota(quota);
+      const after = { ...before, limit: 200 };
+      await take("online", online);
+      expect(await drain("old", before)).toBe(10);
+      await take("new", after);
+      scope.forgetRule("old");
+      expect(await drain("new", after)).toBe(0);
+      expect(await drain("new", after)).toBe(0);
+    },
+  );
+
+  // SP-015: each start is charged once, and all of them have one quota
+  it("is one quota for controllers with different rules at once", async () => {
+    const { clock, drain, scope, take } = sharedScope();
+    const before = withQuota(daily);
+    const after = { ...before, limit: 200 };
+    await take("online", online);
+    let granted = 0;
+    for (let i = 0; i < 4; i++) granted += await take("old", before);
+    for (let i = 0; i < 20; i++) {
+      clock.skip(6_000);
+      granted += await take(
+        i % 2 ? "old" : "new",
+        i % 2 ? before : after,
+        1,
+        1,
+      );
+    }
+    expect(granted).toBe(10);
+    scope.forgetRule("old");
+    expect(await drain("new", after)).toBe(0);
+    clock.skip(DAY);
+    expect(await drain("new", after)).toBe(10);
+  });
+
+  // SP-015: a rule that allows less at once is charged less for a large job
+  it.each(["closes", "drops the quota", "takes the other rule"] as const)(
+    "stays spent when the controller whose rule was charged more %s",
+    async (way) => {
+      const { clock, drain, scope, take } = sharedScope();
+      const large = withQuota(daily);
+      const small = { ...large, limit: 2 };
+      await take("large", large);
+      await take("small", small);
+      clock.skip(1_000);
+      expect(await take("large", large, 6)).toBe(6);
+      if (way === "closes") scope.forgetRule("large");
+      else {
+        const next = way === "drops the quota" ? online : small;
+        await take("large", next, 1, 2);
+      }
+      // The large job is paid for with time under the small rule.
+      clock.skip(70_000_000);
+      expect(await drain("small", small)).toBeLessThanOrEqual(2);
+    },
+  );
+
+  // SP-015: whoever joins, leaves or changes, one period grants one quota
+  it.each(Array.from({ length: 40 }, (_, seed) => seed + 1))(
+    "grants no more than the quota in any order (seed %i)",
+    async (seed) => {
+      const random = randomFrom(seed);
+      const { clock, scope, take } = sharedScope();
+      const base = withQuota(quotas[random(quotas.length)] ?? daily);
+      const rules = [
+        { ...online, limit: 1_000 },
+        base,
+        { ...base, limit: 200 },
+        { ...base, limit: 2 },
+        { ...base, limit: 5, strategy: { type: "token-bucket", capacity: 5 } },
+      ] satisfies ThroughputRule[];
+      const pick = () => rules[random(rules.length)] ?? base;
+      const controllers = [0, 1, 2].map((id) => ({
+        id: `${id}`,
+        rule: pick(),
+        epoch: 1,
+      }));
+      let granted = 0;
+      for (let step = 0; step < 150; step++) {
+        const index = random(controllers.length);
+        const { [index]: it } = controllers;
+        if (!it) continue;
+        if (random(10) === 0) {
+          it.rule = pick();
+          it.epoch++;
+        } else if (random(12) === 0) {
+          scope.forgetRule(it.id);
+          controllers[index] = { id: `${step + 3}`, rule: pick(), epoch: 1 };
+        } else {
+          const cost = Math.min(1 + random(6), it.rule.limit);
+          const got = await take(it.id, it.rule, cost, it.epoch);
+          // A rule without the quota does not spend it.
+          if (it.rule.quota !== undefined) granted += got;
+        }
+        // 150 steps stay well within one period.
+        clock.skip(random(400_000));
+      }
+      expect(granted).toBeLessThanOrEqual(10);
+    },
+  );
+});
