@@ -302,3 +302,20 @@ async def test_a_share_that_begins_at_the_boundary_starts_the_queue(clock: Manua
         await controller.aclose(mode="cancel-pending")
         await asyncio.gather(task, return_exceptions=True)
     assert clock.pending_timers == 0
+
+
+# A caller that submits only when `can_start_now()` says so must get to start work.
+async def test_can_start_now_turns_true_without_a_prior_submission(clock: ManualClock) -> None:
+    server = FakeRedisAdapter(clock=clock)
+    health = healthcheck(server, clock, instance_id="one")
+    sync = LooseRedisSynchronization(healthcheck=health, clock=clock)  # starts on first use
+    controller = _controller(sync.scope("api"), 10, 60.0, clock)
+    try:
+        assert not controller.can_start_now()  # nothing is known yet
+        await clock.advance(1.0)
+        assert controller.can_start_now()
+    finally:
+        await controller.aclose(mode="cancel-pending")
+        await sync.aclose()
+        await health.aclose()
+    assert clock.pending_timers == 0

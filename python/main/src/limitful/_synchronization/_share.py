@@ -111,21 +111,19 @@ class LooseShare:
         return True
 
     def check(self, request: Request, now: float) -> Blocked | None:
-        # Only for a real job, which proves a running loop; a query may have none.
+        # Only a real job proves a running loop; a query may have none.
         if isinstance(request, Job):
             if self._watcher is None or self._watcher.done():
                 self._watcher = asyncio.get_running_loop().create_task(
                     self._watch(), context=context_without_job()
                 )
             if not self._known():
-                if self._waiting_ready is None or self._waiting_ready.done():
-                    self._waiting_ready = asyncio.get_running_loop().create_task(
-                        self._await_ready(), context=context_without_job()
-                    )
+                self._start_wait()
                 return Blocked()  # woken by `_await_ready`
             if self.refresh():
                 self._dispatcher().pump()
         elif not self._known():
+            self._start_wait()  # a caller may submit only once a query says yes
             return Blocked()
         else:
             self.refresh()
@@ -168,6 +166,17 @@ class LooseShare:
             probe: Callable[[], bool] | None = getattr(self._scope, "is_ready", None)
             self._ready = probe is None or probe()
         return self._ready
+
+    def _start_wait(self) -> None:
+        """Wait for the scope's first count, if a loop is running to wait on."""
+        if self._waiting_ready is None or self._waiting_ready.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # a query outside a loop: a later one will start it
+            self._waiting_ready = loop.create_task(
+                self._await_ready(), context=context_without_job()
+            )
 
     async def _await_ready(self) -> None:
         wait: Callable[[], Awaitable[None]] = getattr(self._scope, "ready")  # noqa: B009
