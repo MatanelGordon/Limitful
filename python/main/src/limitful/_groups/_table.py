@@ -37,7 +37,7 @@ from .._events import (
 from .._options import require_int
 from .._time import duration_seconds
 from ._config import GroupConfig
-from ._recovery import recovery_seconds
+from ._recovery import recovery_seconds, starts_full
 
 # The clocks and the timers count a deadline this close as reached.
 _NOISE = 1e-9
@@ -58,7 +58,7 @@ class GroupChild(Protocol):
 
     @property
     def unused(self) -> bool:
-        """No job has ever started, so there is no spend to recover."""
+        """No job has ever started, so nothing has been spent."""
         ...
 
     def close(self) -> None:
@@ -100,6 +100,7 @@ class _Entry(Generic[C]):
     child: C
     config: GroupConfig
     keep: float  # how long it must stay idle once a job has started
+    unused_keep: float  # the same while no job has
     order: int = 0  # which expiry record is current
     holds: int = 0  # submissions in progress; a held group is never evicted
     idle_since: float = 0.0  # meaningful only while the key is listed as idle
@@ -217,7 +218,7 @@ class GroupTable(Generic[C]):
 
     def _schedule(self, key: str, entry: "_Entry[C]") -> None:
         entry.order = next(self._orders)
-        keep = self._ttl if entry.child.unused else entry.keep
+        keep = entry.unused_keep if entry.child.unused else entry.keep
         record = (entry.idle_since + keep, entry.order, key, entry)
         heapq.heappush(self._expiries, record)
         if len(self._expiries) > 2 * len(self._idle) + _SLACK:
@@ -302,7 +303,8 @@ class GroupTable(Generic[C]):
             self._close_child(child)
             raise ControllerClosedError(source=self._source)
         # A group still recovering is not evictable, whatever the time to live.
-        return _Entry(child, config, max(self._ttl, recovery_seconds(config)))
+        keep = max(self._ttl, recovery_seconds(config))
+        return _Entry(child, config, keep, self._ttl if starts_full(config) else keep)
 
     def _unresolved(self, key: str) -> GroupResolutionError:
         return GroupResolutionError(
@@ -338,7 +340,7 @@ class GroupTable(Generic[C]):
         """Evict every group idle for as long as it is kept; return their keys.
 
         That is the time to live, or, for a throughput group that has started a
-        job, its recovery time if longer.
+        job or did not start full, its recovery time if longer.
 
         A child that fails to close is still evicted; the failure goes to the
         loop's exception handler.
