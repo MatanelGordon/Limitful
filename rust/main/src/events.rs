@@ -1,6 +1,7 @@
 //! What a utility reports while it works, and how listeners receive it.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -366,6 +367,22 @@ impl fmt::Debug for Subscription {
 
 pub(crate) type Listener<V> = Arc<dyn Fn(&V) + Send + Sync>;
 
+thread_local! {
+    /// The address of the hub whose listeners this thread is not to call for
+    /// now. Zero for none.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Until it is dropped, [`Hub::deliver`] on this thread leaves the events of
+/// its hub queued.
+pub(crate) struct Hold(usize);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| held.set(self.0));
+    }
+}
+
 /// Delivers one utility's events in commit order, one listener call at a time.
 ///
 /// Events are queued while the change that caused them is being committed, and
@@ -440,8 +457,24 @@ impl<V: Send + 'static> Hub<V> {
         }
     }
 
+    /// Keeps this thread from calling the listeners, for a step that others
+    /// wait for. Deliver once the guard is gone: listeners are the caller's
+    /// code and may take any time.
+    pub(crate) fn hold(&self) -> Hold {
+        let mine = std::ptr::from_ref(self).addr();
+        Hold(HELD.try_with(|held| held.replace(mine)).unwrap_or(0))
+    }
+
+    fn is_held(&self) -> bool {
+        let mine = std::ptr::from_ref(self).addr();
+        HELD.try_with(|held| held.get() == mine).unwrap_or(false)
+    }
+
     /// Calls the listeners for everything queued. Call it with no lock held.
     pub(crate) fn deliver(&self) {
+        if self.is_held() {
+            return;
+        }
         {
             let mut state = self.lock();
             if state.delivering || state.pending.is_empty() {
