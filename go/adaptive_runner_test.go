@@ -656,7 +656,7 @@ func TestAdaptationConfiguration(t *testing.T) {
 		"negative nominal":  DefaultOverclockPolicy(-5),
 		"check that panics": panickingCheck{},
 	} {
-		_, err := newAdaptation(&config{adaptive: policy, clock: systemClock{}}, 1, 10, nil, &plant{})
+		_, err := newAdaptation(&config{adaptive: policy, clock: systemClock{}}, 10, nil, &plant{})
 		if !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("%s: got %v", name, err)
 		}

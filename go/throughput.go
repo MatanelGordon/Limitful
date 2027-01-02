@@ -12,12 +12,13 @@ import (
 // does not limit how many jobs run at once, and never retries. Create one with
 // [NewThroughputController] and share it: it is safe for concurrent use.
 type ThroughputController struct {
-	engine  *engine
-	credits *credits // the engine's gate, guarded by its lock
-	limit   int
-	hub     *eventHub
-	closing atomic.Bool
-	done    chan struct{}
+	engine     *engine
+	credits    *credits // the engine's gate, guarded by its lock
+	limit      int
+	adaptation *adaptation // nil without WithAdaptive
+	hub        *eventHub
+	closing    atomic.Bool
+	done       chan struct{}
 }
 
 var _ JobController = (*ThroughputController)(nil)
@@ -37,33 +38,46 @@ type ThroughputSnapshot struct {
 //
 // The error matches [ErrInvalidConfig] when limit or per is not positive, the
 // strategy is missing, an option has an invalid value, or options contradict
-// each other. [WithSmooth], [WithMinimumStartSpacing] and [WithQuota] cannot be
-// combined with [WithSynchronization].
+// each other. [WithSmooth], [WithMinimumStartSpacing], [WithQuota] and
+// [WithAdaptive] cannot be combined with [WithSynchronization]. A setup that
+// works but makes no sense is reported by [ThroughputController.Warnings].
+//
+// [WithAdaptive] may lower the rate below limit. A job that costs more than a
+// lowered rate allows then starts when its window is empty, so that it never
+// holds up the queue for good.
 func NewThroughputController(limit int, per time.Duration, strategy ThroughputStrategy, options ...ThroughputOption) (*ThroughputController, error) {
 	c, err := resolve(options, ThroughputOption.throughputOption)
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(c.checkOverflow(), c.checkShared()); err != nil {
+	if err := errors.Join(c.checkOverflow(), c.checkShared(), c.checkAdaptive()); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"WithSynchronization", "WithAdaptive", "WithClassify", "WithSafety"} {
-		if c.has(name) {
-			return nil, invalid(name, "is not supported yet")
-		}
+	if c.has("WithSynchronization") {
+		return nil, invalid("WithSynchronization", "is not supported yet")
 	}
-	gate, err := newThroughputGate(limit, per, strategy, c, c.clock.Now())
+	now := c.clock.Now()
+	gate, err := newThroughputGate(limit, per, strategy, c, now)
 	if err != nil {
 		return nil, err
 	}
 	hub := newEventHub(nextID("throughput"), c.clock, c.observer)
-	return &ThroughputController{
+	controller := &ThroughputController{
 		engine:  newEngine(new(domain), gate, c, hub, ""),
 		credits: gate,
 		limit:   limit,
 		hub:     hub,
 		done:    make(chan struct{}),
-	}, nil
+	}
+	if c.adaptive != nil {
+		a, err := newAdaptation(c, limit, hub, controller)
+		if err != nil {
+			return nil, err
+		}
+		controller.adaptation, controller.engine.adaptation = a, a
+		gate.resize(now, a.effective())
+	}
+	return controller, nil
 }
 
 // checkShared refuses throughput options that a [SynchronizationClaim] cannot
@@ -123,6 +137,9 @@ func (c *ThroughputController) DoWith(ctx context.Context, job JobOptions, fn fu
 }
 
 func (c *ThroughputController) submit(ctx context.Context, s submission) error {
+	if c.adaptation != nil {
+		c.adaptation.begin()
+	}
 	return c.engine.do(ctx, s)
 }
 
@@ -165,14 +182,57 @@ func (c *ThroughputController) AdjustQuota(delta int) error {
 	return nil
 }
 
+// Warnings returns what the check of the [WithAdaptive] policy found at
+// construction: settings that work but make no sense together. Limitful does
+// not log them, so read them at startup.
+func (c *ThroughputController) Warnings() []ConfigWarning {
+	if c.adaptation == nil {
+		return nil
+	}
+	return c.adaptation.warnings()
+}
+
+// adaptiveLoad implements [adaptiveOwner]. It first starts what may start by
+// now: an evaluation may come at the instant at which a window begins.
+func (c *ThroughputController) adaptiveLoad() adaptiveLoad {
+	var fx effects
+	e := c.engine
+	e.Lock()
+	now := e.config.clock.Now()
+	e.pump(now, &fx)
+	front := 0
+	if j := e.queue.next(); j != nil {
+		front = j.cost
+	}
+	state := e.snapshot()
+	queued := state.Queued + state.Waiting
+	load := adaptiveLoad{used: c.credits.inUse(now, front), queued: queued, busy: queued+state.InFlight > 0}
+	e.Unlock()
+	fx.apply()
+	return load
+}
+
+// adaptiveResize implements [adaptiveOwner].
+func (c *ThroughputController) adaptiveResize() {
+	var fx effects
+	e := c.engine
+	e.Lock()
+	now := e.config.clock.Now()
+	c.credits.resize(now, c.adaptation.effective())
+	e.pump(now, &fx)
+	e.Unlock()
+	fx.apply()
+}
+
 // Snapshot returns the controller's state now.
 func (c *ThroughputController) Snapshot() ThroughputSnapshot {
 	c.engine.Lock()
 	defer c.engine.Unlock()
-	return ThroughputSnapshot{
-		QueueSnapshot:    c.engine.snapshot(),
-		CapacitySnapshot: CapacitySnapshot{Nominal: c.limit, Effective: c.limit, Minimum: 1, Maximum: c.limit},
+	capacity := CapacitySnapshot{Nominal: c.limit, Effective: c.limit, Minimum: 1, Maximum: c.limit}
+	if c.adaptation != nil {
+		capacity = c.adaptation.snapshot()
 	}
+	return ThroughputSnapshot{QueueSnapshot: c.engine.snapshot(), CapacitySnapshot: capacity}
 }
 
 // Subscribe returns a stream of the controller's events that holds up to
@@ -189,10 +249,14 @@ func (c *ThroughputController) Subscribe(buffer int) *Subscription { return c.hu
 //
 // Close may be called again: CancelPending cuts a drain in progress short, and
 // every call returns when the one shutdown is over. Do not call it from a job
-// of the same controller or from its observer, which it waits for.
+// of the same controller, or from its observer, policy, classifier or safety
+// function: it waits for them.
 func (c *ThroughputController) Close(mode ShutdownMode) {
 	c.engine.shut(mode)
 	if c.closing.CompareAndSwap(false, true) {
+		if c.adaptation != nil {
+			c.adaptation.stop()
+		}
 		c.engine.wait()
 		c.hub.close()
 		close(c.done)

@@ -58,7 +58,7 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 		controller.sampler = newSampler(controller.engine, gate)
 	}
 	if c.adaptive != nil {
-		a, err := newAdaptation(c, 1, concurrency, hub, controller)
+		a, err := newAdaptation(c, concurrency, hub, controller)
 		if err != nil {
 			return nil, err
 		}

@@ -115,7 +115,7 @@ func newPlant(t *testing.T, ceiling int, options ...RateOption) *plant {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.adaptation, err = newAdaptation(c, 1, ceiling, newEventHub("plant", c.clock, c.observer), p)
+	p.adaptation, err = newAdaptation(c, ceiling, newEventHub("plant", c.clock, c.observer), p)
 	if err != nil {
 		t.Fatal(err)
 	}
