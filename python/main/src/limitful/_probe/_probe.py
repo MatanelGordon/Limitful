@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Generic, TypeVar
 
-from .._errors import ControllerClosedError, JobCancelledError, LimitfulError
+from .._errors import ControllerClosedError, JobCancelledError, LimitfulError, TimedOutError
 from .._events import ProbeFailed, ProbeRefreshed
+from .._options import context_without_job
 from .._outcomes import mark_job_failure, outcome_copy
 from .._resource import CloseMode, Resource
 from .._time import Clock, duration_seconds, optional_seconds
@@ -93,13 +94,21 @@ class Probe(Resource, Generic[T]):
         Raises what the read raised, `TimedOutError` past `refresh_timeout`, or
         `JobCancelledError` if the probe closes first. Cancelling this call
         stops the waiting, not the read.
+
+        The timeout counts from the start of the read waited for, or from this
+        call while that read waits for the scheduler's cap. It does not wait for
+        a cancelled read to end.
         """
         self._bind_loop()
         self._require_open()
         flight = self._core.request(self._slot)
         self._core.pump()
-        # Not `shield`: waiting must neither cancel the shared read nor report on it.
-        await asyncio.wait((flight,))
+        if self._slot.task is None:
+            await self._wait_for_a_slot(flight)
+        else:
+            # A running read's own deadline bounds this. Not `shield`: waiting must
+            # neither cancel the shared read nor report on it.
+            await asyncio.wait((flight,))
         report = flight.result()
         if report.closed:
             raise JobCancelledError("executing", source=self.name)
@@ -112,6 +121,21 @@ class Probe(Resource, Generic[T]):
             # One instance per caller: an outer controller marks what it is given.
             raise outcome_copy(error)
         raise error
+
+    async def _wait_for_a_slot(self, flight: "asyncio.Future[Report]") -> None:
+        """Wait for a read the cap holds back, for no longer than `refresh_timeout`.
+
+        The read stays queued when this gives up: it is still due.
+        """
+        sleep = self._clock.sleep_until(self._clock.now() + self._timeout)
+        timer = asyncio.get_running_loop().create_task(sleep, context=context_without_job())
+        try:
+            await asyncio.wait((flight, timer), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            timer.cancel()
+        if not flight.done():
+            timer.result()  # a clock that failed says so to this caller
+            raise TimedOutError("execution", source=self.name)
 
     def current(self) -> ProbeValue[T] | None:
         """The latest successful value, or `None` before the first one."""
@@ -161,9 +185,16 @@ class Probe(Resource, Generic[T]):
             self._clock,
             started + self._timeout,
             source=self.name,
+            overrun=self._read_overran,
             abandoned=self._record_failure,
         )
         return _Ended(started, result)
+
+    def _read_overran(self, error: TimedOutError) -> None:
+        # The callers are answered now. The flight stays, so that no second read
+        # starts and a later caller is answered at once.
+        _resolve(self._slot.flight, Report(error))
+        self._record_failure(error)
 
     def _read_finished(self, task: "asyncio.Task[_Ended[T]]") -> bool:
         flight, self._slot.flight = self._slot.flight, None
@@ -175,7 +206,7 @@ class Probe(Resource, Generic[T]):
         result = ended.result
         if self._state != "running":
             # Ended just as the probe closed: no publication, but no silent error.
-            if isinstance(result, Failure):
+            if isinstance(result, Failure) and not result.announced:
                 self._record_failure(result.error)
             return True
         if self._started:
@@ -184,7 +215,8 @@ class Probe(Resource, Generic[T]):
             self._core.forget(self._slot)
         if isinstance(result, Failure):
             _resolve(flight, Report(result.error, from_read=result.from_read))
-            self._record_failure(result.error)
+            if not result.announced:
+                self._record_failure(result.error)
         else:
             _resolve(flight, Report())
             self._publish(result.value, ended.started_at)
