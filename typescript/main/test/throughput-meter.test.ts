@@ -202,6 +202,35 @@ describe("refunding when the allowance was full in between", () => {
     expect(meter.quota?.balance(10)).toBe(1);
   });
 
+  it("gives a first quota back no credits that it did not take", () => {
+    const old = meterOf(bucket, 99);
+    old.spend(1, 0);
+    const meter = old.replaceRule({ ...old.rule, quota: quotaOf(5) }, 0);
+    meter.spend(4, 0);
+    meter.refund(1, 0);
+    expect(meter.quota?.balance(0)).toBe(1);
+  });
+
+  // Both rules stay in force in a scope, and share the same starts.
+  it("gives a branch back nothing that only the original has taken", () => {
+    const old = new ThroughputMeter(
+      {
+        limit: 1,
+        per: milliseconds(1_000),
+        strategy: { type: "token-bucket", capacity: 9 },
+        quota: quotaOf(9),
+      },
+      0,
+    );
+    old.spend(3, 0);
+    const spacing = { minimumStartSpacing: milliseconds(1) };
+    const branch = old.branch({ ...old.rule, ...spacing }, 0);
+    branch.spend(2, 0);
+    branch.refund(3, 0);
+    expect(branch.available(0)).toBe(4);
+    expect(branch.quota?.balance(0)).toBe(4);
+  });
+
   it("does not count a start that never was after a change to a window", () => {
     const old = meterOf(bucket);
     old.spend(1, 0);

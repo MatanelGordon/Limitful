@@ -48,7 +48,7 @@ export class ThroughputMeter {
       rule.quota === undefined
         ? undefined
         : (carried?.quota?.continueAs(rule.quota, now) ??
-          new QuotaLedger(rule.quota, now));
+          new QuotaLedger(rule.quota, now, undefined, carried?.lastStart));
     if (carried !== undefined) {
       this.#lastStart = carried.lastStart;
       this.#pacedFrom = carried.pacedFrom;

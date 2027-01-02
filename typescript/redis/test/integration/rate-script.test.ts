@@ -4,10 +4,10 @@ import {
   type Duration,
   type GrantedClaim,
   type SynchronizationClaim,
-  type SynchronizationScope,
   type ThroughputRule,
 } from "limitful";
 import { describe, expect, it } from "vitest";
+import { randomFrom } from "../../../main/test/support/random.js";
 import { valueOf } from "../../../main/test/support/synchronization-conformance.js";
 import { VirtualClock } from "../../../main/test/support/virtual-clock.js";
 import { encodeRule } from "../../src/internal/rule-wire.js";
@@ -17,15 +17,6 @@ import { REDIS_URL, useRedis } from "../support/real-redis.js";
 
 const ms = (value: number) => value as Duration;
 const { signal } = new AbortController();
-
-/** A small generator with a seed, so that a failure can be repeated. */
-function randomFrom(seed: number) {
-  let state = seed;
-  return (below: number) => {
-    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-    return Math.floor((state / 2_147_483_648) * below);
-  };
-}
 
 type ThroughputClaim = Extract<
   SynchronizationClaim,
@@ -79,6 +70,18 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
       smooth: true,
       minimumStartSpacing: ms(25),
     },
+    "smooth in fractions of a millisecond": {
+      limit: 700,
+      per: ms(1_000),
+      strategy: { type: "token-bucket", capacity: 9 },
+      smooth: true,
+    },
+    "smooth and faster than timers": {
+      limit: 30,
+      per: ms(10),
+      strategy: { type: "sliding-window" },
+      smooth: true,
+    },
     "refill quota": {
       limit: 5,
       per: ms(100),
@@ -112,10 +115,8 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
   const compare = async (
     seed: number,
     controllers: readonly Controller[],
-    change?: (
-      step: number,
-      model: SynchronizationScope,
-    ) => Controller | undefined,
+    /** Changes a controller, and returns the ID of one that is gone. */
+    change?: (step: number) => string | undefined,
     /** Older starts are not given back. */
     refundWithin = Infinity,
   ) => {
@@ -128,13 +129,14 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     const replies: Promise<unknown>[] = [];
     const expectations: unknown[] = [];
     for (let step = 0; step < 120; step++) {
-      const changed = change?.(step, model);
-      if (changed !== undefined) {
-        replies.push(run("forget", changed.id, changed.epoch - 1));
+      const gone = change?.(step);
+      if (gone !== undefined) {
+        model.forgetRule(gone);
+        replies.push(run("forget", gone));
         expectations.push(expect.anything());
       }
       granted = granted.filter(({ at }) => clock.now() - at < refundWithin);
-      if (random(8) === 0 && granted.length > 0) {
+      if (step >= controllers.length && random(8) === 0 && granted.length > 0) {
         const index = random(3) === 0 ? random(granted.length) : -1;
         const { claim } = item(granted.splice(index, 1), 0);
         const { cost, identity } = claim.request as ThroughputClaim;
@@ -142,8 +144,9 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         expectations.push(expect.anything());
         await model.release(claim, { signal });
       } else {
+        // At first, each of them joins.
         const { epoch, id, rule } = controllers[
-          random(controllers.length)
+          step < controllers.length ? step : random(controllers.length)
         ] as Controller;
         // More than some rule allows at once is the subject of another test.
         const cost = 1 + random(3);
@@ -171,8 +174,9 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         }
       }
       // In memory, starts of the same millisecond are not told apart. So none
-      // of them is made in the one in which a rule changes.
-      const atLeast = change === undefined ? 0 : 1;
+      // of them is made in the one in which a rule begins.
+      const atLeast =
+        change === undefined && step >= controllers.length ? 0 : 1;
       clock.skip(atLeast + (random(3) === 0 ? random(90) : random(12)));
     }
     expect(await Promise.all(replies)).toEqual(expectations);
@@ -188,6 +192,19 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     }
   });
 
+  // SP-015, SP-029: a start needs the consent of every rule
+  it("decides like the in-memory limit under two different rules", async () => {
+    for (const [index, [, rule]] of all.entries()) {
+      for (const [, other] of all.slice(index + 1)) {
+        await compare(index + 1, [
+          { id: "a", rule, epoch: 1 },
+          { id: "b", rule: other, epoch: 1 },
+          { id: "c", rule, epoch: 1 },
+        ]);
+      }
+    }
+  });
+
   // SP-015
   it.each([
     ["fixed-window", [100]],
@@ -195,7 +212,7 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     ["sliding-window", [60, 100, 250]],
     ["token-bucket", [100]],
   ] as const)(
-    "follows the strictest rule like the in-memory limit: %s",
+    "follows changing rules like the in-memory limit: %s",
     async (type, periods) => {
       const family = Object.values(rules).filter(
         ({ strategy }) => strategy.type === type,
@@ -210,15 +227,18 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         await compare(
           seed,
           controllers,
-          (step, model) => {
+          (step) => {
             if (step % 9 !== 8) return undefined;
             const base = family[random(family.length)] as ThroughputRule;
             const changed = controllers[random(3)] as Controller;
             const per = ms(periods[random(periods.length)] as number);
             changed.rule = { ...base, per, limit: 3 + random(6) };
             changed.epoch++;
-            model.forgetRule(changed.id);
-            return changed;
+            if (random(3) > 0) return undefined;
+            // Another controller takes the place of this one.
+            const { id } = changed;
+            changed.id = `${id}${step}`;
+            return id;
             // A longer period makes the in-memory limit count a start again that
             // was given back after it had expired. The script does not.
           },
@@ -302,6 +322,26 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     },
   );
 
+  it("does not count starts longer than a longer period", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const perSecond = tenPer("sliding-window", 1_000);
+    for (let turn = 0; turn < 20; turn++) {
+      if (turn > 0) clock.skip(20_000);
+      expect(await claimAll(run, 1, perSecond)).toBe(10);
+    }
+    clock.skip(11_000);
+    await run("touch", "a", 1, encodeRule(perSecond));
+    // Of the last minute, 30 starts are left: 51, 31 and 11 seconds ago.
+    const perMinute = {
+      limit: 100,
+      per: ms(60_000),
+      strategy: { type: "sliding-window" },
+    } as const;
+    // No more than before the change at once.
+    expect(await claimAll(run, 2, perMinute)).toBe(10);
+  });
+
   it("remembers starts through changes in between", async () => {
     const clock = new VirtualClock();
     const run = scriptAt(clock, redis.prefix());
@@ -336,6 +376,53 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     clock.skip(100);
     expect(await run("claim", "a", 2, limited, "2", 2)).toEqual([1, 0]);
     expect(await run("claim", "a", 2, limited, "3", 1)).toEqual([0, -1]);
+  });
+
+  const smooth = (limit: number, per: number): ThroughputRule => ({
+    limit,
+    per: ms(per),
+    strategy: { type: "token-bucket", capacity: 100 },
+    smooth: true,
+  });
+
+  // TC-009: timers fire at whole milliseconds, ideal times lie in between
+  it.each([300, 700, 1_500])("paces %d starts per second", async (limit) => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const wire = encodeRule(smooth(limit, 1_000));
+    const end = clock.now() + 500;
+    let starts = 0;
+    while (clock.now() < end) {
+      const [granted, wait] = await run("claim", "a", 1, wire, starts, 1);
+      starts += granted;
+      if (granted === 0) clock.skip(Math.max(1, wait));
+    }
+    expect(starts).toBeGreaterThanOrEqual(limit / 2 - 2);
+    // One more at the very start, and what one timer step allows.
+    expect(starts).toBeLessThanOrEqual(limit / 2 + limit / 1_000 + 1);
+  });
+
+  // TC-009
+  it("catches up less than one millisecond", async () => {
+    const clock = new VirtualClock();
+    const run = scriptAt(clock, redis.prefix());
+    const wire = encodeRule(smooth(100, 1_000));
+    let id = 0;
+    const claim = () => run("claim", "a", 1, wire, id++, 1);
+    expect(await claim()).toEqual([1, 0]);
+    clock.skip(10.75);
+    expect(await claim()).toEqual([1, 0]);
+    clock.skip(9);
+    expect(await claim()).toEqual([0, 1]);
+    clock.skip(0.25);
+    expect(await claim()).toEqual([1, 0]);
+    // Two milliseconds late, so the next one is due ten after this one.
+    clock.skip(12);
+    expect(await claim()).toEqual([1, 0]);
+    clock.skip(9);
+    expect(await claim()).toEqual([0, 1]);
+    clock.skip(1);
+    expect(await claim()).toEqual([1, 0]);
   });
 
   // INV-4 for time, with every start ever made on record
@@ -407,7 +494,7 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     const loose = encodeRule(sliding);
     const many = Array.from({ length: 300 }, (_, index) => `group/${index}`);
     await Promise.all(many.map((id) => run("claim", id, 1, loose, id, 1)));
-    await run("forget", ...many.slice(0, 200).flatMap((id) => [id, 1]));
+    await run("forget", ...many.slice(0, 200));
     expect(await redis.client.hLen(rulesKey(prefix))).toBe(100);
     // The process of the others has crashed.
     clock.skip(60_000);
@@ -415,13 +502,13 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     expect(await redis.client.hKeys(rulesKey(prefix))).toEqual(["live"]);
   });
 
-  it("does not lose a newer rule to a call that was overtaken", async () => {
+  it("does not return to an older rule for a call that was overtaken", async () => {
     const clock = new VirtualClock();
     const run = scriptAt(clock, redis.prefix());
     const strict = encodeRule({ ...sliding, limit: 1 });
     await run("claim", "a", 2, strict, "1", 1);
     await run("claim", "b", 1, encodeRule(sliding), "2", 1);
-    await run("forget", "a", 1);
+    await run("claim", "a", 1, encodeRule(sliding), "2", 1);
     clock.skip(100);
     expect(await run("claim", "b", 1, encodeRule(sliding), "3", 1)).toEqual([
       1, 0,
@@ -431,7 +518,7 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     ]);
   });
 
-  it("starts a job that costs more than the strictest rule allows at once", async () => {
+  it("starts a job that costs more than another rule allows at once", async () => {
     const quota = {
       type: "refill",
       capacity: 2,

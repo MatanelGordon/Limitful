@@ -53,7 +53,7 @@ const rulesOf = (operation: "touch" | "forget"): string[][] =>
   redis.calls
     .filter(({ args }) => args[0] === operation)
     .flatMap(({ args }) => {
-      const size = operation === "touch" ? 3 : 2;
+      const size = operation === "touch" ? 3 : 1;
       const operands = args.slice(2);
       return Array.from({ length: operands.length / size }, (_, index) =>
         operands.slice(index * size, (index + 1) * size),
@@ -242,27 +242,52 @@ describe("RedisSynchronization while Redis is healthy", () => {
   it("tells Redis once that a rule is gone", async () => {
     const { scope, signals } = startProcess();
     const old = { controllerId: "a", epoch: 2 };
-    scope.forgetRule("a");
     await take(scope, throughput(slidingRule(1, 60_000), old));
     await ask(scope, throughput(slidingRule(9, 60_000), { controllerId: "b" }));
     scope.forgetRule("a");
     scope.forgetRule("a");
     await settle();
-    expect(rulesOf("forget")).toEqual([[expect.stringMatching(/\|a$/), "2"]]);
+    expect(rulesOf("forget")).toEqual([[expect.stringMatching(/\|a$/)]]);
     expect(signals.count).toBe(1);
 
-    // An answer that comes late does not bring the rule back.
-    await ask(scope, throughput(slidingRule(1, 60_000), old));
-    expect(redis.calls.at(-1)?.args[3]).toBe("0");
+    // A claim that comes late does not bring the rule back.
+    scope.forgetRule("never seen");
+    for (const late of [
+      old,
+      { ...old, epoch: 3 },
+      { ...old, controllerId: "never seen" },
+    ]) {
+      await ask(scope, throughput(slidingRule(1, 60_000), late));
+      expect(redis.calls.at(-1)?.args[3]).toBe("0");
+    }
     await clock.advance(10_000);
     expect(rulesOf("touch")).toHaveLength(1);
-    await ask(scope, throughput(slidingRule(1, 60_000), { ...old, epoch: 3 }));
-    redis.calls.length = 0;
-    await clock.advance(10_000);
-    expect(rulesOf("touch")).toHaveLength(2);
+    expect(rulesOf("forget")).toHaveLength(1);
   });
 
-  it("leaves a forgotten rule to its lease if Redis is away", async () => {
+  // SP-015: another connection may be faster
+  it("tells Redis again if a claim was under way", async () => {
+    const { scope } = startProcess();
+    await take(scope, throughput(slidingRule(9, 60_000)));
+    redis.latency = 20;
+    const late = ask(scope, throughput(slidingRule(9, 60_000)));
+    await settle();
+    scope.forgetRule("controller");
+    await clock.advance(20);
+    await late;
+    await clock.advance(20);
+    expect(redis.calls.map(({ args }) => args[0]).slice(-3)).toEqual([
+      "claim",
+      "forget",
+      "forget",
+    ]);
+    redis.latency = 0;
+    redis.calls.length = 0;
+    await clock.advance(20_000);
+    expect(rulesOf("forget")).toEqual([]);
+  });
+
+  it("tells Redis after an outage that a rule is gone", async () => {
     const { events, scope } = startProcess();
     await take(scope, throughput(slidingRule(1, 60_000)));
     redis.isDown = true;
@@ -274,6 +299,9 @@ describe("RedisSynchronization while Redis is healthy", () => {
     await clock.advance(10_000);
     expect(events.map(({ type }) => type)).toEqual(["degraded", "recovered"]);
     expect(rulesOf("touch")).toEqual([]);
+    expect(rulesOf("forget")).toEqual([
+      [expect.stringMatching(/\|controller$/)],
+    ]);
   });
 
   it("signals after a release if a claim was denied", async () => {

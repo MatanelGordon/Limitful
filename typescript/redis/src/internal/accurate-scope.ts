@@ -65,8 +65,10 @@ export class AccurateScope {
   readonly #working = new Set<Promise<unknown>>();
   /** The newest rule of every open controller. Heartbeats extend their leases. */
   readonly #rules = new Map<string, UsedRule>();
-  /** The last epoch of controllers whose rule was forgotten. */
-  readonly #forgotten = new RecentMap<number>(REMEMBERED_CONTROLLERS);
+  /** Controllers that have closed. A claim of theirs may still be under way. */
+  readonly #gone = new RecentMap<true>(REMEMBERED_CONTROLLERS);
+  /** The ones whose rule Redis may still have. */
+  readonly #unforgotten = new Set<string>();
   /** A claim was denied since listeners were last told to ask again. */
   #isAwaited = false;
   #isClosed = false;
@@ -84,6 +86,7 @@ export class AccurateScope {
       this.#removals.size === 0 &&
       this.#uncounted.size === 0 &&
       this.#rules.size === 0 &&
+      this.#unforgotten.size === 0 &&
       this.#working.size === 0
     );
   }
@@ -111,21 +114,23 @@ export class AccurateScope {
   }
 
   forgetRule(controllerId: string): void {
-    const rule = this.#rules.get(controllerId);
-    if (rule === undefined) return;
-    this.#rules.delete(controllerId);
-    this.#forgotten.set(controllerId, rule.epoch);
+    this.#gone.set(controllerId, true);
     this.#options.local.forgetRule(controllerId);
-    // Without this call, the rule counts until the end of its lease.
-    void this.#track(
-      this.#tell(() => this.#forgetRules([[controllerId, rule]])),
-    );
+    if (this.#rules.delete(controllerId)) this.#removeRule(controllerId);
+  }
+
+  /** Until Redis knows, the rule counts to the end of its lease. */
+  #removeRule(controllerId: string): void {
+    this.#unforgotten.add(controllerId);
+    void this.#track(this.#tell(() => this.#removeRules()));
   }
 
   /** Listeners ask again, because what they know about the limit is outdated. */
   healthChanged(): void {
     this.#listeners.signal();
-    if (this.#isHealthy && this.#removals.size + this.#unsent.size > 0) {
+    const unsaid =
+      this.#removals.size + this.#unsent.size + this.#unforgotten.size;
+    if (this.#isHealthy && unsaid > 0) {
       // What ended or started while the recovery was finishing.
       void this.#track(this.#tell(() => this.#catchUp()));
     }
@@ -148,7 +153,11 @@ export class AccurateScope {
     this.#held.clear();
     this.#uncounted.clear();
     await this.#remove(Array.from(this.#removals));
-    await this.#forgetRules(Array.from(this.#rules));
+    for (const controllerId of this.#rules.keys()) {
+      this.#unforgotten.add(controllerId);
+    }
+    this.#rules.clear();
+    await this.#removeRules();
   }
 
   /** Forgets a scope that {@link isIdle}. */
@@ -195,15 +204,31 @@ export class AccurateScope {
     return undefined;
   }
 
-  /** The rule to send with a start. Epoch 0 means that its controller is gone. */
-  #ruleOf({ epoch, identity, rule }: ThroughputClaim): readonly string[] {
+  /** Sends starts with their rule. Epoch 0 means that the controller is gone. */
+  async #rateWithRule(
+    operation: "claim" | "record",
+    { epoch, identity, rule }: ThroughputClaim,
+    operands: readonly string[],
+  ): Promise<RedisReply> {
     const { controllerId } = identity;
     const wire = encodeRule(rule);
-    const isGone = epoch <= (this.#forgotten.get(controllerId) ?? 0);
-    if (!isGone && epoch > (this.#rules.get(controllerId)?.epoch ?? 0)) {
+    const wasGone = this.#gone.get(controllerId) ?? false;
+    if (!wasGone && epoch > (this.#rules.get(controllerId)?.epoch ?? 0)) {
       this.#rules.set(controllerId, { wire, epoch });
     }
-    return [this.#userOf(controllerId), String(isGone ? 0 : epoch), wire];
+    try {
+      return await this.#rate(operation, [
+        this.#userOf(controllerId),
+        String(wasGone ? 0 : epoch),
+        wire,
+        ...operands,
+      ]);
+    } finally {
+      // Over another connection, this call may have come after `forget`.
+      if (!wasGone && this.#gone.get(controllerId)) {
+        this.#removeRule(controllerId);
+      }
+    }
   }
 
   /** Resolves to the denial, or to undefined for a grant. */
@@ -212,8 +237,7 @@ export class AccurateScope {
     request: SynchronizationClaim,
   ): Promise<Denial["retry"] | undefined> {
     if (request.type === "throughput") {
-      const reply = (await this.#rate("claim", [
-        ...this.#ruleOf(request),
+      const reply = (await this.#rateWithRule("claim", request, [
         id,
         String(request.cost),
       ])) as readonly RedisReply[];
@@ -314,6 +338,7 @@ export class AccurateScope {
     await this.#remove(Array.from(this.#removals));
     await this.#extendLeases(Array.from(this.#held.keys()));
     await this.#countStarts();
+    await this.#removeRules();
     await this.#extendRules();
     // What ended while its lease was being extended.
     await this.#remove(Array.from(this.#removals));
@@ -327,6 +352,7 @@ export class AccurateScope {
     await this.#remove(Array.from(this.#removals));
     await this.#extendLeases(Array.from(this.#unsent));
     await this.#countStarts();
+    await this.#removeRules();
   }
 
   /** Removes these claims. They leave `#removals` only when Redis has confirmed. */
@@ -382,15 +408,15 @@ export class AccurateScope {
     }
   }
 
-  async #forgetRules(rules: (readonly [string, UsedRule])[]): Promise<void> {
-    while (rules.length > 0) {
-      const operands = rules
-        .splice(0, BATCH)
-        .flatMap(([controllerId, { epoch }]) => [
-          this.#userOf(controllerId),
-          String(epoch),
-        ]);
-      await this.#rate("forget", operands);
+  async #removeRules(): Promise<void> {
+    const gone = Array.from(this.#unforgotten);
+    while (gone.length > 0) {
+      const batch = gone.splice(0, BATCH);
+      await this.#rate(
+        "forget",
+        batch.map((controllerId) => this.#userOf(controllerId)),
+      );
+      for (const controllerId of batch) this.#unforgotten.delete(controllerId);
     }
   }
 
@@ -409,7 +435,7 @@ export class AccurateScope {
         return [id, String(cost), String(Math.max(0, now - at))];
       });
       for (const [id] of batch) this.#unsent.delete(id);
-      await this.#rate("record", [...this.#ruleOf(first), ...operands]);
+      await this.#rateWithRule("record", first, operands);
       for (const [id, request] of batch) {
         if (!this.#uncounted.delete(id)) this.#removals.set(id, request);
       }

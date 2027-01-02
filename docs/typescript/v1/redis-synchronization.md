@@ -162,8 +162,8 @@ does not know, so it needs the option `RESP: 2` there.
 | `P:claims-of:S` | Sorted set | Claims of scope `S` by the end of their lease |
 | `P:{P:S}:group:G` | Sorted set | Claims of group `G` in scope `S` |
 | `P:{P:S}:groups` | Sorted set | Claims of all groups of the scope |
-| `P:{P:S}:rate` | Hash | Throughput state |
-| `P:{P:S}:rate:log` | Sorted set | Its reservations and held back credits by time |
+| `P:{P:S}:rate` | Hash | Throughput state, with one field per distinct rule |
+| `P:{P:S}:rate:log` | Sorted set | Its reservations by time |
 | `P:{P:S}:rate:rules` | Hash | The rule of every live controller |
 
 `P` is the key prefix. Keys that one script uses together share the hash tag
@@ -175,12 +175,17 @@ does not know, so it needs the option `RESP: 2` there.
   A dead process therefore frees its claims although nobody knows its keys.
 - Repeating an operation has no further effect, because its identity is already
   a member. A reservation is remembered for as long as it counts, and for at
-  least 10 seconds. After that, only their number and the time of the last one are
-  kept, for an `update()` to a longer period.
-- Every live controller has one throughput rule in the scope, and the strictest one
-  decides. An `update()` replaces the rule of that controller only. A rule goes when
-  its controller closes or a dynamic group is evicted. After a crash it goes with its
-  lease.
+  least 10 seconds. Of older ones, the last 64 are kept too, and of the rest only their
+  number and the time of the last one, for an `update()` to a longer period.
+- Every live controller has one throughput rule in the scope. A start needs the
+  consent of all of them and spends its credits under each. Equal rules count as one,
+  and every further one makes the script do its work once more. An `update()` replaces
+  the rule of that controller only, with its next claim. A rule goes when its
+  controller closes or a dynamic group is evicted. If Redis is away then, it is told
+  after the recovery. After a crash a rule goes with its lease.
+- `smooth` counts a start that is late by less than 1 ms as on time, measured by the
+  clock of Redis. The way to Redis often takes longer than that, and then a start
+  counts from when it arrives. So a fast `smooth` limit stays below `limit`.
 - A concurrency denial names a wait of `recheckEvery`, because a script-only
   adapter cannot be told when another process releases a claim.
 - A throughput denial names the exact wait. Waiting jobs also ask again once per

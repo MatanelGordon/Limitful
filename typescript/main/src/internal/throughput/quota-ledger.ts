@@ -111,7 +111,7 @@ export class QuotaLedger {
 
   clone(): QuotaLedger {
     const { appliedAt, balance } = this.#ledger;
-    return new QuotaLedger(this.#quota, appliedAt, balance);
+    return new QuotaLedger(this.#quota, appliedAt, balance, this.#lastSpendAt);
   }
 
   #apply(now: number): Ledger {
