@@ -292,6 +292,9 @@ The rules for a scope:
   claim that was sent before may arrive later and must not bring the rule back. A
   controller whose process is gone must not count either. Without throughput claims, the
   method can be empty.
+- **A quota stays spent.** When a rule goes but the scope stays, keep what it has
+  spent of its quota until the quota is whole again. A rule with the same quota goes
+  on with what was left.
 - **Call `onChange` listeners** when a denied claim may succeed now, and when the
   health changes.
 

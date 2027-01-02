@@ -20,6 +20,8 @@ import { defineScript } from "./script.js";
  *
  * The state hash has one field per distinct rule in force, `rule|` and its text,
  * with the numbers of that rule. The last one stays when its controller leaves.
+ * What a rule that goes has spent of a quota stays in a field \`quota|\` and the
+ * quota, until it is whole again. A rule with that quota takes it over.
  *
  * Times are the server time in microseconds, plus an `offset` that grows when
  * the server clock is set back by more than a lease.
@@ -33,7 +35,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "812049e4ecacce4b87f9c4594a7523237e9aa61b",
+  "f7dae777fc56218511d39c0fa49b5fe6e5c8526b",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -88,7 +90,14 @@ local OWN = { 'order', 'start', 'used', 'held', 'edge', 'full', 'filled',
   'paced', 'blocked', 'balance', 'applied', 'quoted' }
 
 -- The rules in force, by their text. Each is a parsed rule with its numbers.
-local state, inForce = nil, {}
+-- 'spent' has the quotas of rules that are gone, each as the rule that had it.
+local state, inForce, spent = nil, {}, {}
+
+-- Names a quota. The initial credits do not matter once it is in use.
+local function quotaOf(rule)
+  return table.concat({ rule.quota, rule.quotaCapacity, rule.quotaCredits,
+    rule.quotaEvery }, '|')
+end
 
 local function load()
   local raw = redis.call('HGETALL', STATE)
@@ -108,6 +117,12 @@ local function load()
           cost = values[position + 1] }
       end
       inForce[wire] = rule
+    elseif string.match(raw[index], '^quota|') then
+      local balance, applied, text = string.match(raw[index + 1],
+        '^(%S+) (%S+) (.*)$')
+      local rule = parse(text)
+      rule.balance, rule.applied = tonumber(balance), tonumber(applied)
+      spent[quotaOf(rule)] = rule
     else
       state[raw[index]] = tonumber(raw[index + 1])
     end
@@ -168,6 +183,22 @@ local function roll(rule)
   rule.used, rule.held = 0, 0
 end
 
+-- Applies the refills and resets that are due.
+local function advanceQuota(rule)
+  if rule.quota ~= 'refill' and rule.quota ~= 'reset' then return end
+  while now >= rule.applied + rule.quotaEvery do
+    local times = math.max(1,
+      math.floor((now - rule.applied) / rule.quotaEvery))
+    rule.applied = rule.applied + times * rule.quotaEvery
+    if rule.quota == 'reset' then
+      rule.balance = rule.quotaCredits
+    else
+      rule.balance = math.min(rule.quotaCapacity,
+        rule.balance + times * rule.quotaCredits)
+    end
+  end
+end
+
 -- Applies what happened to a rule through time alone.
 local function advance(rule)
   if rule.kind == 'fixed' then
@@ -180,19 +211,7 @@ local function advance(rule)
       rule.edge = edge
     end
   end
-  if rule.quota == 'refill' or rule.quota == 'reset' then
-    while now >= rule.applied + rule.quotaEvery do
-      local times = math.max(1,
-        math.floor((now - rule.applied) / rule.quotaEvery))
-      rule.applied = rule.applied + times * rule.quotaEvery
-      if rule.quota == 'reset' then
-        rule.balance = rule.quotaCredits
-      else
-        rule.balance = math.min(rule.quotaCapacity,
-          rule.balance + times * rule.quotaCredits)
-      end
-    end
-  end
+  advanceQuota(rule)
 end
 
 -- Credits that the strategy could spend now.
@@ -271,16 +290,17 @@ local function hold(rule, credits)
   rule.holds = holds
 end
 
--- When a bucket is full that was full before the first logged start.
+-- When a bucket is full that takes over from a window, with every earlier start
+-- counted as one, made with the last of them. The in-memory limit merges starts
+-- of long ago and of earlier windows, so it never has more than this leaves.
 local function refilledAt(rule)
-  recall(0)
-  local full = 0
+  local total, last = state.past, state.pastAt
   local entries = redis.call('ZRANGEBYSCORE', LOG, '-inf', '+inf', 'WITHSCORES')
   for index = 1, #entries, 2 do
-    full = math.max(full, tonumber(entries[index + 1]))
-      + creditsOf(rule, entries[index]) * rule.perToken
+    total = total + tonumber(string.match(entries[index], '^%a|([^|]+)|'))
+    last = math.max(last, tonumber(entries[index + 1]))
   end
-  return full
+  return last + total * rule.perToken
 end
 
 -- Starts to enforce a rule after another one. Starts already made keep counting,
@@ -300,7 +320,7 @@ local function continueAs(old, wire, isShared)
     rule.full = now
       + (rule.capacity - math.min(open, rule.capacity)) * rule.perToken
     -- A bucket hands over its tokens, so its starts are paid for already.
-    -- Merged starts can add up to far more than the bucket ever lacked, so at
+    -- The starts can add up to far more than the bucket ever lacked, so at
     -- most it begins empty, as in memory.
     if old.kind ~= 'token' then
       local empty = now + rule.capacity * rule.perToken
@@ -349,6 +369,32 @@ local function countUsers()
   return users
 end
 
+-- Keeps what a rule that goes has spent of its quota. The least is left.
+local function leave(rule)
+  if rule.quota == 'none' then return end
+  advanceQuota(rule)
+  local quota = quotaOf(rule)
+  local known = spent[quota]
+  if known then advanceQuota(known) end
+  if not known or rule.balance <= known.balance then spent[quota] = rule end
+end
+
+-- A new rule has no more left of its quota than a rule that went before it.
+local function takeOver(rule)
+  if rule.quota == 'none' then return end
+  local quota = quotaOf(rule)
+  local gone = spent[quota]
+  if not gone then return end
+  advanceQuota(gone)
+  if gone.balance < rule.balance then
+    -- Earlier starts are not part of it, so a refund must not add to it.
+    rule.balance, rule.applied, rule.quoted =
+      gone.balance, gone.applied, state.last
+  end
+  spent[quota] = nil
+  redis.call('HDEL', STATE, 'quota|' .. quota)
+end
+
 -- Ends the rules that no live controller has. If that is all of them, they
 -- stay, because the starts that were made would be forgotten with them.
 local function dropUnused()
@@ -359,6 +405,7 @@ local function dropUnused()
   end
   if not isAnyUsed then return end
   for _, wire in ipairs(unused) do
+    leave(inForce[wire])
     inForce[wire] = nil
     redis.call('HDEL', STATE, 'rule|' .. wire)
   end
@@ -390,6 +437,7 @@ local function enforce(wire, previous)
   local leaving = old and 1 or 0
   old = old or tightest()
   local rule = continueAs(old, wire, (users[old.wire] or 0) > leaving)
+  takeOver(rule)
   rule.order = newest + 1
   inForce[wire] = rule
 end
@@ -690,6 +738,23 @@ for wire, rule in pairs(inForce) do
       * math.ceil((rule.quotaCapacity - rule.balance) / rule.quotaCredits))
   elseif rule.quota == 'reset' then
     lasts = math.max(lasts, rule.quotaEvery)
+  end
+end
+for quota, rule in pairs(spent) do
+  advanceQuota(rule)
+  local whole = rule.quota == 'reset' and rule.quotaCredits or rule.quotaInitial
+  if rule.balance >= whole then
+    redis.call('HDEL', STATE, 'quota|' .. quota)
+  else
+    fields[#fields + 1] = 'quota|' .. quota
+    fields[#fields + 1] = text(rule.balance) .. ' ' .. text(rule.applied)
+      .. ' ' .. rule.wire
+    -- A manual quota never comes back by itself, as while it is in force.
+    if rule.quota ~= 'manual' then
+      local times = rule.quota == 'reset' and 1
+        or math.ceil((whole - rule.balance) / rule.quotaCredits)
+      lasts = math.max(lasts, rule.applied + times * rule.quotaEvery - now)
+    end
   end
 end
 redis.call('HSET', STATE, unpack(fields))

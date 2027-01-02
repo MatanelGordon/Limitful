@@ -80,8 +80,9 @@ export class LocalLimit {
     if (this.#isAwaited) this.signal();
   }
 
-  forgetRule(controllerId: string): void {
-    if (this.#meter.forget(controllerId) && this.#isAwaited) this.signal();
+  forgetRule(controllerId: string, now: number): void {
+    const isGone = this.#meter.forget(controllerId, now);
+    if (isGone && this.#isAwaited) this.signal();
   }
 
   onChange(listener: () => void): () => void {

@@ -38,6 +38,19 @@ export class QuotaLedger {
     return this.#quota.capacity;
   }
 
+  /** Equal quotas give equal text. The initial credits do not matter. */
+  get key(): string {
+    const quota = this.#quota;
+    return quota.type === "manual"
+      ? `${quota.type}|${quota.capacity}`
+      : `${quota.type}|${quota.capacity}|${quota.credits}|${quota.every}`;
+  }
+
+  /** When it holds as much as a new one. Infinity for a spent manual quota. */
+  wholeAt(now: number): number {
+    return this.eligibleAt(initialBalance(this.#quota), now);
+  }
+
   balance(now: number): number {
     return this.#apply(now).balance;
   }

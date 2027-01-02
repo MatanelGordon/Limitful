@@ -33,6 +33,9 @@ const waitOf = (decision: ClaimDecision): number => {
   return retry.type === "after" ? Math.ceil(retry.delay - 1e-6) : -1;
 };
 
+/** That the script and the in-memory limit granted this many. */
+const each = (count: number) => ({ script: count, memory: count });
+
 describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
   const redis = useRedis();
 
@@ -248,16 +251,34 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     },
   );
 
-  // SP-015, SP-029: starts of long ago are kept merged, in memory and in Redis
+  // SP-015, SP-029: starts of long ago are kept merged, in memory and in Redis.
+  // Those of earlier fixed windows are one start in memory at once.
   it.each([
-    ["a sliding window becomes a bucket", "sliding-window", "a", 100, 100],
-    ["a fixed window becomes a bucket", "fixed-window", "a", 100, 100],
-    ["a sliding window becomes a slower bucket", "sliding-window", "a", 50, 20],
-    ["a bucket joins a sliding window", "sliding-window", "b", 100, 100],
-    ["a bucket joins a fixed window", "fixed-window", "b", 100, 100],
+    ["a sliding window becomes a bucket", "sliding-window", "a", 100, 100, 300],
+    ["a fixed window becomes a bucket", "fixed-window", "a", 100, 100, 300],
+    [
+      "a sliding window becomes a slower bucket",
+      "sliding-window",
+      "a",
+      50,
+      20,
+      300,
+    ],
+    ["a bucket joins a sliding window", "sliding-window", "b", 100, 100, 300],
+    ["a bucket joins a fixed window", "fixed-window", "b", 100, 100, 300],
+    ["a fixed window soon becomes a bucket", "fixed-window", "a", 100, 100, 5],
+    ["a bucket soon joins a fixed window", "fixed-window", "b", 100, 100, 5],
+    [
+      "a sliding window soon becomes a slower bucket",
+      "sliding-window",
+      "a",
+      50,
+      20,
+      5,
+    ],
   ] as const)(
-    "decides like the in-memory limit after a long history: %s",
-    async (_, type, changing, limit, capacity) => {
+    "decides like the in-memory limit after steady traffic: %s",
+    async (_, type, changing, limit, capacity, seconds) => {
       const random = randomFrom(11);
       const clock = new VirtualClock();
       const run = scriptAt(clock, redis.prefix());
@@ -299,8 +320,8 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
         per: ms(1_000),
         strategy: { type },
       };
-      // Far more than either side keeps one by one.
-      for (let second = 0; second < 300; second++) {
+      // 300 are far more than either side keeps one by one.
+      for (let second = 0; second < seconds; second++) {
         const { script, memory } = await both("a", 1, before, 100);
         expect([script, memory]).toEqual([
           [1, 0],
@@ -331,6 +352,188 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
       }
     },
   );
+
+  /** A rule of 100 starts per second with this strategy. */
+  const hundredPerSecond = (
+    type: ThroughputRule["strategy"]["type"],
+  ): ThroughputRule => ({
+    limit: 100,
+    per: ms(1_000),
+    strategy: type === "token-bucket" ? { type, capacity: 100 } : { type },
+  });
+
+  // SP-015, SP-029: a new bucket may begin with less than in memory, never more
+  it.each([
+    ["sliding windows", ["sliding-window"]],
+    ["fixed, then sliding windows", ["fixed-window", "sliding-window"]],
+    ["a bucket, then sliding windows", ["token-bucket", "sliding-window"]],
+  ] as const)(
+    "gives a new bucket no more than memory after light traffic: %s",
+    async (_, types) => {
+      const clock = new VirtualClock();
+      const run = scriptAt(clock, redis.prefix());
+      const model = createInMemorySynchronization({ clock }).scope("model");
+      let reservation = 0;
+      /** Whether the script and the in-memory limit grant, and their waits. */
+      const both = async (
+        epoch: number,
+        rule: ThroughputRule,
+        cost: number,
+      ) => {
+        reservation++;
+        const identity = { controllerId: "a", jobId: "j", reservation };
+        const request = { type: "throughput", cost, rule, epoch } as const;
+        const decision = valueOf(
+          await model.claim({ ...request, identity }, { signal }),
+        );
+        return {
+          script: await run(
+            "claim",
+            "a",
+            epoch,
+            encodeRule(rule),
+            reservation,
+            cost,
+          ),
+          memory: [decision.type === "granted" ? 1 : 0, waitOf(decision)],
+        };
+      };
+      for (const [index, type] of types.entries()) {
+        for (let second = 0; second < 5; second++) {
+          await both(index + 1, hundredPerSecond(type), 50);
+          clock.skip(1_000);
+        }
+      }
+      const bucket: ThroughputRule = {
+        ...hundredPerSecond("token-bucket"),
+        strategy: { type: "token-bucket", capacity: 80 },
+      };
+      const first = await both(types.length + 1, bucket, 1);
+      expect(first.script[0]).toBeLessThanOrEqual(first.memory[0] ?? 0);
+      expect(first.script[1]).toBeLessThanOrEqual(10);
+      // One refill later, nothing of the earlier starts is left.
+      clock.skip(800);
+      const later = await both(types.length + 1, bucket, 80);
+      expect([later.script, later.memory]).toEqual([
+        [1, 0],
+        [1, 0],
+      ]);
+    },
+  );
+
+  // SP-015, SP-029: a quota is spent, whoever comes and goes on the scope
+  it.each([
+    ["closes, and another joins", "forget"],
+    ["has a rule without it for a while", "update"],
+  ] as const)(
+    "keeps what was spent of a quota when its controller %s",
+    async (_, way) => {
+      const clock = new VirtualClock();
+      const prefix = redis.prefix();
+      const run = scriptAt(clock, prefix);
+      const model = createInMemorySynchronization({ clock }).scope("model");
+      const online: ThroughputRule = { ...sliding, limit: 100 };
+      const batch: ThroughputRule = {
+        ...online,
+        quota: {
+          type: "reset",
+          capacity: 10,
+          credits: 10,
+          every: ms(86_400_000),
+        },
+      };
+      let reservation = 0;
+      /** What both grant of `count` claims. */
+      const grantedOf = async (
+        count: number,
+        id: string,
+        epoch: number,
+        rule: ThroughputRule,
+      ) => {
+        const granted = { script: 0, memory: 0 };
+        for (let i = 0; i < count; i++) {
+          reservation++;
+          const [isGranted] = await run(
+            "claim",
+            id,
+            epoch,
+            encodeRule(rule),
+            reservation,
+            1,
+          );
+          granted.script += isGranted;
+          const identity = { controllerId: id, jobId: "j", reservation };
+          const request = { type: "throughput", cost: 1, rule, epoch } as const;
+          const decision = valueOf(
+            await model.claim({ ...request, identity }, { signal }),
+          );
+          granted.memory += decision.type === "granted" ? 1 : 0;
+        }
+        return granted;
+      };
+      const leave = async (): Promise<string> => {
+        if (way === "update") {
+          expect(await grantedOf(1, "batch", 2, online)).toEqual(each(1));
+          return "batch";
+        }
+        model.forgetRule("batch");
+        await run("forget", "batch");
+        return "batch-2";
+      };
+
+      expect(await grantedOf(1, "online", 1, online)).toEqual(each(1));
+      clock.skip(100);
+      expect(await grantedOf(12, "batch", 1, batch)).toEqual(each(10));
+      const next = await leave();
+      clock.skip(2_000);
+      // The state lasts until the quota is whole again.
+      const ttl = await redis.client.pTTL(`{${prefix}}:rate`);
+      expect(ttl).toBeGreaterThan(86_000_000);
+      expect(ttl).toBeLessThanOrEqual(86_400_001);
+      expect(await grantedOf(12, next, 3, batch)).toEqual(each(0));
+      clock.skip(86_400_000);
+      expect(await grantedOf(12, next, 3, batch)).toEqual(each(10));
+    },
+  );
+
+  // SP-015: the same for a process that died, and then the quota is not kept
+  it("keeps what was spent of a quota when its process dies", async () => {
+    const clock = new VirtualClock();
+    const prefix = redis.prefix();
+    const run = scriptAt(clock, prefix);
+    const online = encodeRule({ ...sliding, limit: 100 });
+    const batch = encodeRule({
+      ...sliding,
+      limit: 100,
+      quota: {
+        type: "refill",
+        capacity: 3,
+        initialCredits: 3,
+        credits: 1,
+        every: ms(100_000),
+      },
+    });
+    const keptQuotas = async () =>
+      (await redis.client.hKeys(`{${prefix}}:rate`)).filter((field) =>
+        field.startsWith("quota|"),
+      );
+    await run("claim", "online", 1, online, "0", 1);
+    for (const id of ["1", "2", "3"]) {
+      await run("claim", "dead", 1, batch, id, 1);
+    }
+    // Its lease ends while the other process goes on.
+    for (let i = 0; i < 2; i++) {
+      clock.skip(40_000);
+      await run("touch", "online", 1, online);
+    }
+    expect(await keptQuotas()).toHaveLength(1);
+    expect(await run("claim", "next", 1, batch, "4", 1)).toEqual([0, 20_000]);
+    await run("forget", "next");
+    // Once it is whole, there is nothing left to keep.
+    clock.skip(300_000);
+    await run("touch", "online", 1, online);
+    expect(await keptQuotas()).toEqual([]);
+  });
 
   // A time in microseconds overflows, and no number made of it decides anything
   it.each([

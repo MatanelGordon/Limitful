@@ -13,6 +13,10 @@ export class RecentMap<Value> {
     return copy;
   }
 
+  values(): Iterable<Value> {
+    return this.#entries.values();
+  }
+
   get(key: string): Value | undefined {
     return this.#entries.get(key);
   }

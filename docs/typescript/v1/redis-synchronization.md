@@ -162,7 +162,7 @@ does not know, so it needs the option `RESP: 2` there.
 | `P:claims-of:S` | Sorted set | Claims of scope `S` by the end of their lease |
 | `P:{P:S}:group:G` | Sorted set | Claims of group `G` in scope `S` |
 | `P:{P:S}:groups` | Sorted set | Claims of all groups of the scope |
-| `P:{P:S}:rate` | Hash | Throughput state, with one field per distinct rule |
+| `P:{P:S}:rate` | Hash | Throughput state, with one field per distinct rule and per quota that a gone rule left partly spent |
 | `P:{P:S}:rate:log` | Sorted set | Its reservations by time |
 | `P:{P:S}:rate:rules` | Hash | The rule of every live controller |
 
@@ -183,6 +183,13 @@ does not know, so it needs the option `RESP: 2` there.
   the rule of that controller only, with its next claim. A rule goes when its
   controller closes or a dynamic group is evicted. If Redis is away then, it is told
   after the recovery. After a crash a rule goes with its lease.
+- What a rule has spent of a quota stays when the rule goes, until the quota is
+  whole again. A rule with the same quota (`capacity`, `credits` and `every`) goes on
+  with what was left. A `manual` quota never comes back by itself, so it is kept only
+  as long as the rest of the state.
+- A token bucket that takes over from a window counts every earlier start of the
+  scope as made with the last one. It may therefore begin with fewer tokens than the
+  in-memory limit, at worst empty, and never with more.
 - `smooth` counts a start that is late by less than 1 ms as on time, measured by the
   clock of Redis. The way to Redis often takes longer than that, and then a start
   counts from when it arrives. So a fast `smooth` limit stays below `limit`.
