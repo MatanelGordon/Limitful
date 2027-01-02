@@ -6,12 +6,13 @@ use std::{
     time::Duration,
 };
 
-use crate::{Error, JobOptions};
+use crate::{Error, JobId, JobOptions};
 
 /// What a failure means for whoever decides to repeat or slow down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutcomeClass {
-    /// Not a failure after all. Not repeated.
+    /// Not a failure after all. Not repeated: the operation ends, and it still
+    /// returns the attempt's `Err`, because a class cannot make a value of it.
     Success,
     /// The other side asked for fewer calls. Repeated.
     Throttled,
@@ -98,11 +99,39 @@ impl Attempt {
 }
 
 /// Something that happened during a retried operation.
+///
+/// Every event carries `operation_id`: the [`JobOptions::id`] given to
+/// [`Retry::run_with`](crate::Retry::run_with), or a generated one. It is the
+/// same in all events of one operation, so a hook of a policy that several
+/// operations share can tell them apart. The enum is `#[non_exhaustive]`, so
+/// a `match` needs a catch-all arm.
+///
+/// ```
+/// use limitful::{Error, JobOptions, Retry, RetryEvent};
+/// use std::sync::{Arc, Mutex};
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() {
+/// let failures = Arc::new(Mutex::new(Vec::new()));
+/// let sink = Arc::clone(&failures);
+/// let policy = Retry::new().attempts(2).on_event(move |event| {
+///     if let RetryEvent::AttemptFailed { operation_id, attempt, .. } = event {
+///         sink.lock().unwrap().push(format!("{operation_id}: attempt {attempt}"));
+///     }
+/// });
+/// let options = JobOptions::new().id("invoice-7");
+/// let sent = policy.run_with(options, |_| async { Err::<(), _>(Error::Task("down")) }).await;
+/// assert!(sent.is_err());
+/// assert_eq!(*failures.lock().unwrap(), ["invoice-7: attempt 1", "invoice-7: attempt 2"]);
+/// # }
+/// ```
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RetryEvent<'a, E> {
     /// An attempt failed.
     AttemptFailed {
+        /// The operation this attempt belongs to.
+        operation_id: &'a JobId,
         /// The attempt. The first one is `1`.
         attempt: u32,
         /// How the failure was classified. It is [`OutcomeClass::Ignore`] when
@@ -118,6 +147,8 @@ pub enum RetryEvent<'a, E> {
     },
     /// An attempt succeeded.
     Succeeded {
+        /// The operation that succeeded.
+        operation_id: &'a JobId,
         /// How many attempts it took.
         attempts: u32,
         /// Time since the first attempt began.
@@ -125,6 +156,8 @@ pub enum RetryEvent<'a, E> {
     },
     /// No attempt is left: the attempts or the schedule ran out.
     Exhausted {
+        /// The operation that ran out of attempts.
+        operation_id: &'a JobId,
         /// How many attempts were made.
         attempts: u32,
         /// Time since the first attempt began.
@@ -133,9 +166,12 @@ pub enum RetryEvent<'a, E> {
     /// Retrying ended on a failure that is not repeated, on a cancellation, or on
     /// the caller's deadline.
     Stopped {
-        /// What ended the operation. The caller receives it as it is, or as the
-        /// last of [`Error::RetryExhausted`]: a declined failure after earlier
-        /// ones, and a refusal or a deadline once an attempt may have run.
+        /// The operation that ended.
+        operation_id: &'a JobId,
+        /// What ended the operation. The caller receives it as it is, or in
+        /// [`Error::RetryExhausted`]: a declined failure after earlier ones as
+        /// the last of `errors`, and a refusal or a deadline once an attempt
+        /// may have run as `ended_by`.
         error: &'a Error<E>,
     },
 }

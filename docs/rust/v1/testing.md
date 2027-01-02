@@ -246,7 +246,7 @@ async fn jitter_follows_the_injected_draw() -> anyhow::Result<()> {
         })
         .await;
 
-    assert!(matches!(result, Err(Error::RetryExhausted { errors }) if errors.len() == 3));
+    assert!(matches!(result, Err(Error::RetryExhausted { errors, .. }) if errors.len() == 3));
     let millis = Duration::from_millis;
     assert_eq!(*began.lock().unwrap(), [millis(0), millis(75), millis(225)]); // waits of 75 ms and 150 ms
     Ok(())
@@ -291,9 +291,9 @@ same case ID and asserts the Rust column.
 | JO-037, JO-038 | Each caller of a shared job keeps its own `deadline`, `id` and `cancellation`; `priority` and `cost` are `InvalidJobOptions` | [D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation) |
 | RD-004, RD-023 | With no `classify`, only `Error::Task` is retried | [D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure) |
 | RD-007 | A cancelled backoff ends at once with `Cancelled`. The stage is `Executing` once an attempt may have run, and `PreAdmission` while every attempt was refused. A token that fired while an attempt failed ends the operation the same way: `classify` is not asked and no wait is announced | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller), [D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry) |
-| RD-008 | Terminal failures never reach `classify`: `Cancelled` from any source, `Closed`, `DeadlineUnreachable`, `InvalidJobOptions`, `InvalidGroupConfiguration`, `ContractViolation`, and an attempt that timed out waiting at or after the caller's deadline. One is returned as itself while no attempt may have run. After that, one that says its own job never started is the last of `RetryExhausted` | D-250, RS-006 |
+| RD-008 | Terminal failures never reach `classify`: `Cancelled` from any source, `Closed`, `DeadlineUnreachable`, `InvalidJobOptions`, `InvalidGroupConfiguration`, `ContractViolation`, and an attempt that timed out waiting at or after the caller's deadline. One is returned as itself while no attempt may have run. After that, one that says its own job never started is the `ended_by` of `RetryExhausted`, and such a result is terminal for an outer `Retry` too | D-250, RS-006 |
 | RD-009 | A single declined failure is returned as it is. After earlier failures the result is `RetryExhausted` with every error, the declined one last | [RS-006](./decisions.md#rs-006-how-does-retry-compose-with-a-controller); D-017 leaves it open |
-| RD-010 | Every attempt's error comes back, also when the last attempt ended after an `at` deadline. A deadline that refused the next backoff after an attempt ran is one more entry at the end | RS-006, [D-017](../../decisions.md#d-017-exhausted-retries-surface-an-aggregated-error) |
+| RD-010 | Every attempt's error comes back, one entry per attempt, also when the last attempt ended after an `at` deadline. A deadline that refused the next backoff after an attempt ran is not an entry: it is `ended_by` | RS-006, [D-017](../../decisions.md#d-017-exhausted-retries-surface-an-aggregated-error) |
 | RD-011 | The backoff function receives the attempt number, its error, the time since the first attempt and a random source. There is no item, because the closure owns its input, and there are no metrics | RS-006 |
 | RD-015, RD-016 | Not in Rust v1: there is no deferred retry | [RS-022](./decisions.md#rs-022-what-ships-in-rust-v1) |
 | RD-017 to RD-020 | Not in Rust v1: the rows are blocked, so there is no `retry_priority`. A caller sets `JobOptions::priority` from `attempt.attempt` | RS-006 |
