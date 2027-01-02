@@ -27,14 +27,15 @@ const groupsOfRefusals = (events: readonly DynamicGroupEvent[]) =>
 
 type Run = (request: Request) => PromiseLike<unknown>;
 
-/** The clock of the group "broken" stops working in its first task, after `beforehand`. */
+/** The clock of the group "broken" throws once in its first task, after `beforehand`. */
 function setupBroken(beforehand: (run: Run) => void = () => {}) {
   const own = new VirtualClock();
   let isBroken = false;
   const broken: Clock = {
     now: () => {
-      if (isBroken) throw new Error("no time");
-      return own.now();
+      if (!isBroken) return own.now();
+      isBroken = false;
+      throw new Error("no time");
     },
     setTimer: (callback, delay) => own.setTimer(callback, delay),
   };

@@ -104,6 +104,23 @@ describe("SIGTERM", () => {
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
   });
 
+  // LC-012: work may wait for something that does not hold the process itself
+  it("holds the process for the whole grace period", async () => {
+    const timers: unknown[] = [];
+    install([fakeResource("controller", log)], {
+      clock: {
+        now: () => clock.now(),
+        setTimer: (callback, delay, options) => {
+          timers.push([delay, options?.background ?? false]);
+          return clock.setTimer(callback, delay);
+        },
+      },
+    });
+    host.send("SIGTERM");
+    await settle();
+    expect(timers).toEqual([[20_000, false]]);
+  });
+
   it("keeps the first grace period when it arrives again", async () => {
     install([fakeResource("controller", log, ["cancel-pending"])]);
     host.send("SIGTERM");
@@ -159,28 +176,6 @@ describe("SIGINT", () => {
     finishCleanup();
     await settle();
     expect(host.exit).toHaveBeenCalledExactlyOnceWith(130);
-  });
-
-  it("lets Node see that nothing could finish the drain, after SIGTERM too", async () => {
-    const timers: unknown[] = [];
-    install([fakeResource("controller", log, ["cancel-pending"])], {
-      clock: {
-        now: () => clock.now(),
-        setTimer: (callback, delay, options) => {
-          timers.push([delay, options]);
-          return clock.setTimer(callback, delay);
-        },
-      },
-    });
-    host.send("SIGTERM");
-    await settle();
-    // Any other timer would keep the process waiting for the whole grace period.
-    expect(timers).toEqual([[20_000, { background: true }]]);
-    host.runOutOfWork();
-    await settle();
-    expect(log).toEqual(["controller: drain", "controller: cancel-pending"]);
-    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
-    expect(clock.pendingTimers).toBe(0);
   });
 
   it("gets a grace period from a later SIGTERM, and keeps its status", async () => {
@@ -250,6 +245,33 @@ describe("SIGINT", () => {
 });
 
 describe("the order of closing", () => {
+  it("refuses calls at once to a controller that nothing else uses", async () => {
+    const emailLimit = createRateController({ concurrency: 1, clock });
+    const paymentLimit = createRateController({ concurrency: 1, clock });
+    const emails = createAsyncAccumulator(
+      async (items: readonly { id: number }[]) => {
+        await new Promise<void>((resolve) => clock.setTimer(resolve, 5_000));
+        return items.map(({ id }) => ({ ok: true, value: id }) as const);
+      },
+      {
+        maxBatchSize: 1,
+        accumulationInterval: milliseconds(50),
+        controller: emailLimit,
+        clock,
+      },
+    );
+    // The list of the README.
+    install([[emails, paymentLimit], emailLimit]);
+    const calls = [1, 2].map((id) => emails.submit({ id }));
+    await settle();
+    host.send("SIGTERM");
+    await settle();
+    expect(paymentLimit.snapshot().state).toBe("closed");
+    await clock.advance(10_000);
+    expect((await Promise.all(calls)).map((it) => it.ok)).toEqual([true, true]);
+    expect(host.exit).toHaveBeenCalledExactlyOnceWith(143);
+  });
+
   it("closes each resource when the one before it has closed", async () => {
     const first = fakeResource("accumulator", log);
     const second = fakeResource("controller", log, ["drain"]);

@@ -1,5 +1,6 @@
 import type { LimitfulError } from "../errors.js";
 import { LimitfulException } from "../result.js";
+import { perform } from "./call-context.js";
 import type { Effects } from "./effects.js";
 import type { Job, JobOutcome } from "./job.js";
 import { JobList } from "./job-list.js";
@@ -63,7 +64,7 @@ export class JobRunner {
   launch(job: Job): void {
     const { effects, reporter, timers } = this.#parts;
     const lane = this.#laneOf(job);
-    const now = this.#parts.now();
+    const now = this.#timeOr(job.reservedAt);
     this.#options.gate.confirm(lane.index, job.cost, job.reservedAt);
     job.stage = "executing";
     job.startedAt = now;
@@ -72,9 +73,11 @@ export class JobRunner {
     reporter.countStarted();
     const timeout = lane.options.executionTimeout;
     if (timeout !== undefined) {
-      job.timer = timers.add(now + timeout, () =>
-        this.stop(job, timedOut(job.id, "execution")),
-      );
+      effects.insist(() => {
+        job.timer = timers.add(now + timeout, () =>
+          this.stop(job, timedOut(job.id, "execution")),
+        );
+      });
     }
     this.#emit(job, () => ({
       type: "job-started",
@@ -100,18 +103,18 @@ export class JobRunner {
   /** Gives the caller its outcome, exactly once, and lets go of its signal and timer. */
   settle(job: Job, outcome: JobOutcome): void {
     if (job.settled) return;
-    const { effects, now, reporter, signals, timers } = this.#parts;
+    const { effects, reporter, signals, timers } = this.#parts;
     job.settled = true;
-    timers.remove(job.timer);
+    effects.attempt(() => timers.remove(job.timer));
     job.timer = undefined;
     signals.remove(job.request.signal, job);
     const { startedAt } = job;
     reporter.finished(
       identityOf(job, this.#laneOf(job)),
-      startedAt === undefined ? 0 : now() - startedAt,
+      startedAt === undefined ? 0 : this.#timeOr(startedAt) - startedAt,
       outcome,
     );
-    job.request.onSettle(outcome);
+    effects.attempt(() => job.request.onSettle(outcome));
     const { onOutcome } = this.#options;
     if (startedAt !== undefined && onOutcome !== undefined) {
       effects.push(() => onOutcome(outcome));
@@ -139,8 +142,8 @@ export class JobRunner {
     Promise.resolve(returned)
       .then((value) => job.request.interpret(value))
       .then(
-        (outcome) => this.#end(job, outcome),
-        (cause: unknown) => this.#end(job, threw(job, cause)),
+        (outcome) => perform(() => this.#end(job, outcome)),
+        (cause: unknown) => perform(() => this.#end(job, threw(job, cause))),
       );
   }
 
@@ -155,7 +158,7 @@ export class JobRunner {
       return;
     }
     this.#parts.effects.change(() => this.settle(job, outcome));
-    void work.then(() => this.#finish(job, outcome));
+    void work.then(() => perform(() => this.#finish(job, outcome)));
   }
 
   /** The task has really ended, so its capacity is free again. */
@@ -171,6 +174,15 @@ export class JobRunner {
         this.#reportSlot(job, "slot-released");
       }
     });
+  }
+
+  /** The time, or `otherwise` if the clock throws. */
+  #timeOr(otherwise: number): number {
+    let time = otherwise;
+    this.#parts.effects.attempt(() => {
+      time = this.#parts.now();
+    });
+    return time;
   }
 
   #emit(job: Job, body: () => JobEventBody): void {

@@ -13,6 +13,7 @@ import type {
 import { type CloseError, libraryError } from "../../errors.js";
 import { deferResult, type LimitfulPromise, succeed } from "../../result.js";
 import type { SynchronizationSnapshot } from "../../synchronization/types.js";
+import { perform } from "../call-context.js";
 import { invalidCallOptions } from "../call-options.js";
 import { readCloseMode, waitUnlessAborted } from "../closing.js";
 import { Counts } from "../counts.js";
@@ -407,11 +408,14 @@ export class DynamicGroups {
     this.#closingListeners.clear();
     const { clock, gracefulShutdownPeriod: period } = this.#options.owner;
     if (period !== undefined) {
-      this.#timers.add(clock.now() + period, () => {
+      const end = (): void => {
         if (this.#state !== "draining") return;
         this.#enter("cancelling");
         this.#closeAll("cancel-pending");
-      });
+      };
+      this.#effects.insist(
+        () => void this.#timers.add(clock.now() + period, end),
+      );
     }
     this.#closeAll(mode);
     this.#finishClosing();
@@ -426,7 +430,7 @@ export class DynamicGroups {
     if (group.isClosed) this.#forget(group);
     else if (!group.isClosing) {
       group.isClosing = true;
-      void closed.then(() => this.#forget(group));
+      void closed.then(() => perform(() => this.#forget(group)));
     }
   }
 
@@ -434,7 +438,8 @@ export class DynamicGroups {
     if (!this.#open.delete(group)) return;
     this.#synchronized.delete(group);
     this.#removeActive(group);
-    this.#finishClosing();
+    // As one change, so that the close resolves before a clock error is thrown.
+    this.#effects.change(() => this.#finishClosing());
   }
 
   #finishClosing(): void {

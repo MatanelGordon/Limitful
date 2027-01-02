@@ -87,15 +87,20 @@ export class Reporter {
     }));
   }
 
-  /** Emits an event in commit order. `body` is only built if someone listens. */
+  /**
+   * Emits an event in commit order. `body` is only built if someone listens. A
+   * clock that throws costs the event, and never the state change it is about.
+   */
   emit(body: () => EventBody): void {
     if (!this.#events.active) return;
-    const event = {
-      ...body(),
-      controllerId: this.#controllerId,
-      occurredAt: this.#now(),
-    };
-    this.#effects.push(() => this.#events.emit(event));
+    this.#effects.attempt(() => {
+      const event = {
+        ...body(),
+        controllerId: this.#controllerId,
+        occurredAt: this.#now(),
+      };
+      this.#effects.push(() => this.#events.emit(event));
+    });
   }
 
   emitFor(call: CallIdentity, body: () => JobEventBody): void {

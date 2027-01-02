@@ -72,17 +72,19 @@ const MARK = Symbol.for("@limitful/node");
  *   a third one ends the process at once, without `cleanup`. So does a press
  *   after the drain. Signals within half a second count as one press.
  *
- * The resources close one after the other, so list first what uses the others:
- * an accumulator, then its controller, then its synchronization provider. Put
- * controllers that do not need each other in an inner list. They close at the
- * same time, so that none of them takes new calls while another one drains.
+ * The resources close one after the other, so list each one before everything
+ * it needs to finish its work: an accumulator, then its controller, then its
+ * synchronization provider, and a Redis healthcheck always last. Put all that
+ * nothing else needs in an inner list at the start. They close at the same time,
+ * so that none takes new calls while another one drains.
  *
  * Call it once, in the main thread, with everything. It returns a function that
  * removes the signal handlers. That function does nothing once a signal has
  * arrived.
  *
  * @example
- * closeOnSignals([emails, [controllerA, controllerB], provider], {
+ * // The accumulator `emails` uses `emailLimit`. Nothing uses `paymentLimit`.
+ * closeOnSignals([[emails, paymentLimit], emailLimit, provider], {
  *   gracePeriod: seconds(15),
  *   onError: (error) => console.error(error),
  * });

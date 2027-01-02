@@ -132,12 +132,34 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
     });
   });
 
+  it("gives work its grace period although nothing else holds the process", async () => {
+    const { ended } = runChild(`
+      const work = controller.wrap((_, { signal }) => new Promise((resolve) => {
+        signal.addEventListener("abort", () => console.log("aborted"));
+        process.once("SIGTERM", () => setTimeout(() => {
+          console.log("done");
+          resolve();
+        }, 50).unref());
+      }));
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+      void work({});
+      const waiting = setTimeout(() => {}, 5_000);
+      process.once("SIGTERM", () => clearTimeout(waiting));
+      raise("SIGTERM");
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGTERM"),
+      lines: ["done"],
+      stderr: "",
+    });
+  });
+
   it.each(["SIGINT", "SIGTERM"] as const)(
-    "does not wait or end with status 0 when nothing could finish the drain of %s",
+    "does not end with status 0 when nothing could finish the drain of %s",
     async (signal) => {
       const { ended } = runChild(`
       closeOnSignals([controller], {
-        gracePeriod: seconds(300),
+        gracePeriod: milliseconds(50),
         forceExitAfter: milliseconds(50),
         onError,
         cleanup: () => console.log("cleanup"),

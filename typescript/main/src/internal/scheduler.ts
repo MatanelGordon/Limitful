@@ -13,6 +13,7 @@ import {
   libraryError,
 } from "../errors.js";
 import { deferResult, type LimitfulPromise, succeed } from "../result.js";
+import { perform } from "./call-context.js";
 import { readCloseMode, waitUnlessAborted } from "./closing.js";
 import { Counts } from "./counts.js";
 import { Effects } from "./effects.js";
@@ -145,8 +146,9 @@ export class Scheduler {
     this.#claims =
       options.claims &&
       new ClaimDesk(options.claims, this.#effects, {
-        onCapacity: () => this.#change(() => this.#unblockLanes()),
-        onAnswer: () => this.wake(),
+        onCapacity: () =>
+          perform(() => this.#change(() => this.#unblockLanes())),
+        onAnswer: () => perform(() => this.wake()),
         announce: (body) =>
           this.#effects.change(() => this.#reporter.emit(() => body)),
       });
@@ -267,7 +269,9 @@ export class Scheduler {
       this.#enqueue(job, lane);
       if (canStart && (job.timer?.at ?? Infinity) <= this.now) {
         // Without a scope it would start now, so the answer may take its time.
-        this.#expireAt(job, this.now + LONGEST_WAIT);
+        this.#effects.insist(() =>
+          this.#expireAt(job, this.now + LONGEST_WAIT),
+        );
         job.isLastChance = true;
       }
       this.#pump();
@@ -461,15 +465,20 @@ export class Scheduler {
     this.#options.onQueued?.();
   }
 
+  /** Starts what may start, sets the next wake-up and ends a close that is done. */
   #pump(): void {
     if (this.#pumping) return;
+    // A clock that throws once must leave no start and no close undone.
+    this.#effects.insist(() => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     this.#pumping = true;
     this.#isStale = false;
     let wakeAt: number;
     try {
       wakeAt = this.#startEligible();
     } finally {
-      // A clock that throws once must not stop the controller for good.
       this.#pumping = false;
     }
     this.#wakeAt(wakeAt);
@@ -509,8 +518,11 @@ export class Scheduler {
       lane.claiming++;
       this.#reserve(job, lane, now);
       // A cancelled job still waits for its answer: a grant has to be given back.
+      // The answer comes from a promise, which must not get what a clock throws.
       this.#claims.request(job, (permission) =>
-        this.#change(() => this.#settleClaim(job, lane, permission)),
+        perform(() =>
+          this.#change(() => this.#settleClaim(job, lane, permission)),
+        ),
       );
       return;
     }
@@ -532,8 +544,10 @@ export class Scheduler {
   /** Keeps one timer entry for the earliest time a queued job could start. */
   #wakeAt(at: number): void {
     if (this.#wakeUp?.at === at) return;
-    this.timers.remove(this.#wakeUp);
+    const last = this.#wakeUp;
+    // First, because removing a timer may read the clock, which may throw.
     this.#wakeUp = undefined;
+    this.timers.remove(last);
     if (!Number.isFinite(at)) return;
     this.#wakeUp = this.timers.add(at, () => {
       this.#wakeUp = undefined;
@@ -568,14 +582,16 @@ export class Scheduler {
     this.#order.forgetHorizon();
     if (job.stage === "claiming") lane.claiming--;
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
-    this.timers.remove(job.timer);
+    this.#effects.attempt(() => this.timers.remove(job.timer));
     job.timer = undefined;
   }
 
   /** Ends the current waiting stage at its own timeout or the start deadline. */
   #armPendingTimer(job: Job, stageTimeout: Duration | undefined): void {
-    const timeoutAt = this.now + (stageTimeout ?? Infinity);
-    this.#expireAt(job, Math.min(timeoutAt, job.deadlineAt));
+    this.#effects.insist(() => {
+      const timeoutAt = this.now + (stageTimeout ?? Infinity);
+      this.#expireAt(job, Math.min(timeoutAt, job.deadlineAt));
+    });
   }
 
   #expireAt(job: Job, at: number): void {
@@ -603,11 +619,15 @@ export class Scheduler {
 
   #settleClaim(job: Job, lane: Lane, permission: Permission): void {
     // The answer may be late: a job that expired or was aborted must not start.
-    this.timers.runDue();
+    this.#effects.attempt(() => this.timers.runDue());
     if (!job.settled && job.isAborted) this.#cancel(job, "caller");
     if (permission.type === "denied") {
+      let now = job.reservedAt;
+      this.#effects.attempt(() => {
+        now = this.now;
+      });
       this.#rollBack(job, lane);
-      lane.block(job.cost, permission, this.now);
+      lane.block(job.cost, permission, now);
       if (job.isLastChance) this.expire(job);
       if (job.settled) return;
       job.stage = "queued";
@@ -648,13 +668,14 @@ export class Scheduler {
     if (mode === "cancel-pending") this.#cancelQueued();
     const period = this.#options.gracefulShutdownPeriod;
     if (period !== undefined) {
-      this.timers.add(this.now + period, () => {
+      const end = (): void => {
         if (this.#state === "draining") {
           this.#enter("cancelling");
           this.#cancelQueued();
         }
         this.#stopRunning();
-      });
+      };
+      this.#effects.insist(() => void this.timers.add(this.now + period, end));
     } else if (mode === "cancel-pending") {
       this.#stopRunning();
     }

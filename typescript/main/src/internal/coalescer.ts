@@ -104,18 +104,25 @@ export class Coalescer {
         },
         onSettle: (outcome) => {
           this.#forget(call.key, shared);
+          // First, because removing a timer may read the clock, which may throw.
+          for (const caller of callers) caller.settle(outcome);
           for (const caller of callers) {
             this.#detach(shared, caller, scheduler);
-            caller.settle(outcome);
           }
         },
       }),
     );
     const shared: SharedJob = { callers, job };
-    this.#jobs.set(call.key, shared);
     const submittedAt = scheduler.now;
+    this.#jobs.set(call.key, shared);
     const caller = this.#listen(shared, call);
-    scheduler.submit(job);
+    try {
+      scheduler.submit(job);
+    } catch (error) {
+      // Only a broken clock throws here. Nobody may wait for a job that is not queued.
+      if (job.stage === "submitted") this.#forget(call.key, shared);
+      throw error;
+    }
     // Only now is it known whether the job has to wait at all.
     if (callers.has(caller)) this.#limitWait(shared, caller, call, submittedAt);
   }
