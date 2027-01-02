@@ -120,7 +120,7 @@ func bank(p limitful.SynchronizationProvider) (*limitful.GroupedRateController[s
 		return nil, errors.New("bank requires joint atomic claims")
 	}
 	return limitful.NewGroupedRateController([]limitful.Group[string]{
-		{Name: "wire", Concurrency: 4, MaxQueued: 40, Match: func(s string) bool { return s == "wire" }},
+		limitful.NewGroup("wire", 4, func(s string) bool { return s == "wire" }, limitful.MaxQueued(40)),
 	}, limitful.WithGlobalConcurrency(4), limitful.WithSynchronization(p.Scope("bank")))
 }
 ```
@@ -204,7 +204,7 @@ func readLedger(ctx context.Context, p limitful.SynchronizationProvider, get fun
 	defer c.Close(limitful.Drain)
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.Do(a, get)
-	}, 2, limitful.FixedBackoff(time.Second))
+	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
 }
 ```
 

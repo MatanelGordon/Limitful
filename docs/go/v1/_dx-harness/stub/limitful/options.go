@@ -5,216 +5,174 @@ import (
 	"time"
 )
 
-// An option can be shared across the constructors that document it.
+// Option interfaces. Each constructor accepts one of them, so an option that
+// the constructor does not support fails to compile. Limitful implements them
+// all; they cannot be implemented elsewhere.
 type (
-	RateOption       interface{ rateOption() }
-	ThroughputOption interface{ throughputOption() }
+	// RateOption configures [NewRateController].
+	RateOption interface{ rateOption() option }
+	// ThroughputOption configures [NewThroughputController].
+	ThroughputOption interface{ throughputOption() option }
+	// GroupOption configures one static group built by [NewGroup].
+	GroupOption interface{ groupOption() option }
+	// GroupedOption configures [NewGroupedRateController].
+	GroupedOption interface{ groupedOption() option }
+	// DynamicOption configures [NewDynamicGroupController].
+	DynamicOption interface{ dynamicOption() option }
+	// WorkerOption configures [NewParallelWorkers].
+	WorkerOption interface{ workerOption() option }
+	// AccumulatorOption configures [NewAsyncAccumulator].
+	AccumulatorOption interface{ accumulatorOption() option }
+	// WeightedOption configures [NewWeightedAsyncAccumulator].
+	WeightedOption interface{ weightedOption() option }
+	// RetryOption configures [Retry] and [RetryDo].
+	RetryOption interface{ retryOption() option }
+	// DeferredRetryOption configures [NewDeferredRetryQueue].
+	DeferredRetryOption interface{ deferredRetryOption() option }
+	// ProbeOption configures [NewProbe].
+	ProbeOption interface{ probeOption() option }
+	// ProbeFactoryOption configures [NewProbeFactory].
+	ProbeFactoryOption interface{ probeFactoryOption() option }
+	// SynchronizationOption configures [NewInMemorySynchronization].
+	SynchronizationOption interface{ synchronizationOption() option }
+)
+
+// Sets of utilities that share an option.
+type (
+	// ControllerOption applies to both rate and throughput controllers.
 	ControllerOption interface {
 		RateOption
 		ThroughputOption
 	}
-	GroupedOption         interface{ groupedOption() }
-	GroupOption           interface{ groupOption() }
-	DynamicOption         interface{ dynamicOption() }
-	WorkerOption          interface{ workerOption() }
-	AccumulatorOption     interface{ accumulatorOption() }
-	WeightedOption        interface{ weightedOption() }
-	RetryOption           interface{ retryOption() }
-	DeferredRetryOption   interface{ deferredRetryOption() }
-	ProbeOption           interface{ probeOption() }
-	ProbeFactoryOption    interface{ probeFactoryOption() }
-	SynchronizationOption interface{ synchronizationOption() }
+	// BatchOption applies to both accumulators.
+	BatchOption interface {
+		AccumulatorOption
+		WeightedOption
+	}
+	// QueueBoundOption applies to every owner of a bounded queue.
+	QueueBoundOption interface {
+		ControllerOption
+		BatchOption
+		DeferredRetryOption
+	}
+	// QueueOption applies to every owner of an admission queue.
+	QueueOption interface {
+		ControllerOption
+		GroupOption
+		BatchOption
+	}
+	// ExecutionOption applies to every owner that runs single jobs.
+	ExecutionOption interface {
+		ControllerOption
+		GroupOption
+	}
+	// ShutdownOption applies to every owner that runs admitted work.
+	ShutdownOption interface {
+		ControllerOption
+		GroupedOption
+		DynamicOption
+		BatchOption
+	}
+	// CoordinatedOption applies to every utility that can share its limit.
+	CoordinatedOption interface {
+		ControllerOption
+		GroupedOption
+		DynamicOption
+		WorkerOption
+		BatchOption
+	}
+	// ObservedOption applies to every utility that emits events.
+	ObservedOption interface {
+		CoordinatedOption
+		DeferredRetryOption
+		ProbeOption
+	}
+	// TimedOption applies to every utility that reads time.
+	TimedOption interface {
+		ObservedOption
+		RetryOption
+		ProbeFactoryOption
+		SynchronizationOption
+	}
+	// AdaptiveOption applies to every utility with an adaptable limit.
+	AdaptiveOption interface {
+		ControllerOption
+		WorkerOption
+	}
+	// SamplingOption applies to every utility with a sampled worker count.
+	SamplingOption interface {
+		RateOption
+		GroupOption
+		WorkerOption
+	}
+	// GlobalOption applies to both grouping controllers.
+	GlobalOption interface {
+		GroupedOption
+		DynamicOption
+	}
+	// RetryPolicyOption applies to awaited and deferred retries.
+	RetryPolicyOption interface {
+		RetryOption
+		DeferredRetryOption
+	}
 )
 
-type (
-	rateMark        struct{}
-	throughputMark  struct{}
-	groupedMark     struct{}
-	groupMark       struct{}
-	dynamicMark     struct{}
-	workerMark      struct{}
-	accumulatorMark struct{}
-	weightedMark    struct{}
-	retryMark       struct{}
-	deferredMark    struct{}
-	probeMark       struct{}
-	factoryMark     struct{}
-	syncMark        struct{}
+// option is opaque here: the library resolves and validates it.
+type option struct{}
+
+// Every option below is accepted by the constructors whose option interface
+// its return type contains (go/option.go).
+
+func WithMaxQueued(n int) QueueBoundOption                             { panic("unimplemented") }
+func WithOverflow(policy Overflow) QueueOption                         { panic("unimplemented") }
+func WithMaxWaiting(n int) QueueOption                                 { panic("unimplemented") }
+func WithPreAdmissionTimeout(d time.Duration) QueueOption              { panic("unimplemented") }
+func WithQueueWaitTimeout(d time.Duration) QueueOption                 { panic("unimplemented") }
+func WithExecutionTimeout(d time.Duration) ExecutionOption             { panic("unimplemented") }
+func WithGracefulShutdownPeriod(d time.Duration) ShutdownOption        { panic("unimplemented") }
+func WithClock(clock Clock) TimedOption                                { panic("unimplemented") }
+func WithObserver(observe func(Event)) ObservedOption                  { panic("unimplemented") }
+func WithSynchronization(scope SynchronizationScope) CoordinatedOption { panic("unimplemented") }
+func WithAdaptive(policy AdaptiveCapacityPolicy) AdaptiveOption        { panic("unimplemented") }
+func WithClassify(classify func(error) OutcomeClass) AdaptiveOption    { panic("unimplemented") }
+func WithSafety(safety func() (safe, fresh bool)) AdaptiveOption       { panic("unimplemented") }
+func WithSample(sample WorkerSampler) SamplingOption                   { panic("unimplemented") }
+func WithSampleInterval(d time.Duration) SamplingOption                { panic("unimplemented") }
+func WithMaxScalingDelta(n int) SamplingOption                         { panic("unimplemented") }
+func WithMinWorkers(n int) WorkerOption                                { panic("unimplemented") }
+func WithSamplerTimeout(d time.Duration) WorkerOption                  { panic("unimplemented") }
+func WithStartupSampling(when StartupSampling) WorkerOption            { panic("unimplemented") }
+func WithSmooth(on bool) ThroughputOption                              { panic("unimplemented") }
+func WithMinimumStartSpacing(d time.Duration) ThroughputOption         { panic("unimplemented") }
+func WithQuota(quota Quota) ThroughputOption                           { panic("unimplemented") }
+func WithGlobalConcurrency(n int) GlobalOption                         { panic("unimplemented") }
+func WithDefaultGroup(name string) GroupedOption                       { panic("unimplemented") }
+func WithMaxConcurrentBatches(n int) BatchOption                       { panic("unimplemented") }
+func WithItemExecutionTimeout(d time.Duration) BatchOption             { panic("unimplemented") }
+func WithBatchExecutionTimeout(d time.Duration) BatchOption            { panic("unimplemented") }
+func WithLenient(on bool) BatchOption                                  { panic("unimplemented") }
+func WithController(controller Controller) BatchOption                 { panic("unimplemented") }
+func WithMaxBatchSize(n int) WeightedOption                            { panic("unimplemented") }
+func WithAttempts(n int) RetryPolicyOption                             { panic("unimplemented") }
+func WithDelay(d time.Duration) RetryPolicyOption                      { panic("unimplemented") }
+func WithBackoff(backoff Backoff) RetryPolicyOption                    { panic("unimplemented") }
+func WithShouldRetry(should func(error) bool) RetryPolicyOption        { panic("unimplemented") }
+func WithOnAttempt(fn func(Attempt)) RetryPolicyOption                 { panic("unimplemented") }
+func WithRetryPriority(priority RetryPriority) RetryPolicyOption       { panic("unimplemented") }
+func WithRandom(random func() float64) RetryPolicyOption               { panic("unimplemented") }
+func WithFreshFor(d time.Duration) ProbeOption                         { panic("unimplemented") }
+func WithRefreshTimeout(d time.Duration) ProbeOption                   { panic("unimplemented") }
+func WithHistoryCapacity(n int) ProbeOption                            { panic("unimplemented") }
+func WithScheduler(scheduler ProbeScheduler) ProbeOption               { panic("unimplemented") }
+func WithMaxConcurrentRefreshes(n int) ProbeFactoryOption              { panic("unimplemented") }
+
+// WorkerSampler returns the number of workers wanted now.
+type WorkerSampler func(ctx context.Context, now WorkerSnapshot) (int, error)
+
+// StartupSampling says when the first sample runs.
+type StartupSampling int
+
+const (
+	SamplingImmediate StartupSampling = iota
+	SamplingDeferred
 )
-
-func (rateMark) rateOption()               {}
-func (throughputMark) throughputOption()   {}
-func (groupedMark) groupedOption()         {}
-func (groupMark) groupOption()             {}
-func (dynamicMark) dynamicOption()         {}
-func (workerMark) workerOption()           {}
-func (accumulatorMark) accumulatorOption() {}
-func (weightedMark) weightedOption()       {}
-func (retryMark) retryOption()             {}
-func (deferredMark) deferredRetryOption()  {}
-func (probeMark) probeOption()             {}
-func (factoryMark) probeFactoryOption()    {}
-func (syncMark) synchronizationOption()    {}
-
-// Applicability sets, derived from the option tables on each page.
-type (
-	// WithMaxQueued: rate, throughput, accumulators, deferred retry.
-	// Static groups use the Group.MaxQueued field instead.
-	maxQueuedOption struct {
-		rateMark
-		throughputMark
-		accumulatorMark
-		weightedMark
-		deferredMark
-	}
-	// WithOverflow, WithPreAdmissionTimeout, WithQueueWaitTimeout.
-	queueOption struct {
-		groupMark
-		rateMark
-		throughputMark
-		accumulatorMark
-		weightedMark
-	}
-	// WithExecutionTimeout.
-	executionOption struct {
-		groupMark
-		rateMark
-		throughputMark
-	}
-	// WithClock: every timed owner.
-	clockOption struct {
-		rateMark
-		throughputMark
-		groupedMark
-		dynamicMark
-		workerMark
-		accumulatorMark
-		weightedMark
-		retryMark
-		deferredMark
-		probeMark
-		syncMark
-	}
-	// WithSynchronization.
-	syncScopeOption struct {
-		rateMark
-		throughputMark
-		groupedMark
-		dynamicMark
-		workerMark
-		accumulatorMark
-		weightedMark
-	}
-	// WithObserver: README § Events and GO-010 give it to every resource
-	// owner. Retry and RetryDo are functions, not owners; their options table
-	// lists WithOnAttempt as the hook, and retry-decorator.md § Observability
-	// "WithObserver for awaited calls" refers to the controller's observer.
-	// Round 2 removed retryMark so Retry(.., WithObserver(..)) no longer
-	// compiles against the stub, matching the documented table (round 2, S-level).
-	observerOption struct {
-		rateMark
-		throughputMark
-		groupedMark
-		dynamicMark
-		workerMark
-		accumulatorMark
-		weightedMark
-		deferredMark
-		probeMark
-	}
-	// WithAdaptive, WithClassify, WithSafety.
-	adaptiveOption struct {
-		rateMark
-		throughputMark
-		workerMark
-	}
-	// WithSample, WithSampleInterval, WithMaxScalingDelta.
-	samplingOption struct {
-		groupMark
-		rateMark
-		workerMark
-	}
-	workerOnlyOption     struct{ workerMark }
-	throughputOnlyOption struct{ throughputMark }
-	groupedOnlyOption    struct{ groupedMark }
-	globalOption         struct {
-		groupedMark
-		dynamicMark
-	}
-	batchOption struct {
-		accumulatorMark
-		weightedMark
-	}
-	weightedOnlyOption struct{ weightedMark }
-	retryOptionSet     struct {
-		retryMark
-		deferredMark
-	}
-	probeOnlyOption   struct{ probeMark }
-	factoryOnlyOption struct{ factoryMark }
-)
-
-// Shared queue and stage options (controller.md § Common options and defaults).
-
-func WithMaxQueued(n int) maxQueuedOption                           { panic("unimplemented") }
-func WithOverflow(policy Overflow) queueOption                      { panic("unimplemented") }
-func WithMaxWaiting(n int) queueOption                              { panic("unimplemented") }
-func WithPreAdmissionTimeout(d time.Duration) queueOption           { panic("unimplemented") }
-func WithQueueWaitTimeout(d time.Duration) queueOption              { panic("unimplemented") }
-func WithExecutionTimeout(d time.Duration) executionOption          { panic("unimplemented") }
-func WithClock(c Clock) clockOption                                 { panic("unimplemented") }
-func WithSynchronization(s SynchronizationScope) syncScopeOption    { panic("unimplemented") }
-func WithObserver(fn func(Event)) observerOption                    { panic("unimplemented") }
-func WithAdaptive(policy AdaptiveCapacityPolicy) adaptiveOption     { panic("unimplemented") }
-func WithClassify(classify func(error) OutcomeClass) adaptiveOption { panic("unimplemented") }
-func WithSafety(safety func() (safe, fresh bool)) adaptiveOption    { panic("unimplemented") }
-func WithSample(sample func(context.Context, WorkerSnapshot) (int, error)) samplingOption {
-	panic("unimplemented")
-}
-func WithSampleInterval(d time.Duration) samplingOption { panic("unimplemented") }
-func WithMaxScalingDelta(n int) samplingOption          { panic("unimplemented") }
-
-// Throughput-only (throughput-controller.md § Options and defaults).
-
-func WithSmooth(on bool) throughputOnlyOption                      { panic("unimplemented") }
-func WithMinimumStartSpacing(d time.Duration) throughputOnlyOption { panic("unimplemented") }
-func WithQuota(q Quota) throughputOnlyOption                       { panic("unimplemented") }
-func WithOverclock(maximum int) throughputOnlyOption               { panic("unimplemented") }
-
-// Grouped and dynamic.
-
-func WithGlobalConcurrency(n int) globalOption       { panic("unimplemented") }
-func WithDefaultGroup(name string) groupedOnlyOption { panic("unimplemented") }
-
-// Workers (parallel-workers.md § Options and defaults).
-
-func WithMinWorkers(n int) workerOnlyOption                  { panic("unimplemented") }
-func WithSamplerTimeout(d time.Duration) workerOnlyOption    { panic("unimplemented") }
-func WithStartupSampling(s StartupSampling) workerOnlyOption { panic("unimplemented") }
-
-// Accumulators (async-accumulator.md § Options and defaults).
-
-func WithMaxConcurrentBatches(n int) batchOption            { panic("unimplemented") }
-func WithItemExecutionTimeout(d time.Duration) batchOption  { panic("unimplemented") }
-func WithBatchExecutionTimeout(d time.Duration) batchOption { panic("unimplemented") }
-func WithLenient(on bool) batchOption                       { panic("unimplemented") }
-func WithController(c Controller) batchOption               { panic("unimplemented") }
-
-// WithMaxBatchSize is an optional count bound on weighted batches; the
-// unweighted accumulator takes its batch size positionally (GO-004).
-func WithMaxBatchSize(n int) weightedOnlyOption { panic("unimplemented") }
-
-// Retry and DeferredRetryQueue (retry-decorator.md § Options and defaults).
-
-func WithShouldRetry(fn func(error) bool) retryOptionSet { panic("unimplemented") }
-func WithOnAttempt(fn func(Attempt)) retryOptionSet      { panic("unimplemented") }
-func WithRetryPriority(p RetryPriority) retryOptionSet   { panic("unimplemented") }
-func WithRandom(fn func() float64) retryOptionSet        { panic("unimplemented") }
-
-// Probe and factory (probe.md § Options and defaults).
-
-func WithFreshFor(d time.Duration) probeOnlyOption       { panic("unimplemented") }
-func WithRefreshTimeout(d time.Duration) probeOnlyOption { panic("unimplemented") }
-func WithHistoryCapacity(n int) probeOnlyOption          { panic("unimplemented") }
-func WithScheduler(s ProbeScheduler) probeOnlyOption     { panic("unimplemented") }
-func WithMaxConcurrentRefreshes(n int) factoryOnlyOption { panic("unimplemented") }

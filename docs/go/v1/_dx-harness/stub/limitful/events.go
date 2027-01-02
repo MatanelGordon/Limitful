@@ -6,8 +6,9 @@ import "time"
 type EventKind int
 
 const (
-	ItemComplete EventKind = iota
+	ItemComplete EventKind = iota + 1
 	Failed
+	CallCoalesced
 	CreditsSpent
 	EligibilityDelayed
 	QuotaAdjusted

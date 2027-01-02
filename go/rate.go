@@ -131,6 +131,8 @@ func (c *RateController) submit(ctx context.Context, s submission) error {
 	return c.engine.do(ctx, s)
 }
 
+func (c *RateController) emit(e Event) { c.hub.emit(e) }
+
 // CanStartNow reports whether a job with these options would start at once. It
 // reserves nothing: the answer may be stale when it arrives, and two callers
 // may both hear yes.

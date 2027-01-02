@@ -26,7 +26,7 @@ func (e *engine) run(j *job) {
 			e.adaptation.finished(j.since, outcome)
 		}()
 	}
-	if e.credits != nil {
+	if e.credits != nil && !e.hub.silent() {
 		e.hub.emit(Event{
 			Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
 		})

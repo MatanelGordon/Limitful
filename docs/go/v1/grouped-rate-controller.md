@@ -2,10 +2,10 @@
 
 ## Quick start
 
-Configure a fixed set of billing lanes once. Each `Group[I]` has a name,
-a positive concurrency, a queue bound and a pure predicate over the routing
-input. A zero `MaxQueued` means the default bound of 1024
-([GO-004](decisions.md#go-004-how-are-settings-validated)).
+Configure a fixed set of billing lanes once. `NewGroup` takes a name, a
+positive concurrency and a pure predicate over the routing input, so leaving
+one out does not compile ([D-255](../../decisions.md#d-255-go-static-groups-are-built-with-newgroup)).
+`MaxQueued(n)` bounds the lane's queue; without it the bound is 1024.
 
 ```go
 package examples
@@ -16,8 +16,8 @@ import (
 
 func lanes() (*limitful.GroupedRateController[string], error) {
 	return limitful.NewGroupedRateController([]limitful.Group[string]{
-		{Name: "card", Concurrency: 6, MaxQueued: 200, Match: func(s string) bool { return s == "card" }},
-		{Name: "bank", Concurrency: 2, MaxQueued: 50, Match: func(s string) bool { return s == "bank" }},
+		limitful.NewGroup("card", 6, func(s string) bool { return s == "card" }, limitful.MaxQueued(200)),
+		limitful.NewGroup("bank", 2, func(s string) bool { return s == "bank" }, limitful.MaxQueued(50)),
 	})
 }
 ```
@@ -73,8 +73,8 @@ import (
 
 func shipping() (*limitful.GroupedRateController[string], error) {
 	groups := []limitful.Group[string]{
-		{Name: "express", Concurrency: 6, MaxQueued: 60, Match: func(s string) bool { return s == "express" }},
-		{Name: "standard", Concurrency: 4, MaxQueued: 400, Match: func(s string) bool { return s == "standard" }},
+		limitful.NewGroup("express", 6, func(s string) bool { return s == "express" }, limitful.MaxQueued(60)),
+		limitful.NewGroup("standard", 4, func(s string) bool { return s == "standard" }, limitful.MaxQueued(400)),
 	}
 	return limitful.NewGroupedRateController(groups,
 		limitful.WithGlobalConcurrency(8), limitful.WithDefaultGroup("standard"))
@@ -84,7 +84,7 @@ func shipping() (*limitful.GroupedRateController[string], error) {
 ### Give one tier a smaller backlog
 
 Set the bound on the group, not on a second controller that could consume
-the same connections independently. Per-group timers go in `Options`.
+the same connections independently. Per-group timers are options too.
 
 ```go
 package examples
@@ -97,9 +97,9 @@ import (
 
 func previews() (*limitful.GroupedRateController[bool], error) {
 	return limitful.NewGroupedRateController([]limitful.Group[bool]{
-		{Name: "preview", Concurrency: 1, MaxQueued: 4, Match: func(test bool) bool { return test },
-			Options: []limitful.GroupOption{limitful.WithQueueWaitTimeout(time.Second)}},
-		{Name: "live", Concurrency: 8, MaxQueued: 500, Match: func(test bool) bool { return !test }},
+		limitful.NewGroup("preview", 1, func(test bool) bool { return test },
+			limitful.MaxQueued(4), limitful.WithQueueWaitTimeout(time.Second)),
+		limitful.NewGroup("live", 8, func(test bool) bool { return !test }, limitful.MaxQueued(500)),
 	})
 }
 ```
@@ -108,12 +108,13 @@ func previews() (*limitful.GroupedRateController[bool], error) {
 
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `groups` | `[]Group[I]` | required | Static, distinct `Name string`, `Concurrency int`, `Match func(I) bool` |
-| `Group.MaxQueued` | `int` | 1024 when zero | Finite backlog for that group; negative fails `New` with `ErrInvalidConfig` |
-| `Options` | `[]GroupOption` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers and sampling; clock, observation and coordination belong to owner |
+| `groups` | `[]Group[I]` | required | From `NewGroup(name string, concurrency int, match func(I) bool, ...GroupOption)`. An empty or duplicate name, a non-positive concurrency, a nil predicate or a zero `Group[I]{}` fails `New` with `ErrInvalidConfig` |
+| `MaxQueued(n)` on `NewGroup` | `QueueBound` | 1024 | Finite backlog for that group |
+| Other `GroupOption`s | on `NewGroup` | [rate defaults](rate-controller.md#options-and-defaults) | Per-group overflow, timers and sampling; clock, observation, coordination and shutdown belong to the owner |
 | Constructor options | `...GroupedOption` | none | Owner settings below |
 | `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares |
 | `WithDefaultGroup` | `string` | absent | Name of an existing fallback group |
+| `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every group, counted from the first [`Close`](controller.md#shutdown) |
 | `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Shared time and joint claims |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
 | Queue scope | implementation | [Undecided](../../utilities/grouped-rate-controller.md#defaults) | One finite queue per group, rejection by default |
@@ -148,13 +149,14 @@ func routingError(err error) error {
 
 ## Cancellation and deadlines
 
-Remove an expired waiter from arbitration. Once started, neither caller
-cancellation nor `Close(CancelPending)` releases either slot early. The owner
-closes all lanes; `For` is not another lifetime.
+An expired waiter leaves the arbitration. Once started, a job keeps its group
+slot and its global slot until its function returns, whoever
+[cancelled it](controller.md#who-stops-what). The owner closes all lanes;
+`For` is not another lifetime.
 
 ## Composition
 
-Put [Retry](retry-decorator.md) around `c.For(method).Do` on each attempt.
+Put [Retry](retry-decorator.md) around `c.For(method).Do`.
 For batched payments, group before batching if a batch must never mix lanes.
 Use [dynamic grouping](dynamic-group-controller.md) for unknown keys instead.
 
@@ -173,7 +175,7 @@ import (
 func reconcile(ctx context.Context, c *limitful.GroupedRateController[string], read func(context.Context) error) error {
 	return limitful.RetryDo(ctx, func(a context.Context) error {
 		return c.For("bank").Do(a, read)
-	}, 2, limitful.FixedBackoff(time.Second))
+	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second))
 }
 ```
 
@@ -201,7 +203,7 @@ import (
 func TestCancelledLane(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := limitful.NewGroupedRateController([]limitful.Group[string]{
-			{Name: "bank", Concurrency: 1, MaxQueued: 1, Match: func(s string) bool { return s == "bank" }},
+			limitful.NewGroup("bank", 1, func(s string) bool { return s == "bank" }, limitful.MaxQueued(1)),
 		})
 		if err != nil {
 			t.Fatal(err)
