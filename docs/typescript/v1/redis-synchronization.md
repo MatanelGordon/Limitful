@@ -221,7 +221,10 @@ keeps what it has confirmed:
   failover to a server that is behind, nothing that was counted is free again. A step
   of up to `staleAfter` pauses throughput starts for that long. After a longer one
   they continue at once, from where they were. A clock that jumps forward counts as
-  time that has passed.
+  time that has passed. Setting right a clock that was set back is different for
+  throughput: a jump forward of more than `staleAfter` first makes up for it, so no
+  window or quota opens early. Concurrency claims still end with their leases, and
+  running tasks are recorded again at the next heartbeat.
 
 - **Leases in time.** Extending takes one call per busy group or scope. At most 32
   scopes are worked on at once, and for each at most 32 calls are on their way. A

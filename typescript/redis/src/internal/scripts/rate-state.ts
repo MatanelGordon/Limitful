@@ -49,7 +49,7 @@ end
 -- What the state has once, and what it has for every rule. 'held' is for fixed
 -- windows. Sliding ones have a list of 'holds', each with a time and credits.
 local SHARED = { 'time', 'offset', 'checked', 'last', 'lastCost', 'past',
-  'pastAt' }
+  'pastAt', 'raw' }
 local OWN = { 'order', 'start', 'used', 'held', 'edge', 'full', 'filled',
   'paced', 'blocked', 'balance', 'applied', 'quoted' }
 
@@ -94,9 +94,16 @@ local function load()
 end
 
 load()
+-- What the server clock says. 'now' is the time of the scope.
+local server = now
 -- The time of a scope never goes back, or starts that were counted would be
 -- free again. A server clock that is a little behind is waited for.
 if state then
+  -- After the clock was set back, a jump forward of more than a lease is it
+  -- being set right again, so what was added is taken back first. Calls are
+  -- never that far apart while a controller of the scope is alive.
+  local jumped = server - (state.raw or server)
+  if jumped > lease then state.offset = math.max(0, state.offset - jumped) end
   now = now + state.offset
   if state.time - now > lease then
     -- It moved far back. Waiting would stop all starts, so the difference is

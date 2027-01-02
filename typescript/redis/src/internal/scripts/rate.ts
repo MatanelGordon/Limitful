@@ -29,7 +29,8 @@ import { defineScript } from "./script.js";
  * again, and the next rule with that quota takes it over.
  *
  * Times are the server time in microseconds, plus an `offset` that grows when
- * the server clock is set back by more than a lease.
+ * the server clock is set back by more than a lease. A jump forward of more than
+ * a lease takes that back first, so setting the clock right frees nothing.
  *
  * The log is a sorted set by these times. It makes repeats
  * harmless and is the sliding window of every rule. Its members are
@@ -40,7 +41,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "f719848b611238413cde968a133a1f8f8d1ef77d",
+  "c784b414933e247d7b54f290e8d78e707e149472",
   [
     RATE_STATE,
     RATE_WINDOWS,
@@ -296,7 +297,8 @@ for quota, rule in pairs(spent) do
 end
 redis.call('HSET', STATE, unpack(fields))
 
-local ttl = text(math.ceil(lasts / 1000) + 1)
+-- Setting a clock right that was set back must not end the keys early.
+local ttl = text(math.ceil((lasts + state.offset) / 1000) + 1)
 for _, key in ipairs(KEYS) do redis.call('PEXPIRE', key, ttl) end
 return reply`,
   ].join("\n"),

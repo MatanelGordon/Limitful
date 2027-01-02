@@ -190,6 +190,6 @@ if (now - state.checked) * 4 >= lease then
   countUsers()
   dropUnused()
 end
-state.time = now
+state.time, state.raw = now, server
 for _, rule in pairs(inForce) do advance(rule) end
 `;
