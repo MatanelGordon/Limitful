@@ -8,6 +8,7 @@ from collections.abc import Sized
 from fractions import Fraction
 from typing import TypeVar
 
+from ._errors import describe
 from ._events import LimitfulEvent
 
 __all__ = ["EventRecorder", "ManualClock", "settle"]
@@ -62,7 +63,7 @@ class ManualClock:
 
     def __init__(self, start: float = 0.0) -> None:
         if not math.isfinite(start):
-            raise ValueError(f"start must be a finite number of seconds, got {start}")
+            raise ValueError(f"start must be a finite number of seconds, got {describe(start)}")
         self._now = float(start)
         # The exact sum of every advance, so that many small steps do not drift.
         self._exact = Fraction(self._now)
@@ -105,7 +106,7 @@ class ManualClock:
         clock runs one `advance` at a time.
         """
         if not math.isfinite(seconds) or seconds < 0:
-            raise ValueError(f"seconds must be zero or more and finite, got {seconds}")
+            raise ValueError(f"seconds must be zero or more and finite, got {describe(seconds)}")
         if self._advancing:
             raise RuntimeError(
                 "advance is already running on this clock: time moves one call at a "

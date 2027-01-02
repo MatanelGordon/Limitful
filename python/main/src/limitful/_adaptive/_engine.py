@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast, get_args
 
-from .._errors import JobCancelledError
+from .._errors import JobCancelledError, describe
 from .._events import (
     AdaptivePolicyFailed,
     EffectiveLimitChanged,
@@ -109,7 +109,7 @@ class AdaptiveEngine:
     def record(self, outcome: OutcomeClass) -> None:
         """Count one classified outcome for the next sample; `"ignore"` is dropped."""
         if outcome not in _OUTCOMES:
-            raise ValueError(f"unknown outcome {outcome!r:.40}")
+            raise ValueError(f"unknown outcome {describe(outcome):.40}")
         if outcome != "ignore":
             self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
 
@@ -247,7 +247,7 @@ def _require_policy(policy: object) -> None:
 def _require_outcome(value: object) -> OutcomeClass:
     discard_coroutine(value)
     if not isinstance(value, str) or value not in _OUTCOMES:
-        raise ValueError(f"classify must return an OutcomeClass, got {value!r:.40}")
+        raise ValueError(f"classify must return an OutcomeClass, got {describe(value):.40}")
     return cast("OutcomeClass", value)
 
 

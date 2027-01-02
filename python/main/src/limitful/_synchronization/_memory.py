@@ -10,7 +10,7 @@ from collections.abc import Callable
 from types import CoroutineType
 from typing import Any
 
-from .._errors import ControllerClosedError
+from .._errors import ControllerClosedError, describe
 from .._resource import CloseMode, Resource
 from .._time import Clock
 from ._capabilities import GROUPED_CAPABILITIES, RATE_CAPABILITIES
@@ -71,12 +71,13 @@ class _MemoryScope:
             # Neither a grant nor a denial would be true: one ignores the rate, the
             # other would keep the job queued for ever.
             raise ValueError(
-                f"scope {self._name!r} cannot grant a rate claim: InMemorySynchronization "
+                f"scope {describe(self._name)} cannot grant a rate claim: InMemorySynchronization "
                 "does not yet declare 'atomic-throughput-reservation'"
             )
         if request.identity.scope != self._name:
             raise ValueError(
-                f"the claim's identity names scope {request.identity.scope!r}, not {self._name!r}"
+                "the claim's identity names scope "
+                f"{describe(request.identity.scope)}, not {describe(self._name)}"
             )
         claim_id = request.identity.claim_id
         if claim_id not in self._held:

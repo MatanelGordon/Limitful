@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from .._errors import describe
 from .._options import DEFAULT_MAX_QUEUED, Overflow, Reject, UnboundedWait, Wait, require_int
 from .._time import optional_seconds
 
@@ -29,7 +30,7 @@ def queue_settings(
     if not isinstance(overflow, (Reject, Wait, UnboundedWait)):
         raise TypeError(
             "overflow must be Reject(), Wait(max_waiting=n) or UnboundedWait(), "
-            f"got {overflow!r:.60}"
+            f"got {describe(overflow):.60}"
         )
     return QueueSettings(
         max_queued=require_int(max_queued, "max_queued", minimum=1),
