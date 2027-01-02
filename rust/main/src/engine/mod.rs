@@ -128,8 +128,9 @@ struct State {
     /// Callers waiting outside a full queue, in arrival order.
     waiting: Room,
     in_flight: usize,
-    /// When each job's current stage times out. The job's own future waits for
-    /// that moment; the engine applies whatever is overdue at every change.
+    /// When each job's current stage times out. The engine's timer tasks wait
+    /// for the earliest of them, and the engine applies whatever is overdue at
+    /// every change.
     expiries: BTreeSet<(Instant, u64)>,
     /// Namespaces and keys of jobs that have not started, for deduplication,
     /// and which job holds each.
@@ -170,8 +171,8 @@ struct Job {
     /// Who shares the job, if it is shared.
     callers: Option<Arc<Callers>>,
     dedupe: Option<DedupeKey>,
-    /// The runtime the job was submitted from, which keeps a timer task of the
-    /// engine for as long as the job is here.
+    /// The runtime that polls the job, or else submitted it. It keeps a timer
+    /// task of the engine for as long as the job is here.
     runtime: Option<Id>,
 }
 
@@ -368,9 +369,8 @@ impl Engine {
         self.commit(Self::pump);
     }
 
-    /// Applies whatever is overdue. A job's future calls it when the time of
-    /// the job's current stage is up: the engine then settles that against a
-    /// start, under its lock.
+    /// Applies whatever is overdue. Whoever waited for a moment of the engine
+    /// calls it: the engine then settles that under its lock.
     fn catch_up(&self) {
         self.commit(|_, _, _| ());
     }
@@ -545,14 +545,15 @@ impl State {
             || self.eligible_at.is_some_and(passed)
     }
 
-    /// The next moment at which time changes something that no job's own
-    /// future waits for: credits are back for the head of the queue, the grace
-    /// period ends, or a sample is due.
+    /// The next moment at which time changes something: credits are back for
+    /// the head of the queue, a job runs out of time, the grace period ends, or
+    /// a sample is due.
     fn next_due(&self) -> Option<Instant> {
         if self.phase == ControllerState::Closed {
             return None;
         }
-        [self.eligible_at, self.abort_at, self.sampling.next]
+        let expiry = self.expiries.first().map(|&(at, _)| at);
+        [self.eligible_at, self.abort_at, self.sampling.next, expiry]
             .into_iter()
             .flatten()
             .min()

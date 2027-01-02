@@ -568,8 +568,9 @@ impl Engine {
 }
 
 impl State {
-    /// Notes when the job's current stage runs out of time. The job's own
-    /// future waits for that moment: it is woken if it has to wait for another.
+    /// Notes when the job's current stage runs out of time. The engine's timer
+    /// tasks wait for that moment, and so does the future of running work: it
+    /// is woken if it has to wait for another.
     pub(super) fn set_expiry(&mut self, effects: &mut Effects, seq: u64, expiry: Option<Instant>) {
         let Some(job) = self.jobs.get_mut(&seq) else {
             return;
@@ -587,6 +588,14 @@ impl State {
     fn admit_job(&mut self, seq: u64, mut job: Job) {
         job.runtime = self.timers.enter();
         self.jobs.insert(seq, job);
+    }
+
+    /// The job is polled on another runtime now: that one serves it.
+    pub(super) fn rehome(&mut self, seq: u64) {
+        if let Some(job) = self.jobs.get_mut(&seq) {
+            let before = std::mem::replace(&mut job.runtime, self.timers.enter());
+            self.timers.leave(before);
+        }
     }
 
     /// Tells running work to stop. Its slot stays taken until the work is dropped.

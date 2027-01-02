@@ -1,14 +1,16 @@
 //! The engine's own timer tasks: one on each runtime that has a job here.
 //!
-//! A job's deadline and timeouts are timed by the job's own future (see
-//! `alarm`). What is left has no such owner: the moment credits are back for
-//! the head of the queue, the end of the grace period, and the next sample.
-//! A task waits for the earliest of them.
+//! A task waits for the earliest moment at which time changes something: a
+//! job runs out of time, credits are back for the head of the queue, the grace
+//! period ends, or a sample is due. So a queued job is timed whether or not
+//! its future is polled, and no job that waits has a sleep of its own. Only
+//! running work also times itself (see `alarm`).
 //!
 //! Every runtime with a job here has a task of its own, and each of them does
-//! the same work for everybody. So a runtime that nobody drives, or whose
-//! thread is blocked, delays nothing for the others, and a runtime that goes
-//! away takes only its own task with it.
+//! the same work for everybody. A job counts for the runtime that polls it. So
+//! a runtime that nobody drives, or whose thread is blocked, delays no timeout
+//! of a job that is polled elsewhere, and a runtime that goes away takes only
+//! its own task with it.
 
 use std::{
     collections::HashMap,
