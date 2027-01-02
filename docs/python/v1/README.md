@@ -301,6 +301,9 @@ optional arguments, not from different classes.
   Cancellation is cooperative: it lands at the job's next `await`.
 - **`slot()` runs your block in your own task.** Your cancellation reaches it,
   as with `asyncio.Semaphore`, and shutdown cannot cancel it: it waits.
+- **No signals, no hooks.** Limitful installs no signal handler and no
+  `atexit` hook, and starts nothing at import. Shutting down on a signal is the
+  application's choice ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ## Conventions
 

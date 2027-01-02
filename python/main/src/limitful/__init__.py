@@ -2,6 +2,16 @@
 
 from importlib import metadata as _metadata
 
+from ._adaptive import (
+    AdaptiveCapacityPolicy,
+    AdaptiveSample,
+    CapacityProposal,
+    DefaultOverclockPolicy,
+    Keep,
+    Nominal,
+    SetCapacity,
+    adaptive_policy,
+)
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -51,6 +61,7 @@ from ._events import (
     SynchronizationDegraded,
     SynchronizationRecovered,
 )
+from ._groups import Group, GroupConfig
 from ._options import (
     FixedWindow,
     JobInfo,
@@ -69,6 +80,7 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
+from ._rate import RateController
 from ._retry import (
     DeferredRetryQueue,
     RetryContext,
@@ -76,6 +88,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
+from ._snapshots import RateControllerSnapshot, ScopeStatus
 from ._throughput import QuotaSnapshot
 from ._time import Clock
 
@@ -85,12 +98,15 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
+    "AdaptiveSample",
     "AlreadyQueuedError",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
+    "CapacityProposal",
     "Clock",
     "CompensationFailed",
     "ContractViolationError",
@@ -98,12 +114,15 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
+    "DefaultOverclockPolicy",
     "DeferredRetryQueue",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
+    "Group",
     "GroupCapacityReached",
     "GroupCapacityReachedError",
+    "GroupConfig",
     "GroupCreated",
     "GroupEvicted",
     "GroupResolutionError",
@@ -116,10 +135,12 @@ __all__ = [
     "JobQueued",
     "JobRejected",
     "JobStarted",
+    "Keep",
     "LimitfulError",
     "LimitfulEvent",
     "LimitfulWarning",
     "ManualQuota",
+    "Nominal",
     "Ok",
     "OutcomeClass",
     "OverweightItemError",
@@ -128,6 +149,8 @@ __all__ = [
     "ProbeRefreshed",
     "QueueFullError",
     "QuotaSnapshot",
+    "RateController",
+    "RateControllerSnapshot",
     "RateJobOptions",
     "RefillQuota",
     "Reject",
@@ -138,6 +161,8 @@ __all__ = [
     "RetryExhaustedError",
     "RetryFinished",
     "RetryPolicy",
+    "ScopeStatus",
+    "SetCapacity",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
@@ -151,6 +176,7 @@ __all__ = [
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "adaptive_policy",
     "capture",
     "current_job",
     "exponential_backoff",
