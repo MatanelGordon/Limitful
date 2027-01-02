@@ -4,12 +4,12 @@ mypy and pyright check this file; pytest runs the positive half. Each ignored li
 is a call that must not type-check: both checkers report an ignore that hides nothing.
 """
 
-# pyright: reportUnnecessaryTypeIgnoreComment=error
+# pyright: strict, reportUnnecessaryTypeIgnoreComment=error
 
 from collections.abc import AsyncIterator, Callable, Coroutine, Hashable
 from typing import Any, assert_type
 
-from _core_helpers import clean_loop  # noqa: F401
+from _core_helpers import clean_loop  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 from limitful import Err, JobInfo, Ok, RateController
 
@@ -65,7 +65,9 @@ def _number_key(number: int) -> Hashable:
     return number
 
 
-async def _never_called(controller: RateController) -> None:
+async def _never_called(  # pyright: ignore[reportUnusedFunction]
+    controller: RateController,
+) -> None:
     """Calls that a type checker must reject."""
     controller.slot(cost=2)  # type: ignore[call-arg]  # a rate controller has no cost
     controller.slot(timeout=1)  # type: ignore[call-arg]  # unknown option
