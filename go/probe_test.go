@@ -293,7 +293,7 @@ func TestProbeReadersNeverSeeAPartialState(t *testing.T) {
 	}, time.Microsecond, limitful.WithHistoryCapacity(3), limitful.WithRefreshTimeout(time.Hour))
 
 	var group sync.WaitGroup
-	for range 4 {
+	for reader := range 4 {
 		group.Go(func() {
 			for {
 				changed := p.Changed()
@@ -309,10 +309,12 @@ func TestProbeReadersNeverSeeAPartialState(t *testing.T) {
 						return
 					}
 				}
-				if s.Generation >= 50 {
+				if s.Generation >= 100 {
 					return
 				}
-				<-changed
+				if reader%2 == 0 { // the others spin, to read during a publication
+					<-changed
+				}
 			}
 		})
 	}
@@ -501,7 +503,7 @@ func TestProbeEvents(t *testing.T) {
 		for i, want := range []limitful.Event{
 			{Kind: limitful.Refreshed, OccurredAt: start.Add(200 * time.Millisecond), Duration: 200 * time.Millisecond},
 			{Kind: limitful.Refreshed, OccurredAt: start.Add(1400 * time.Millisecond), Duration: 200 * time.Millisecond, Err: failure},
-			{Kind: limitful.Failed, OccurredAt: start.Add(1400 * time.Millisecond), Duration: 200 * time.Millisecond, Err: failure},
+			{Kind: limitful.Failed, OccurredAt: start.Add(1400 * time.Millisecond), Duration: 200 * time.Millisecond, Reason: "refresh", Err: failure},
 		} {
 			want.ControllerID = events[0].ControllerID
 			if !strings.HasPrefix(want.ControllerID, "probe-") || !want.OccurredAt.Equal(events[i].OccurredAt) {
@@ -617,6 +619,147 @@ func TestProbeCloseWhileReading(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The same holds for a read that is already past its timeout.
+func TestProbeCloseAfterTheTimeout(t *testing.T) {
+	for name, outcome := range map[string]error{"failure": errProbeSource, "success": nil} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var log probeEventLog
+				n := 0
+				p := mustProbe(t, func(ctx context.Context) (int, error) {
+					n++
+					if n == 1 {
+						return 1, nil
+					}
+					<-ctx.Done() // at 2 s
+					time.Sleep(3 * time.Second)
+					return 2, outcome
+				}, time.Second, limitful.WithObserver(log.observe))
+				time.Sleep(2500 * time.Millisecond)
+				before := p.Snapshot()
+				p.Close()
+				after := p.Snapshot()
+				before.IsFresh, after.IsFresh = false, false
+				if before != after {
+					t.Errorf("Close changed %+v to %+v", before, after)
+				}
+				events := log.all()
+				if len(events) != 3 || events[1].Kind != limitful.Failed || !errors.Is(events[1].Err, limitful.ErrTimedOut) ||
+					events[2].Kind != limitful.Refreshed || !errors.Is(events[2].Err, limitful.ErrCancelled) {
+					t.Errorf("events %+v", events)
+				}
+			})
+		})
+	}
+}
+
+// heldTimeoutClock holds the refresh that arms a timeout of an hour, just
+// before it would call the read function.
+type heldTimeoutClock struct {
+	limitful.Clock
+	release chan struct{}
+}
+
+func (c heldTimeoutClock) AfterFunc(d time.Duration, fn func()) func() bool {
+	if d == time.Hour {
+		<-c.release
+	}
+	return c.Clock.AfterFunc(d, fn)
+}
+
+// A refresh that has started but not yet called read no longer does so once
+// the probe closes.
+func TestProbeCloseBeforeTheReadBegins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := heldTimeoutClock{limitfultest.NewManualClock(time.Unix(0, 0)), make(chan struct{})}
+		var log probeEventLog
+		p := mustProbe(t, func(context.Context) (int, error) {
+			t.Error("read was called")
+			return 1, nil
+		}, time.Second, limitful.WithClock(clock), limitful.WithRefreshTimeout(time.Hour), limitful.WithObserver(log.observe))
+		synctest.Wait()
+		go p.Close()
+		synctest.Wait()
+		close(clock.release)
+		<-p.Done()
+		if s := p.Snapshot(); s != (limitful.ProbeSnapshot[int]{}) || len(log.all()) != 0 {
+			t.Errorf("snapshot %+v, events %+v", s, log.all())
+		}
+	})
+}
+
+// OB-001: a refresh that runs out of time is reported as Failed at that
+// moment, once, whatever its read does afterwards.
+func TestProbeReportsATimeoutWhenItHappens(t *testing.T) {
+	for name, outcome := range map[string]struct {
+		late time.Duration
+		err  error
+	}{
+		"obeys":          {0, context.Canceled},
+		"late failure":   {time.Minute, errProbeSource},
+		"late success":   {time.Minute, nil},
+		"prompt success": {0, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var log probeEventLog
+				start := time.Now()
+				p := mustProbe(t, func(ctx context.Context) (int, error) {
+					<-ctx.Done()
+					time.Sleep(outcome.late)
+					return 1, outcome.err
+				}, time.Hour, limitful.WithRefreshTimeout(time.Second), limitful.WithObserver(log.observe))
+				sub := p.Subscribe(4)
+				time.Sleep(time.Second)
+				synctest.Wait()
+				first := log.all()[0]
+				e, ok := errors.AsType[*limitful.Error](first.Err)
+				if first.Kind != limitful.Failed || first.Reason != "refresh" || first.Duration != time.Second ||
+					!first.OccurredAt.Equal(start.Add(time.Second)) || !ok || e.Kind != limitful.ErrTimedOut || e.Stage != limitful.Execution {
+					t.Errorf("at the timeout: %+v", first)
+				}
+				if outcome.late > 0 && (len(log.all()) != 1 || !p.Snapshot().LastAttemptAt.IsZero()) {
+					t.Errorf("published before the read returned: %+v, %+v", p.Snapshot(), log.all())
+				}
+				time.Sleep(outcome.late)
+				synctest.Wait()
+				events := log.all()
+				if len(events) != 2 || events[1].Kind != limitful.Refreshed || (events[1].Err == nil) != (outcome.err == nil) ||
+					events[1].Duration != time.Second+outcome.late {
+					t.Errorf("events %+v", events)
+				}
+				p.Close()
+				var kinds []limitful.EventKind
+				for e := range sub.Events {
+					kinds = append(kinds, e.Kind)
+				}
+				if !slices.Equal(kinds, []limitful.EventKind{limitful.Failed, limitful.Refreshed}) {
+					t.Errorf("subscription got %v", kinds)
+				}
+			})
+		})
+	}
+}
+
+// The observer of a timeout has returned before the probe is done.
+func TestProbeCloseWaitsForTheTimeoutObserver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var observed atomic.Bool
+		p := mustProbe(t, func(ctx context.Context) (int, error) { <-ctx.Done(); return 0, ctx.Err() },
+			time.Second, limitful.WithObserver(func(e limitful.Event) {
+				if e.Kind == limitful.Failed {
+					time.Sleep(time.Minute)
+					observed.Store(true)
+				}
+			}))
+		time.Sleep(1500 * time.Millisecond)
+		p.Close()
+		if !observed.Load() {
+			t.Error("closed while the observer was running")
+		}
+	})
 }
 
 // A probe between two refreshes holds a timer and no goroutine: a bubble

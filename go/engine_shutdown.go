@@ -2,41 +2,57 @@ package limitful
 
 import "time"
 
-// shut begins the shutdown, or escalates a drain. It does not wait.
-func (e *engine) shut(mode ShutdownMode) {
+// shut begins the shutdown of every engine, or escalates a drain. It does not
+// wait.
+func (d *domain) shut(mode ShutdownMode) {
 	var fx effects
-	e.Lock()
-	now := e.config.clock.Now()
-	grace := e.config.gracefulShutdown
-	if !e.closing {
-		e.closing = true
-		for j := e.waiting.first; j != nil; j = e.waiting.first {
-			e.withdraw(j)
-			e.settle(j, jobFinished, &Error{Kind: ErrClosed}, now, &fx)
+	d.Lock()
+	grace := d.config.gracefulShutdown
+	if !d.closing {
+		d.closing = true
+		for e := range d.engines {
+			e.closeDoors(&fx)
 		}
-		if grace > 0 && e.queue.len+e.running.len > 0 {
-			e.stopGrace = e.config.clock.AfterFunc(grace, e.endGrace)
+		if grace > 0 && d.load.Queued+d.load.InFlight > 0 {
+			d.stopGrace = d.config.clock.AfterFunc(grace, d.endGrace)
 		}
 	}
 	if mode == CancelPending {
-		e.cancelQueued(now, &fx)
-		if grace == 0 {
-			e.stopRunning(now, &fx)
+		for e := range d.engines {
+			now := e.config.clock.Now()
+			e.cancelQueued(now, &fx)
+			if grace == 0 {
+				e.stopRunning(now, &fx)
+			}
 		}
 	}
-	e.Unlock()
+	d.Unlock()
 	fx.apply()
 }
 
 // endGrace stops everything that is left when the graceful period is over.
-func (e *engine) endGrace() {
+func (d *domain) endGrace() {
 	var fx effects
-	e.Lock()
-	now := e.config.clock.Now()
-	e.cancelQueued(now, &fx)
-	e.stopRunning(now, &fx)
-	e.Unlock()
+	d.Lock()
+	for e := range d.engines {
+		now := e.config.clock.Now()
+		e.cancelQueued(now, &fx)
+		e.stopRunning(now, &fx)
+	}
+	d.Unlock()
 	fx.apply()
+}
+
+// closeDoors turns away the callers outside the queue and ends the sampling.
+func (e *engine) closeDoors(fx *effects) {
+	now := e.config.clock.Now()
+	for j := e.waiting.first; j != nil; j = e.waiting.first {
+		e.withdraw(j)
+		e.settle(j, jobFinished, &Error{Kind: ErrClosed}, now, fx)
+	}
+	if e.sampler != nil {
+		e.sampler.stop()
+	}
 }
 
 func (e *engine) cancelQueued(now time.Time, fx *effects) {
@@ -50,7 +66,7 @@ func (e *engine) cancelQueued(now time.Time, fx *effects) {
 	for j := e.queue.oldest(); j != nil; j = e.queue.oldest() {
 		cancel(j)
 	}
-	e.armWake(time.Time{}, now)
+	e.pump(now, fx)
 }
 
 // stopRunning ends every work context and releases the callers. The jobs stay
@@ -66,11 +82,11 @@ func (e *engine) stopRunning(now time.Time, fx *effects) {
 
 // wait returns once every function has returned and every outcome is
 // delivered. Call it after shut.
-func (e *engine) wait() {
-	e.obligations.Wait()
-	e.Lock()
-	defer e.Unlock()
-	if e.stopGrace != nil {
-		e.stopGrace()
+func (d *domain) wait() {
+	d.obligations.Wait()
+	d.Lock()
+	defer d.Unlock()
+	if d.stopGrace != nil {
+		d.stopGrace()
 	}
 }

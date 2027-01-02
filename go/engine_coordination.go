@@ -163,14 +163,10 @@ func (d *claimDesk) deny(j *job, retryAfter time.Duration, now time.Time) {
 	}
 }
 
-// checkCoordination refuses a scope that cannot give utility what it needs, and
-// options that do not work with one.
+// checkCoordination refuses a scope that cannot give utility what it needs.
 func (c *config) checkCoordination(utility string, needs Capabilities) error {
 	if c.scope == nil {
 		return nil
-	}
-	if c.adaptive != nil {
-		return invalid("WithAdaptive", "does not work with WithSynchronization: the instances would not agree on a limit")
 	}
 	return checkScope(utility, c.scope, needs)
 }

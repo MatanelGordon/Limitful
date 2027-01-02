@@ -50,10 +50,10 @@ func (e *engine) ask(j *job, now time.Time, fx *effects) {
 	fx.asked.add(j)
 }
 
-// claim is the goroutine that waits for the scope's answer about j. It and
+// await is the goroutine that waits for the scope's answer about j. It and
 // release do in deferred calls what nobody else would do, because the scope and
 // the observers may call runtime.Goexit.
-func (e *engine) claim(j *job) {
+func (e *engine) await(j *job) {
 	defer e.obligations.Done()
 	defer j.permit.cancel()
 	request := e.desk.template

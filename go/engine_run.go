@@ -19,6 +19,13 @@ func (e *engine) run(j *job) {
 	err := errGoexit
 	// Deferred, because runtime.Goexit skips everything else.
 	defer func() { e.finish(j, err) }()
+	if e.adaptation != nil {
+		// Deferred on its own, because the classifier may call Goexit too.
+		defer func() {
+			outcome, _ := j.outcome(err)
+			e.adaptation.finished(j.since, outcome)
+		}()
+	}
 	if e.credits != nil && !e.hub.silent() {
 		e.hub.emit(Event{
 			Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
@@ -31,28 +38,31 @@ func (e *engine) run(j *job) {
 	err = protect(func() error { return j.fn(j.work) })
 }
 
+// outcome returns what the caller gets for a function that returned err, and
+// whether err is discarded for it. The caller's cancellation wins over whatever
+// the function returned, even when the function noticed it first.
+func (j *job) outcome(err error) (outcome error, discarded bool) {
+	switch {
+	case j.ctx.Err() != nil:
+		return &Error{Kind: ErrCancelled, Stage: Executing, Cause: causeOf(j.ctx)}, true
+	case err == nil:
+		return nil, false
+	case errors.Is(context.Cause(j.work), ErrTimedOut):
+		return &Error{Kind: ErrTimedOut, Stage: Execution, Cause: err}, false
+	}
+	return &TaskError{Err: err}, false
+}
+
 // finish gives back the capacity of a job whose function returned err, and
 // settles the job unless its caller has already left.
 func (e *engine) finish(j *job, err error) {
-	// The caller's cancellation wins over whatever the function returned, even
-	// when the function noticed it first.
-	var outcome error
-	discarded := j.ctx.Err() != nil
-	switch {
-	case discarded:
-		outcome = &Error{Kind: ErrCancelled, Stage: Executing, Cause: causeOf(j.ctx)}
-	case err == nil:
-	case errors.Is(context.Cause(j.work), ErrTimedOut):
-		outcome = &Error{Kind: ErrTimedOut, Stage: Execution, Cause: err}
-	default:
-		outcome = &TaskError{Err: err}
-	}
-
+	outcome, discarded := j.outcome(err)
 	var fx effects
 	e.Lock()
 	now := e.config.clock.Now()
 	ran := now.Sub(j.since)
 	e.running.remove(j)
+	e.load.InFlight--
 	if j.state == jobAbandoned {
 		j.state, discarded = jobFinished, true
 	} else {

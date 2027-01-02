@@ -45,13 +45,35 @@ type eligibility struct {
 	at time.Time
 }
 
-// domain is what engines that compete for one ceiling have in common: a lock,
-// so that a start can take several kinds of capacity together, and one order
-// of arrival, so that their queues can be compared. An engine on its own has a
-// domain on its own.
+// domain is what the engines of one owner have in common: a lock, so that a
+// start can take several kinds of capacity together, one order of arrival, so
+// that their queues can be compared, and one shutdown. An engine on its own has
+// a domain on its own.
+//
+// Engines may have different clocks. Never compare the times of two engines.
 type domain struct {
 	sync.Mutex
+	config   *config // the owner's
+	engines  map[*engine]struct{}
 	arrivals uint64
+	load     QueueSnapshot // of all engines together
+	ceiling  *ceiling      // on their running jobs, or nil
+
+	closing   bool
+	stopGrace func() bool
+
+	// obligations counts everything Close waits for: one for each outcome that
+	// has not been delivered and one for each function that has not returned.
+	// It grows only under the lock and, once closing, only while it is not zero.
+	obligations sync.WaitGroup
+}
+
+func newDomain(c *config) *domain {
+	d := &domain{config: c, engines: make(map[*engine]struct{})}
+	if c.globalConcurrency > 0 {
+		d.ceiling = &ceiling{domain: d, limit: c.globalConcurrency}
+	}
+	return d
 }
 
 // engine is the bounded queue and the job life cycle behind every controller.
@@ -62,11 +84,14 @@ type domain struct {
 // Methods that change state collect what follows from the change in an
 // [effects] value, which the caller applies after unlocking.
 //
-// Starting is split in two: next says which job should go or when it can, and
-// start commits. Whatever else has to agree first belongs between them in
+// Starting is split in two: front says which job should go or when it can, and
+// startFront commits. Whatever else has to agree first belongs between them in
 // pump. Engines under one ceiling compare the place of their next jobs there.
-// The answer of a synchronization scope cannot be awaited under the lock, so its
-// job is in a state of its own in between; see ask and claim.
+//
+// With a synchronization scope, startFront only asks. The answer cannot be
+// awaited under the lock, so the job is in a state of its own until it comes:
+// jobClaiming keeps its room and its place in the queue, holds the engine's own
+// capacity, and can be withdrawn. See ask and answer.
 type engine struct {
 	*domain
 	gate    gate
@@ -76,26 +101,47 @@ type engine struct {
 	config  *config
 	desk    *claimDesk // nil without a synchronization scope
 
+	adaptation *adaptation // hears how jobs end, or nil
+
 	queue   jobQueue
 	waiting jobList // callers outside a full queue
 	running jobList // jobs whose function has not returned
 	keys    map[dedupKey]struct{}
 
-	closing   bool
-	stopGrace func() bool
+	sampler *sampler // nil when nothing adjusts the gate
 
 	wake     time.Time // when the one armed wake-up fires, or zero
 	stopWake func() bool
 
-	// obligations counts everything Close waits for: one for each outcome that
-	// has not been delivered and one for each function that has not returned.
-	// It grows only under the lock and, once closing, only while it is not zero.
-	obligations sync.WaitGroup
+	claim claim // on the domain's ceiling
+	// emptied, if set, is called under the lock when the last job has left.
+	emptied func()
+	active  bool // a job has come since emptied was last called
 }
 
+// newEngine adds an engine to d, whose lock is held unless nobody else has it
+// yet.
 func newEngine(d *domain, g gate, c *config, hub *eventHub, group string) *engine {
 	credits, _ := g.(creditGate)
-	return &engine{domain: d, gate: g, credits: credits, config: c, hub: hub, group: group}
+	e := &engine{domain: d, gate: g, credits: credits, config: c, hub: hub, group: group}
+	if c.sample != nil {
+		if s, ok := g.(*slots); ok {
+			e.sampler = newSampler(e, s)
+		}
+	}
+	d.engines[e] = struct{}{}
+	return e
+}
+
+// empty reports whether e holds no job. The lock is held.
+func (e *engine) empty() bool { return e.queue.len+e.waiting.len+e.running.len == 0 }
+
+// retire takes an empty engine out of its domain for good. The lock is held.
+func (e *engine) retire() {
+	delete(e.engines, e)
+	if e.sampler != nil {
+		e.sampler.stop()
+	}
 }
 
 // effects is what a state change leaves to be done without the lock.
@@ -111,7 +157,7 @@ type effects struct {
 // code and may be slow.
 func (fx *effects) apply() {
 	fx.started.each(func(j *job) { go j.engine.run(j) })
-	fx.asked.each(func(j *job) { go j.engine.claim(j) })
+	fx.asked.each(func(j *job) { go j.engine.await(j) })
 	fx.stopped.each((*job).stop)
 	fx.delayed.each(func(j *job) {
 		j.engine.hub.emit(Event{
@@ -124,13 +170,24 @@ func (fx *effects) apply() {
 	})
 }
 
-// do runs one submission and returns its outcome.
-func (e *engine) do(ctx context.Context, s submission) error {
+// check refuses a call that is a mistake in the caller's program.
+func (s submission) check(ctx context.Context) error {
 	if ctx == nil {
 		return invalid("ctx", "must not be nil")
 	}
 	if s.fn == nil {
 		return invalid("fn", "must not be nil")
+	}
+	return nil
+}
+
+// do runs one submission and returns its outcome.
+func (e *engine) do(ctx context.Context, s submission) error {
+	if err := s.check(ctx); err != nil {
+		return err
+	}
+	if e.sampler != nil {
+		e.sampler.begin()
 	}
 	j := e.submit(ctx, s)
 	select {
@@ -200,7 +257,8 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 		e.settle(j, jobFinished, refusal, now, &fx)
 		return fx, true
 	}
-	if e.desk == nil && e.queue.len == 0 && e.gate.check(now, j.cost).ready {
+	e.active = true
+	if e.desk == nil && e.queue.len == 0 && !e.ceiling.full() && e.gate.check(now, j.cost).ready {
 		e.start(j, now, &fx)
 		return fx, true
 	}
@@ -217,6 +275,7 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 	}
 	j.state = jobWaiting
 	e.waiting.add(j)
+	e.load.Waiting++
 	e.armExpiry(j, e.config.preAdmissionTimeout, now)
 	return fx, true
 }
@@ -249,6 +308,8 @@ func (e *engine) enqueue(j *job, now time.Time) {
 	e.arrivals++
 	j.place = e.arrivals
 	e.queue.add(j)
+	e.load.Queued++
+	e.load.QueuedCost += j.cost
 	e.armExpiry(j, e.config.queueWaitTimeout, now)
 }
 
@@ -256,8 +317,11 @@ func (e *engine) enqueue(j *job, now time.Time) {
 func (e *engine) withdraw(j *job) {
 	if j.state == jobWaiting {
 		e.waiting.remove(j)
+		e.load.Waiting--
 	} else {
 		e.queue.remove(j)
+		e.load.Queued--
+		e.load.QueuedCost -= j.cost
 	}
 	if j.permit != nil {
 		j.permit.cancel()
@@ -266,8 +330,8 @@ func (e *engine) withdraw(j *job) {
 	e.disarmExpiry(j)
 }
 
-// next returns the job that should start next if it may start now. Otherwise
-// the time says when the one at the front could, if that is known.
+// next returns the job that should start next if the gate lets it start now.
+// Otherwise the time says when it will, if that is known.
 func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 	for {
 		j := e.queue.next()
@@ -303,11 +367,31 @@ func (e *engine) start(j *job, now time.Time, fx *effects) {
 	}
 	j.state, j.since = jobRunning, now
 	e.running.add(j)
+	e.load.InFlight++
 	e.obligations.Add(1)
 	fx.started.add(j)
 }
 
-// startFront starts j, which next has just returned, or asks the scope about it.
+// front returns the job that should start next if the gate lets it start now.
+// It also fills the room in the queue and, if the job has to wait for a known
+// time, arms the wake-up.
+func (e *engine) front(now time.Time, fx *effects) *job {
+	for {
+		j, at := e.next(now, fx)
+		w := e.waiting.first
+		if w == nil || e.queue.len >= e.config.maxQueued {
+			e.armWake(at, now)
+			return j
+		}
+		e.waiting.remove(w)
+		e.load.Waiting--
+		e.disarmExpiry(w)
+		e.enqueue(w, now)
+	}
+}
+
+// startFront starts j, which front has just returned, or asks the scope about
+// it.
 func (e *engine) startFront(j *job, now time.Time, fx *effects) {
 	if e.desk != nil {
 		e.ask(j, now, fx)
@@ -318,24 +402,20 @@ func (e *engine) startFront(j *job, now time.Time, fx *effects) {
 	e.start(j, now, fx)
 }
 
-// pump starts every queued job that may start and fills the room this makes in
-// the queue. Every change that frees capacity, room or the front of the queue
-// ends with it.
+// pump starts every queued job that may start. Every change that frees
+// capacity, room or the front of the queue ends with it.
 func (e *engine) pump(now time.Time, fx *effects) {
-	for {
-		j, at := e.next(now, fx)
-		if j != nil {
+	j := e.front(now, fx)
+	if e.ceiling != nil {
+		e.ceiling.offer(e, j, fx)
+	} else {
+		for ; j != nil; j = e.front(now, fx) {
 			e.startFront(j, now, fx)
-			continue
 		}
-		w := e.waiting.first
-		if w == nil || e.queue.len >= e.config.maxQueued {
-			e.armWake(at, now)
-			return
-		}
-		e.waiting.remove(w)
-		e.disarmExpiry(w)
-		e.enqueue(w, now)
+	}
+	if e.emptied != nil && e.active && e.empty() {
+		e.active = false
+		e.emptied()
 	}
 }
 
@@ -388,7 +468,7 @@ func (e *engine) canStart(options JobOptions) (time.Time, bool) {
 	defer e.Unlock()
 	now := e.config.clock.Now()
 	late := !options.Deadline.IsZero() && now.After(options.Deadline)
-	return now, !e.closing && !late && e.queue.len == 0 && e.check(now, cost).ready
+	return now, !e.closing && !late && e.queue.len == 0 && !e.ceiling.full() && e.check(now, cost).ready
 }
 
 // causeOf returns the error of an ended context together with its cause.
