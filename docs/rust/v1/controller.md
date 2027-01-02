@@ -785,8 +785,9 @@ first `close` call. Work that finishes within the period returns its own result.
 With no period, `Drain` waits for the work without a limit.
 A dropped job's event carries `CancelCause::Shutdown`.
 
-A controller's `closed()` times the shutdown too, so queued jobs on a runtime
-that nobody drives are cancelled when the period ends, whoever called `close`.
+`closed()` of a `RateController` or a `ThroughputController` times the shutdown
+too, so queued jobs on a runtime that nobody drives are cancelled when the
+period ends, whoever called `close`.
 Running work on such a runtime cannot be dropped until it is polled again, and
 `closed()` waits for it.
 

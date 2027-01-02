@@ -42,7 +42,7 @@ async fn an_overdue_job_nobody_polls_lets_the_waiting_caller_in() {
     let held = hold(&limit).await;
     let ahead = limit.spawn(ok());
     let by_one_second = JobOptions::new().deadline(StartDeadline::within(SECOND));
-    let mut overdue = Box::pin(limit.run_with(by_one_second, ok()));
+    let mut overdue = pin!(limit.run_with(by_one_second, ok()));
     assert!(poll!(overdue.as_mut()).is_pending());
     let waiter = limit.spawn(ok());
     settle().await;
@@ -94,7 +94,7 @@ async fn an_overdue_job_nobody_polls_does_not_keep_its_group() {
     .build()
     .unwrap();
     tenants.run("acme", ok()).await.unwrap();
-    let mut overdue = Box::pin(tenants.run("acme", ok()));
+    let mut overdue = pin!(tenants.run("acme", ok()));
     assert!(poll!(overdue.as_mut()).is_pending());
     tokio::time::sleep(HOUR).await;
     assert_eq!(tenants.run("globex", ok()).await, Ok(()));
@@ -250,7 +250,7 @@ fn a_drain_with_jobs_on_an_idle_runtime(grace: Option<Duration>, wait_first: boo
         pace.run(ok()).await.unwrap();
         let job = pace.spawn(ok());
         settle().await;
-        job
+        Some(job)
     });
     main.block_on(async {
         let mut closed = pin!(pace.closed());
@@ -287,7 +287,7 @@ fn a_grace_period_ends_for_a_caller_that_waited_before_the_shutdown() {
 #[test]
 fn a_drain_applies_the_limit_of_a_job_on_an_idle_runtime() {
     within(PATIENCE, || {
-        a_drain_with_jobs_on_an_idle_runtime(None, false)
+        a_drain_with_jobs_on_an_idle_runtime(None, false);
     });
 }
 
@@ -387,9 +387,9 @@ impl Wake for Noticed {
 #[test]
 fn a_waker_that_panics_leaves_no_other_caller_asleep() {
     let limit = RateController::builder(1).build().unwrap();
-    let mut running = Box::pin(limit.run(forever()));
-    let mut one = Box::pin(limit.run(ok()));
-    let mut two = Box::pin(limit.run(ok()));
+    let mut running = pin!(limit.run(forever()));
+    let mut one = pin!(limit.run(ok()));
+    let mut two = pin!(limit.run(ok()));
     let noticed = Arc::new(Noticed::default());
     let (bad, good) = (
         Waker::from(Arc::new(Explodes)),
