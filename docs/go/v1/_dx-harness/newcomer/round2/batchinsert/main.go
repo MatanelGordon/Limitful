@@ -62,12 +62,8 @@ func insertBatch(db *sql.DB) func(context.Context, []pageView) ([]limitful.Outco
 	}
 }
 
-// newStore configures the accumulator. Batch size, interval and queue bound
-// are required (GO-004). FRICTION: with the waiting room that is eight
-// settings before the first row, and no page suggests ratios between
-// MaxBatchSize, MaxQueued, MaxWaiting and the producer count. FRICTION:
-// WithObserver is not in the accumulator's options table; I guessed it works
-// because README § Events says every owner has one.
+// newStore configures the accumulator. Only batch size and interval are
+// required (GO-004); everything below them overrides a default.
 func newStore(db *sql.DB, log *slog.Logger) (*limitful.AsyncAccumulator[pageView, int64], error) {
 	return limitful.NewAsyncAccumulator(insertBatch(db), 500, 50*time.Millisecond,
 		limitful.WithMaxQueued(4000),

@@ -20,6 +20,7 @@ any block or newcomer program fails.
    `block_test.go`, so vet's `tests` analyzer also checks them.
 3. **Example output** — a block that does not import Limitful and contains
    `// Output:` is run with `go test -run '^Example'`.
+
 Required settings need no check of their own: every setting without a
 default is a positional parameter (GO-004), so a missing one fails go vet.
 
@@ -46,12 +47,13 @@ example output, and skips a marked fragment.
 | `stub/redis`, `stub/opentelemetry`, `stub/grpc`, `stub/prometheus` | The separate adapter modules from GO-016 |
 | `tools/dxcheck` | Extractor and checker, with its self-test |
 | `tools/deps` | Blank imports that pin the real third-party modules in `go.mod` |
-| `newcomer/` | Round-1 programs (`flakyhttp`, `batchinsert`, `tenants`), updated by the author to the current API, plus `round2/` with the three programs the round-2 tester wrote from the docs alone (see `dx-review.md`). Both trees are gofmt-checked and vetted |
+| `newcomer/` | Round-1 programs (`flakyhttp`, `batchinsert`, `tenants`), plus `round2/` with the three programs the round-2 tester wrote from the docs alone (see `dx-review.md`). Both sets are kept up to date with the current API. Both trees are gofmt-checked and vetted |
 | `gen/` | Generated, git-ignored |
 
 ## Stub rules
 
-- The stub follows the docs exactly. Where pages disagree, the README and
+- The stub copies the exported names and signatures of the library in `go/` and
+  follows the docs for what is not built yet. Where pages disagree, the README and
   `controller.md` win and the disagreement is a finding in `dx-review.md`.
 - The stub must not be more permissive than the options tables. Round 2
   removed `WithObserver` from `Retry`/`RetryDo` (no table grants it); an

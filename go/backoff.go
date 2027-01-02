@@ -37,3 +37,19 @@ func (p RetryPriority) problem() string {
 	}
 	return fmt.Sprintf("chance must be between 0 and 1, got %v", p.chance)
 }
+
+// ExponentialBackoff waits base before the first retry and twice the previous
+// wait before each later one, up to maximum. It adds no jitter, so clients that
+// fail together also retry together. A negative base counts as zero.
+func ExponentialBackoff(base, maximum time.Duration) Backoff {
+	return func(a Attempt) time.Duration {
+		wait := max(base, 0)
+		for n := 1; n < a.Number && wait > 0; n++ {
+			if wait > maximum/2 {
+				return maximum // doubling would pass maximum and might overflow
+			}
+			wait *= 2
+		}
+		return min(wait, maximum)
+	}
+}

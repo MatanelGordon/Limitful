@@ -106,11 +106,11 @@ func translations() (*limitful.ThroughputController, error) {
 | `WithClock`, `WithSynchronization`, `WithObserver` | [shared types](controller.md#common-options-and-defaults) | system, none, none | Time source, coordination, raw events |
 | `WithMaxQueued` | `int` | 1024 | Finite backlog ([GO-004](decisions.md#go-004-how-are-settings-validated)) |
 | `WithOverflow`, stage options | [shared types](controller.md#common-options-and-defaults) | `Reject`, no waiting timers, no execution timeout | Same queue rules |
-| `WithAdaptive`, `WithOverclock` | `AdaptiveCapacityPolicy`, `int` | off | Explicit absolute maximum needed above nominal |
+| `WithAdaptive` | `AdaptiveCapacityPolicy` | off | Moves the rate below `limit`, which stays [the ceiling](adaptive-capacity-policy.md) |
 
 Owner calls `AdjustQuota(delta int) error` for manual changes. Reject an
-invalid adjustment without partial updates. Portable token bucket details and
-live-update arbitration remain [Undecided](../../utilities/throughput-controller.md#unresolved-design-questions).
+invalid adjustment without partial updates. A token bucket and a refilling or
+resetting quota start full. Live-update arbitration remains [Undecided](../../utilities/throughput-controller.md#unresolved-design-questions).
 
 ## Errors and outcomes
 
@@ -145,12 +145,14 @@ func explainExport(err error) error {
 ## Cancellation and deadlines
 
 Queued cancellation spends nothing. After launch, caller cancellation
-discards the eventual result without refund. Use [computed estimates](controller.md#admission-without-reservation)
+cancels the work's context and refunds nothing. Use [computed estimates](controller.md#admission-without-reservation)
 only as advice. A quota with unknown refill may yield no estimate.
 
 ## Composition
 
-Retry outside both gates. `Retry → throughput → rate → HTTP` doesn't hold
+Retry outside both gates; inside one, later attempts are
+[starts this limit does not see](retry-decorator.md#both-orders).
+`Retry → throughput → rate → HTTP` doesn't hold
 a slot waiting for credits, but spends a credit even if rate admission then
 fails. Reversing them can tie up slots waiting for credits. Neither nesting
 promises atomic admission or exact wire timing.
@@ -158,9 +160,9 @@ promises atomic admission or exact wire timing.
 Here the outer budget counts attempts at admission to the connection pool.
 An inner refusal is the outer callback's error, so it returns from the outer
 `Do` as `*TaskError{Err: *limitful.Error}`: classify nested results with
-`errors.Is`, never a type switch, and give the retry an explicit predicate
-so an inner `ErrQueueFull` is retried only if you mean it
-([nested gates](controller.md#recognize-the-source-before-the-cause)).
+`errors.Is`, never a type switch
+([nested gates](controller.md#recognize-the-source-before-the-cause)). Retry
+does not repeat an inner `ErrQueueFull` by default; this predicate opts in.
 
 ```go
 package examples
@@ -178,16 +180,16 @@ func read(ctx context.Context, pace *limitful.ThroughputController, pool *limitf
 		return pace.Do(a, func(work context.Context) error {
 			return pool.Do(work, get)
 		})
-	}, 2, limitful.FixedBackoff(time.Second),
+	}, limitful.WithAttempts(2), limitful.WithDelay(time.Second),
 		limitful.WithShouldRetry(func(err error) bool {
 			return errors.Is(err, limitful.ErrQueueFull) || errors.Is(err, unavailable)
 		}))
 }
 ```
 
-The outer callback is already running during inner admission. Under D-182
-its caller's cancellation will not remove the inner job; the outer execution
-signal still can. Use separate execution limits on both gates.
+The outer function is already running during inner admission. Its context
+reaches the inner gate, so the caller's cancellation or the outer execution
+timeout also removes a job queued there.
 
 ## Observability
 
