@@ -137,6 +137,15 @@ class Job:
         self.from_job = False
         self.waiters = 0
 
+    @property
+    def start_by(self) -> float | None:
+        """When a queued job gives up its place: its queue-wait expiry or its deadline."""
+        if self.expires_at is None:
+            return self.deadline_at
+        if self.deadline_at is None:
+            return self.expires_at
+        return min(self.expires_at, self.deadline_at)
+
     def move(self, state: JobState) -> None:
         if state not in _TRANSITIONS[self.state]:
             raise RuntimeError(f"job {self.id!r} cannot go from {self.state.name} to {state.name}")

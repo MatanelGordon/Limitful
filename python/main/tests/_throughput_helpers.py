@@ -11,6 +11,7 @@ class Job:
 
     cost: int = 1
     priority: int = 0
+    start_by: float | None = None
 
 
 def start(gate: Gate, now: float, cost: int = 1) -> Blocked | None:

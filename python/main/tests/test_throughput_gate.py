@@ -179,7 +179,6 @@ def test_the_reading_says_when_a_job_could_start() -> None:
 
 
 # JO-016 (gate only): the estimate matches the schedule, every limit together.
-# JO-018 (gate only): the bound is proved, so a controller may reject on it.
 @pytest.mark.parametrize("strategy", STRATEGIES)
 @pytest.mark.parametrize("smooth", [False, True])
 def test_earliest_start_is_the_joint_schedule(strategy: Strategy, smooth: bool) -> None:
@@ -517,3 +516,27 @@ def test_no_strategy_switch_forgets_what_the_last_period_started(seed: int) -> N
             opened = anchor + math.floor(now - anchor)
             held = sum(c for when, c in history if when >= opened)
             assert held <= limit, (now, history)
+
+
+def test_the_estimate_drops_jobs_ahead_that_will_have_left_the_queue() -> None:
+    gate = gate_of(SlidingWindow(), limit=1)
+    commit(gate, 0.0)
+    ahead = [Job(start_by=1.5) for _ in range(100)]
+
+    # The first starts at 1.0, the others give up at 1.5, the next slot is 2.0.
+    assert gate.earliest_start(Job(), ahead, 0.0) == 2.0
+
+
+def test_a_job_ahead_that_cannot_start_in_time_still_blocks_until_it_leaves() -> None:
+    gate = gate_of(SlidingWindow(), limit=100, quota=ManualQuota(capacity=9, initial_credits=3))
+
+    assert gate.earliest_start(Job(), [Job(cost=5)], 0.0) is None
+    assert gate.earliest_start(Job(), [Job(cost=5, start_by=2.0)], 0.0) == 2.0
+
+
+def test_a_job_ahead_that_would_start_as_it_leaves_is_not_counted() -> None:
+    gate = gate_of(SlidingWindow(), limit=1)
+    commit(gate, 0.0)
+
+    assert gate.earliest_start(Job(), [Job(start_by=1.0), Job()], 0.0) == 2.0
+    assert gate.earliest_start(Job(), [Job(start_by=1.1), Job()], 0.0) == 3.0

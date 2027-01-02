@@ -39,7 +39,7 @@ def test_adjust_refuses_a_delta_that_is_not_an_int(delta: object) -> None:
     assert gate.snapshot(0.0).balance == 2
 
 
-# TC-012: refill adds its amount at each elapsed interval and stops at capacity.
+# TC-012 (gate only): refill adds its amount at each elapsed interval and stops at capacity.
 def test_refill_adds_per_elapsed_interval_and_never_passes_capacity() -> None:
     gate = QuotaGate(RefillQuota(capacity=10, initial_credits=1, credits=3, every=2.0), now=1.0)
 
@@ -59,7 +59,7 @@ def test_refill_wakes_at_the_boundary_that_brings_enough() -> None:
     assert gate.snapshot(6.0).balance == 2
 
 
-# TC-013: reset replaces the balance at its boundary and discards what was left.
+# TC-013 (gate only): reset replaces the balance at its boundary and discards what was left.
 def test_reset_replaces_the_balance_at_each_boundary() -> None:
     gate = QuotaGate(ResetQuota(capacity=10, credits=4, every=timedelta(seconds=60)), now=0.0)
 

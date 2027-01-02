@@ -5,9 +5,18 @@ every gate first and commits only when all of them grant, with no `await` in
 between, so two jobs can never be granted the same unit of capacity.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
+
+# Float noise allowed between a computed start and the time it is compared with.
+TIME_SLACK = 1e-9
+
+
+def with_slack(when: float) -> float:
+    """`when`, moved later by the noise a computed time may carry."""
+    return when + max(TIME_SLACK, math.ulp(when))
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +43,12 @@ class Request(Protocol):
         """Higher is served first."""
         ...
 
+    @property
+    def start_by(self) -> float | None:
+        """When a queued job gives up its place unstarted: the earlier of its
+        queue-wait expiry and its deadline. `None` if it has neither."""
+        ...
+
 
 class Gate(Protocol):
     """One limit that every start must pass."""
@@ -57,10 +72,12 @@ class Gate(Protocol):
     def earliest_start(
         self, request: Request, ahead: Sequence[Request], now: float
     ) -> float | None:
-        """A time before which `request` certainly cannot start, behind `ahead`.
+        """`request` starts, behind `ahead`, no earlier than this, unless a job
+        ahead is cancelled or the limits change.
 
         `None` when the gate cannot say. A value later than a deadline rejects
-        the submission, so it must never be a guess.
+        the submission, so it must never be a guess: do not count a job ahead
+        past its `start_by`, when it leaves by itself.
         """
         ...
 
