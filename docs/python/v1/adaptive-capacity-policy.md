@@ -389,9 +389,10 @@ async def test_a_failing_policy_never_fails_jobs_or_jumps_upward() -> None:
 ## Cancellation and deadlines
 
 Cancellation carries no information about a dependency, so a cancelled job never
-reaches `classify` and never appears in `sample.outcomes` (INV-5). A
-`TimedOutError` from a stage timeout does reach `classify`: return
-`"overloaded"` for it if a slow dependency should shrink capacity.
+reaches `classify` and never appears in `sample.outcomes` (INV-5). The
+`TimedOutError` of an execution timeout does reach `classify`: return
+`"overloaded"` for it if a slow dependency should shrink capacity. A job that
+timed out before it started never ran, so it is not counted.
 
 ```python
 import httpx
