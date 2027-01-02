@@ -41,8 +41,9 @@ there is no hidden default ([D-178](../../decisions.md#d-178-throughputcontrolle
 
 - `limit` credits are available per `per` seconds under the chosen strategy:
   `FixedWindow()`, `SlidingWindow()`, or `TokenBucket(capacity=...)`. The
-  portable algorithms behind each are defined by the
-  [ThroughputController spec](../../utilities/throughput-controller.md#throughput-strategies).
+  [ThroughputController spec](../../utilities/throughput-controller.md#throughput-strategies)
+  says what each must guarantee; [how each one counts](#how-each-strategy-counts)
+  is below.
 - Each start spends `cost` credits (default `1`) once, at launch, and they are
   never refunded, even if the job fails ([D-165](../../decisions.md#d-165-throughputcontroller-spends-time-credits-atomically-at-launch)).
 - Queue order is preserved: a costly job at the head waits for credits rather
@@ -51,6 +52,25 @@ there is no hidden default ([D-178](../../decisions.md#d-178-throughputcontrolle
   repaid as a burst.
 - One timer per controller, armed for the next known eligibility; no polling.
 - `estimated_start_at()` is computable here and returns `basis="computed"`.
+
+## How each strategy counts
+
+- **Fixed window.** Windows of `per` seconds follow one another from the moment
+  the controller is activated, not from the first start. Two bursts can meet at
+  a boundary: `limit` credits just before it and `limit` just after.
+- **Sliding window.** An exact log of the starts still inside the window, so no
+  stretch of `per` seconds holds more than `limit` credits. When `update`
+  changes `per`, a start already made never leaves the log earlier than it would
+  have, and new starts use the new period.
+- **Token bucket.** The bucket starts full, or with `initial_tokens`, and
+  refills steadily at `limit` per `per`. `capacity` is separate from `limit`, so
+  a full bucket can start `capacity + limit` credits in the first period.
+- **Boundaries.** A boundary at most 1 ns ahead counts as arrived.
+- **Quota subtraction.** Subtracting more than the balance clamps it at zero,
+  and the returned balance shows it.
+- **Reset quota.** A job whose `cost` is above `ResetQuota.credits` is refused
+  at submission, even if a manual addition would have made room for it, because
+  no reset brings that many.
 
 ## Recipes
 
@@ -220,12 +240,13 @@ asyncio.run(main())
 ```
 
 - `await adjust_quota(delta)` adds `delta` credits atomically (capped at
-  `capacity`), wakes the scheduler, and returns the new balance. Whether a
-  subtraction larger than the balance clamps at zero or fails is `Undecided`
-  ([open item 13](../../utilities/throughput-controller.md#quota-and-updates));
+  `capacity`), wakes the scheduler, and returns the new balance. A subtraction
+  larger than the balance clamps at zero (the portable spec leaves this to each
+  binding,
+  [open item 13](../../utilities/throughput-controller.md#quota-and-updates));
   a controller without `quota=` raises `ValueError`.
-- A job whose `cost` exceeds the quota's `capacity` can never start, so it
-  fails at submission with `InvalidJobOptionsError`.
+- A job whose `cost` exceeds the quota's `capacity` (for `ResetQuota`, its
+  `credits`) fails at submission with `InvalidJobOptionsError`.
 - `refill_at_vendor_midnight` sleeps on the event loop on purpose: the vendor's
   midnight is calendar time, which no `Clock` models. Test it with looptime
   (which fakes the loop's time) and a fixed `now=`, as in
@@ -335,7 +356,7 @@ Methods beyond the shared surface, both coroutines:
 | Method | Returns | Meaning |
 | --- | --- | --- |
 | `await update(*, limit=None, per=None, strategy=None, max_queued=None, expected_generation=None)` | `int`, the new generation | Validates, then swaps atomically; a stale `expected_generation` raises `ValueError` |
-| `await adjust_quota(delta: int)` | `int`, the new quota balance | Adds credits (capped at `capacity`); oversized subtraction is `Undecided`; `ValueError` without a quota |
+| `await adjust_quota(delta: int)` | `int`, the new quota balance | Adds credits (capped at `capacity`); oversized subtraction clamps at zero; `ValueError` without a quota |
 
 `snapshot().quota` is a `QuotaSnapshot(balance, capacity, next_boundary_in)` or
 `None`; it is a different balance from `available_credits`, the pace's credits
