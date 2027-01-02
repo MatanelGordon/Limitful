@@ -9,7 +9,7 @@ from datetime import timedelta
 
 from .._options import FixedWindow, Quota, SlidingWindow, Strategy, TokenBucket, require_int
 from .._time import duration_seconds, optional_seconds
-from ._base import At, Plan, Ticket, TimeGate, seconds, settle, stamp
+from ._base import At, Plan, Ticket, TimeGate, period_ns, reached, seconds, settle, stamp
 from ._bucket import TokenBucketGate
 from ._pacing import PacingGate
 from ._quota import QuotaGate, QuotaSnapshot, require_quota
@@ -111,7 +111,9 @@ class ThroughputGate(TimeGate):
         super().__init__()
         self._strategy = strategy
         # What a live bucket was started with; a later change cannot apply it.
-        self._initial_tokens = strategy.initial_tokens if isinstance(strategy, TokenBucket) else None
+        self._initial_tokens = (
+            strategy.initial_tokens if isinstance(strategy, TokenBucket) else None
+        )
         self._pace = pace
         self._pacing = pacing
         self._quota = quota
@@ -252,8 +254,18 @@ class ThroughputGate(TimeGate):
             self._pacing.retune(new_limit, new_per)
 
     def _replacement(self, now: float, strategy: Strategy, limit: int, per: float) -> _Pace:
-        """A new strategy that can start no more than the old one could right now."""
-        available = self.available_credits(now)
+        """A new strategy that starts no more than the old one could right now.
+
+        A fixed window that ended less than the new `per` ago is still owed: the
+        new strategy counts per period, not from the old boundaries.
+        """
+        old = self._pace
+        ended = (
+            old.ended(reached(now), period_ns(per, "per"))
+            if isinstance(old, FixedWindowGate)
+            else []
+        )
+        available = max(0, self.available_credits(now) - sum(cost for _, cost in ended))
         pace = _pace(strategy, limit, per, now)
         if isinstance(pace, TokenBucketGate):
             pace.charge(now, max(0, pace.available(now) - available))
@@ -261,7 +273,16 @@ class ThroughputGate(TimeGate):
             if spent := max(0, limit - available):
                 pace.spend(spent, At.of(stamp(now)))
         else:
-            pace.charge(now, max(0, limit - available))
+            owed = max(0, limit - available)
+            # What the running window holds leaves last, so it is counted first.
+            running = old.held(now) if ended and isinstance(old, FixedWindowGate) else 0
+            past = 0
+            for end, cost in ended:
+                part = min(cost, max(0, owed - running - past))
+                if part:
+                    pace.charge_at(end, part)
+                    past += part
+            pace.charge(now, owed - past)
         return pace
 
 

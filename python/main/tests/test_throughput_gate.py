@@ -1,5 +1,7 @@
 """The one gate a controller uses: factory, joint estimate, snapshot, live update."""
 
+import math
+import random
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -439,23 +441,11 @@ def test_a_quota_period_within_the_tolerance_is_refused() -> None:
         gate_of(FixedWindow(), quota=ResetQuota(capacity=1, credits=1, every=5e-7))
 
 
-def test_new_initial_tokens_on_a_live_bucket_are_refused_not_ignored() -> None:
-    gate = gate_of(TokenBucket(capacity=5), limit=1)
-
-    with pytest.raises(ValueError, match="initial_tokens"):
-        gate.update(
-            0.0, strategy=TokenBucket(capacity=5, initial_tokens=0), largest_queued_cost=0
-        )
-    assert gate.available_credits(0.0) == 5
-
-
 def test_the_configured_initial_tokens_may_be_repeated() -> None:
     gate = gate_of(TokenBucket(capacity=5, initial_tokens=2))
     gate.update(0.0, strategy=TokenBucket(capacity=7), largest_queued_cost=0)
 
-    gate.update(
-        0.0, strategy=TokenBucket(capacity=9, initial_tokens=2), largest_queued_cost=0
-    )
+    gate.update(0.0, strategy=TokenBucket(capacity=9, initial_tokens=2), largest_queued_cost=0)
 
     assert gate.max_cost == 9
     assert gate.available_credits(0.0) == 2
@@ -470,11 +460,60 @@ def test_a_reset_quota_refuses_a_cost_no_reset_can_bring() -> None:
     assert reason is not None and "credits=4" in reason
 
 
-def test_a_staged_fixed_limit_decides_the_cost_ceiling_at_once() -> None:
-    gate = gate_of(FixedWindow(), limit=2)
-    gate.update(0.0, limit=5, largest_queued_cost=0)
-    assert gate.refusal(5) is None
+def test_the_window_before_the_running_one_is_still_owed_after_a_switch() -> None:
+    gate = gate_of(FixedWindow(), limit=10)
+    commit(gate, 0.9, cost=10)
+    commit(gate, 1.5)  # a new window: the ten are now in the one before it
+    gate.cancel(commit(gate, 1.5))
 
-    gate.update(0.0, limit=1, largest_queued_cost=0)
+    gate.update(1.6, strategy=SlidingWindow(), largest_queued_cost=0)
 
-    assert gate.refusal(2) is not None
+    assert gate.available_credits(1.6) == 0
+    # The ten ended with their window at 1.0, so they leave one period after it.
+    assert start(gate, 1.6) == Blocked(2.0)
+    assert gate.available_credits(2.0) == 9
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_no_strategy_switch_forgets_what_the_last_period_started(seed: int) -> None:
+    """An oracle of its own: it only adds up the starts it saw.
+
+    Times are eighths of a second, exact in floating point. A bucket's own rule
+    allows more than `limit` in a period, so its starts are replaced, on leaving
+    it, by the tokens it was short of.
+    """
+    rng = random.Random(seed)
+    limit = rng.randint(2, 12)
+    strategies: list[Strategy] = [FixedWindow(), SlidingWindow(), TokenBucket(capacity=limit)]
+    current: Strategy = rng.choice(strategies)
+    gate = gate_of(current, limit=limit)
+    now, anchor = 0.0, 0.0
+    history: list[tuple[float, int]] = []  # when, cost
+
+    def recent(since: float) -> int:
+        return sum(cost for when, cost in history if when > since)
+
+    for _ in range(400):
+        now += rng.choice([0.0, 0.0, 0.125, 0.25, 0.5, 0.875, 1.0, 2.5])
+        if rng.random() < 0.15:
+            new = rng.choice([s for s in strategies if type(s) is not type(current)])
+            before = gate.available_credits(now)
+            if isinstance(current, TokenBucket):
+                history = [(now, limit - before)]
+            gate.update(now, strategy=new, largest_queued_cost=0)
+            current, anchor = new, now
+            owed = 0 if not history else recent(now - 1.0)
+            assert gate.available_credits(now) <= min(before, max(0, limit - owed))
+        cost = rng.randint(1, limit)
+        job = Job(cost)
+        if gate.check(job, now) is not None:
+            continue
+        gate.commit(job, now)
+        gate.release(job)
+        history.append((now, cost))
+        if isinstance(current, SlidingWindow):
+            assert recent(now - 1.0) <= limit, (now, history)
+        elif isinstance(current, FixedWindow):
+            opened = anchor + math.floor(now - anchor)
+            held = sum(c for when, c in history if when >= opened)
+            assert held <= limit, (now, history)

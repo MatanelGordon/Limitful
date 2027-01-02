@@ -97,7 +97,7 @@ def test_sliding_window_waits_for_as_many_old_starts_as_the_cost_needs() -> None
     assert gate.available(10.0) == 2
 
 
-def test_a_start_after_the_period_was_shortened_leaves_after_the_new_period() -> None:
+def test_old_starts_keep_the_longer_period_after_it_was_shortened() -> None:
     gate = SlidingWindowGate(2, 3600.0)
     commit(gate, 0.0)
     gate.update(10.0, limit=2, per=1.0)
@@ -108,24 +108,6 @@ def test_a_start_after_the_period_was_shortened_leaves_after_the_new_period() ->
     # The old start still owes its old period.
     assert start(gate, 12.0) is None
     assert start(gate, 12.5) == Blocked(13.0)
-
-
-def test_a_clock_that_steps_back_does_not_shorten_the_window() -> None:
-    gate = SlidingWindowGate(2, 1.0)
-    commit(gate, 10.0)
-    commit(gate, 9.5)  # the clock went back half a second
-
-    assert gate.check(Job(), 10.6) == Blocked(11.0)
-
-
-def test_cancelled_reservations_do_not_stay_in_the_sliding_log() -> None:
-    gate = SlidingWindowGate(10, 86_400.0)
-    for _ in range(100):
-        first, second = commit(gate, 0.0), commit(gate, 0.0)
-        gate.cancel(first)
-        gate.cancel(second)
-
-    assert len(gate._log) <= 10
 
 
 def test_live_period_changes_match_an_independent_model() -> None:

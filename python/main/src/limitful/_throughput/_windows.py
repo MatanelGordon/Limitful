@@ -21,9 +21,7 @@ class _WindowTicket:
     cost: int
 
     def undo(self) -> None:
-        # Once another window is current, this spend has already been replaced.
-        if self.gate.window_start == self.start:
-            self.gate.used -= self.cost
+        self.gate.give_back(self.start, self.cost)
 
     def seal(self) -> None:
         pass
@@ -40,7 +38,10 @@ class FixedWindowGate(TimeGate):
         self._staged: _Staged | None = None
         # The window of the last spend; `used` belongs to it and to no other.
         self.window_start = self._anchor
+        self.window_end = self._anchor + self._per
         self.used = 0
+        # Start, end and use of the window spent from before that one.
+        self._previous = (self._anchor, self._anchor, 0)
 
     @property
     def limit(self) -> int:
@@ -90,11 +91,34 @@ class FixedWindowGate(TimeGate):
 
     def spend(self, cost: int, at: At) -> Ticket:
         """Charge the window that holds this instant."""
-        start, _, _ = self._window(at.reached)
+        start, length, _ = self._window(at.reached)
         self._settle_staged(at.reached)
+        if start != self.window_start:
+            self._previous = (self.window_start, self.window_end, self.used)
         self.used = self._used_in(start) + cost
-        self.window_start = start
+        self.window_start, self.window_end = start, start + length
         return _WindowTicket(self, start, cost)
+
+    def give_back(self, start: int, cost: int) -> None:
+        """Take back a spend, unless its window has been forgotten."""
+        if start == self.window_start:
+            self.used -= cost
+        elif start == self._previous[0]:
+            before, end, used = self._previous
+            self._previous = (before, end, used - cost)
+
+    def ended(self, now: int, period: int) -> list[tuple[int, int]]:
+        """When each window that ended less than `period` ago ended, and what it held.
+
+        Oldest first. Older windows are not remembered.
+        """
+        windows = (self._previous, (self.window_start, self.window_end, self.used))
+        return [(end, used) for _, end, used in windows if used and now - period < end <= now]
+
+    def held(self, now: float) -> int:
+        """Credits spent from the window that is running at `now`."""
+        start, _, _ = self._window(reached(now))
+        return self._used_in(start)
 
     def plan(self) -> Plan:
         """A copy of the counters."""
@@ -102,8 +126,8 @@ class FixedWindowGate(TimeGate):
 
     def available(self, now: float) -> int:
         """Credits left in the window that is running at `now`."""
-        start, _, limit = self._window(reached(now))
-        return max(0, limit - self._used_in(start))
+        _, _, limit = self._window(reached(now))
+        return max(0, limit - self.held(now))
 
     def update(self, now: float, *, limit: int, per: float) -> None:
         """Take effect at the end of the running window; that window is not rewritten."""
@@ -238,4 +262,8 @@ class SlidingWindowGate(TimeGate):
     def charge(self, now: float, cost: int) -> None:
         """Count `cost` as spent now, for a gate that replaces another strategy."""
         if cost:
-            self.spend(cost, At.of(stamp(now)))
+            self.charge_at(stamp(now), cost)
+
+    def charge_at(self, when: int, cost: int) -> None:
+        """Count `cost` as spent at `when`, which may be in the past."""
+        self.spend(cost, At.of(when))
