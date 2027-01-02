@@ -142,11 +142,14 @@ impl Timers {
     /// The task of this runtime looked and now waits until `next`. Returns
     /// `next` if the task goes on, and `None` if it ends here: when nothing is
     /// due, or when its runtime has no job left and another task is there.
+    /// While samples are due it does not end for that reason: the other task's
+    /// runtime may not be driven, and sampling would stop with it.
     pub(super) fn retime(
         &mut self,
         runtime: Id,
         generation: u64,
         next: Option<Instant>,
+        sampling: bool,
     ) -> Option<Instant> {
         let others = self
             .homes
@@ -160,7 +163,7 @@ impl Timers {
             .as_mut()
             .filter(|task| task.generation == generation)?;
         match next {
-            Some(next) if home.jobs > 0 || !others => {
+            Some(next) if home.jobs > 0 || sampling || !others => {
                 task.until = next;
                 Some(next)
             }
@@ -322,17 +325,20 @@ mod tests {
         let tasks = started(&timers.arm(Some(due), &nobody));
         let generation = |id| tasks.iter().find(|task| task.0 == id).expect("started").1;
         timers.leave(Some(a));
+        // A task without a job stays while samples are due.
+        let sampled = timers.retime(a, generation(a), Some(due), true);
+        assert_eq!(sampled, Some(due));
         assert_eq!(
-            timers.retime(a, generation(a) + 9, Some(due)),
+            timers.retime(a, generation(a) + 9, Some(due), false),
             None,
             "not it"
         );
-        assert_eq!(timers.retime(b, generation(b), Some(due)), Some(due));
-        assert_eq!(timers.retime(a, generation(a), Some(due)), None);
+        assert_eq!(timers.retime(b, generation(b), Some(due), false), Some(due));
+        assert_eq!(timers.retime(a, generation(a), Some(due), false), None);
         timers.leave(Some(b));
-        assert_eq!(timers.retime(b, generation(b), Some(due)), Some(due));
+        assert_eq!(timers.retime(b, generation(b), Some(due), false), Some(due));
         assert_eq!(
-            timers.retime(b, generation(b), None),
+            timers.retime(b, generation(b), None, false),
             None,
             "nothing is due"
         );

@@ -22,16 +22,23 @@ mod window;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::{Future, poll_fn},
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    task::Waker,
+    task::{Poll, Waker},
     time::Duration,
 };
 
 use asyncband::completion::{Completer, Completion};
-use tokio::{runtime::Id, time::Instant};
+use tokio::{
+    runtime::{Handle, Id},
+    sync::Notify,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use admitted::{Admission, Admitted, Watch};
@@ -45,8 +52,11 @@ pub(crate) use window::Rule;
 
 use crate::{
     Clock, ControllerEvent, ControllerState, JobOptions, JobOutcome, Overflow, Shutdown,
-    clock::SleepCheck, error::Refusal, events::Hub,
+    clock::SleepCheck,
+    error::Refusal,
+    events::{Hub, drop_quietly},
 };
+use alarm::Alarm;
 use queue::{Queue, Room};
 use sampling::Sampling;
 use timer::{Launch, Timers};
@@ -114,6 +124,8 @@ pub(crate) struct Engine {
     ceiling: Option<Arc<Ceiling>>,
     sampler: Option<Sampler>,
     closed: Completion<()>,
+    /// Told when a shutdown begins or escalates, for the callers of `closed`.
+    closing: Notify,
     state: Mutex<State>,
 }
 
@@ -191,6 +203,8 @@ enum Place {
 struct Effects {
     wakers: Vec<Waker>,
     wake_ceiling: bool,
+    /// A shutdown began or escalated.
+    closing: bool,
     closed: Option<Completer<()>>,
     /// Jobs started under this hold of the lock.
     starts: usize,
@@ -224,6 +238,14 @@ pub(crate) struct Reading {
     /// than time holds it, `None` with an empty queue or a manual quota in the way.
     pub(crate) next_start_in: Option<Duration>,
     pub(crate) gate: GateReading,
+}
+
+/// Wakes what a caller's executor handed in. If that panics, the others are
+/// still woken and the rest of the commit is still done.
+fn shielded(wake: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(wake)) {
+        drop_quietly(payload);
+    }
 }
 
 /// A process-wide submission number, so jobs of different engines can be ordered.
@@ -260,6 +282,7 @@ impl Engine {
             ceiling,
             sampler,
             closed,
+            closing: Notify::new(),
             state: Mutex::new(State {
                 now,
                 phase: ControllerState::Created,
@@ -308,9 +331,13 @@ impl Engine {
     /// caller's code.
     pub(super) fn can_time(&self, request: &Request) -> bool {
         let timed = self.timed || request.options.deadline.is_some();
-        !timed
-            || tokio::runtime::Handle::try_current().is_err()
-            || self.sleeps.can_sleep(&*self.clock)
+        !timed || Handle::try_current().is_err() || self.sleeps.can_sleep(&*self.clock)
+    }
+
+    /// Whether this is a runtime on which the clock can wait. Call it with no
+    /// lock held.
+    fn times_here(&self) -> bool {
+        Handle::try_current().is_ok() && self.sleeps.can_sleep(&*self.clock)
     }
 
     /// The caller left, or dropped work the engine had told it to stop.
@@ -330,9 +357,51 @@ impl Engine {
         self.commit(|engine, state, effects| engine.shut_down(state, effects, mode));
     }
 
+    /// Resolves once the shutdown has finished.
+    ///
+    /// The caller times the shutdown as well: every job here may sit on a
+    /// runtime that nobody drives, and then no timer task acts.
     pub(crate) async fn closed(&self) {
         // The completer lives in `self`, so it cannot be abandoned while we wait.
-        let _ = self.closed.wait().await;
+        let mut done = pin!(self.closed.wait());
+        let mut alarm = Alarm::default();
+        loop {
+            // Listen before looking, so that no shutdown slips in between.
+            let mut begun = pin!(self.closing.notified());
+            begun.as_mut().enable();
+            let due = self.shutdown_due();
+            let over = poll_fn(|cx| {
+                if done.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(true)
+                } else if begun.as_mut().poll(cx).is_ready() || alarm.poll(due, &*self.clock, cx) {
+                    Poll::Ready(false)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            if over {
+                return;
+            }
+            self.catch_up();
+            // A clock whose wait ends too early must not make this spin.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// When a caller of `closed` has to look: at the end of the grace period,
+    /// after which nothing starts, or without one when a job runs out of time.
+    fn shutdown_due(&self) -> Option<Instant> {
+        let due = {
+            let state = self.lock();
+            let closing = matches!(
+                state.phase,
+                ControllerState::Draining | ControllerState::Cancelling
+            );
+            let expiry = || state.expiries.first().map(|&(at, _)| at);
+            closing.then(|| state.abort_at.or_else(expiry)).flatten()
+        };
+        due.filter(|_| self.times_here())
     }
 
     /// Changes the gate or the queue bound, then starts what that allows.
@@ -382,7 +451,8 @@ impl Engine {
         self.commit(|engine, state, effects| {
             engine.close_if_done(state, effects);
             let next = state.next_due();
-            state.timers.retime(runtime, generation, next)
+            let sampling = state.sampling.next.is_some();
+            state.timers.retime(runtime, generation, next, sampling)
         })
     }
 
@@ -395,6 +465,10 @@ impl Engine {
     /// When a job with these options would start, if time alone decides it.
     /// Changes nothing.
     pub(crate) fn estimate(&self, options: &JobOptions) -> Option<Duration> {
+        // Where a submission would be refused there is no estimate.
+        if (self.timed || options.deadline.is_some()) && !self.times_here() {
+            return None;
+        }
         let now = self.clock.now();
         let mut state = self.lock();
         let now = now.max(state.now);
@@ -489,7 +563,10 @@ impl Engine {
             timer.go();
         }
         for waker in effects.wakers {
-            waker.wake();
+            shielded(|| waker.wake());
+        }
+        if effects.closing {
+            shielded(|| self.closing.notify_waiters());
         }
         if let Some(closer) = effects.closed {
             // Behind the last event, so that `closed` resolves only once the

@@ -21,6 +21,7 @@ impl Engine {
             state.abort_at = period.and_then(|period| state.now.checked_add(period));
         }
         self.enter(state, target);
+        effects.closing = true;
         // Callers outside the queue were never admitted: refuse them.
         let outside = std::mem::take(&mut state.waiting);
         for seq in outside.iter() {

@@ -701,7 +701,8 @@ It returns `None` when:
 - the `global_concurrency` ceiling of a dynamic group controller has no room.
 
 `can_start_now` is `false` for options that submission would refuse: a
-`deadline` that has passed, or a token that has fired. `estimated_start_at`
+`deadline` that has passed, a token that has fired, or a job that needs a timer
+where nothing can time it (then there is no estimate either). `estimated_start_at`
 does not look at the deadline, so it still reports a start that lies after it;
 that is what lets you tell a client how long to wait.
 
@@ -783,6 +784,11 @@ It has no default, and zero is a `ConfigError::Invalid`. It counts from the
 first `close` call. Work that finishes within the period returns its own result.
 With no period, `Drain` waits for the work without a limit.
 A dropped job's event carries `CancelCause::Shutdown`.
+
+A controller's `closed()` times the shutdown too, so queued jobs on a runtime
+that nobody drives are cancelled when the period ends, whoever called `close`.
+Running work on such a runtime cannot be dropped until it is polled again, and
+`closed()` waits for it.
 
 **The creator closes; borrowers never do.** Every clone can call `close`,
 because a handle is one `Clone` type, so this is a convention, the same one

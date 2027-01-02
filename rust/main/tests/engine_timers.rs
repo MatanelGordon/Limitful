@@ -11,6 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 
@@ -21,6 +22,7 @@ use limitful::{
     JobOutcome, ManualClock, Overflow, Quota, RateController, Shutdown, StartDeadline,
     ThroughputController, ThroughputStrategy, TimeoutStage,
 };
+use std::future::Future as _;
 use tokio::time::{Instant, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -232,4 +234,175 @@ async fn queued_jobs_with_a_limit_share_one_sleep() {
     assert_eq!(pace.snapshot().queued, 100);
     assert_eq!(alive.load(Ordering::SeqCst), 1, "for 100 queued jobs");
     drop(jobs);
+}
+
+/// A drain that is asked for on one runtime while the only queued job sits on
+/// another one, which nobody drives.
+fn a_drain_with_jobs_on_an_idle_runtime(grace: Option<Duration>, wait_first: bool) {
+    let mut pace = ThroughputController::builder(1, HOUR * 24, FIXED);
+    pace = match grace {
+        Some(period) => pace.graceful_shutdown_period(period),
+        None => pace.queue_wait_timeout(SECOND),
+    };
+    let pace = pace.build().unwrap();
+    let (idle, main) = (runtime(false), runtime(true));
+    let queued = idle.block_on(async {
+        pace.run(ok()).await.unwrap();
+        let job = pace.spawn(ok());
+        settle().await;
+        job
+    });
+    main.block_on(async {
+        let mut closed = pin!(pace.closed());
+        if wait_first {
+            assert!(poll!(closed.as_mut()).is_pending());
+        }
+        pace.close(Shutdown::Drain);
+        assert_eq!(timeout(HOUR, closed).await, Ok(()), "never closed");
+    });
+    assert_eq!(pace.snapshot().queued, 0);
+    drop((queued, idle));
+}
+
+// D-248, LC-001 across runtimes: `closed` times the grace period itself, so an
+// idle runtime cannot keep it waiting
+#[test]
+fn a_grace_period_ends_when_only_an_idle_runtime_has_jobs() {
+    within(PATIENCE, || {
+        a_drain_with_jobs_on_an_idle_runtime(Some(SECOND * 5), false);
+    });
+}
+
+// D-248 across runtimes: also for a caller that asked for `closed` before the
+// shutdown began
+#[test]
+fn a_grace_period_ends_for_a_caller_that_waited_before_the_shutdown() {
+    within(PATIENCE, || {
+        a_drain_with_jobs_on_an_idle_runtime(Some(SECOND * 5), true);
+    });
+}
+
+// QA-008, LC-001 across runtimes: without a grace period, `closed` applies the
+// queue-wait limit of a job on an idle runtime
+#[test]
+fn a_drain_applies_the_limit_of_a_job_on_an_idle_runtime() {
+    within(PATIENCE, || {
+        a_drain_with_jobs_on_an_idle_runtime(None, false)
+    });
+}
+
+// D-248: `closed` on a runtime without timers waits, and does not panic
+#[test]
+fn closed_can_be_awaited_without_a_time_driver() {
+    within(PATIENCE, || {
+        let limit = RateController::builder(1)
+            .graceful_shutdown_period(SECOND * 5)
+            .build()
+            .unwrap();
+        let (timed, mut job) = (runtime(false), Box::pin(limit.run(forever())));
+        timed.block_on(async { assert!(poll!(job.as_mut()).is_pending()) });
+        let bare = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        limit.close(Shutdown::Drain);
+        bare.block_on(async {
+            let mut closed = pin!(limit.closed());
+            assert!(poll!(closed.as_mut()).is_pending());
+            drop(job);
+            closed.await;
+        });
+    });
+}
+
+// RC-004: sampling goes on while the only runtime with a job is a busy one,
+// though an idle one still has its timer task
+#[test]
+fn sampling_goes_on_while_another_runtime_is_idle() {
+    within(PATIENCE, || {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        let limit = RateController::builder(8)
+            .concurrency_sampler(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(8)
+            })
+            .sample_interval(SECOND)
+            .build()
+            .unwrap();
+        let (idle, busy) = (runtime(false), runtime(true));
+        idle.block_on(async {
+            limit.run(ok()).await.unwrap();
+            settle().await;
+        });
+        let during = busy.block_on(async {
+            limit.run(ok()).await.unwrap();
+            settle().await;
+            let before = taken.load(Ordering::SeqCst);
+            tokio::time::sleep(SECOND * 60).await;
+            taken.load(Ordering::SeqCst) - before
+        });
+        assert!(during >= 55, "{during} samples in 60 s");
+        drop(idle);
+    });
+}
+
+// D-116: where every submission is refused, nothing can start now
+#[test]
+fn nothing_can_start_now_where_every_job_is_refused() {
+    let limit = RateController::builder(1)
+        .execution_timeout(SECOND)
+        .build()
+        .unwrap();
+    let options = JobOptions::new();
+    assert!(!limit.can_start_now(&options));
+    assert!(limit.estimated_start_at(&options).is_none());
+    let refused = futures::executor::block_on(limit.run(ok()));
+    assert!(matches!(refused, Err(Error::InvalidJobOptions { .. })));
+    runtime(false).block_on(async { assert!(limit.can_start_now(&options)) });
+}
+
+/// A waker of a caller's own executor that panics.
+struct Explodes;
+
+impl Wake for Explodes {
+    fn wake(self: Arc<Self>) {
+        panic!("a waker of the caller panics");
+    }
+}
+
+#[derive(Default)]
+struct Noticed(AtomicUsize);
+
+impl Wake for Noticed {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// D-005: a waker that panics fails nobody else, and the other callers are woken
+#[test]
+fn a_waker_that_panics_leaves_no_other_caller_asleep() {
+    let limit = RateController::builder(1).build().unwrap();
+    let mut running = Box::pin(limit.run(forever()));
+    let mut one = Box::pin(limit.run(ok()));
+    let mut two = Box::pin(limit.run(ok()));
+    let noticed = Arc::new(Noticed::default());
+    let (bad, good) = (
+        Waker::from(Arc::new(Explodes)),
+        Waker::from(noticed.clone()),
+    );
+    let idle = &mut Context::from_waker(Waker::noop());
+    assert!(running.as_mut().poll(idle).is_pending());
+    assert!(
+        one.as_mut()
+            .poll(&mut Context::from_waker(&bad))
+            .is_pending()
+    );
+    assert!(
+        two.as_mut()
+            .poll(&mut Context::from_waker(&good))
+            .is_pending()
+    );
+    limit.close(Shutdown::CancelPending);
+    assert_eq!(noticed.0.load(Ordering::SeqCst), 1);
 }
