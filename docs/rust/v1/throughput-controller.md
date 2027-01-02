@@ -420,7 +420,7 @@ pub async fn search(
 | `strategy` | `ThroughputStrategy` (`builder` argument) | **required** — no default strategy | `FixedWindow`, `SlidingWindow`, `TokenBucket { capacity, start }`, built with `token_bucket(capacity, start)` |
 | `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity |
 | `overflow` | `Overflow` | `Reject` | Queue-full behavior |
-| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts |
+| `pre_admission_timeout`, `queue_wait_timeout` | `Duration` | not configured | Stage timeouts. `pre_admission_timeout` is a `ConfigError` with `Overflow::Reject`, under which nobody waits |
 | `execution_timeout` | `Duration` | none ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Drops running work |
 | `graceful_shutdown_period` | `Duration` | none ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)) | How long running work gets at shutdown before it is dropped. With none, `CancelPending` drops it at once and `Drain` waits without a limit. `0` is a `ConfigError::Invalid` ([lifecycle](./controller.md#lifecycle-and-shutdown)) |
 | `pacing` | `Pacing` | `Pacing::Burst` (smoothing disabled) | `Smooth` spaces starts at `per / limit`, counted from the real start and rounded up to the timer: a whole millisecond with tokio, so at most one start per millisecond (600 per second runs at 500) |
