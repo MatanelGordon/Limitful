@@ -42,6 +42,7 @@ class FixedWindowGate(TimeGate):
         self.used = 0
         # Start, end and use of the window spent from before that one.
         self._previous = (self._anchor, self._anchor, 0)
+        self._allowance: int | None = None  # an effective limit under the configured one
 
     @property
     def limit(self) -> int:
@@ -87,7 +88,17 @@ class FixedWindowGate(TimeGate):
         if cost > limit:
             staged = self._staged
             return staged.at if staged and now < staged.at and cost <= staged.limit else None
-        return now if self._used_in(start) + cost <= limit else start + per
+        used = self._used_in(start)
+        # Above the effective limit, only an empty window will do.
+        return now if used == 0 or used + cost <= self._allowed(limit) else start + per
+
+    def _allowed(self, limit: int) -> int:
+        return limit if self._allowance is None else min(self._allowance, limit)
+
+    def set_allowance(self, now: float, allowance: int) -> None:
+        """Start no more than `allowance` per window, the running one included."""
+        self._changed()
+        self._allowance = allowance
 
     def spend(self, cost: int, at: At) -> Ticket:
         """Charge the window that holds this instant."""
@@ -127,7 +138,7 @@ class FixedWindowGate(TimeGate):
     def available(self, now: float) -> int:
         """Credits left in the window that is running at `now`."""
         _, _, limit = self._window(reached(now))
-        return max(0, limit - self.held(now))
+        return max(0, self._allowed(limit) - self.held(now))
 
     def update(self, now: float, *, limit: int, per: float) -> None:
         """Take effect at the end of the running window; that window is not rewritten."""
@@ -178,6 +189,7 @@ class SlidingWindowGate(TimeGate):
         self._log: deque[_Start] = deque()
         self._used = 0
         self._newest = 0  # the latest start time logged
+        self._allowance: int | None = None  # an effective limit under the configured one
 
     @property
     def limit(self) -> int:
@@ -198,13 +210,25 @@ class SlidingWindowGate(TimeGate):
         """Now, or when enough of the oldest starts have left the window."""
         if cost > self._limit:
             return None
-        excess = self._used + cost - self._limit
+        excess = self._used + cost - self._allowed
         if excess > 0:
             for entry in self._log:
                 excess -= entry.cost
                 if excess <= 0:
                     return max(now, entry.expires)
+            # Above the effective limit, only an empty window will do.
+            if self._log:
+                return max(now, self._log[-1].expires)
         return now
+
+    @property
+    def _allowed(self) -> int:
+        return self._limit if self._allowance is None else self._allowance
+
+    def set_allowance(self, now: float, allowance: int) -> None:
+        """Start no more than `allowance` in any window, from now."""
+        self._changed()
+        self._allowance = allowance
 
     def _prune(self, now: int) -> None:
         while self._log and self._log[0].expires <= now:
@@ -239,13 +263,17 @@ class SlidingWindowGate(TimeGate):
 
     def available(self, now: float) -> int:
         """Credits free in the window ending at `now`."""
+        return max(0, self._allowed - self.held(now))
+
+    def held(self, now: float) -> int:
+        """Credits of the starts still inside the window at `now`."""
         present = reached(now)
         expired = 0
         for entry in self._log:
             if entry.expires > present:
                 break
             expired += entry.cost
-        return max(0, self._limit - self._used + expired)
+        return self._used - expired
 
     def update(self, now: float, *, limit: int, per: float) -> None:
         """Apply at once, still counting what the window already holds.

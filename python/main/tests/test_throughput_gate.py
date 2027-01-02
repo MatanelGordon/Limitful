@@ -586,6 +586,10 @@ def test_a_kept_walk_answers_like_a_fresh_one(seed: int) -> None:
             end = rng.choice([ThroughputGate.release, ThroughputGate.cancel])
             for gate in gates:
                 end(gate, job)
+        elif roll < 0.63:
+            allowance = rng.randint(1, gates[0].limit)
+            for gate in gates:
+                gate.set_effective_limit(now, allowance)
         elif roll < 0.64:
             new_limit = rng.randint(5, 9)
             for gate in gates:
