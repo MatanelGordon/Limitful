@@ -331,8 +331,11 @@ a `name` and a `snapshot()`.
 
 A metric is emitted only when the snapshot has its field; nothing is guessed. An
 accumulator has no `in_flight` (it counts batches, not jobs), a
-`DeferredRetryQueue` gives its totals, and a `Probe`, a synchronization provider
-and a dynamic group controller give only the age. `accepted` and `started` are
+`DeferredRetryQueue` gives its totals, and a `Probe` and a synchronization
+provider give only the age. A dynamic group controller gives the age and
+`limitful_jobs_total`. A `GroupedRateController` gives only `limitful_in_flight`
+and the age: its groups' queues, waiting rooms and totals are not exported, so
+its rejections and timeouts do not show here. `accepted` and `started` are
 not outcomes, so they are not in `jobs_total`. Group names are never labels, and
 no value of yours (a probed value, an error) is copied.
 
