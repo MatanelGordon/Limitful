@@ -21,6 +21,7 @@ from limitful import (
     RetryExhaustedError,
     RetryFinished,
     TaskFailedError,
+    capture,
 )
 from limitful._outcomes import mark_job_failure
 from limitful.testing import EventRecorder, ManualClock, settle
@@ -552,3 +553,42 @@ async def test_a_queue_belongs_to_one_loop() -> None:
 
     with pytest.raises(RuntimeError, match="event loop"):
         await asyncio.to_thread(on_another_loop)
+
+
+# An exception that cannot describe itself is still the cause that is reported.
+async def test_a_failure_with_a_broken_repr_is_reported_as_it_is(
+    recorder: EventRecorder, loop_errors: list[dict[str, Any]]
+) -> None:
+    class UnprintableError(Exception):
+        def __repr__(self) -> str:
+            raise RuntimeError("repr is broken")
+
+    failure = UnprintableError()
+
+    async def fn() -> None:
+        raise failure
+
+    async with DeferredRetryQueue(fn, policy=limitful.retry(on=OSError)) as queue:
+        queue.subscribe(recorder)
+        job_id = await queue.submit()
+
+    error = error_of(finished(recorder)[job_id])
+    assert isinstance(error, TaskFailedError) and error.cause is failure
+    assert loop_errors == []
+
+
+# RD-011: the same for a caller that captures the outcome of a retried submission.
+async def test_capture_takes_a_job_failure_with_a_broken_repr() -> None:
+    class UnprintableError(Exception):
+        def __repr__(self) -> str:
+            raise RuntimeError("repr is broken")
+
+    failure = UnprintableError()
+
+    async def fn() -> None:
+        raise failure
+
+    outcome = await capture(limitful.retry(on=OSError).run(fn))
+
+    assert isinstance(outcome, Err) and isinstance(outcome.error, TaskFailedError)
+    assert outcome.error.cause is failure

@@ -15,6 +15,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar, cast
 
+from .._outcomes import adopt_job_failure
+
 T = TypeVar("T")
 
 
@@ -89,7 +91,13 @@ async def in_own_task(call: Callable[[], Awaitable[T]], name: str) -> T:
             if error is not None:
                 raise cancelled from error
             raise
-        result = attempt.result()
+        try:
+            result = attempt.result()
+        except Exception as error:
+            # A submission made inside the attempt stamped its origin for that task.
+            # Taken over here, so this caller is not told about another caller's job.
+            adopt_job_failure(error, made_by=attempt)
+            raise
         if isinstance(result, _Interrupt):
             raise result.error
         return result

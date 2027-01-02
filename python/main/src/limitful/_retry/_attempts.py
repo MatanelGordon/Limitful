@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from random import Random
 from typing import TYPE_CHECKING, TypeVar, cast
 
-from .._errors import LimitfulError, RetryExhaustedError
+from .._errors import LimitfulError, RetryExhaustedError, describe
 from .._events import AttemptFailed, EventHub, Listener, OutcomeClass, RetryEvent
 from .._outcomes import is_job_failure, mark_job_failure
 from .._time import Clock, duration_seconds
@@ -36,14 +36,6 @@ def _set_notes(error: BaseException, notes: list[str]) -> None:
     # `add_note` raises on a frozen dataclass exception; this works on both.
     object.__setattr__(error, "__notes__", [*kept, *notes])
     object.__setattr__(error, _WRITTEN, tuple(notes))
-
-
-def _describe(error: BaseException) -> str:
-    # A broken `__repr__` must not replace the failure that is being reported.
-    try:
-        return repr(error)
-    except Exception:
-        return type(error).__name__
 
 
 async def _raise_if_cancelled(
@@ -162,7 +154,7 @@ class _Attempts:
         _set_notes(
             error,
             [
-                f"attempt {number} failed: {_describe(earlier)}"
+                f"attempt {number} failed: {describe(earlier)}"
                 for number, earlier in enumerate(self.failures[:-1], start=1)
             ],
         )

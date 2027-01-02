@@ -22,8 +22,11 @@ from limitful import (
     JobInfo,
     RetryExhaustedError,
     RetryFinished,
+    TaskFailedError,
+    capture,
 )
 from limitful._options import reset_current_job, set_current_job
+from limitful._outcomes import mark_job_failure
 from limitful.testing import EventRecorder, ManualClock, settle
 
 
@@ -375,3 +378,55 @@ async def test_the_arguments_are_freed_without_the_garbage_collector(
         assert argument() is None
     finally:
         gc.enable()
+
+
+async def submit(source: str, job_id: str, failure: Exception) -> None:
+    """A stand-in for a utility's submission: it marks the failure as a real one does."""
+    await asyncio.sleep(0)
+    mark_job_failure(failure, source=source, job_id=job_id)
+    raise failure
+
+
+def origin(outcome: object) -> tuple[str | None, str | None]:
+    assert isinstance(outcome, Err)
+    assert isinstance(outcome.error, TaskFailedError)
+    return outcome.error.source, outcome.error.job_id
+
+
+# RD-011: an attempt runs in its own task, and each caller of one failed batch still
+# learns which of its submissions failed.
+@pytest.mark.parametrize("sources", [("acc", "acc", "acc"), ("a", "b", "c")])
+async def test_each_caller_of_a_shared_failure_gets_its_own_provenance(
+    sources: tuple[str, str, str],
+) -> None:
+    shared = ValueError("batch")
+    policy = limitful.retry(on=OSError)
+
+    outcomes = await asyncio.gather(
+        *(capture(policy.run(submit, source, f"j{n}", shared)) for n, source in enumerate(sources))
+    )
+
+    assert [origin(outcome) for outcome in outcomes] == [
+        (source, f"j{n}") for n, source in enumerate(sources)
+    ]
+
+
+# RD-011: also when the shared failure arrives only after a retry.
+async def test_provenance_follows_the_last_attempt() -> None:
+    shared = ValueError("batch")
+
+    async def caller(number: int) -> object:
+        made = 0
+
+        async def fn() -> None:
+            nonlocal made
+            made += 1
+            if made == 1:
+                raise ConnectionError("first")
+            await submit("acc", f"j{number}", shared)
+
+        return await capture(limitful.retry(on=ConnectionError, delay=0).run(fn))
+
+    outcomes = await asyncio.gather(*(caller(number) for number in range(3)))
+
+    assert [origin(outcome) for outcome in outcomes] == [("acc", f"j{n}") for n in range(3)]

@@ -217,7 +217,7 @@ async def test_an_earlier_failure_with_a_broken_repr_does_not_hide_the_last() ->
         await limitful.retry(delay=0, on=(UnprintableError, ConnectionError)).run(fn)
 
     assert info.value is last
-    assert notes(last) == ["attempt 1 failed: UnprintableError"]
+    assert notes(last) == [f"attempt 1 failed: {UnprintableError.__qualname__}"]
 
 
 def test_decorating_something_that_cannot_be_called_is_refused() -> None:
