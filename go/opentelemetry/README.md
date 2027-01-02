@@ -27,9 +27,12 @@ how long they waited, run them with `observer.Do(ctx, checkout, fn)` instead of
 jobs run and wait right now, register the queue once:
 
 ```go
-err := observer.ObserveQueue(func() limitful.QueueSnapshot {
+if err := observer.ObserveQueue(func() limitful.QueueSnapshot {
 	return checkout.Snapshot().QueueSnapshot
-})
+}); err != nil {
+	fmt.Println(err)
+	return
+}
 ```
 
 Close the controllers first, so that the last events are recorded, then the observer,
