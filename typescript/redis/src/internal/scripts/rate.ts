@@ -33,7 +33,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "cae917856af7bbd179ec6639c03178e234605731",
+  "812049e4ecacce4b87f9c4594a7523237e9aa61b",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -49,18 +49,25 @@ local now = clock[1] * 1000000 + clock[2]
 
 local function text(number) return string.format('%.17g', number) end
 
+-- Longer than anyone waits, about 30 years. A longer duration would overflow
+-- the numbers here, and what is made of inf or NaN decides nothing.
+local LONGEST = 1e12
+
 -- A rule as its text says it. 'most' is the highest cost that can start at once.
 local function parse(wire)
   local part = {}
   for value in string.gmatch(wire, '[^|]+') do part[#part + 1] = value end
   local number = function(index) return tonumber(part[index]) end
+  local micros = function(index)
+    return math.min(number(index), LONGEST) * 1000
+  end
   local rule = {
     wire = wire,
-    kind = part[1], limit = number(2), per = number(3) * 1000,
+    kind = part[1], limit = number(2), per = micros(3),
     capacity = number(4), initial = number(5),
-    spacing = number(6) * 1000, smooth = part[7] == '1',
+    spacing = micros(6), smooth = part[7] == '1',
     quota = part[8], quotaCapacity = number(9), quotaInitial = number(10),
-    quotaCredits = number(11), quotaEvery = number(12) * 1000,
+    quotaCredits = number(11), quotaEvery = micros(12),
   }
   rule.perToken = rule.per / rule.limit
   rule.most = rule.kind == 'token' and rule.capacity or rule.limit
@@ -293,8 +300,11 @@ local function continueAs(old, wire, isShared)
     rule.full = now
       + (rule.capacity - math.min(open, rule.capacity)) * rule.perToken
     -- A bucket hands over its tokens, so its starts are paid for already.
+    -- Merged starts can add up to far more than the bucket ever lacked, so at
+    -- most it begins empty, as in memory.
     if old.kind ~= 'token' then
-      rule.full = math.max(rule.full, refilledAt(rule))
+      local empty = now + rule.capacity * rule.perToken
+      rule.full = math.max(rule.full, math.min(refilledAt(rule), empty))
     end
   else
     local spent = old.kind == 'token' and old.capacity - open or old.used
