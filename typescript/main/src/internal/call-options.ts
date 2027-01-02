@@ -6,7 +6,10 @@ import type { CallOptions, StartDeadline } from "../controller.js";
  */
 export function invalidCallOptions(
   options: CallOptions,
-  rules: Readonly<{ maxCost: number | undefined }>,
+  rules: Readonly<{
+    maxCost: number | undefined;
+    maxCostReason?: string | undefined;
+  }>,
 ): string | undefined {
   const { cost, id, priority, signal, startDeadline } = options;
   if (id !== undefined && (typeof id !== "string" || id === "")) {
@@ -28,7 +31,7 @@ export function invalidCallOptions(
   if (signal !== undefined && !isSignal(signal)) {
     return "signal must be an AbortSignal, such as the signal of an AbortController.";
   }
-  return cost === undefined ? undefined : invalidCost(cost, rules.maxCost);
+  return cost === undefined ? undefined : invalidCost(cost, rules);
 }
 
 /** Checks the shape, since a signal may come from another realm or a polyfill. */
@@ -40,7 +43,7 @@ export const isSignal = (value: unknown): value is AbortSignal =>
 
 function invalidCost(
   cost: number,
-  maxCost: number | undefined,
+  { maxCost, maxCostReason }: Parameters<typeof invalidCallOptions>[1],
 ): string | undefined {
   if (maxCost === undefined) {
     return "cost is not supported here: this limit counts running tasks, and each call counts as one.";
@@ -48,9 +51,9 @@ function invalidCost(
   if (!Number.isSafeInteger(cost) || cost < 1) {
     return `cost must be a whole number of at least 1. Received ${String(cost)}.`;
   }
-  return cost > maxCost
-    ? `cost ${cost} can never start: the most this controller can spend at once is ${maxCost}.`
-    : undefined;
+  if (cost <= maxCost) return undefined;
+  const reason = `cost ${cost} can never start: the most this controller can spend at once is ${maxCost}.`;
+  return maxCostReason === undefined ? reason : `${reason} ${maxCostReason}`;
 }
 
 /** Reads every option once, so that later changes to the object have no effect. */

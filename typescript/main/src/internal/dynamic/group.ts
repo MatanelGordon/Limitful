@@ -86,6 +86,7 @@ export class Group {
       scheduler,
       lane: 0,
       maxCost: limit.maxCost?.(),
+      maxCostReason: limit.maxCostReason?.(),
     };
     this.touch();
   }

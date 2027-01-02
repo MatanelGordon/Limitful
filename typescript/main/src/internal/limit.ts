@@ -20,6 +20,8 @@ export type Limit = Readonly<{
   adaptive?: AdaptiveLimit | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
   maxCost?: (() => number) | undefined;
+  /** Added to the refusal of a call that costs more than `maxCost`. */
+  maxCostReason?: (() => string | undefined) | undefined;
   /** When a new limit would allow nothing that this one does not. Left out if that is always so. */
   freshAt?: ((now: number) => number) | undefined;
   /** Left out if the lanes are independent. With a scope, they never are. */
