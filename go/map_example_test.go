@@ -69,3 +69,43 @@ func ExampleMap_ordered() {
 	fmt.Println(lengths)
 	// Output: [3 5 6]
 }
+
+// An input that waits, such as a channel, has to be let go before the loop is
+// left: the loop ends only when the input has. Here one context does that for
+// the input and the calls. A deferred stop alone would come too late.
+func ExampleMap_channel() {
+	c, err := limitful.NewRateController(2)
+	if err != nil {
+		panic(err)
+	}
+	defer c.Close(limitful.Drain)
+
+	orders := make(chan int, 3) // never closed
+	orders <- 20
+	orders <- 150
+	orders <- 35
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	incoming := func(yield func(int) bool) {
+		for {
+			select {
+			case order := <-orders:
+				if !yield(order) {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	isLarge := func(_ context.Context, order int) (bool, error) { return order > 100, nil }
+	for r := range limitful.Map(ctx, c, 2, incoming, isLarge) {
+		if r.Err != nil || r.Value {
+			fmt.Println("stopped at", r.Input, r.Err)
+			stop() // before leaving the loop
+			break
+		}
+	}
+	// Output: stopped at 150 <nil>
+}

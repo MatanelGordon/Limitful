@@ -29,9 +29,10 @@ type MapResult[I, O any] struct {
 //
 // Every input that is read yields exactly one result unless the loop stops
 // early. A refusal such as [ErrQueueFull] is the result of that input alone.
-// When ctx ends, the calls in progress and all remaining inputs yield
-// [ErrCancelled], so a loop that collects errors cannot mistake a partial run
-// for a complete one. Break out of the loop if inputs has no end.
+// When ctx ends, the calls in progress yield [ErrCancelled], and every remaining
+// input is still read and yields it too, so a loop that collects errors cannot
+// mistake a partial run for a complete one. Break out of the loop if inputs has
+// no end.
 //
 // Leaving the loop early, by break, return or panic, cancels every outstanding
 // call. The loop statement finishes once those calls have returned and inputs
@@ -39,10 +40,18 @@ type MapResult[I, O any] struct {
 // call; the controller's Close waits for it.
 //
 // Map reads inputs on another goroutine, one input at a time, and cannot
-// interrupt it. If inputs can block, let it watch a context of its own that
-// ends with the loop. If inputs panics, the results of the inputs read so far
-// are followed by a last one with a zero Input and an [ErrContractViolation]
-// that wraps the [*PanicError].
+// interrupt it. An input that can wait, such as a channel, must return when a
+// context ends. That context has to end with ctx, and has to be cancelled before
+// the loop is left: a deferred cancel runs only after the loop has ended, and
+// the loop waits for inputs. The channel example shows how. A panic in the loop
+// body skips such a cancel, so it stays stuck until inputs returns.
+//
+// If inputs panics, the results of the inputs read so far are followed by a last
+// one with a zero Input and an [ErrContractViolation] that wraps the
+// [*PanicError].
+//
+// Do not use c inside fn, for a nested Map or any other call: once the outer
+// calls hold every slot of c, the inner ones wait for them until ctx ends.
 //
 // Map panics if workers is less than one. Any nil argument yields a single
 // result with [ErrInvalidConfig] and reads no input.

@@ -19,7 +19,7 @@ const (
 	// or WorkerID where one applies.
 	Failed
 	// CallCoalesced reports a call that joined another call's job: JobID is the
-	// shared job.
+	// shared job. It can arrive after that job's ItemComplete.
 	CallCoalesced
 	// CreditsSpent reports credits taken by a start: JobID, Size and Current.
 	CreditsSpent
