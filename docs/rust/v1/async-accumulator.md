@@ -536,6 +536,9 @@ impl Inventory {
   is never retried and never changes an outcome already delivered. Disposal
   (`closed()`) waits for pending compensation
   ([D-188](../../decisions.md#d-188-accumulator-compensation-runs-once-per-affected-batch)).
+  One call can still start afterwards: a result that reached its `Submit` is
+  compensated when that future is dropped without having read it, also after
+  `closed()` resolved. Finish or drop every `Submit` before the process ends.
 
 ## Options and defaults
 

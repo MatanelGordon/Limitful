@@ -462,6 +462,12 @@ impl<I, T, E> AsyncAccumulator<I, T, E> {
     /// Resolves once the accumulator is closed: nothing is queued, every batch
     /// function has returned and every compensation call has finished.
     ///
+    /// One call can still come afterwards. A result that has reached its
+    /// [`Submit`] is its caller's; if that future is dropped without having
+    /// been polled again, nobody read the result and its compensation starts
+    /// at that moment, also after this has resolved. Finish or drop every
+    /// `Submit` first if the process ends after `closed`.
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops the wait and nothing else.
