@@ -192,9 +192,7 @@ describe("async context of a task", () => {
       ),
     );
     await Promise.all(
-      probes.map((probe, index) =>
-        request.run(String(ids[index]), () => probe.refresh()),
-      ),
+      ids.map((id, index) => request.run(id, () => probes[index]?.refresh())),
     );
     await vi.waitFor(() => expect(seen.length).toBeGreaterThan(12));
     await scheduler.close();
