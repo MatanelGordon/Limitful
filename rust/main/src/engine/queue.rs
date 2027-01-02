@@ -71,6 +71,48 @@ impl Queue {
     }
 }
 
+/// Callers waiting outside a full queue, in the order they arrived.
+#[derive(Debug, Clone)]
+pub(super) struct Room<K = u64>(std::collections::VecDeque<K>);
+
+impl<K> Default for Room<K> {
+    fn default() -> Self {
+        Self(std::collections::VecDeque::new())
+    }
+}
+
+impl<K: Ord + Copy> Room<K> {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The caller that arrived first.
+    pub(super) fn first(&self) -> Option<K> {
+        self.0.front().copied()
+    }
+
+    /// Adds a caller. Numbers rise with the time of arrival.
+    pub(super) fn push(&mut self, caller: K) {
+        self.0.push_back(caller);
+    }
+
+    /// Removes a caller. Returns whether it was waiting.
+    pub(super) fn remove(&mut self, caller: K) -> bool {
+        let before = self.0.len();
+        self.0.retain(|each| *each != caller);
+        self.0.len() < before
+    }
+
+    /// Every caller, the first to arrive first.
+    pub(super) fn iter(&self) -> impl Iterator<Item = K> + '_ {
+        self.0.iter().copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,8 +154,10 @@ mod tests {
         assert_eq!(order.iter().position(|&seq| seq == 1), Some(8));
     }
 
+    // JO-011: a job that leaves does not make the ones behind it wait again.
+    // The next oldest job was overtaken by the same eight starts
     #[test]
-    fn removing_the_oldest_job_resets_the_count() {
+    fn removing_the_oldest_job_keeps_the_count() {
         let mut queue = Queue::default();
         queue.push(1, 0);
         queue.push(2, 0);
@@ -125,6 +169,102 @@ mod tests {
         }
         assert!(queue.remove(1));
         assert!(!queue.remove(1));
-        assert_eq!(queue.head(), Some(11));
+        assert_eq!(queue.head(), Some(2));
+        assert_eq!(queue.pop(), Some(2));
+        assert_eq!(queue.head(), Some(11), "and the count starts again");
+    }
+
+    // JO-011: only the starts since a job was queued count against it
+    #[test]
+    fn a_new_oldest_job_counts_from_its_own_arrival() {
+        let mut queue = Queue::default();
+        queue.push(1, 0);
+        for seq in 2..=6 {
+            queue.push(seq, 9);
+        }
+        for _ in 0..5 {
+            queue.pop();
+        }
+        queue.push(7, 0); // queued after those five starts
+        assert!(queue.remove(1));
+        for seq in 8..=20 {
+            queue.push(seq, 9);
+        }
+        let order = drain(&mut queue);
+        assert_eq!(order.iter().position(|&seq| seq == 7), Some(8));
+    }
+
+    /// A caller's number that counts how often it is compared.
+    #[derive(Clone, Copy)]
+    struct Counted(u64);
+
+    thread_local! {
+        static COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    impl Counted {
+        fn count() {
+            COMPARISONS.with(|count| count.set(count.get() + 1));
+        }
+    }
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            Self::count();
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Counted {}
+
+    impl PartialOrd for Counted {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Counted {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            Self::count();
+            self.0.cmp(&other.0)
+        }
+    }
+
+    // QA-020 at scale (D-166): a caller that leaves the waiting room costs the
+    // logarithm of its size, not a walk through it, whatever the order
+    #[test]
+    fn leaving_the_waiting_room_does_not_walk_it() {
+        const CALLERS: u64 = 4096;
+        let mut room = Room::default();
+        for caller in 0..CALLERS {
+            room.push(Counted(caller));
+        }
+        COMPARISONS.with(|count| count.set(0));
+        // 2053 has no factor in common with 4096, so this visits every caller
+        // once, far from the front and from each other.
+        for caller in (0..CALLERS).map(|n| n * 2053 % CALLERS) {
+            assert!(room.remove(Counted(caller)));
+        }
+        assert!(room.is_empty());
+        let each = COMPARISONS.with(std::cell::Cell::get) / CALLERS;
+        assert!(
+            each <= 64,
+            "{each} comparisons for each of {CALLERS} callers"
+        );
+    }
+
+    // QA-005: callers leave the waiting room in the order they arrived
+    #[test]
+    fn the_waiting_room_is_first_in_first_out() {
+        let mut room = Room::default();
+        for caller in [3_u64, 5, 8, 13] {
+            room.push(caller);
+        }
+        assert!(room.remove(5) && !room.remove(5));
+        assert_eq!((room.first(), room.len()), (Some(3), 3));
+        assert_eq!(room.iter().collect::<Vec<_>>(), [3, 8, 13]);
+        let taken = std::mem::take(&mut room);
+        assert_eq!(taken.iter().collect::<Vec<_>>(), [3, 8, 13]);
+        assert!(room.is_empty());
     }
 }

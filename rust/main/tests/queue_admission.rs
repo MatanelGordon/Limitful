@@ -3,15 +3,15 @@
 
 mod common;
 
-use std::{pin::pin, time::Duration};
+use std::{pin::pin, task::Poll, time::Duration};
 
 use common::{
     Held, LateClock, Log, MS, forever, hold, must_not_run, ok, record, runtime, settle, was_queued,
 };
 use futures::{future::join_all, poll};
 use limitful::{
-    CancelStage, CancellationToken, Error, JobOptions, ManualClock, Overflow, RateBuilder,
-    RateController, Shutdown, TimeoutStage,
+    CancelStage, CancellationToken, Clock, Error, JobOptions, ManualClock, Overflow, RateBuilder,
+    RateController, Shutdown, StartDeadline, TimeoutStage,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -83,6 +83,39 @@ async fn waiting_callers_are_bounded_and_get_in() {
         let empty = limit.snapshot();
         assert_eq!((empty.queued, empty.waiting_for_queue), (0, 0));
     }
+}
+
+// QA-004: room made when a refused submission removed its cancelled twin goes to
+// the caller that waits for it
+#[tokio::test]
+async fn room_made_by_a_refused_submission_is_used() {
+    let clock = LateClock::new();
+    let limit = one_slot()
+        .max_queued(2)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let charge = limit.wrap(|_: u32| ok()).deduplicate_by(u32::to_string);
+    let mut ahead = pin!(limit.run(ok()));
+    assert!(poll!(ahead.as_mut()).is_pending());
+    let token = CancellationToken::new();
+    let mut twin = pin!(charge.call_with(7, JobOptions::new().cancellation(token.clone())));
+    assert!(poll!(twin.as_mut()).is_pending());
+    let mut waiter = pin!(limit.run(ok()));
+    assert!(poll!(waiter.as_mut()).is_pending());
+    token.cancel();
+    let past = StartDeadline::at(clock.now() - SECOND);
+    let refused = charge.call_with(7, JobOptions::new().deadline(past)).await;
+    assert_eq!(refused, Err(Error::DeadlineUnreachable));
+    let now = limit.snapshot();
+    assert_eq!((now.queued, now.waiting_for_queue), (2, 0));
+    clock.jump(SECOND + MS); // longer than a caller may wait for room
+    held.finish(()).await;
+    ahead.await.unwrap();
+    assert_eq!(poll!(waiter.as_mut()), Poll::Ready(Ok(())));
 }
 
 // QA-020: unbounded waiting takes any number of callers, and the snapshot shows them

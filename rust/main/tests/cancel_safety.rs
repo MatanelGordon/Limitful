@@ -5,11 +5,15 @@ mod common;
 
 use std::{
     convert::Infallible,
-    future::{Pending, Ready},
+    future::{Future, Pending, Ready},
+    pin::Pin,
     rc::Rc,
+    sync::{Arc, Mutex, mpsc},
+    task::{Context, Wake, Waker},
+    time::Duration,
 };
 
-use common::{Log, hold, ok, record};
+use common::{Log, forever, hold, ok, record};
 use futures::poll;
 use limitful::{
     CancelCause, CancelStage, Controlled, Controller, ControllerEvent, Error, JobHandle,
@@ -150,6 +154,40 @@ async fn a_listener_whose_destructor_panics_is_isolated() {
     let events = record(&limit);
     limit.run(ok()).await.unwrap();
     assert_eq!(events.outcomes().len(), 1, "events are still delivered");
+}
+
+/// A waker that owns a task, as in an executor whose tasks live in their wakers.
+struct Owner<F>(#[allow(dead_code)] Mutex<Option<Pin<Box<F>>>>);
+
+impl<F: Send + 'static> Wake for Owner<F> {
+    fn wake(self: Arc<Self>) {}
+}
+
+// INV-12 for wakers: a waker is the caller's code, so it is cloned and dropped
+// with no lock held. Here dropping the replaced waker ends another job of the
+// same controller, which starts this one
+#[test]
+fn a_replaced_waker_is_dropped_without_a_lock() {
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let limit = RateController::builder(1).build().unwrap();
+        let noop = Waker::noop();
+        let mut running = Box::pin(limit.run(forever()));
+        let first = running.as_mut().poll(&mut Context::from_waker(noop));
+        assert!(first.is_pending());
+        let mut queued = Box::pin(limit.run(forever()));
+        {
+            let owner = Waker::from(Arc::new(Owner(Mutex::new(Some(running)))));
+            let waiting = queued.as_mut().poll(&mut Context::from_waker(&owner));
+            assert!(waiting.is_pending());
+        }
+        // Drops the old waker, and with it the running job: `queued` may start.
+        let _ = queued.as_mut().poll(&mut Context::from_waker(noop));
+        done.send(limit.snapshot().in_flight).ok();
+    });
+    // A lock held across the drop stops the thread for good.
+    let in_flight = finished.recv_timeout(Duration::from_secs(5));
+    assert_eq!(in_flight, Ok(1), "the thread is deadlocked");
 }
 
 #[tokio::test]
