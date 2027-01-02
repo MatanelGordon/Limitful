@@ -90,7 +90,9 @@ an opaque account id first, and limit on that id.
   then use the group it made. This is why it must be quick. If it panics, the
   panic reaches the caller that triggered it (`run(..).await`, or `spawn`
   itself, which submits at once), nothing is created or evicted, and the
-  waiting submissions ask again.
+  waiting submissions ask again. Callers that had joined a
+  [shared call](./controller.md#coalesce-concurrent-identical-calls) for that
+  submission get the panic too, as for a panic in the work.
 - `configure_group` may use the controller for other keys, and that may create
   their groups. Work for a key that is still being configured is refused with
   `InvalidGroupConfiguration` instead of waiting for it. Inside it,
