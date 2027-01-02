@@ -216,7 +216,9 @@ async fn main() -> Result<(), limitful::ConfigError> {
 
 By default only your own failure, `Error::Task`, is repeated. A cancellation
 is never retried. When no attempt is left, the result is
-`Error::RetryExhausted` with the error of every attempt, oldest first.
+`Error::RetryExhausted` with the error of every attempt in `errors`, oldest
+first. Its `ended_by` is `Some` when a deadline or a closed controller ended
+the retrying early.
 
 ### `DynamicGroupController`: a limit per tenant
 

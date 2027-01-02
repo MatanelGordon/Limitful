@@ -27,6 +27,10 @@ pub enum CancelStage {
     /// Before the job entered the queue: its token had already fired when it
     /// was submitted, or its caller was waiting for room in a full queue. The
     /// work never started.
+    ///
+    /// From [`Retry`](crate::Retry) it also stands for a token that fired
+    /// before the first attempt or during a wait between attempts, while every
+    /// attempt so far had been refused.
     PreAdmission,
     /// In the queue. The work never started.
     Queued,
@@ -63,6 +67,11 @@ pub enum CancelStage {
 pub enum TimeoutStage {
     /// The `pre_admission_timeout` passed while the caller waited for room in
     /// a full queue. The job never entered the queue.
+    ///
+    /// [`Retry`](crate::Retry) returns it too, with no queue and no such
+    /// timeout involved: the timer of a wait between two attempts fired after
+    /// the caller's deadline, so the next attempt was never made. Its message
+    /// still reads "timed out waiting for room in the queue".
     PreAdmission,
     /// The `queue_wait_timeout` passed in the queue, or the job's start
     /// deadline passed before it could start. The work never started.
@@ -170,12 +179,36 @@ pub enum Error<E> {
         error: Arc<E>,
     },
     /// Retrying ended after these failures: no attempt was left,
-    /// [`Retry`](crate::Retry) declined to repeat the last one, or a refusal or a
-    /// deadline ended it after an attempt may have run.
+    /// [`Retry`](crate::Retry) declined to repeat the last one, or a deadline
+    /// or a refusal that is never repeated ended it after an attempt may have
+    /// run.
+    ///
+    /// Its message counts the attempts and says what ended them early, and its
+    /// [`source`](std::error::Error::source) is the error of the last attempt.
+    ///
+    /// ```
+    /// use limitful::Error;
+    ///
+    /// // One attempt failed, and the next wait would have ended after the deadline.
+    /// let late = Error::RetryExhausted {
+    ///     errors: vec![Error::Task("gateway unavailable")],
+    ///     ended_by: Some(Box::new(Error::DeadlineUnreachable)),
+    /// };
+    /// assert_eq!(
+    ///     late.to_string(),
+    ///     "gave up after 1 attempt: the start deadline cannot be met"
+    /// );
+    /// ```
     RetryExhausted {
-        /// One error per attempt, oldest first. A deadline that ended retrying
-        /// between two attempts is one more at the end.
+        /// One error per attempt, oldest first, so its length is the number of
+        /// attempts that were made. An attempt that `ended_by` refused is not
+        /// among them: it never started.
         errors: Vec<Error<E>>,
+        /// What ended retrying early, between two attempts or by refusing the
+        /// next one: the caller's deadline, a closed controller, or another
+        /// refusal that is never repeated. `None` when no attempt was left or
+        /// the last failure was declined.
+        ended_by: Option<Box<Error<E>>>,
     },
     /// Your work returned an error.
     Task(E),
@@ -194,7 +227,8 @@ impl<E> Error<E> {
     /// This is about one job. The result of a retried operation is a rejection
     /// only if no attempt started: once one may have run,
     /// [`Retry`](crate::Retry) returns [`RetryExhausted`](Self::RetryExhausted)
-    /// or [`Cancelled`](Self::Cancelled) instead, and neither is one.
+    /// or [`Cancelled`](Self::Cancelled) instead, and neither is one. After
+    /// [`flatten`](Error::flatten) it is about the inner job only.
     ///
     /// # Examples
     ///
@@ -247,8 +281,9 @@ impl<E> Error<E> {
                 Error::InvalidGroupConfiguration { group, reason }
             }
             Self::BatchFailed { batch_id, error } => map(TaskError::Batch { batch_id, error }),
-            Self::RetryExhausted { errors } => Error::RetryExhausted {
+            Self::RetryExhausted { errors, ended_by } => Error::RetryExhausted {
                 errors: errors.into_iter().map(|e| e.map_task(map)).collect(),
+                ended_by: ended_by.map(|ending| Box::new(ending.map_task(map))),
             },
             Self::Task(error) => map(TaskError::Own(error)),
         }
@@ -295,6 +330,15 @@ impl<E> Error<Error<E>> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # What a flattened refusal says
+    ///
+    /// The flattened error speaks for the inner job. A refusal of the inner
+    /// controller stays a refusal, and [`is_rejection`](Error::is_rejection)
+    /// is `true` for it, although the outer job had started by then. Flatten
+    /// only where the outer job does nothing but call the inner controller, as
+    /// above. If it does work of its own first, match the nested error before
+    /// you flatten it.
     #[must_use]
     pub fn flatten(self) -> Error<E> {
         self.map_task(&mut |error| match error {
@@ -341,11 +385,16 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
                 write!(f, "invalid configuration for group {group:?}: {reason}")
             }
             Self::BatchFailed { batch_id, error } => write!(f, "batch {batch_id} failed: {error}"),
-            Self::RetryExhausted { errors } => {
-                write!(f, "all {} attempts failed", errors.len())?;
-                match errors.last() {
-                    Some(last) => write!(f, "; the last: {last}"),
-                    None => Ok(()),
+            // It counts attempts only, and does not repeat the last attempt's
+            // error, which `source` returns.
+            Self::RetryExhausted { errors, ended_by } => {
+                let attempts = errors.len();
+                let plural = if attempts == 1 { "" } else { "s" };
+                match ended_by {
+                    Some(ending) => {
+                        write!(f, "gave up after {attempts} attempt{plural}: {ending}")
+                    }
+                    None => write!(f, "failed after {attempts} attempt{plural}"),
                 }
             }
             Self::Task(error) => write!(f, "the task failed: {error}"),
@@ -358,7 +407,9 @@ impl<E: StdError + 'static> StdError for Error<E> {
         match self {
             Self::Task(error) => Some(error),
             Self::BatchFailed { error, .. } => Some(error.as_ref()),
-            Self::RetryExhausted { errors } => {
+            // The last attempt's error is the cause, also when `ended_by`
+            // says what came after it.
+            Self::RetryExhausted { errors, .. } => {
                 errors.last().map(|last| last as &(dyn StdError + 'static))
             }
             _ => None,
