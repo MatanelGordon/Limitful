@@ -63,7 +63,7 @@ RECOVERY: dict[str, tuple[float, dict[str, Any]]] = {
             "strategy": FixedWindow(),
             "smooth": True,
             "adaptive": adaptive_policy(
-                lambda state, sample: (state, Keep()), initial=None, evaluate_every=30.0
+                lambda state, sample: (state, Keep("steady")), initial=None, evaluate_every=30.0
             ),
         },
     ),

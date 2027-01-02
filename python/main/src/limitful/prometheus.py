@@ -7,10 +7,10 @@ a scrape reads only that copy.
 
 import asyncio
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Protocol
+from typing import Protocol, cast
 
 try:
     from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
@@ -70,11 +70,31 @@ def _count(source: object, field: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
+def _parts(snapshot: object) -> tuple[object, ...]:
+    """The group snapshots of a grouped snapshot, else the snapshot itself."""
+    groups: object = getattr(snapshot, "groups", None)
+    if isinstance(groups, Mapping):
+        return tuple(cast("Mapping[object, object]", groups).values())
+    return (snapshot,)
+
+
+def _sum(sources: Iterable[object], field: str) -> int | None:
+    """`field` added over `sources`, or `None` unless every one of them has it."""
+    found: list[int] = []
+    for source in sources:
+        value = _count(source, field)
+        if value is None:
+            return None
+        found.append(value)
+    return sum(found) if found else None
+
+
 def _read(name: str, snapshot: object, taken_at: float) -> _Reading:
-    totals: object = getattr(snapshot, "totals", None)
+    parts = _parts(snapshot)
+    totals = tuple(getattr(part, "totals", None) for part in parts)
     outcomes: list[tuple[str, int]] = []
     for field, label in _OUTCOMES:
-        value = _count(totals, field)
+        value = _sum(totals, field)
         if value is not None:
             outcomes.append((label, value))
     limit = _count(snapshot, "effective_concurrency")
@@ -82,8 +102,8 @@ def _read(name: str, snapshot: object, taken_at: float) -> _Reading:
         name=name,
         taken_at=taken_at,
         in_flight=_count(snapshot, "in_flight"),
-        queued=_count(snapshot, "queued"),
-        waiting=_count(snapshot, "waiting_for_queue"),
+        queued=_sum(parts, "queued"),
+        waiting=_sum(parts, "waiting_for_queue"),
         effective_limit=_count(snapshot, "effective_limit") if limit is None else limit,
         outcomes=tuple(outcomes),
     )
