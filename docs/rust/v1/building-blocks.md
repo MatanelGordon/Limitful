@@ -6,7 +6,9 @@ is used. Users never see any of it: no public signature names an Asyncband
 type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 
 > **Status:** describes `rust/main/src` as built. Core uses one Asyncband
-> module, `completion`. The two examples below compile against Asyncband 0.8.1
+> module, `completion`, in four places: the `closed()` of a controller, of a
+> dynamic group controller and of an accumulator, and the outcome of a shared
+> job. The two examples below compile against Asyncband 0.8.1
 > in the [documentation harness](./_dx-harness/README.md).
 
 ## What carries each guarantee
@@ -22,11 +24,18 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | Stage timeouts, start deadlines, the grace period, sampling | One timer task per engine, started when something becomes due | `engine/timer.rs` |
 | One winner between a start, a timeout and a cancellation | Every change of a job's phase happens under the engine's lock | `engine/ticket.rs` |
 | `close(mode)` | A lifecycle state in the engine | `engine/schedule.rs` |
-| `closed()` | Asyncband `completion` | `engine/mod.rs` |
+| `closed()` | Asyncband `completion` | `engine/mod.rs`, `dynamic/registry.rs`, `accumulator/core.rs` |
 | One outcome for every caller of a shared job | Asyncband `completion`, plus Limitful's map of jobs in flight | `shared.rs` |
 | `JobHandle`: one answer, and a panic raised again | tokio's `JoinHandle` | `spawn.rs` |
 | Cancellation | tokio-util's `CancellationToken` | `run.rs`, `spawn.rs`, `shared.rs` |
 | Events in commit order, one listener call at a time | A queue of pending events per utility | `events.rs` |
+| One limit per key, and a bound on the keys | A map of child engines behind one read-write lock; a key that is being created holds one of the `max_active_groups` places | `dynamic/registry.rs`, `dynamic/creation.rs` |
+| A group with work is never evicted | Only a group with nothing queued, running or waiting, for the whole time to live, may leave, and only when a new key needs its place | `dynamic/registry.rs` |
+| `global_concurrency` across groups | The shared ceiling, one for all child engines | `engine/ceiling.rs` |
+| A batch never exceeds its size or weight bound | A pure function chooses the items of the next batch from the queue and the stored weights | `accumulator/plan.rs` |
+| `max_concurrent_batches` | A count of running batches, under the accumulator's lock | `accumulator/state.rs`, `accumulator/batching.rs` |
+| One result for each caller of a batch | One cell per item, settled once under the accumulator's lock | `accumulator/submit.rs`, `accumulator/correlate.rs` |
+| The accumulation window and the accumulator's timeouts | One timer task per accumulator, started when something becomes due | `accumulator/timer.rs` |
 
 Limitful needs tokio for timers and `spawn`
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
@@ -123,6 +132,44 @@ async fn closed_resolves_for_early_and_late_waiters() {
     assert!(closed.wait().await.is_ok()); // a late waiter
 }
 ```
+
+## Dynamic groups
+
+A `DynamicGroupController` owns no queue and no slots of its own. Each group is
+an engine like the one behind a `RateController` or a `ThroughputController`,
+created from the policy `configure_group` returns. The groups live in a map
+behind one read-write lock, which is taken before an engine's lock and never
+after one. `configure_group`, listeners, clocks and a key's `Display` are all
+called without it.
+
+Creating a group reserves one of the `max_active_groups` places first, so two
+first jobs for one key create one group, and the bound holds while
+`configure_group` runs. There is no eviction timer: when a new key finds every
+place taken, the group that has been idle longest, and for at least the time to
+live, makes room. If none qualifies, the new key is refused
+([D-122](../../decisions.md#d-122-eviction-never-discards-live-work)).
+
+`global_concurrency` is the shared ceiling of the table above, handed to every
+child engine. `close(mode)` closes every child, and `closed()` is a
+`completion` that resolves when the last child has closed.
+
+## Batches
+
+An `AsyncAccumulator` keeps its queue, its running batches and its due times
+behind one `std::sync::Mutex`, like an engine, and runs nothing of the caller's
+while holding it. A batch closes on its size or weight bound, on its window, on
+`flush()` or on a drain. Which items it takes is decided by a pure function
+over the queue, so a batch cannot exceed its bound by construction, except one
+over-max item running alone under `OverMaxPolicy::RunAlone`.
+
+Each batch runs as a tokio task on the runtime of the latest submission: it
+waits for the injected controller if there is one, calls the batch function
+once, matches the results to the inputs, and calls the compensation function
+for the items whose callers did not receive a result. Every item has a cell of
+its own for its outcome, so one caller leaving never touches the batch or the
+other callers. `closed()` is again a `completion`; it resolves when nothing is
+queued, every batch function has returned and every compensation call has
+finished.
 
 ## Shared outcomes
 
