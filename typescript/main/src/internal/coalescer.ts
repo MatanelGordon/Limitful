@@ -12,6 +12,7 @@ type Caller = {
   readonly settle: (outcome: JobOutcome) => void;
   /** Stops waiting because its signal aborted. */
   readonly leave: (reason: unknown) => void;
+  readonly onStart: (() => void) | undefined;
   deadline: TimeEntry | undefined;
 };
 
@@ -34,6 +35,8 @@ export type SharedCall = Readonly<{
   ) => JobRequest;
   /** Called once this call occupies no queue position. */
   onLeftQueue?: (() => void) | undefined;
+  /** Called when the shared job starts, or at once if it runs already. */
+  onStart?: (() => void) | undefined;
   settle: (outcome: JobOutcome) => void;
 }>;
 
@@ -68,6 +71,7 @@ export class Coalescer {
       callId: call.id,
     }));
     call.onLeftQueue?.();
+    if (shared.job.stage === "executing") call.onStart?.();
   }
 
   #refusal(
@@ -95,6 +99,7 @@ export class Coalescer {
           call.onLeftQueue?.();
           for (const caller of callers) {
             scheduler.timers.remove(caller.deadline);
+            caller.onStart?.();
           }
         },
         onSettle: (outcome) => {
@@ -127,6 +132,7 @@ export class Coalescer {
       signal,
       settle: call.settle,
       leave: (reason) => this.#leave(shared, caller, call, reason),
+      onStart: call.onStart,
       deadline: undefined,
     };
     shared.callers.add(caller);

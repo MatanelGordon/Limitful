@@ -1,8 +1,7 @@
 import type {
   CloseOptions,
-  ControlledFunction,
   ControllerState,
-  Task,
+  TaskContext,
 } from "./controller.js";
 import type { Duration } from "./duration.js";
 import {
@@ -28,7 +27,9 @@ import {
   createStarter,
   requireQueueFor,
 } from "./internal/retry/starter.js";
+import { SharedSignals } from "./internal/shared-signals.js";
 import { type TimeEntry, TimeQueue } from "./internal/time-queue.js";
+import { unfinishedWork } from "./internal/unfinished-work.js";
 import {
   optionalDuration,
   requireFunction,
@@ -44,12 +45,14 @@ import {
   toLimitfulPromise,
 } from "./result.js";
 import type {
-  LimitfulTask,
+  AnyControlledFunction,
+  ControlledParts,
   RetryCallOptions,
   RetryError,
   RetryEvent,
+  RetryFailure,
   RetryOptions,
-  TaskThrewError,
+  RetryValue,
 } from "./retry.js";
 
 /** `waiting` means between two attempts. The last three are final. */
@@ -103,6 +106,7 @@ export type DeferredRetryQueueOptions<
     /**
      * How long running attempts may continue after `close()` before their signals abort.
      * Without it, `cancel-pending` aborts them at once and `drain` lets every job finish.
+     * The same happens if the clock fails. The error then goes to `onListenerError`.
      */
     gracefulShutdownPeriod?: Duration | undefined;
   }>;
@@ -159,6 +163,8 @@ export interface DeferredRetryQueue<
 
 type Entry = {
   status: DeferredRetryStatus;
+  /** The function runs. False while an attempt waits in the queue of a controller. */
+  isRunning: boolean;
   attempts: number;
   reason: CancellationReason;
   readonly abort: AbortController;
@@ -173,26 +179,30 @@ type Entry = {
  * not limit how many attempts run at the same time. Pass a function wrapped by
  * a controller for that.
  */
-export function createDeferredRetryQueue<
-  Input extends object,
-  Value,
-  Failure extends object,
->(
-  task: ControlledFunction<Input, Value, Failure, never>,
-  options?: DeferredRetryQueueOptions<Input, Value, Failure>,
-): DeferredRetryQueue<Input, Value, Failure>;
-export function createDeferredRetryQueue<
-  Input extends object,
-  Value,
-  Failure extends object,
->(
-  task: LimitfulTask<Input, Value, Failure>,
-  options?: DeferredRetryQueueOptions<Input, Value, Failure | TaskThrewError>,
-): DeferredRetryQueue<Input, Value, Failure | TaskThrewError>;
-export function createDeferredRetryQueue<Input extends object, Value>(
-  task: Task<Input, Value>,
-  options?: DeferredRetryQueueOptions<Input, Awaited<Value>, TaskThrewError>,
-): DeferredRetryQueue<Input, Awaited<Value>, TaskThrewError>;
+export function createDeferredRetryQueue<Fn extends AnyControlledFunction>(
+  task: Fn,
+  options?: DeferredRetryQueueOptions<
+    ControlledParts<Fn>["input"],
+    ControlledParts<Fn>["value"],
+    ControlledParts<Fn>["failure"]
+  >,
+): DeferredRetryQueue<
+  ControlledParts<Fn>["input"],
+  ControlledParts<Fn>["value"],
+  ControlledParts<Fn>["failure"]
+>;
+export function createDeferredRetryQueue<Input extends object, Returned>(
+  task: (input: Readonly<Input>, context: TaskContext) => Returned,
+  options?: DeferredRetryQueueOptions<
+    Input,
+    RetryValue<Awaited<Returned>>,
+    RetryFailure<Awaited<Returned>>
+  >,
+): DeferredRetryQueue<
+  Input,
+  RetryValue<Awaited<Returned>>,
+  RetryFailure<Awaited<Returned>>
+>;
 export function createDeferredRetryQueue(
   task: (input: never, second: never) => unknown,
   options: DeferredRetryQueueOptions<never, never, never> = {},
@@ -205,7 +215,7 @@ export function createDeferredRetryQueue(
     "maxQueued",
     options.maxQueued ?? DEFAULT_MAX_QUEUED,
   );
-  const period = optionalDuration(
+  let period = optionalDuration(
     "gracefulShutdownPeriod",
     options.gracefulShutdownPeriod,
   );
@@ -227,9 +237,14 @@ export function createDeferredRetryQueue(
     try {
       timers.runDue();
     } catch (cause) {
-      // The clock threw. Without it, nothing says when a waiting job is due.
+      // The clock threw. Without it, nothing says when anything is due.
+      timers.clear();
       for (const entry of entries) entry.failWait?.(cause);
+      if (isPeriodRunning) goOnWithoutPeriod(cause);
     }
+  });
+  const signals = new SharedSignals<Entry>((cancelled) => {
+    for (const entry of cancelled) cancel(entry, "caller");
   });
   const closed = deferResult<void, never>();
   const totals = {
@@ -241,6 +256,7 @@ export function createDeferredRetryQueue(
     cancelled: 0,
   };
   let state: ControllerState = "running";
+  let isPeriodRunning = false;
   /** Attempts that have not really ended, also if their job was cancelled. */
   let active = 0;
   /** True while listeners hear about a job that has left the queue. */
@@ -256,15 +272,19 @@ export function createDeferredRetryQueue(
 
   const track = async (
     attempt: Promise<AttemptResult>,
+    signal: AbortSignal,
   ): Promise<AttemptResult> => {
     active++;
-    try {
-      return await attempt;
-    } finally {
+    const result = await attempt;
+    const end = (): void => {
       active--;
       // The job goes on first, so that it is settled before the queue closes.
       queueMicrotask(finishClosing);
-    }
+    };
+    const work = unfinishedWork(result, signal);
+    if (work === undefined) end();
+    else void work.then(end);
+    return result;
   };
 
   const run = (
@@ -277,31 +297,38 @@ export function createDeferredRetryQueue(
     const refuseRetry = (): void => {
       if (state === "cancelling") cancel(entry, "shutdown");
     };
+    const onRunning = (isRunning: boolean): void => {
+      entry.isRunning = isRunning;
+      // A retry inside the function waits for its next attempt.
+      if (!isRunning) refuseRetry();
+    };
     return runAttempts({
       callId: id,
       input,
       options: { signal },
       policy,
       cancelsItself: starter.controlled !== undefined,
+      hasQueue: starter.controlled?.hasQueue ?? false,
       cancelReason: () => entry.reason,
       start: (call, attempt) => {
         entry.status = "running";
+        entry.isRunning = false;
         entry.attempts = attempt;
         totals.attempts++;
-        return track(starter.start(input, call));
+        return track(starter.start(input, call, onRunning), signal);
       },
       beforeRetry: refuseRetry,
       sleep: (delay) => {
         entry.status = "waiting";
         // A listener of the failed attempt may have closed the queue.
-        refuseRetry();
+        onRunning(false);
         return new Promise((resolve, reject) => {
           let due: TimeEntry | undefined;
           const end = (settle: () => void = resolve): void => {
-            timers.remove(due);
-            signal.removeEventListener("abort", onAbort);
-            entry.failWait = undefined;
             settle();
+            entry.failWait = undefined;
+            signal.removeEventListener("abort", onAbort);
+            timers.remove(due);
           };
           const onAbort = (): void => end();
           due = timers.add(clock.now() + delay, () => end());
@@ -351,6 +378,27 @@ export function createDeferredRetryQueue(
     for (const entry of entries) if (which(entry)) cancel(entry, "shutdown");
   };
 
+  /** As if no period had been set: a drain waits for the work, a cancellation stops it now. */
+  const goOnWithoutPeriod = (cause: unknown): void => {
+    isPeriodRunning = false;
+    period = undefined;
+    if (state === "cancelling") cancelAll(() => true);
+    events.report(cause);
+  };
+
+  const startPeriod = (length: Duration): void => {
+    isPeriodRunning = true;
+    try {
+      timers.add(clock.now() + length, () => {
+        isPeriodRunning = false;
+        state = "cancelling";
+        cancelAll(() => true);
+      });
+    } catch (cause) {
+      goOnWithoutPeriod(cause);
+    }
+  };
+
   const submit = (
     input: object,
     callOptions?: RetryCallOptions,
@@ -377,19 +425,19 @@ export function createDeferredRetryQueue(
     totals.accepted++;
     const entry: Entry = {
       status: "running",
+      isRunning: false,
       attempts: 0,
       reason: "caller",
       abort: new AbortController(),
       failWait: undefined,
     };
     entries.add(entry);
-    const onAbort = (): void => cancel(entry, "caller");
-    call.signal?.addEventListener("abort", onAbort, { once: true });
-    if (call.signal?.aborted) onAbort();
+    if (call.signal?.aborted) cancel(entry, "caller");
+    else signals.add(call.signal, entry);
 
     const done = toLimitfulPromise(run(entry, id, input));
     void done.then((result) => {
-      call.signal?.removeEventListener("abort", onAbort);
+      signals.remove(call.signal, entry);
       finish(entry, id, input, result);
     });
     return settledResult(
@@ -409,17 +457,13 @@ export function createDeferredRetryQueue(
     closeOptions: CloseOptions = {},
   ): LimitfulPromise<void, CloseError> => {
     const mode = readCloseMode(closeOptions);
-    const wasRunning = state === "running";
-    if (wasRunning) state = "draining";
+    if (state === "running") {
+      state = "draining";
+      if (period !== undefined) startPeriod(period);
+    }
     if (mode === "cancel-pending" && state === "draining") {
       state = "cancelling";
-      cancelAll(({ status }) => status === "waiting" || period === undefined);
-    }
-    if (wasRunning && period !== undefined) {
-      timers.add(clock.now() + period, () => {
-        state = "cancelling";
-        cancelAll(() => true);
-      });
+      cancelAll(({ isRunning }) => !isRunning || period === undefined);
     }
     finishClosing();
     return waitUnlessAborted(closed.promise, closeOptions.signal);

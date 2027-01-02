@@ -10,7 +10,8 @@ import {
 import { fail } from "../../result.js";
 import type { RetryContext, RetryEvent } from "../../retry.js";
 import { cancelled, timedOut } from "../outcomes.js";
-import { isAdmissionRefusal, isTerminal } from "./failures.js";
+import { leaveRunning } from "../unfinished-work.js";
+import { isAdmissionRefusal, isTerminal, isVerdict } from "./failures.js";
 import type { RetryPolicy } from "./policy.js";
 import type { AttemptResult } from "./starter.js";
 
@@ -29,6 +30,8 @@ export type RetriedCall = Readonly<{
   ) => Promise<AttemptResult>;
   /** True if an attempt reports an aborted signal by itself. */
   cancelsItself: boolean;
+  /** True if a refusal means that the function never ran. Without a queue it always does. */
+  hasQueue?: boolean;
   /** Waits for `delay`, or until the signal aborts. Nothing else is held meanwhile. */
   sleep: (delay: Duration, signal: AbortSignal | undefined) => Promise<void>;
   cancelReason?: () => CancellationReason;
@@ -72,8 +75,10 @@ async function repeat(
   let hasStarted = false;
 
   const isCancelled = (): boolean => signal?.aborted ?? false;
+  const cancelledError = (stage: "pre-admission" | "executing") =>
+    cancelled(callId, stage, call.cancelReason?.() ?? "caller");
   const cancelledAt = (stage: "pre-admission" | "executing") =>
-    fail(cancelled(callId, stage, call.cancelReason?.() ?? "caller"));
+    fail(cancelledError(stage));
   /** Between attempts, `stage` tells whether the task ever ran. */
   const cancelledBetween = () =>
     cancelledAt(hasStarted ? "executing" : "pre-admission");
@@ -93,19 +98,24 @@ async function repeat(
     const result = call.cancelsItself
       ? await started
       : await endedOrAborted(started, signal);
-    if (result === "aborted") return cancelledAt("executing");
+    if (result === "aborted") {
+      const error = cancelledError("executing");
+      leaveRunning(error, started);
+      return fail(error);
+    }
     if (result.ok) return result;
 
     const { error } = result;
-    if (isTerminal(error)) {
+    if (isVerdict(error, isCancelled())) {
       return isCancelled() ? withReason(result, call.cancelReason?.()) : result;
     }
+    const isFinal = isTerminal(error, isCancelled());
     errors.push(error);
     const elapsedMs = policy.clock.now() - begunAt;
-    hasStarted ||= !isAdmissionRefusal(error);
+    hasStarted ||= !call.hasQueue || !isAdmissionRefusal(error);
     const isTooLate = (wait: number): boolean =>
       !hasStarted && begunAt + elapsedMs + wait >= deadlineAt;
-    const mayRepeat = !isTooLate(0) && !isCancelled();
+    const mayRepeat = !isFinal && !isTooLate(0) && !isCancelled();
 
     const context: RetryContext<object, object> = Object.freeze({
       input,
@@ -140,7 +150,9 @@ async function repeat(
     if (delay !== undefined) call.beforeRetry?.();
     const mayWait = delay !== undefined && !isCancelled() && !isTooLate(delay);
     announce(mayWait ? delay : undefined);
-    if (!mayRepeat) return isCancelled() ? cancelledBetween() : result;
+    if (!mayRepeat) {
+      return isCancelled() && !isFinal ? cancelledBetween() : result;
+    }
     if (delay === undefined) {
       return !retryable && attempt === 1
         ? result
@@ -183,14 +195,20 @@ function withReason(
     : result;
 }
 
-/** Stops waiting for a task when the signal aborts. The task may go on. */
+/**
+ * Stops waiting for a task when the signal aborts. The task may go on, which is
+ * noted at once: whoever gave the signal may react to it before the caller does.
+ */
 function endedOrAborted(
   started: Promise<AttemptResult>,
   signal: AbortSignal | undefined,
 ): Promise<AttemptResult | "aborted"> {
   if (signal === undefined) return started;
   return new Promise((resolve) => {
-    const stop = (): void => resolve("aborted");
+    const stop = (): void => {
+      leaveRunning(signal, started);
+      resolve("aborted");
+    };
     signal.addEventListener("abort", stop, { once: true });
     void started.then((result) => {
       signal.removeEventListener("abort", stop);
