@@ -2,6 +2,7 @@
 
 import asyncio
 import contextvars
+import sys
 from typing import Any
 
 import pytest
@@ -13,7 +14,7 @@ from limitful import (
     StateChanged,
     current_job,
 )
-from limitful._options import set_current_job
+from limitful._options import reset_current_job, set_current_job
 from limitful._resource import CloseMode, Resource
 from limitful.testing import settle
 
@@ -36,6 +37,8 @@ class Scripted(Resource):
         self.escalate_on_begin = False
         self.entries = 0
         self.waits = 0
+        self.background_jobs: list[JobInfo | None] = []
+        self.background: asyncio.Task[None] | None = None
         self.subscribe(self._note)
 
     def _note(self, event: LimitfulEvent) -> None:
@@ -49,10 +52,16 @@ class Scripted(Resource):
 
     async def _on_enter(self) -> None:
         self.entries += 1
+        self.jobs_seen.append(current_job())
+        self.tags_seen.append(_tag.get())
+        self.background = asyncio.create_task(self._observe())
         if self.enter_gate is not None:
             await self.enter_gate.wait()
         if self.enter_error is not None:
             raise self.enter_error
+
+    async def _observe(self) -> None:
+        self.background_jobs.append(current_job())
 
     def _begin_close(self, mode: CloseMode) -> None:
         self._see(f"begin:{mode}")
@@ -316,6 +325,8 @@ async def test_hooks_do_not_see_the_closing_caller_as_the_current_job() -> None:
     async def job(mode: CloseMode) -> None:
         set_current_job(JobInfo("j-1", "other", "closer", None))
         _tag.set("kept")
+        if mode == "drain":
+            await resource.__aenter__()
         await resource.aclose(mode=mode)
         assert current_job() is not None
 
@@ -326,9 +337,11 @@ async def test_hooks_do_not_see_the_closing_caller_as_the_current_job() -> None:
     resource.done.set()
     await asyncio.gather(draining, escalating)
 
-    assert resource.jobs_seen == [None, None, None]
+    # Start-up, then the three close steps.
+    assert resource.jobs_seen == [None, None, None, None]
+    assert resource.background_jobs == [None]
     # Only the current job is cleared; other context (tracing, log fields) stays.
-    assert resource.tags_seen == ["kept", "kept", "kept"]
+    assert resource.tags_seen == ["kept", "kept", "kept", "kept"]
 
 
 async def test_a_replacement_closer_reports_its_own_lost_failure(
@@ -352,3 +365,129 @@ async def test_a_replacement_closer_reports_its_own_lost_failure(
     await settle()
 
     assert [context["exception"] for context in loop_errors] == [failure]
+
+
+@pytest.mark.parametrize("failing", [False, True], ids=["entered", "entry-failed"])
+async def test_the_entering_job_is_current_again_afterwards(failing: bool) -> None:
+    resource = Scripted()
+    resource.enter_error = ConnectionError("down") if failing else None
+    info = JobInfo("j-1", "other", "caller", None)
+    token = set_current_job(info)
+
+    if failing:
+        with pytest.raises(ConnectionError):
+            await resource.__aenter__()
+    else:
+        await resource.__aenter__()
+
+    assert current_job() is info
+    assert resource.jobs_seen[0] is None
+    reset_current_job(token)
+    await resource.aclose()
+
+
+def _use_eager_tasks() -> None:
+    if sys.version_info >= (3, 12):
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    else:
+        pytest.skip("eager task factories arrived in Python 3.12")
+
+
+def _close_from_listener(resource: Resource, state: str) -> "list[asyncio.Task[None]]":
+    started: list[asyncio.Task[None]] = []
+
+    def listener(event: LimitfulEvent) -> None:
+        if isinstance(event, StateChanged) and event.current == state and not started:
+            started.append(asyncio.create_task(resource.aclose(mode="cancel-pending")))
+
+    resource.subscribe(listener)
+    return started
+
+
+@pytest.mark.parametrize("eager", [False, True], ids=["lazy-tasks", "eager-tasks"])
+async def test_a_listener_can_escalate_from_inside_the_change_to_draining(eager: bool) -> None:
+    if eager:
+        _use_eager_tasks()
+    resource = Scripted()
+    started = _close_from_listener(resource, "draining")
+
+    await resource.aclose()
+    await asyncio.gather(*started)
+
+    assert resource.log == [
+        "event:draining",
+        "begin:drain",
+        "event:cancelling",
+        "escalate",
+        "wait",
+        "event:closed",
+    ]
+
+
+@pytest.mark.parametrize("eager", [False, True], ids=["lazy-tasks", "eager-tasks"])
+async def test_a_listener_can_close_from_inside_the_change_to_closed(
+    eager: bool, loop_errors: list[dict[str, Any]]
+) -> None:
+    if eager:
+        _use_eager_tasks()
+    resource = Scripted()
+    started = _close_from_listener(resource, "closed")
+
+    await resource.aclose()
+    await asyncio.gather(*started)
+
+    assert len(started) == 1
+    assert (resource._state, resource.waits, loop_errors) == ("closed", 1, [])
+
+
+@pytest.mark.parametrize("state", ["draining", "cancelling"])
+async def test_an_eager_close_from_a_listener_does_not_run_ahead_of_the_hook(state: str) -> None:
+    _use_eager_tasks()
+    resource = Scripted()
+    started: list[asyncio.Task[None]] = []
+
+    def listener(event: LimitfulEvent) -> None:
+        if isinstance(event, StateChanged) and event.current == state:
+            started.append(asyncio.create_task(resource.aclose()))
+
+    resource.subscribe(listener)
+
+    await resource.aclose(mode="drain" if state == "draining" else "cancel-pending")
+    await asyncio.gather(*started)
+
+    assert resource.log.index("wait") > resource.log.index(
+        "begin:drain" if state == "draining" else "begin:cancel-pending"
+    )
+
+
+async def test_an_escalation_asked_for_during_the_change_runs_after_the_hook() -> None:
+    resource = Scripted()
+    resource.done.clear()
+
+    def listener(event: LimitfulEvent) -> None:
+        if isinstance(event, StateChanged) and event.current == "draining":
+            resource._escalate()
+
+    resource.subscribe(listener)
+    closing = await _closing(resource)
+    resource.done.set()
+    await closing
+
+    assert resource.log[:4] == ["event:draining", "begin:drain", "event:cancelling", "escalate"]
+
+
+async def test_a_held_escalation_survives_a_failing_hook() -> None:
+    resource = Scripted()
+    resource.begin_error = KeyError("hook")
+
+    def listener(event: LimitfulEvent) -> None:
+        if isinstance(event, StateChanged) and event.current == "draining":
+            resource._escalate()
+
+    resource.subscribe(listener)
+    with pytest.raises(KeyError):
+        await resource.aclose()
+    await settle()
+
+    assert resource.log.count("escalate") == 1
+    assert resource._state == "closed"

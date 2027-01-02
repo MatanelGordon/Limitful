@@ -21,6 +21,8 @@ Rules:
   callers (a failed batch, a shared job), and each must stamp its own job id.
 - A nested utility has already marked; marking again adds its stamp, and the
   outermost submission wins.
+- A utility that runs the user's function in a task of its own adopts the stamp
+  in the caller's task before re-raising (`adopt_job_failure`).
 - `limitful.retry` is a transparent wrapper, not a submission: it marks an
   exception only if it is neither marked already (`is_job_failure`) nor a
   `LimitfulError`, so a `QueueFullError` from a wrapped call stays
@@ -31,10 +33,11 @@ Rules:
   Otherwise one caller's outer controller marks the shared object and every
   other caller's `capture` reports a false `TaskFailedError`.
 
-`capture` takes the provenance from the stamp made in the task it runs in. When
-that task made none (the submission ran in another one), it takes the last
-stamp, and drops the `job_id` if the same source also stamped a different one:
-a wrong id is worse than none.
+`capture` takes the provenance from the stamp made in the task it runs in, and
+uses that stamp up, so it cannot win over a newer one later. When the task has
+none (the submission ran in another one, or this is a second `capture` of the
+same object), it takes the last stamp, and drops the `job_id` if the same source
+also stamped a different one: a wrong id is worse than none.
 
 The mark is a private attribute on the exception object. It changes nothing
 else about it: type, `args`, `str`, `__cause__` and `__context__` stay as they
@@ -107,8 +110,18 @@ class _JobFailureMark:
         if task is not None:
             self._by_task[task] = origin
 
-    def origin(self, task: "asyncio.Task[Any] | None") -> _Origin:
-        own = None if task is None else self._by_task.get(task)
+    def adopt(self, made_by: "asyncio.Task[Any]", task: "asyncio.Task[Any] | None") -> None:
+        origin = self._by_task.pop(made_by, None)
+        if origin is None:
+            return
+        # It is now on its way to this caller, which makes it the latest one.
+        self._last = origin
+        if task is not None:
+            self._by_task[task] = origin
+
+    def take(self, task: "asyncio.Task[Any] | None") -> _Origin:
+        """The provenance for `task`; its own stamp is used up."""
+        own = None if task is None else self._by_task.pop(task, None)
         if own is not None:
             return own
         source, job_id = self._last
@@ -141,6 +154,18 @@ def is_job_failure(error: BaseException) -> bool:
     return isinstance(error.__dict__.get(_JOB_FAILURE), _JobFailureMark)
 
 
+def adopt_job_failure(error: BaseException, made_by: "asyncio.Task[object]") -> None:
+    """Move the stamp that `made_by` put on `error` to the current task.
+
+    For a utility that ran the user's function in the task `made_by`, which has
+    ended. Call it in the caller's task before re-raising. Does nothing when
+    `made_by` stamped nothing.
+    """
+    mark = error.__dict__.get(_JOB_FAILURE)
+    if isinstance(mark, _JobFailureMark):
+        mark.adopt(made_by, _current_task())
+
+
 def outcome_copy(error: E) -> E:
     """A new, unmarked instance of a library outcome, for one more caller.
 
@@ -163,13 +188,16 @@ async def capture(awaitable: Awaitable[T]) -> Ok[T] | Err:
     A job's own failure becomes `Err(TaskFailedError(cause=...))`. An exception
     that is neither a job's failure nor a `LimitfulError` propagates, and so
     does cancellation.
+
+    The mark lives on the exception object, so one that once left a job and is
+    raised again by ordinary code still comes back as `TaskFailedError`.
     """
     try:
         value = await awaitable
     except Exception as error:
         mark = error.__dict__.get(_JOB_FAILURE)
         if isinstance(mark, _JobFailureMark):
-            source, job_id = mark.origin(_current_task())
+            source, job_id = mark.take(_current_task())
             return Err(TaskFailedError(error, source=source, job_id=job_id))
         if isinstance(error, LimitfulError):
             return Err(error)
