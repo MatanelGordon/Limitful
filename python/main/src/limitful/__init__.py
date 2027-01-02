@@ -2,6 +2,13 @@
 
 from importlib import metadata as _metadata
 
+from ._accumulator import (
+    AccumulatorSnapshot,
+    AffectedItem,
+    AsyncAccumulator,
+    Compensation,
+    WeightedAsyncAccumulator,
+)
 from ._adaptive import (
     AdaptiveCapacityPolicy,
     AdaptiveSample,
@@ -79,6 +86,7 @@ from ._options import (
     current_job,
 )
 from ._outcomes import Err, Ok, capture
+from ._probe import Probe, ProbeScheduler, ProbeSnapshot, ProbeValue
 from ._protocols import Controller
 from ._rate import RateController
 from ._retry import (
@@ -88,7 +96,21 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import RateControllerSnapshot, ScopeStatus
+from ._snapshots import RateControllerSnapshot
+from ._synchronization import (
+    Capability,
+    ClaimDecision,
+    ClaimIdentity,
+    DeniedClaim,
+    GrantedClaim,
+    InMemorySynchronization,
+    ProviderSnapshot,
+    ScopeStatus,
+    SynchronizationClaim,
+    SynchronizationProvider,
+    SynchronizationScope,
+    ThroughputRule,
+)
 from ._time import Clock
 
 try:
@@ -97,16 +119,23 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AccumulatorSnapshot",
     "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
     "AdaptiveSample",
+    "AffectedItem",
     "AlreadyQueuedError",
+    "AsyncAccumulator",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
+    "Capability",
     "CapacityProposal",
+    "ClaimDecision",
+    "ClaimIdentity",
     "Clock",
+    "Compensation",
     "CompensationFailed",
     "ContractViolationError",
     "Controller",
@@ -115,9 +144,11 @@ __all__ = [
     "DeadlineUnreachableError",
     "DefaultOverclockPolicy",
     "DeferredRetryQueue",
+    "DeniedClaim",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
+    "GrantedClaim",
     "Group",
     "GroupCapacityReached",
     "GroupCapacityReachedError",
@@ -125,6 +156,7 @@ __all__ = [
     "GroupCreated",
     "GroupEvicted",
     "GroupResolutionError",
+    "InMemorySynchronization",
     "InvalidJobOptionsError",
     "ItemCarriedOver",
     "JobCancelledError",
@@ -144,8 +176,13 @@ __all__ = [
     "OutcomeClass",
     "OverweightItemError",
     "PeerEvicted",
+    "Probe",
     "ProbeFailed",
     "ProbeRefreshed",
+    "ProbeScheduler",
+    "ProbeSnapshot",
+    "ProbeValue",
+    "ProviderSnapshot",
     "QueueFullError",
     "RateController",
     "RateControllerSnapshot",
@@ -165,15 +202,20 @@ __all__ = [
     "StartEstimate",
     "StateChanged",
     "Subscription",
+    "SynchronizationClaim",
     "SynchronizationDegraded",
+    "SynchronizationProvider",
     "SynchronizationRecovered",
+    "SynchronizationScope",
     "TaskFailedError",
+    "ThroughputRule",
     "TimedOutError",
     "TokenBucket",
     "UnboundedWait",
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "WeightedAsyncAccumulator",
     "adaptive_policy",
     "capture",
     "current_job",

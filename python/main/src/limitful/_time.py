@@ -10,6 +10,8 @@ import time
 from datetime import timedelta
 from typing import Protocol
 
+from ._errors import describe
+
 # Below this a remaining delay is floating-point noise, not a timer woken early.
 _NOISE = 1e-9
 _RESOLUTION = time.get_clock_info("monotonic").resolution
@@ -67,7 +69,7 @@ def duration_seconds(value: object, name: str, *, allow_zero: bool = False) -> f
             seconds = math.inf
     if not math.isfinite(seconds) or seconds < 0 or (seconds == 0 and not allow_zero):
         bound = "zero or more" if allow_zero else "positive"
-        raise ValueError(f"{name} must be {bound} and finite, got {value!r:.40}")
+        raise ValueError(f"{name} must be {bound} and finite, got {describe(value):.40}")
     return seconds
 
 

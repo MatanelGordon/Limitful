@@ -79,6 +79,15 @@ asyncio.run(main())
   Backend calls time out after 500 ms by default (D-208).
 - Counting is set-based: claims are ids added and removed, never `INCR`/`DECR`
   (INV-11).
+- Give a scope to one kind of controller. An ungrouped claim is checked against
+  every claim of the scope and a grouped one only against its group and global
+  ceiling, so grouped jobs can fill a scope an ungrouped controller cannot then
+  enter.
+- Controllers sharing a scope should give the same limit. Each claim is checked
+  against its own, so with different limits the total can exceed the lower one,
+  and that controller is denied until the total drops below its own.
+- A scope does not queue its waiters: a release wakes all of them and the first
+  to claim wins.
 
 Full contract: [SynchronizationProvider](../../utilities/synchronization-provider.md).
 
@@ -194,7 +203,11 @@ asyncio.run(main())
 ### Two controllers in one process sharing a limit (in memory)
 
 `InMemorySynchronization` shares one scope between controllers in the same
-process, which is also how you exercise synchronization in tests.
+process, which is also how you exercise synchronization in tests. It keeps a
+scope while somebody holds it or it has claims, and forgets it otherwise, so
+`snapshot().scopes` lists the scopes in use. After `aclose`, `status()` and
+`snapshot()` still say `"healthy"`: a closed in-memory provider has nothing to be
+unhealthy about.
 
 ```python
 import asyncio
@@ -226,20 +239,24 @@ asyncio.run(main())
 
 Implement two Protocols; no base class. This provider sits on an internal HTTP
 coordination service that stores claims by id (`PUT` to claim, `DELETE` to
-release, `409` when the limit is full) and tracks instances by heartbeat.
+release, `409` when the limit is full) and tracks instances by heartbeat. Names
+are free text, so they are quoted before they go into a path.
 
 ```python
 import asyncio
+import contextlib
 import uuid
 from collections.abc import Callable
 from types import TracebackType
 from typing import Literal, Self
+from urllib.parse import quote
 
 import httpx
 
 from limitful import (
     Capability,
     ClaimDecision,
+    ClaimIdentity,
     DeniedClaim,
     GrantedClaim,
     LimitfulEvent,
@@ -281,7 +298,8 @@ class CoordinationScope:
 
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         # PUT by claim id is idempotent: repeating an uncertain claim returns the first answer.
-        url = f"/scopes/{self._name}/claims/{request.identity.claim_id}"
+        # Concurrency only: this scope declares no rate capability, so request.rate is None.
+        url = self._url(request.identity)
         response = await self._service.call("PUT", url, {"limit": request.limit})
         if response.status_code == 409:  # full
             retry_after = response.headers.get("Retry-After")
@@ -291,12 +309,17 @@ class CoordinationScope:
         return GrantedClaim(identity=request.identity)
 
     async def release(self, claim: GrantedClaim, /) -> None:
-        url = f"/scopes/{self._name}/claims/{claim.identity.claim_id}"
+        url = self._url(claim.identity)
         await self._service.call("DELETE", url, None)  # 404 counts as released: idempotent
         self.signal()
 
     async def wait_changed(self) -> None:
+        # The event is read before the first suspension, as the contract requires.
         await self._changed.wait()
+
+    def _url(self, identity: ClaimIdentity) -> str:
+        # Job ids are free text: unquoted, "a?id=1" and "a?id=2" would be one claim.
+        return f"/scopes/{quote(self._name, safe='')}/claims/{quote(identity.claim_id, safe='')}"
 
     def signal(self) -> None:
         self._changed.set()  # wake every waiter, then start a new generation
@@ -370,7 +393,12 @@ class CoordinationService:
         else:
             return
         for listener in list(self._listeners):
-            listener(event)
+            try:
+                listener(event)
+            except Exception as error:  # a listener must not change what a claim does
+                asyncio.get_running_loop().call_exception_handler(
+                    {"message": "a coordination listener raised", "exception": error}
+                )
 
     async def _beat(self) -> None:
         while True:
@@ -387,7 +415,9 @@ class CoordinationService:
         if self._heartbeat is not None:
             self._heartbeat.cancel()
             self._heartbeat = None
-            await self.call("DELETE", f"/instances/{self._incarnation}", None)
+            # If the service is down, the instance expires by its ttl instead.
+            with contextlib.suppress(httpx.HTTPError):
+                await self.call("DELETE", f"/instances/{self._incarnation}", None)
 
     async def __aenter__(self) -> Self:
         self._heartbeat = asyncio.create_task(self._beat())
@@ -438,7 +468,7 @@ class SynchronizationScope(Protocol):
     def capabilities(self) -> frozenset[Capability]: ...
     async def claim(self, request: SynchronizationClaim, /) -> GrantedClaim | DeniedClaim: ...
     async def release(self, claim: GrantedClaim, /) -> None: ...
-    async def wait_changed(self) -> None: ...  # returns when a denied claim may now fit
+    async def wait_changed(self) -> None: ...  # registers before it first suspends
     def status(self) -> ScopeStatus: ...
 
 @dataclass(frozen=True, kw_only=True)
@@ -447,9 +477,9 @@ class ClaimIdentity:  # stable across retries of one claim, unique across proces
     instance_incarnation: str  # new for every process start; never a PID
     controller: str  # the controller's name
     job_id: str
-    reservation: int  # 0, 1, ... when one job reserves more than once
+    reservation: int  # new for every new request, also after a denial
     @property
-    def claim_id(self) -> str: ...  # the identity as one string: the backend key
+    def claim_id(self) -> str: ...  # one string, the backend key; not URL-safe
 
 @dataclass(frozen=True, kw_only=True)
 class SynchronizationClaim:  # permission only: never the function or its arguments
@@ -458,6 +488,16 @@ class SynchronizationClaim:  # permission only: never the function or its argume
     cost: int = 1
     group: str | None = None  # grouped controllers
     global_limit: int | None = None  # grouped: checked in the same atomic claim
+    rate: ThroughputRule | None = None  # None means a concurrency claim
+
+@dataclass(frozen=True, kw_only=True)
+class ThroughputRule:  # how a rate limit refills; `limit` and `cost` stay on the claim
+    period: float  # seconds
+    strategy: FixedWindow | SlidingWindow | TokenBucket
+    minimum_start_spacing: float | None = None  # seconds
+    smooth: bool = False
+    quota: ManualQuota | RefillQuota | ResetQuota | None = None
+    epoch: int = 1  # rises with every update() of one controller object
 
 @dataclass(frozen=True, kw_only=True)
 class GrantedClaim:
@@ -483,12 +523,28 @@ What a provider must guarantee, and what the controller does with it:
 
 | Rule | Provider | Controller |
 | --- | --- | --- |
-| Claim | Atomic check-and-commit; idempotent by `identity.claim_id` | Asks once per job before it starts (per reservation for throughput) |
-| Release | Idempotent; releasing an unknown id is a no-op | Releases exactly once per grant, even when the caller was cancelled |
-| Denial `"when-signalled"` | `wait_changed()` returns when a release or membership change may make room | Keeps the job queued, awaits `wait_changed()`, asks again |
+| Claim | Atomic check-and-commit; idempotent by `identity.claim_id`. A repeated id gets the first answer back, and its cost is not re-read | Claims for the head job only, with a new `reservation` each time it asks again; reuses an identity only to retry a claim whose answer never arrived |
+| Rate claim (`rate` set) | Spends `cost` of `limit` credits per `rate.period`, under every option of the rule | Never releases it for a job that ran |
+| Epoch | Decides a claim with an older `epoch` by the newest rule seen for that controller identity; a changed rule never makes credit available at once; two controllers that disagree get the stricter outcome | Raises `epoch` with every `update()` |
+| Release | Idempotent; releasing an unknown id is a no-op. For a rate claim it refunds exactly what the claim spent | Releases exactly once per grant, even when the caller was cancelled; for a rate claim only if the job never started |
+| `wait_changed()` | Registers its interest before its first suspension | Keeps one waiter task per scope, re-armed when it fires, and gives a new one a loop turn before claiming |
+| Denial `"when-signalled"` | `wait_changed()` returns when a release or membership change may make room | Keeps the job queued, waits on its waiter, asks again |
 | Denial `"at"` | `retry_in` seconds; coordination time stays inside the backend | Waits `retry_in` on **its own** `clock`, asks again |
 | Failure | Raises (or exceeds `backend_timeout`); reports `"degraded"` in `status()`, `snapshot()`, and `SynchronizationDegraded` | Never raises the backend error to a job's caller; continues on a finite local share from `status().live_instances` |
 | Capabilities | Declares per scope only what always holds | Checks at construction; a missing one raises `ValueError` naming it |
+
+The values refuse nonsense when they are built: `limit`, `cost` and
+`global_limit` are whole numbers from 1; a `cost` that could never fit raises
+`ValueError` (above `limit` or `global_limit`; for a rate, above the token
+bucket's capacity or the window's `limit`, or the quota's capacity); a rate claim
+takes no `group` or `global_limit`; `DeniedClaim(retry="at")` needs `retry_in`
+of zero or more, and `"when-signalled"` takes none.
+
+v1 does not define how epochs order rules across deployments: change a shared
+rule by deploying the same rule everywhere. v1's `InMemorySynchronization` does
+not yet grant throughput claims: it does not declare
+`"atomic-throughput-reservation"`, so a `ThroughputController` rejects its
+scopes, and a claim with `rate` set raises `ValueError`.
 
 Time is never shared as an instant: monotonic clocks on two machines are not
 comparable ([authoritative coordination time](../../utilities/synchronization-provider.md#core-concepts)).
