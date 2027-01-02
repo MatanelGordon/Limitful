@@ -111,6 +111,22 @@ def test_an_async_hook_is_refused(name: str) -> None:
         limitful.retry(**{name: hook})  # type: ignore[call-overload]  # the untyped caller's mistake
 
 
+class AsyncCall:
+    async def __call__(self, *_: object) -> None:
+        return None
+
+
+@pytest.mark.parametrize("name", ["classify", "backoff", "on_event"])
+@pytest.mark.parametrize(
+    "hook",
+    [AsyncCall(), functools.partial(AsyncCall()), functools.partial(AsyncCall().__call__)],
+    ids=["object", "partial-of-object", "partial-of-method"],
+)
+def test_an_object_with_an_async_call_is_refused(name: str, hook: object) -> None:
+    with pytest.raises(TypeError, match=name):
+        limitful.retry(**{name: hook})  # type: ignore[call-overload]  # the untyped caller's mistake
+
+
 def test_a_policy_is_a_frozen_value_that_variants_are_derived_from() -> None:
     policy = limitful.retry(attempts=4, delay=0.5, on=ConnectionError)
     variant = dataclasses.replace(policy, attempts=2)
@@ -201,7 +217,7 @@ async def test_an_earlier_failure_with_a_broken_repr_does_not_hide_the_last() ->
         await limitful.retry(delay=0, on=(UnprintableError, ConnectionError)).run(fn)
 
     assert info.value is last
-    assert notes(last) == ["attempt 1 failed: UnprintableError"]
+    assert notes(last) == [f"attempt 1 failed: {UnprintableError.__qualname__}"]
 
 
 def test_decorating_something_that_cannot_be_called_is_refused() -> None:
@@ -449,3 +465,62 @@ async def test_a_policy_works_with_its_own_random_and_the_loop_clock() -> None:
 
     assert await limitful.retry(delay=timedelta(0), random=Random(1)).run(fn) == "done"
     assert calls == [1, 2]
+
+
+# RD-011: one exception object carries one set of retry notes, the latest.
+async def test_a_failure_shared_by_several_callers_is_noted_once() -> None:
+    shared = ConnectionError("batch")
+
+    async def caller() -> None:
+        failures = [shared, ConnectionError("own"), ConnectionError("own")]
+
+        async def fn() -> None:
+            await asyncio.sleep(0)
+            raise failures.pop(0)
+
+        with pytest.raises(RetryExhaustedError):
+            await limitful.retry(delay=0).run(fn)
+
+    await asyncio.gather(*(caller() for _ in range(5)))
+
+    assert notes(shared) == ["attempt 1 of 3"]
+
+
+# RD-011: notes do not pile up on a cached exception, and the user's own notes stay.
+async def test_notes_on_a_cached_exception_are_replaced() -> None:
+    cached = ConnectionError("cached")
+    cached.add_note("mine")
+
+    async def fn() -> None:
+        raise cached
+
+    for _ in range(20):
+        with pytest.raises(RetryExhaustedError):
+            await limitful.retry(attempts=2, delay=0).run(fn)
+
+    assert notes(cached) == ["mine", "attempt 1 of 2", "attempt 2 of 2"]
+
+    # A later call that raises it unchanged drops what the earlier one wrote.
+    with pytest.raises(ConnectionError):
+        await limitful.retry(on=TimeoutError, delay=0).run(fn)
+
+    assert notes(cached) == ["mine"]
+
+
+# RD-011: the same holds for a failure that is raised unchanged.
+async def test_notes_on_an_unchanged_cached_exception_are_replaced() -> None:
+    cached = ValueError("cached")
+    calls = 0
+
+    async def fn() -> None:
+        nonlocal calls
+        calls += 1
+        if calls % 2:
+            raise ConnectionError("first")
+        raise cached
+
+    for _ in range(20):
+        with pytest.raises(ValueError, match="cached"):
+            await limitful.retry(on=ConnectionError, delay=0).run(fn)
+
+    assert notes(cached) == ["attempt 1 failed: ConnectionError('first')"]

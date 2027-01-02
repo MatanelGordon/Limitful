@@ -81,7 +81,9 @@ Limitful's refusals, timeouts, and cancellations
 - Backoff happens outside any controller the wrapped function uses, holding no
   slot (INV-6). Each attempt re-enters normal admission (D-015).
 - When attempts run out, `RetryExhaustedError` (an `ExceptionGroup`) carries
-  every attempt's exception (D-017).
+  every attempt's exception (D-017). Retry labels exceptions with notes such as
+  `attempt 2 of 3`; one exception object that is shared or cached carries only
+  the latest retry's notes, beside your own.
 - A first-attempt success incurs no delay and no hook.
 - The function must be async (return an awaitable). A plain `def` function is
   called once and raises `TypeError`, with no retry and no hook, so its side
@@ -446,6 +448,10 @@ asyncio.run(main())
 - Cancelling the caller during an attempt cancels the attempt's task and waits
   until it has ended. The caller then gets `CancelledError`, also when the
   function swallowed the cancellation and returned or raised something else.
+- When the event loop shuts down (`asyncio.run` cancelling everything), an
+  attempt can be cancelled twice, by the loop and again by its cancelled
+  caller. Cleanup inside a retried function must tolerate a second
+  cancellation, as under a `TaskGroup`.
 - Cancelling while an attempt runs inside a controller follows that
   controller's rule: the caller is cancelled at once and the attempt's job
   task is cancelled ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)). The policy never retries it.

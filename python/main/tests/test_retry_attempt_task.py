@@ -6,6 +6,8 @@ exiting cancels its parent and never takes the request back.
 
 import asyncio
 import contextlib
+import gc
+import weakref
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any
@@ -20,8 +22,11 @@ from limitful import (
     JobInfo,
     RetryExhaustedError,
     RetryFinished,
+    TaskFailedError,
+    capture,
 )
 from limitful._options import reset_current_job, set_current_job
+from limitful._outcomes import mark_job_failure
 from limitful.testing import EventRecorder, ManualClock, settle
 
 
@@ -263,8 +268,9 @@ async def test_an_interrupt_reaches_the_caller_even_while_it_is_cancelled(
     assert len(caught) == 1
 
 
+@pytest.mark.parametrize("converts", [False, True], ids=["cancelled", "raises-its-own"])
 async def test_a_queue_job_torn_down_mid_attempt_ends_its_attempt(
-    recorder: EventRecorder,
+    converts: bool, recorder: EventRecorder
 ) -> None:
     before = asyncio.all_tasks()
     unwound = False
@@ -273,6 +279,10 @@ async def test_a_queue_job_torn_down_mid_attempt_ends_its_attempt(
         nonlocal unwound
         try:
             await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if converts:
+                raise ConnectionError("closed") from None
+            raise
         finally:
             unwound = True
 
@@ -305,3 +315,118 @@ async def test_a_value_returned_after_swallowing_the_cancellation_is_dropped() -
 
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+# A job cancelled before its first step is reported from a callback, which must not
+# run as part of the submitter's job either.
+async def test_a_job_cancelled_before_its_first_step_is_reported_outside_any_job() -> None:
+    request: ContextVar[str] = ContextVar("request", default="unset")
+    seen: list[tuple[JobInfo | None, str]] = []
+    info = JobInfo("job-1", "api", "handler", None)
+
+    def listen(event: object) -> None:
+        if isinstance(event, RetryFinished):
+            seen.append((limitful.current_job(), request.get()))
+
+    async def fn() -> None:
+        pass
+
+    async with DeferredRetryQueue(fn, policy=limitful.retry()) as queue:
+        queue.subscribe(listen)
+        token = set_current_job(info)
+        try:
+            request.set("req-7")
+            await queue.submit()
+            for job_task in list(queue._tasks):
+                job_task.cancel()
+        finally:
+            reset_current_job(token)
+        await settle()
+
+    assert seen == [(None, "req-7")]
+
+
+# RD-003: once retry gives up, nothing of it keeps the arguments alive, as after a
+# direct call, without waiting for the garbage collector.
+@pytest.mark.parametrize("ending", ["exhausted", "unchanged", "succeeded"])
+async def test_the_arguments_are_freed_without_the_garbage_collector(
+    ending: str, clock: ManualClock
+) -> None:
+    class Argument:
+        pass
+
+    calls = 0
+
+    async def fn(argument: Argument) -> None:
+        nonlocal calls
+        calls += 1
+        if ending == "succeeded" and calls == 2:
+            return
+        raise ValueError("bad") if ending == "unchanged" else ConnectionError("down")
+
+    async def use() -> "weakref.ref[Argument]":
+        argument = Argument()
+        with contextlib.suppress(RetryExhaustedError, ValueError):
+            policy = limitful.retry(on=ConnectionError, delay=0, clock=clock)
+            await policy.run(fn, argument)
+        return weakref.ref(argument)
+
+    gc.disable()
+    try:
+        argument = await use()
+        await settle()
+        assert argument() is None
+    finally:
+        gc.enable()
+
+
+async def submit(source: str, job_id: str, failure: Exception) -> None:
+    """A stand-in for a utility's submission: it marks the failure as a real one does."""
+    await asyncio.sleep(0)
+    mark_job_failure(failure, source=source, job_id=job_id)
+    raise failure
+
+
+def origin(outcome: object) -> tuple[str | None, str | None]:
+    assert isinstance(outcome, Err)
+    assert isinstance(outcome.error, TaskFailedError)
+    return outcome.error.source, outcome.error.job_id
+
+
+# RD-011: an attempt runs in its own task, and each caller of one failed batch still
+# learns which of its submissions failed.
+@pytest.mark.parametrize("sources", [("acc", "acc", "acc"), ("a", "b", "c")])
+async def test_each_caller_of_a_shared_failure_gets_its_own_provenance(
+    sources: tuple[str, str, str],
+) -> None:
+    shared = ValueError("batch")
+    policy = limitful.retry(on=OSError)
+
+    outcomes = await asyncio.gather(
+        *(capture(policy.run(submit, source, f"j{n}", shared)) for n, source in enumerate(sources))
+    )
+
+    assert [origin(outcome) for outcome in outcomes] == [
+        (source, f"j{n}") for n, source in enumerate(sources)
+    ]
+
+
+# RD-011: also when the shared failure arrives only after a retry.
+async def test_provenance_follows_the_last_attempt() -> None:
+    shared = ValueError("batch")
+
+    async def caller(number: int) -> object:
+        made = 0
+
+        async def fn() -> None:
+            nonlocal made
+            made += 1
+            if made == 1:
+                raise ConnectionError("first")
+            await submit("acc", f"j{number}", shared)
+
+        return await capture(limitful.retry(on=ConnectionError, delay=0).run(fn))
+
+    outcomes = await asyncio.gather(*(caller(number) for number in range(3)))
+
+    assert [origin(outcome) for outcome in outcomes] == [("acc", f"j{n}") for n in range(3)]
