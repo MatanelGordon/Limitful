@@ -14,6 +14,7 @@ of a dead one run out without anybody having to know which keys it used.
 """
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 
@@ -36,12 +37,16 @@ local now = time[1] * 1000 + math.floor(time[2] / 1000)
 """
 
 # KEYS: members. ARGV: instance id, staleness in ms.
-# Returns the live count, the caller's rank by id, then the ids it removed.
+# Returns the live count, the caller's rank by id, 1 if the caller was still a
+# member and 0 if not, then the ids it removed.
 HEARTBEAT = Script(
     "heartbeat",
     _NOW
     + """
 local stale = tonumber(ARGV[2])
+local seen = redis.call('ZSCORE', KEYS[1], ARGV[1])
+local known = 0
+if seen and tonumber(seen) >= now - stale then known = 1 end
 redis.call('ZADD', KEYS[1], now, ARGV[1])
 local oldest = '(' .. string.format('%.0f', now - stale)
 local dead = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', oldest)
@@ -52,7 +57,7 @@ local rank = 0
 for _, member in ipairs(members) do
   if member < ARGV[1] then rank = rank + 1 end
 end
-local reply = { #members, rank }
+local reply = { #members, rank, known }
 for _, member in ipairs(dead) do
   reply[#reply + 1] = member
 end
@@ -139,11 +144,21 @@ return removed
 SCRIPTS = (HEARTBEAT, LEAVE, CLAIM, EXTEND, RELEASE)
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _encodable(part: str) -> str:
+    # A lone surrogate has no UTF-8 form, so redis-py could not send the call.
+    # Where this is used, every other "%" is followed by two hex digits, so no
+    # other text reads like "%uD83D".
+    return _SURROGATE.sub(lambda found: f"%u{ord(found[0]):04X}", part)
+
+
 def _escape(part: str) -> str:
     # Braces would move the hash tag, and a colon would let two names share a key.
     for character in "%:{}":
         part = part.replace(character, f"%{ord(character):02X}")
-    return part
+    return _encodable(part)
 
 
 def members_key(prefix: str) -> str:
@@ -161,4 +176,4 @@ def claim_keys(prefix: str, scope: str, group: str | None = None) -> tuple[str, 
 def claim_member(instance_id: str, claim_id: str) -> str:
     """The claim tagged with its owner; no two owners or claims share one."""
     owner = instance_id.replace("%", "%25").replace("|", "%7C")
-    return f"{owner}|{claim_id}"
+    return f"{owner}|{_encodable(claim_id)}"

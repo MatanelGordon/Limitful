@@ -13,19 +13,18 @@ from _redis_helpers import (
     HEARTBEAT_EVERY,
     PREFIX,
     STALE_AFTER,
-    Link,
+    Cluster,
+    Instance,
     entries,
-    healthcheck,
     request,
 )
 
 from limitful import (
     DeniedClaim,
-    GrantedClaim,
     SynchronizationDegraded,
     SynchronizationRecovered,
 )
-from limitful.redis import Outage, RedisHealthcheck, RedisSynchronization
+from limitful.redis import Outage
 from limitful.testing import EventRecorder, FakeRedisAdapter, ManualClock, settle
 
 CLAIMS = f"{PREFIX}:claims:s"
@@ -35,72 +34,6 @@ MEMBERS = f"{PREFIX}:members"
 @pytest.fixture
 def server(clock: ManualClock) -> FakeRedisAdapter:
     return FakeRedisAdapter(clock=clock)
-
-
-class Instance:
-    def __init__(
-        self,
-        server: FakeRedisAdapter,
-        clock: ManualClock,
-        name: str,
-        outage: Outage | None = None,
-    ) -> None:
-        self.name = name
-        self.link = Link(server, clock=clock)
-        self.health: RedisHealthcheck = healthcheck(self.link, clock, instance_id=name)
-        self.sync = RedisSynchronization(self.link, healthcheck=self.health, outage=outage)
-        self.scope = self.sync.scope("s")
-        self.held: list[GrantedClaim] = []
-        self._numbers = 0
-
-    async def claim(self, limit: int, **options: Any) -> bool:
-        self._numbers += 1
-        decision = await self.scope.claim(request(self._numbers, limit, owner=self.name, **options))
-        if isinstance(decision, GrantedClaim):
-            self.held.append(decision)
-            return True
-        return False
-
-    async def fill(self, limit: int, **options: Any) -> int:
-        """Claim until denied; return how many more were granted."""
-        count = 0
-        while await self.claim(limit, **options):
-            count += 1
-            assert count <= 1_000, "the share is not finite"
-        return count
-
-    async def release_all(self) -> None:
-        while self.held:
-            await self.scope.release(self.held.pop())
-
-    async def start(self) -> None:
-        await self.health.__aenter__()
-        await self.sync.__aenter__()
-
-    async def close(self) -> None:
-        self.link.up()
-        await self.sync.aclose()
-        await self.health.aclose()
-
-
-class Cluster:
-    def __init__(self, server: FakeRedisAdapter, clock: ManualClock) -> None:
-        self.server = server
-        self.clock = clock
-        self.instances: list[Instance] = []
-
-    async def join(
-        self, name: str, outage: Outage | None = None, *, down: bool = False
-    ) -> Instance:
-        built = Instance(self.server, self.clock, name, outage)
-        self.instances.append(built)
-        if down:
-            built.link.down()
-        await built.start()
-        return built
-
-    async def beat(self) -> None:
-        await self.clock.advance(HEARTBEAT_EVERY)
 
 
 @pytest_asyncio.fixture

@@ -298,7 +298,7 @@ async def test_the_first_claim_does_not_wait_past_the_backend_timeout(
 ) -> None:
     link = Link(server, clock=clock)
     link.stalled.add("heartbeat")
-    health = healthcheck(link, clock, backend_timeout=30.0)
+    health = healthcheck(link, clock, backend_timeout=30.0, stale=60.0)
     sync = LooseRedisSynchronization(
         healthcheck=health, backend_timeout=0.5, outage=Outage(startup_local_share=1)
     )
@@ -357,7 +357,7 @@ async def test_a_claim_denied_before_any_count_was_known_is_woken_by_the_first(
 ) -> None:
     link = Link(server, clock=clock)
     gate = link.gates["heartbeat"] = asyncio.Event()
-    health = healthcheck(link, clock, backend_timeout=30.0)
+    health = healthcheck(link, clock, backend_timeout=30.0, stale=60.0)
     sync = LooseRedisSynchronization(healthcheck=health, outage=Outage(startup_local_share=1))
     scope = sync.scope("s")
     first = asyncio.create_task(scope.claim(request(1, 10)))

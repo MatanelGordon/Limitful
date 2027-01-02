@@ -140,7 +140,7 @@ async def test_every_script_survives_a_flushed_script_cache(
         return await adapter.evalsha_or_eval(script.source, script.sha1, keys, args)
 
     claims = claim_keys(prefix, "s")
-    assert text(await run(HEARTBEAT, [key], ["a", 60_000])) == [1, 0]
+    assert text(await run(HEARTBEAT, [key], ["a", 60_000])) == [1, 0, 0]
     assert await run(CLAIM, claims, [60_000, "one", 1]) == 1
     assert await run(EXTEND, claims, [60_000, "one"]) == 1
     assert await run(RELEASE, claims, ["one"]) == 1
@@ -347,3 +347,77 @@ async def test_the_default_clock_works_against_a_real_server(
         await scope.release(decision)
         assert sync.snapshot().state == "healthy"
     assert await redis.exists(members_key(prefix)) == 0
+
+
+async def test_the_claim_key_always_outlives_its_newest_lease(redis: Redis, prefix: str) -> None:
+    key = claim_keys(prefix, "s")[0]
+
+    async def lifetime_after(script: Script, *arguments: str | int) -> int:
+        await cast("Any", redis.eval(script.source, 1, key, *arguments))
+        return int(await cast("Any", redis.pttl(key)))
+
+    assert 0 < await lifetime_after(CLAIM, 30_000, "a|1", -1) <= 30_000
+    assert 30_000 < await lifetime_after(CLAIM, 90_000, "a|2", -1) <= 90_000
+    # A shorter lease never shortens what an older claim still needs.
+    assert 60_000 < await lifetime_after(CLAIM, 1_000, "a|3", -1) <= 90_000
+    assert 90_000 < await lifetime_after(EXTEND, 150_000, "a|1") <= 150_000
+
+
+async def test_a_lease_that_ends_now_has_ended(redis: Redis, prefix: str) -> None:
+    key = claim_keys(prefix, "s")[0]
+    # The server's time made fixed, so that a lease can end exactly "now".
+    at_1000 = CLAIM.source.replace("redis.call('TIME')", "{1000, 0}")
+    await cast("Any", redis.zadd(key, {"a|1": 1_000_000}))
+
+    reply = await cast("Any", redis.eval(at_1000, 1, key, 1_000, "b|1", 1))
+
+    assert reply == 1
+
+
+async def test_a_repeated_claim_is_granted_even_when_the_set_is_full(
+    redis: Redis, prefix: str
+) -> None:
+    key = claim_keys(prefix, "s")[0]
+
+    async def claim(member: str) -> object:
+        return await cast("Any", redis.eval(CLAIM.source, 1, key, 30_000, member, 1))
+
+    assert [await claim("a|1"), await claim("a|1"), await claim("a|2")] == [1, 1, 0]
+
+
+async def test_a_forgotten_instance_is_told_so(redis: Redis, prefix: str) -> None:
+    key = members_key(prefix)
+
+    async def beat() -> object:
+        reply = await cast("Any", redis.eval(HEARTBEAT.source, 1, key, "a", 30_000))
+        return reply[2]
+
+    first, second = await beat(), await beat()
+    await cast("Any", redis.zadd(key, {"a": 1}))  # a score long past its staleness
+    stale = await beat()
+    await cast("Any", redis.delete(key))
+
+    assert [first, second, stale, await beat()] == [0, 1, 0, 0]
+
+
+async def test_names_with_half_a_character_and_a_key_of_another_type(
+    redis: Redis, adapter: RedisPyAdapter, prefix: str
+) -> None:
+    lone = "user-\ud83d"
+    await cast("Any", redis.set(claim_keys(prefix, "taken")[0], "not ours"))
+    async with RedisSynchronization(
+        adapter,
+        key_prefix=prefix,
+        heartbeat_every=HEARTBEAT_EVERY,
+        stale_after=STALE_AFTER,
+        clock=ManualClock(),
+    ) as sync:
+        scope = sync.scope(lone)
+        decision = await scope.claim(request(lone, 5, scope=lone))
+        assert isinstance(decision, GrantedClaim)
+        await scope.release(decision)
+        taken = sync.scope("taken")
+        assert isinstance(await taken.claim(request(1, 5, scope="taken")), GrantedClaim)
+
+        assert (sync.snapshot().state, scope.status().state) == ("healthy", "healthy")
+        assert taken.status().state == "degraded"

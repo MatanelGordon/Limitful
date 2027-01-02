@@ -42,9 +42,9 @@ def build(server: FakeRedisAdapter, **options: Any) -> RedisHealthcheck:
     [
         (
             {"heartbeat_every": 30.0, "stale_after": 20.0},
-            r"stale_after \(20.0\) must exceed heartbeat_every \(30.0\)",
+            r"stale_after \(20\) must be at least 60.5",
         ),
-        ({"heartbeat_every": 20.0, "stale_after": 20.0}, "must exceed"),
+        ({"heartbeat_every": 20.0, "stale_after": 20.0}, "at least 40.5"),
         ({"key_prefix": ""}, "key_prefix"),
         ({"key_prefix": "app:{tag}"}, "key_prefix"),
         ({"heartbeat_every": 0.0}, "heartbeat_every"),
@@ -261,7 +261,7 @@ async def test_losing_and_regaining_redis_is_announced(
 
         degraded = recorder.of_type(SynchronizationDegraded)
         assert [(e.source, e.scope, e.live_instances) for e in degraded] == [(health.name, "*", 1)]
-        assert "ConnectionError: link down" in degraded[0].reason
+        assert degraded[0].reason == "backend-error: ConnectionError: the Redis call failed"
 
         link.up()
         await clock.advance(HEARTBEAT_EVERY)

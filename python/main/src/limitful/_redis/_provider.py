@@ -3,6 +3,7 @@
 import asyncio
 import weakref
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import replace
 from types import CoroutineType
 from typing import Any, Generic, Literal, TypeVar
@@ -26,7 +27,7 @@ from .._synchronization import (
     SynchronizationScope,
 )
 from .._time import Clock
-from ._healthcheck import RedisHealthcheck, membership_of
+from ._healthcheck import RedisHealthcheck, bind_loop_of, membership_of
 from ._shares import Held, Ledger, Outage
 
 Mode = Literal["accurate", "loose"]
@@ -183,6 +184,14 @@ class RedisProvider(Resource, Generic[S]):
             scope = self._scopes[name] = self._new_scope(name)
         return scope
 
+    def announce(self, event: Callable[[str, float], LimitfulEvent]) -> None:
+        """Emit what `event` builds from this provider's name and the time."""
+        if self._hub.has_listeners:
+            self._hub.emit(event(self.name, self._clock.now()))
+
+    def now(self) -> float:
+        return self._clock.now()
+
     def snapshot(self) -> ProviderSnapshot:
         """Status and the names of the scopes in use."""
         status = self.status()
@@ -207,17 +216,19 @@ class RedisProvider(Resource, Generic[S]):
             self._busy.discard(scope)
 
     def require_loop(self) -> None:
+        """Bind the loop, which must be the healthcheck's too."""
         self._bind_loop()
+        bind_loop_of(self._healthcheck)
 
     def require_open(self) -> None:
         """Bind the loop, and refuse a claim once closed."""
-        self._bind_loop()
+        self.require_loop()
         if self.is_closed:
             raise ControllerClosedError(source=self.name)
 
     def first_use(self) -> None:
         """Start the background work, once."""
-        self._bind_loop()
+        self.require_loop()
         if not self.is_closed:
             self.membership.start()
 
