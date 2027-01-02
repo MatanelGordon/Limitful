@@ -43,16 +43,18 @@ export class Lane {
   readonly index: number;
   readonly waiting: JobList;
   readonly #counts: Counts;
-  readonly keys = new Set<string>();
   /** Lets gradual submitters follow the room in this queue. */
   readonly room: RoomSource = {
     hasRoom: () => this.hasRoom && this.waiting.length === 0,
     onRoom: (listener) => {
-      this.#roomListeners.add(listener);
-      return () => this.#roomListeners.delete(listener);
+      const listeners = (this.#roomListeners ??= new Set());
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
   };
-  readonly #roomListeners = new Set<() => void>();
+  // Most lanes never use these two, and a controller may have a lane per client.
+  #roomListeners: Set<() => void> | undefined;
+  #keys: Set<string> | undefined;
   /** When a synchronization scope may be asked again for a job of `#deniedCost` or more. */
   #askAgainAt = -Infinity;
   #deniedCost = 0;
@@ -97,11 +99,17 @@ export class Lane {
 
   /** Tells gradual submitters about room, until they have taken it. */
   offerRoom(): void {
-    for (const listener of this.#roomListeners) {
+    const listeners = this.#roomListeners;
+    for (const listener of listeners ?? []) {
       if (!this.hasRoom) break;
-      this.#roomListeners.delete(listener);
+      listeners?.delete(listener);
       listener();
     }
+  }
+
+  /** Deduplication keys of the queued jobs. */
+  get keys(): Set<string> {
+    return (this.#keys ??= new Set());
   }
 
   /** The error of a job whose key is queued already. */

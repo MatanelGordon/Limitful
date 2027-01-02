@@ -16,7 +16,7 @@ import { deferResult, type LimitfulPromise, succeed } from "../result.js";
 import { readCloseMode, waitUnlessAborted } from "./closing.js";
 import { Counts } from "./counts.js";
 import { Effects } from "./effects.js";
-import type { EventHub } from "./event-hub.js";
+import type { EventSink } from "./event-hub.js";
 import type { Gate } from "./gate.js";
 import {
   bandOf,
@@ -51,7 +51,7 @@ export type SchedulerOptions = Readonly<{
   clock: Clock;
   gate: Gate;
   lanes: readonly LaneOptions[];
-  events: EventHub<Readonly<{ type: string }>>;
+  events: EventSink;
   /** What the schedulers of one controller have in common: the order of events and tasks, and the sums. */
   shared?: Readonly<{ effects: Effects; counts: Counts }> | undefined;
   gracefulShutdownPeriod?: Duration | undefined;
@@ -86,7 +86,7 @@ export class Scheduler {
   readonly #reporter: Reporter;
   readonly #runner: JobRunner;
   readonly #closed = deferResult<void, never>();
-  readonly #closingListeners = new Set<() => void>();
+  #closingListeners: Set<() => void> | undefined;
   readonly #signals = new SharedSignals<Job>((jobs, reason) =>
     this.#effects.change(() => {
       for (const job of jobs) {
@@ -154,7 +154,7 @@ export class Scheduler {
   }
 
   get inFlight(): number {
-    return this.#runner.running.size;
+    return this.#runner.running.length;
   }
 
   get now(): number {
@@ -168,7 +168,7 @@ export class Scheduler {
 
   get #hasJobs(): boolean {
     return (
-      this.#runner.running.size > 0 ||
+      this.#runner.running.length > 0 ||
       this.lanes.some((it) => it.queued > 0 || it.waiting.length > 0)
     );
   }
@@ -180,8 +180,9 @@ export class Scheduler {
 
   /** Calls `listener` once, when closing begins. Returns an unsubscribe function. */
   onClosing(listener: () => void): () => void {
-    this.#closingListeners.add(listener);
-    return () => this.#closingListeners.delete(listener);
+    const listeners = (this.#closingListeners ??= new Set());
+    listeners.add(listener);
+    return () => listeners.delete(listener);
   }
 
   /** Re-examines the queue after something outside the scheduler changed. */
@@ -624,8 +625,8 @@ export class Scheduler {
     for (const lane of this.lanes) {
       for (const job of lane.waiting) this.#cancel(job, "shutdown");
     }
-    for (const listener of this.#closingListeners) listener();
-    this.#closingListeners.clear();
+    for (const listener of this.#closingListeners ?? []) listener();
+    this.#closingListeners?.clear();
     if (mode === "cancel-pending") this.#cancelQueued();
     const period = this.#options.gracefulShutdownPeriod;
     if (period !== undefined) {

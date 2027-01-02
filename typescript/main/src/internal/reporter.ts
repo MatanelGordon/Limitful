@@ -5,7 +5,7 @@ import type { SlotEvent } from "../rate-controller.js";
 import type { ThroughputOnlyEvent } from "../throughput-controller.js";
 import type { Counts } from "./counts.js";
 import type { Effects } from "./effects.js";
-import type { EventHub } from "./event-hub.js";
+import type { EventSink } from "./event-hub.js";
 import type { JobOutcome } from "./job.js";
 
 /** What events say about the call they belong to. */
@@ -38,14 +38,14 @@ export type JobEventBody = WithoutKeys<
 export class Reporter {
   readonly #controllerId: string;
   readonly #now: () => number;
-  readonly #events: EventHub<Readonly<{ type: string }>>;
+  readonly #events: EventSink;
   readonly #effects: Effects;
   readonly #totals: Counts["totals"];
 
   constructor(
     controllerId: string,
     now: () => number,
-    events: EventHub<Readonly<{ type: string }>>,
+    events: EventSink,
     effects: Effects,
     { totals }: Counts,
   ) {

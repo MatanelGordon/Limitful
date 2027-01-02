@@ -94,7 +94,7 @@ export class DynamicGroups {
     this.#reporter = new Reporter(
       this.id,
       () => clock.now(),
-      this.events as unknown as EventHub<Readonly<{ type: string }>>,
+      this.events,
       this.#effects,
       this.#counts,
     );

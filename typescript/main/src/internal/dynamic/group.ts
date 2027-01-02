@@ -4,7 +4,7 @@ import type { DynamicGroupEvent } from "../../dynamic-group-controller.js";
 import { limitConcurrency } from "../concurrency-limit.js";
 import type { Counts } from "../counts.js";
 import type { Effects } from "../effects.js";
-import { EventHub } from "../event-hub.js";
+import type { EventHub, EventSink } from "../event-hub.js";
 import { enforce } from "../limit.js";
 import type { RoomSource } from "../mapper.js";
 import type { Owner } from "../options.js";
@@ -116,21 +116,20 @@ export class Group {
 }
 
 /** Passes the events of one child on to the listeners of the owner, with its key. */
-class GroupEvents extends EventHub<Readonly<{ type: string }>> {
+class GroupEvents implements EventSink {
   readonly #events: EventHub<DynamicGroupEvent>;
   readonly #group: string;
 
   constructor(events: EventHub<DynamicGroupEvent>, group: string) {
-    super();
     this.#events = events;
     this.#group = group;
   }
 
-  override get active(): boolean {
+  get active(): boolean {
     return this.#events.active;
   }
 
-  override emit(event: Readonly<{ type: string }>): void {
+  emit(event: Readonly<{ type: string }>): void {
     // The owner has a state of its own, and announces groups in its own way.
     if (event.type === "controller-state-changed") return;
     this.#events.emit({ ...(event as ControllerEvent), group: this.#group });
