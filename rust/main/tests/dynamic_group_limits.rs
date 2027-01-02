@@ -193,7 +193,7 @@ fn a_refused_maximum_is_not_called_too_small() {
             .idle_time_to_live(ttl)
             .max_active_groups(groups)
             .build();
-        built.err().expect("refused").to_string()
+        built.expect_err("refused").to_string()
     };
     assert_eq!(
         reason(Duration::MAX, 10),
