@@ -94,8 +94,8 @@ stamps `SystemTime::now()` in its listener, which runs right after the commit. F
 | `JobFinished` | A job reached its terminal outcome | `outcome: JobOutcome`, `duration` |
 | `JobRejected` | Admission failed; nothing ran | `reason: RejectReason` |
 | `CallCoalesced` | A [coalesced call](./controller.md#coalesce-concurrent-identical-calls) attached to a queued or running job instead of starting one ([D-244](../../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | `task_name`, `group`, `job_id` of the shared job, `caller_id` of the joining caller |
-| `CreditsSpent` | Throughput: cost spent at launch | `cost`, `remaining` |
-| `EligibilityDelayed` | Throughput: the next start must wait | `until` |
+| `CreditsSpent` | Throughput: cost spent at launch | `group` (for a throughput group of a `DynamicGroupController`), `cost`, `remaining` |
+| `EligibilityDelayed` | Throughput: the next start must wait | `group` (likewise), `until` |
 | `QuotaAdjusted`, `ConfigurationUpdated` | Throughput: quota or live update | `balance`; generations |
 | `EffectiveConcurrencyChanged` | The sampler moved capacity | `from`, `to`, `reason` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | Dynamic groups | `group`, `policy`, `idle_for`, `active_groups` |

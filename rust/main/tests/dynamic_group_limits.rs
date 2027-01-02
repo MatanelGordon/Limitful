@@ -258,9 +258,10 @@ async fn a_throughput_group_takes_the_queue_options_and_its_own() {
         match *key {
             "smooth" => policy.pacing(Pacing::Smooth),
             "spaced" => policy.minimum_start_spacing(MS * 100),
-            _ => policy.quota(Quota::Manual {
+            _ => policy.quota(Quota::Reset {
                 capacity: 1,
-                initial_credits: 1,
+                credits: 1,
+                every: SECOND * 3600,
             }),
         }
     })
@@ -279,15 +280,45 @@ async fn a_throughput_group_takes_the_queue_options_and_its_own() {
     tenants.run("spaced", ok()).await.unwrap();
     assert_eq!(estimate("spaced"), Some(MS * 100));
 
-    // The quota's one credit is spent: the next job waits, then times out in the queue.
+    // The quota's one credit of this hour is spent: the next job waits, then
+    // times out in the queue.
     tenants.run("metered", ok()).await.unwrap();
-    assert_eq!(estimate("metered"), None);
+    assert_eq!(estimate("metered"), Some(SECOND * 3600));
     let stuck = tenants.group("metered").spawn(must_not_run());
     clock.advance(SECOND * 10).await;
     let expired = Error::TimedOut {
         stage: TimeoutStage::QueueWait,
     };
     assert_eq!(stuck.await, Err(expired));
+}
+
+// D-116, with DGC-032: a group has no `adjust_quota`, so a manual quota could
+// never be refilled. The policy is refused, up front and when the group is
+// created, instead of leaving the group stuck after its last credit.
+#[tokio::test]
+async fn a_manual_quota_is_refused_for_a_group() {
+    let manual = || {
+        GroupPolicy::throughput(4, SECOND, ThroughputStrategy::FixedWindow)
+            .max_queued(2)
+            .quota(Quota::Manual {
+                capacity: 1,
+                initial_credits: 1,
+            })
+    };
+    assert_eq!(invalid_option(manual().build()), "quota");
+
+    let tenants = DynamicGroupController::builder(move |_: &Key| manual())
+        .idle_time_to_live(TTL)
+        .max_active_groups(4)
+        .build()
+        .unwrap();
+    let refused = tenants.run("metered", ok()).await;
+    let Err(Error::InvalidGroupConfiguration { group, reason }) = refused else {
+        panic!("unexpected {refused:?}")
+    };
+    assert_eq!(group, "metered");
+    assert!(reason.contains("Quota::Manual"), "{reason}");
+    assert_eq!(tenants.snapshot().active_groups, 0);
 }
 
 // DGC-032: a group's clock times its own child, and the owner's clock still

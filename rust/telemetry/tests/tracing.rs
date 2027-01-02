@@ -305,6 +305,7 @@ fn throughput_events_carry_their_numbers() {
     let spent = traced(&ControllerEvent::CreditsSpent {
         controller_id: id(),
         occurred_at: now,
+        group: None,
         cost: 4,
         remaining: Some(6),
     });
@@ -323,6 +324,7 @@ fn throughput_events_carry_their_numbers() {
     let no_quota = traced(&ControllerEvent::CreditsSpent {
         controller_id: id(),
         occurred_at: now,
+        group: None,
         cost: 1,
         remaining: None,
     });
@@ -331,6 +333,7 @@ fn throughput_events_carry_their_numbers() {
     let delayed = traced(&ControllerEvent::EligibilityDelayed {
         controller_id: id(),
         occurred_at: now,
+        group: None,
         until: now + Duration::from_millis(400),
     });
     assert_eq!(

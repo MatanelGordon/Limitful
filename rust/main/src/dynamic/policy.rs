@@ -5,7 +5,7 @@ use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 use crate::{
-    Clock, ConfigError, Set, ThroughputStrategy, Unset,
+    Clock, ConfigError, Quota, Set, ThroughputStrategy, Unset,
     builder::{QueueOptions, queue_methods},
     engine::Gate,
     throughput::{CreditOptions, credit_methods},
@@ -165,6 +165,16 @@ impl GroupPolicy {
             }
             Kind::Throughput { credits, common } => {
                 credits.check()?;
+                // Only `ThroughputController::adjust_quota` changes a manual
+                // quota, and a group has no such method: once spent, the group
+                // would never start a job again.
+                if matches!(credits.quota, Some(Quota::Manual { .. })) {
+                    return Err(ConfigError::invalid(
+                        "quota",
+                        "a group cannot use `Quota::Manual`, because nothing can adjust a \
+                         group's quota; use `Quota::Refill` or `Quota::Reset`",
+                    ));
+                }
                 common.queue.check()
             }
             Kind::Reject => Ok(()),
@@ -323,7 +333,27 @@ impl<Queue> fmt::Debug for RateGroup<Queue> {
 /// with [`build`](ThroughputGroup::build).
 ///
 /// It takes the options of a
-/// [`ThroughputBuilder`](crate::ThroughputBuilder) that concern one group:
+/// [`ThroughputBuilder`](crate::ThroughputBuilder) that concern one group. Its
+/// quota is a [`Quota::Refill`] or a [`Quota::Reset`]: a group has no
+/// `adjust_quota`, so a [`Quota::Manual`] could never be refilled, and a policy
+/// with one is refused as invalid.
+///
+/// ```
+/// use limitful::{GroupPolicy, Quota, ThroughputStrategy};
+/// use std::time::Duration;
+///
+/// let manual = Quota::Manual {
+///     capacity: 100,
+///     initial_credits: 100,
+/// };
+/// let policy = GroupPolicy::throughput(20, Duration::from_secs(1), ThroughputStrategy::SlidingWindow)
+///     .max_queued(200)
+///     .quota(manual)
+///     .build();
+/// assert!(policy.is_err());
+/// ```
+///
+/// A policy that can be used:
 ///
 /// ```
 /// use limitful::{DynamicGroupController, GroupPolicy, Pacing, ThroughputStrategy};

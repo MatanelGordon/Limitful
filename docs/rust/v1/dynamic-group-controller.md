@@ -78,12 +78,26 @@ an opaque account id first, and limit on that id.
   (a `RateController` child, `concurrency` in flight) or
   `GroupPolicy::throughput(limit, per, strategy)` (a `ThroughputController`
   child, `limit` credits per `per`) ([D-230](../../decisions.md#d-230-per-selects-each-dynamic-groups-controller-policy)).
-  It runs once per child creation; it must be pure, cheap, synchronous, and do
-  no I/O. It also runs, creating nothing, when `can_start_now` or
-  `estimated_start_at` asks about a key that has no group
-  ([queries](#queries-and-snapshots)). It is called with no lock held, and it
-  must not submit work for the key it is asked about: that submission fails
-  with `InvalidGroupConfiguration`.
+  It runs once per child creation, and again on every submission for a key
+  that it refuses or whose policy is invalid; it must be pure, cheap,
+  synchronous, and do no I/O. It also runs, creating nothing, when
+  `can_start_now` or `estimated_start_at` asks about a key that has no group
+  ([queries](#queries-and-snapshots)), and when a
+  [shared call](./controller.md#coalesce-concurrent-identical-calls) is the
+  first to reach such a key, to learn which clock the group will read.
+- `configure_group` is called with no lock held, so work for keys that have a
+  group never waits for it. Other first submissions **for the same key** do
+  wait: they block their thread, not only their task, until it returns, and
+  then use the group it made. This is why it must be quick. If it panics, the
+  panic reaches the caller that triggered it (`run(..).await`, or `spawn`
+  itself, which submits at once), nothing is created or evicted, and the
+  waiting submissions ask again.
+- `configure_group` may use the controller for other keys, but a submission
+  made from inside it never waits for a group that is being configured: for
+  the key it is asked about, or for a key that another thread is configuring
+  at that moment, the submission fails with `InvalidGroupConfiguration`. Two
+  threads that configure each other's key would otherwise wait for each other
+  for ever.
 - The two constructors return different builder types (`RateGroup`,
   `ThroughputGroup`). A closure whose arms return both needs a common type:
   annotate it `|key: &K| -> GroupPolicy` and end each arm with `.into()`, or
@@ -101,8 +115,20 @@ an opaque account id first, and limit on that id.
 - A refused or invalid key is still reported with its text: `JobRejected`
   carries `group: Some(..)` (the key's `Display` form) for `UnmatchedGroup`,
   `GroupCapacityReached`, and `InvalidGroupConfiguration` alike. The group
-  limit is checked before `configure_group` is asked, so at the limit every
-  new key gets `GroupCapacityReached`, a key the policy would refuse included.
+  limit is checked before `configure_group` is asked, so when every group is
+  in use a new key gets `GroupCapacityReached`, a key the policy would refuse
+  included.
+- **A key evicts an idle group only once it has a usable policy.** When every
+  slot is taken and an idle group could make room, `configure_group` is asked
+  first. A key that it refuses, whose policy is invalid, or for which it
+  panics evicts nobody, so unknown keys cannot clear out idle groups and the
+  window and quota they remember. If the idle group gets work while
+  `configure_group` runs, it stays, and the newcomer takes the next idle
+  group or is refused with `GroupCapacityReached`.
+- A job whose cancellation token has already fired ends as
+  `Cancelled { stage: PreAdmission }` without creating a group. Other jobs
+  that cannot run (a `cost` in a group limited by concurrency, a deadline
+  that cannot be met) are refused by the group, which therefore exists first.
 - **A key's policy is validated when its child is created**, on the first
   submission for that key (and again after an eviction), because `build()`
   cannot know runtime keys. An invalid policy — `concurrency` or `limit` of 0,
@@ -131,6 +157,15 @@ an opaque account id first, and limit on that id.
 - An evicted group forgets what it counted. A throughput child's window,
   tokens, and quota start again when the key returns, so keep
   `idle_time_to_live` longer than `per` and than a quota's period.
+- A throughput group's quota is `Quota::Refill` or `Quota::Reset`.
+  `Quota::Manual` is an invalid policy (`InvalidGroupConfiguration`, or a
+  `ConfigError` from `.build()`): only `ThroughputController::adjust_quota`
+  changes a manual quota, and a group has no such method, so the group would
+  stop for good after its last credit
+  ([D-116](../../decisions.md#d-116-weighted-concurrency-cost-for-ratecontroller-is-deferred)).
+- `close` begins shutdown in every group. Once it has begun it runs to its
+  end, and the `Closed` state is announced to listeners, also if the
+  application drops every handle before the last job is done.
 - Without `global_concurrency`, 5,000 tenants × 8 slots is 40,000 possible
   in-flight jobs, and a throughput child has no concurrency bound at all. The
   snapshot reports this exposure honestly.
@@ -366,7 +401,7 @@ pub fn tier_limits() -> Result<DynamicGroupController<Tier>, ConfigError> {
         Tier::Premium => GroupPolicy::rate(20).max_queued(500),
         Tier::Free => GroupPolicy::rate(4).max_queued(100),
     })
-    // An idle tier is recreated with the same policy on its next call, so eviction is harmless.
+    // Required, but with one slot per variant no tier is ever evicted.
     .idle_time_to_live(Duration::from_secs(60 * 60))
     .max_active_groups(2) // one per variant: the key set is closed
     .global_concurrency(22) // optional: both tiers together
@@ -394,9 +429,12 @@ impl Api {
 }
 ```
 
-`max_active_groups` equal to the number of variants can never refuse a class.
-An idle class is evicted and recreated with the same policy on its next call;
-it had no queued or running work, so nothing is lost.
+`max_active_groups` equal to the number of variants can never refuse a class,
+and never evicts one either: a group is evicted only when a new key needs its
+place, and here every key has a place of its own. With fewer slots than
+variants, an idle class makes room for another and is created again, with the
+same policy, on its next call; it had no queued or running work, so nothing
+is lost.
 
 ## Options and defaults
 
@@ -407,13 +445,13 @@ it had no queued or running work, so nothing is lost.
 | `max_active_groups` | `usize` | **required** (`build()` does not compile without it), finite | Live-group cap; reaching it rejects newcomers. Zero and `usize::MAX` are refused |
 | `global_concurrency` | `usize` | not set — strongly recommended; whether it becomes mandatory is `Undecided` | Shared ceiling across all children |
 | `GroupPolicy::rate(concurrency)` | `usize` | — | `RateGroup`: `max_queued` (**required**, [D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)), `overflow`, stage timeouts (`execution_timeout`: none unless set), `graceful_shutdown_period` (none unless set, [lifecycle](./controller.md#lifecycle-and-shutdown)), `clock`. `.build()` → `Result<GroupPolicy, ConfigError>` validates it now; `.into()` defers validation to child creation. Both need `max_queued` first |
-| `GroupPolicy::throughput(limit, per, strategy)` | `u32, Duration, ThroughputStrategy` | — | `ThroughputGroup`: the above plus `pacing`, `minimum_start_spacing`, `quota` |
+| `GroupPolicy::throughput(limit, per, strategy)` | `u32, Duration, ThroughputStrategy` | — | `ThroughputGroup`: the above plus `pacing`, `minimum_start_spacing`, `quota` (`Quota::Refill` or `Quota::Reset`; `Quota::Manual` is refused, because nothing can adjust a group's quota) |
 | Per-group scheduler (ADR-0012) | — | the group's `clock` | The scheduler seam is `Clock::sleep_until`; a group's `clock` overrides the owner's |
 | Per-group priority scheduling (ADR-0012) | — | per job | `JobOptions::priority` on each call ([rule](./controller.md#per-call-options-joboptions)); a group policy has no priority settings |
 | `GroupPolicy::reject()` | — | — | Refuse this key: `Error::UnmatchedGroup` |
 | `clock` | `impl Clock` | `TokioClock` | Owner lifecycle clock and default for children |
-| `name`, `on_event` | — | generated, none | Identity; listener from the first event. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
-| Eviction sweep | — | lazy, on access; no polling timer | A group is evicted only when a new key needs its slot: the group idle longest goes first, one per new key. Which groups go first is `Undecided` in the spec ([open item](../../utilities/dynamic-group-controller-draft.md#open-items)) |
+| `name`, `on_event` | — | generated, none | Identity; listener from the first event. Each `on_event` call adds a listener, and all of them stay. Runs synchronously on the admission hot path, outside locks: keep it cheap and hand slow work to a channel ([delivery](./observability.md#delivery-guarantees)) |
+| Eviction sweep | — | lazy, on access; no polling timer | A group is evicted only when a new key with a usable policy needs its slot: the group idle longest goes first, one per new key. Which groups go first is `Undecided` in the spec ([open item](../../utilities/dynamic-group-controller-draft.md#open-items)). At the limit the groups are looked at once per `idle_time_to_live` at most, not for every refused key, and never while holding up work for keys that have a group |
 
 ## Errors and outcomes
 
@@ -590,6 +628,13 @@ key's child. For a key with no group they answer what a new group would: they
 ask `configure_group` for the key's policy, and say "now" only if a group
 could be created (a free slot, or a group that is evictable), the policy is
 valid, and the global ceiling has room. They create and evict nothing.
+
+`GroupCapacityReached { active_groups }` carries the number of groups that
+exist at the refusal. It is `max_active_groups`, or fewer while other groups
+are being created, because each of those holds a place too.
+
+Every event of a group names it in `group`: the job events, and for a
+throughput group also `CreditsSpent` and `EligibilityDelayed`.
 
 ## Testing
 

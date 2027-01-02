@@ -172,6 +172,7 @@ fn emit(controller_event: &ControllerEvent) {
             controller_id,
             occurred_at,
             until,
+            ..
         } => event!(
             target: TARGET,
             Level::DEBUG,

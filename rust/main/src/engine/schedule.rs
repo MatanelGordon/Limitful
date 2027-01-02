@@ -190,6 +190,7 @@ impl Engine {
                 ControllerEvent::EligibilityDelayed {
                     controller_id,
                     occurred_at,
+                    group: self.settings.group.clone(),
                     until,
                 }
             });
@@ -288,6 +289,7 @@ impl Engine {
                 ControllerEvent::CreditsSpent {
                     controller_id,
                     occurred_at,
+                    group: self.settings.group.clone(),
                     cost,
                     remaining,
                 }

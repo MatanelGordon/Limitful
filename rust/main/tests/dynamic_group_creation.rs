@@ -144,6 +144,24 @@ async fn a_panicking_configure_group_evicts_nobody() {
     assert_eq!(tenants.snapshot().active_groups, 1);
 }
 
+// The Rust page: `spawn` submits at once, so a panic in `configure_group`
+// comes out of `spawn` itself and not out of the handle. Nothing is created.
+#[tokio::test]
+async fn a_panicking_configure_group_panics_in_spawn_itself() {
+    let tenants = DynamicGroupController::builder(|key: &Key| {
+        assert_ne!(*key, "boom", "configure_group panics on purpose");
+        one_slot()
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(2)
+    .build()
+    .unwrap();
+    let spawned = catch_unwind(AssertUnwindSafe(|| tenants.group("boom").spawn(ok())));
+    assert!(spawned.is_err(), "the panic reaches the caller of `spawn`");
+    assert_eq!(tenants.snapshot().active_groups, 0);
+    tenants.group("acme").spawn(ok()).await.unwrap();
+}
+
 /// A handle that `configure_group` can reach, set once the controller exists.
 fn reachable() -> (Arc<OnceLock<Tenants>>, Arc<OnceLock<Tenants>>) {
     let handle = Arc::new(OnceLock::new());
@@ -371,7 +389,7 @@ fn other_keys_do_not_wait_for_a_group_that_is_being_configured() {
 fn two_keys_configuring_each_other_do_not_deadlock() {
     let inner = within(PATIENCE, || {
         let (reach, together) = (Arc::new(OnceLock::new()), Barrier::new(2));
-        let inside = Arc::clone(&reach);
+        let (inside, both_asked) = (Arc::clone(&reach), Barrier::new(2));
         let first = [AtomicBool::new(true), AtomicBool::new(true)];
         let inner = Arc::new(Mutex::new(Vec::new()));
         let noted = Arc::clone(&inner);
@@ -381,6 +399,8 @@ fn two_keys_configuring_each_other_do_not_deadlock() {
                 let tenants: &DynamicGroupController<usize> = inside.get().unwrap();
                 let other = tenants.run(1 - *key, ok()).now_or_never();
                 noted.lock().unwrap().push(other);
+                // Neither group exists before both have asked for the other's.
+                both_asked.wait();
             }
             one_slot()
         })
@@ -397,8 +417,7 @@ fn two_keys_configuring_each_other_do_not_deadlock() {
             assert_eq!(submitting.join().unwrap(), Some(Ok(())));
         }
         assert_eq!(tenants.snapshot().active_groups, 2);
-        let inner = inner.lock().unwrap().clone();
-        inner
+        inner.lock().unwrap().clone()
     });
     let refused = |outcome: &Option<Result<(), Error<Infallible>>>| {
         matches!(outcome, Some(Err(Error::InvalidGroupConfiguration { .. })))

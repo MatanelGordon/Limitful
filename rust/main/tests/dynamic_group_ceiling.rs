@@ -449,6 +449,60 @@ fn a_slot_freed_while_a_job_is_turned_away_is_not_lost() {
     });
 }
 
+/// One slot for all groups together, and a second of running time for each job.
+fn one_slot_and_a_second_to_run(clock: &ManualClock) -> DynamicGroupController<Key> {
+    DynamicGroupController::builder(|_: &Key| {
+        GroupPolicy::rate(1).max_queued(5).execution_timeout(SECOND)
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(4)
+    .global_concurrency(1)
+    .clock(clock.clone())
+    .build()
+    .unwrap()
+}
+
+// DGC-018, with QA-014: work that runs out of its execution time gives the
+// global slot back, and the job of another group that waited for it starts
+#[tokio::test]
+async fn an_execution_timeout_gives_the_global_slot_back() {
+    let clock = ManualClock::new();
+    let tenants = one_slot_and_a_second_to_run(&clock);
+    let stuck = tenants.group("a").spawn(forever());
+    let waiting = tenants.group("b").spawn(ok());
+    assert_eq!(tenants.group("b").snapshot().queued, 1);
+
+    clock.advance(SECOND).await;
+    let timed_out = Error::TimedOut {
+        stage: limitful::TimeoutStage::Execution,
+    };
+    assert_eq!(stuck.await, Err(timed_out));
+    waiting.await.unwrap();
+    assert!(tenants.group("c").can_start_now(&JobOptions::new()));
+}
+
+// DGC-023, LC-001: during a drain the jobs that wait for the ceiling still get
+// the slot, one after the other, and then the controller closes
+#[tokio::test]
+async fn a_drain_passes_the_global_slot_on() {
+    let tenants = one_slot_and_a_second_to_run(&ManualClock::new());
+    let events = record(&tenants);
+    let held = hold_in(&tenants.group("a")).await;
+    let waiting = ["b", "c", "b"].map(|key| tenants.group(key).spawn(ok()));
+
+    tenants.close(Shutdown::Drain);
+    assert_eq!(tenants.run("d", ok()).await, Err(Error::Closed));
+    held.finish(()).await;
+    for job in waiting {
+        job.await.unwrap();
+    }
+    tenants.closed().await;
+    let started = count(&events, |event| {
+        matches!(event, ControllerEvent::JobStarted { .. })
+    });
+    assert_eq!(started, 4);
+}
+
 fn random(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;

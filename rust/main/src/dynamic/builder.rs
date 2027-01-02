@@ -64,7 +64,7 @@ pub struct DynamicBuilder<K, Ttl = Unset, Max = Unset> {
     global_concurrency: Option<usize>,
     clock: Arc<dyn Clock>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<ControllerEvent>>,
+    listeners: Vec<Listener<ControllerEvent>>,
     required: PhantomData<fn() -> (Ttl, Max)>,
 }
 
@@ -77,7 +77,7 @@ impl<K: DynamicKey> DynamicBuilder<K> {
             global_concurrency: None,
             clock: Arc::new(TokioClock),
             name: None,
-            listener: None,
+            listeners: Vec::new(),
             required: PhantomData,
         }
     }
@@ -131,8 +131,11 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
     }
 
     /// Attaches a listener that sees every event from the first one.
+    ///
+    /// Call it once per listener: each call adds one, and they are called in
+    /// the order they were added.
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
-        self.listener = Some(Arc::new(listener));
+        self.listeners.push(Arc::new(listener));
         self
     }
 
@@ -144,7 +147,7 @@ impl<K: DynamicKey, Ttl, Max> DynamicBuilder<K, Ttl, Max> {
             global_concurrency: self.global_concurrency,
             clock: self.clock,
             name: self.name,
-            listener: self.listener,
+            listeners: self.listeners,
             required: PhantomData,
         }
     }
@@ -195,6 +198,10 @@ impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
                 "must be at least 1",
             ));
         }
+        let hub = Hub::new(None);
+        for listener in self.listeners {
+            hub.subscribe(move |event| listener(event)).detach();
+        }
         let owner = Owner::new(Config {
             name: name_or_generated(self.name, "dynamic"),
             configure: self.configure,
@@ -204,7 +211,7 @@ impl<K: DynamicKey> DynamicBuilder<K, Set, Set> {
                 .global_concurrency
                 .map(|limit| Arc::new(Ceiling::new(limit))),
             clock: self.clock,
-            hub: Hub::new(self.listener),
+            hub,
         });
         Ok(DynamicGroupController { owner })
     }
