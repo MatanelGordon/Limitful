@@ -26,6 +26,25 @@ use registry::Owner;
 /// It is implemented for every type that qualifies, such as `u64`, `String`,
 /// `Arc<str>`, or an id type or enum of your own. Use an identifier, never a
 /// secret.
+///
+/// ```
+/// use limitful::DynamicKey;
+/// use std::fmt;
+///
+/// /// An account id from your authentication layer.
+/// #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// struct AccountId(u64);
+///
+/// impl fmt::Display for AccountId {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         write!(f, "account-{}", self.0)
+///     }
+/// }
+///
+/// fn is_a_key<K: DynamicKey>(_key: &K) {}
+/// is_a_key(&AccountId(7)); // nothing to implement: the derives and `Display` are enough
+/// is_a_key(&String::from("eu-west"));
+/// ```
 pub trait DynamicKey: Clone + Eq + Hash + fmt::Display + Send + Sync + 'static {}
 
 impl<K: Clone + Eq + Hash + fmt::Display + Send + Sync + 'static> DynamicKey for K {}
@@ -123,6 +142,32 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// It returns a [`RateGroup`] or a [`ThroughputGroup`] whose `max_queued` is
     /// set, or a [`GroupPolicy`]. A closure whose arms return different kinds
     /// declares `-> GroupPolicy` and ends each arm with `.into()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{DynamicGroupController, GroupPolicy, ThroughputStrategy};
+    /// use std::time::Duration;
+    ///
+    /// let per_host = DynamicGroupController::builder(|host: &String| -> GroupPolicy {
+    ///     match host.as_str() {
+    ///         // A partner that allows 50 requests a second.
+    ///         "partner.example" => {
+    ///             let strategy = ThroughputStrategy::SlidingWindow;
+    ///             GroupPolicy::throughput(50, Duration::from_secs(1), strategy)
+    ///                 .max_queued(200)
+    ///                 .into()
+    ///         }
+    ///         "blocked.example" => GroupPolicy::reject(),
+    ///         _ => GroupPolicy::rate(4).max_queued(50).into(),
+    ///     }
+    /// })
+    /// .idle_time_to_live(Duration::from_secs(300))
+    /// .max_active_groups(1_000)
+    /// .build()?;
+    /// # let _ = per_host;
+    /// # Ok::<(), limitful::ConfigError>(())
+    /// ```
     pub fn builder<P: Into<GroupPolicy>>(
         configure_group: impl Fn(&K) -> P + Send + Sync + 'static,
     ) -> DynamicBuilder<K> {
@@ -134,6 +179,32 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     ///
     /// It stores the key, not the group: it creates nothing, keeps no group
     /// alive, and after an eviction its next job creates the group again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{Controller, DynamicGroupController, Error, GroupPolicy};
+    /// use std::time::Duration;
+    ///
+    /// /// Knows nothing about tenants: it takes any controller.
+    /// async fn export<C: Controller>(limit: &C) -> Result<u32, Error<std::io::Error>> {
+    ///     limit.run(async { Ok(1) }).await
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+    ///     .idle_time_to_live(Duration::from_secs(600))
+    ///     .max_active_groups(5_000)
+    ///     .build()?;
+    ///
+    /// let tenant_42 = tenants.group(42);
+    /// assert_eq!(tenants.snapshot().active_groups, 0); // a handle creates nothing
+    /// assert_eq!(export(&tenant_42).await?, 1);
+    /// assert_eq!(tenants.snapshot().active_groups, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn group(&self, key: K) -> DynamicGroup<K> {
         let owner = Arc::clone(&self.owner);
         DynamicGroup {
@@ -147,6 +218,44 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// Nothing happens before the first poll, which creates the group if the
     /// key has none and submits the job. `work` may borrow: it needs neither
     /// `Send` nor `'static`. Dropping the returned future cancels the job.
+    ///
+    /// # Errors
+    ///
+    /// What [`RateController::run`](crate::RateController::run) resolves to,
+    /// from the key's group, and three refusals of the key itself. The work
+    /// never started after any of the three:
+    ///
+    /// - [`Error::GroupCapacityReached`](crate::Error::GroupCapacityReached):
+    ///   the key has no group, and every group is in use.
+    /// - [`Error::UnmatchedGroup`](crate::Error::UnmatchedGroup):
+    ///   `configure_group` returned [`GroupPolicy::reject`] for the key.
+    /// - [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration):
+    ///   `configure_group` returned a policy that cannot be used.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{DynamicGroupController, Error, GroupPolicy};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let tenants = DynamicGroupController::builder(|tenant: &u64| match tenant {
+    ///     0 => GroupPolicy::reject(),
+    ///     _ => GroupPolicy::rate(8).max_queued(100).into(),
+    /// })
+    /// .idle_time_to_live(Duration::from_secs(600))
+    /// .max_active_groups(5_000)
+    /// .build()?;
+    ///
+    /// let served = tenants.run(42, async { Ok::<_, std::io::Error>("served") }).await;
+    /// assert!(matches!(served, Ok("served")));
+    ///
+    /// let refused = tenants.run(0, async { Ok::<_, std::io::Error>("served") }).await;
+    /// assert!(matches!(refused, Err(Error::UnmatchedGroup { .. })));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn run<F, T, E>(&self, key: K, work: F) -> Run<F>
     where
         F: Future<Output = Result<T, E>>,
@@ -156,6 +265,12 @@ impl<K: DynamicKey> DynamicGroupController<K> {
 
     /// [`run`](Self::run) with an id, a priority, a cost, a start deadline or a
     /// cancellation token.
+    ///
+    /// # Errors
+    ///
+    /// Like [`run`](Self::run). Options the key's group cannot honor, such as
+    /// a cost in a group limited by concurrency, resolve to
+    /// [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions).
     pub fn run_with<F, T, E>(&self, key: K, options: JobOptions, work: F) -> Run<F>
     where
         F: Future<Output = Result<T, E>>,
@@ -175,7 +290,30 @@ impl<K: DynamicKey> DynamicGroupController<K> {
         self.owner.config.hub.subscribe(listener)
     }
 
-    /// The controller's state now, as a value that never changes.
+    /// The controller's state now, as a value that never changes. It counts
+    /// groups and never lists keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AggregateExposure, DynamicGroupController, GroupPolicy};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+    ///     .idle_time_to_live(Duration::from_secs(600))
+    ///     .max_active_groups(5_000)
+    ///     .global_concurrency(200)
+    ///     .build()?;
+    /// tenants.run(42, async { Ok::<_, std::io::Error>(()) }).await?;
+    ///
+    /// let now = tenants.snapshot();
+    /// assert_eq!((now.active_groups, now.rate_groups, now.evictions), (1, 1, 0));
+    /// assert_eq!(now.exposure, AggregateExposure::Bounded(200));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn snapshot(&self) -> DynamicSnapshot {
         self.owner.snapshot()
@@ -196,6 +334,29 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// # Cancel safety
     ///
     /// Dropping it stops the wait, not the shutdown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{ControllerState, DynamicGroupController, Error, GroupPolicy, Shutdown};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+    ///     .idle_time_to_live(Duration::from_secs(600))
+    ///     .max_active_groups(5_000)
+    ///     .build()?;
+    ///
+    /// tenants.close(Shutdown::Drain); // every group finishes what it accepted
+    /// tenants.closed().await;
+    /// assert_eq!(tenants.snapshot().state, ControllerState::Closed);
+    ///
+    /// let late = tenants.run(42, async { Ok::<_, std::io::Error>(()) }).await;
+    /// assert!(matches!(late, Err(Error::Closed)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn closed(&self) {
         self.owner.closed().await;
     }
@@ -221,6 +382,32 @@ impl<K: DynamicKey> fmt::Debug for DynamicGroupController<K> {
 ///
 /// It stores the key and finds the group for every job, so holding it keeps no
 /// group alive. Shutdown and events belong to the controller that made it.
+///
+/// [`DynamicGroupController::group`] makes one. It has the methods every
+/// controller has: `run`, `run_with`, `spawn`, `spawn_with`, `wrap`,
+/// `can_start_now` and `estimated_start_at`.
+///
+/// ```
+/// use limitful::{DynamicGroupController, GroupPolicy};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+///     .idle_time_to_live(Duration::from_secs(600))
+///     .max_active_groups(5_000)
+///     .build()?;
+///
+/// // A function bound to tenant 42's budget, like `RateController::wrap`.
+/// let render = tenants
+///     .group(42)
+///     .wrap(|page: u32| async move { Ok::<_, std::io::Error>(page + 1) })
+///     .name("render");
+/// assert_eq!(render.call(1).await?, 2);
+/// assert_eq!(tenants.group(42).snapshot().concurrency, Some(8));
+/// # Ok(())
+/// # }
+/// ```
 pub struct DynamicGroup<K> {
     seat: Arc<Seat<K>>,
 }
@@ -275,6 +462,27 @@ impl<K: DynamicKey> fmt::Debug for DynamicGroup<K> {
 }
 
 /// How much work a [`DynamicGroupController`] may have in flight at once.
+///
+/// [`DynamicSnapshot::exposure`] reports it. Without a `global_concurrency`
+/// the bound is the sum of the groups' own limits, which grows with every new
+/// key:
+///
+/// ```
+/// use limitful::{AggregateExposure, DynamicGroupController, GroupPolicy};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let tenants = DynamicGroupController::builder(|_: &u64| GroupPolicy::rate(8).max_queued(100))
+///     .idle_time_to_live(Duration::from_secs(600))
+///     .max_active_groups(5_000)
+///     .build()?;
+/// tenants.run(1, async { Ok::<_, std::io::Error>(()) }).await?;
+/// tenants.run(2, async { Ok::<_, std::io::Error>(()) }).await?;
+/// assert_eq!(tenants.snapshot().exposure, AggregateExposure::Computed(16));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AggregateExposure {
@@ -289,6 +497,9 @@ pub enum AggregateExposure {
 }
 
 /// A [`DynamicGroupController`]'s state at one moment.
+///
+/// It is a plain value: reading it holds no lock, and it does not change when
+/// the controller does. [`DynamicGroupController::snapshot`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DynamicSnapshot {
@@ -312,7 +523,7 @@ pub struct DynamicSnapshot {
     pub listener_panics: u64,
 }
 
-/// One group's state at one moment.
+/// One group's state at one moment. [`DynamicGroup::snapshot`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GroupSnapshot {

@@ -384,6 +384,9 @@ dependencies = [
  "deadpool-redis",
  "futures",
  "limitful",
+ "limitful-opentelemetry",
+ "limitful-telemetry",
+ "limitful-tower",
  "metrics",
  "opentelemetry",
  "redis",
@@ -923,6 +926,31 @@ dependencies = [
  "pin-project-lite",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "limitful-opentelemetry"
+version = "0.0.0"
+dependencies = [
+ "limitful",
+ "opentelemetry",
+]
+
+[[package]]
+name = "limitful-telemetry"
+version = "0.0.0"
+dependencies = [
+ "limitful",
+ "metrics",
+ "tracing",
+]
+
+[[package]]
+name = "limitful-tower"
+version = "0.0.0"
+dependencies = [
+ "limitful",
+ "tower",
 ]
 
 [[package]]

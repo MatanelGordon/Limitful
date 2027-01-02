@@ -162,6 +162,38 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     /// would take it above `max_batch_weight`, and that item leads the next
     /// batch. `over_max` decides what happens to an item that is above the
     /// budget on its own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, OverMaxPolicy};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Each caller learns the weight of the batch its text travelled in.
+    /// let weights = AsyncAccumulator::builder(|texts: Batch<String>| async move {
+    ///     let weight = texts.total_weight();
+    ///     Ok::<_, std::io::Error>(texts.iter().map(|_| Ok(weight)).collect())
+    /// })
+    /// .weigh_by(
+    ///     |text: &String| u32::try_from(text.len()).unwrap_or(u32::MAX),
+    ///     8, // at most 8 bytes per call
+    ///     OverMaxPolicy::Reject,
+    /// )
+    /// .accumulation_interval(Duration::from_millis(10))
+    /// .build()?;
+    ///
+    /// // 3 + 5 bytes fill one batch. The next text leads the following batch.
+    /// let (a, b, c) = tokio::join!(
+    ///     weights.submit(String::from("abc")),
+    ///     weights.submit(String::from("defgh")),
+    ///     weights.submit(String::from("ij")),
+    /// );
+    /// assert_eq!((a?, b?, c?), (Some(8), Some(8), Some(2)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn weigh_by(
         self,
         weight: impl Fn(&I) -> u32 + Send + Sync + 'static,
@@ -269,6 +301,29 @@ where
     /// never closes the controller. If the controller refuses a batch, the
     /// items of that batch fail with its refusal; if it stops a batch that is
     /// running, every caller still waiting gets the controller's error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, RateController};
+    /// use std::time::Duration;
+    ///
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // The database takes 4 statements at once, bulk inserts included.
+    /// let database = RateController::builder(4).build()?;
+    /// let inserts = AsyncAccumulator::builder(|rows: Batch<u32>| async move {
+    ///     Ok::<_, std::io::Error>(rows.iter().map(|row| Ok(*row)).collect())
+    /// })
+    /// .max_batch_size(500)
+    /// .accumulation_interval(Duration::from_millis(10))
+    /// .controller(database.clone()) // a clone shares the 4 slots
+    /// .build()?;
+    ///
+    /// assert_eq!(inserts.submit(7).await?, 7);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn controller(self, controller: impl Controller) -> Self {
         self.with(|config| {
             config.parts.gate = Some(Box::new(move |options, work| {
@@ -287,6 +342,10 @@ where
     /// [`AccumulatorEvent::CompensationFailed`] and nothing else: it is not
     /// retried and changes no outcome. [`closed`](AsyncAccumulator::closed)
     /// waits for calls that are still running.
+    ///
+    /// `f` must be safe to call when there is nothing to undo: the batch may
+    /// not have done its work at all. See [`Compensation`] for an example of
+    /// such a function.
     pub fn compensate<Fut>(
         self,
         f: impl Fn(Compensation<I, T, E>) -> Fut + Send + Sync + 'static,
@@ -310,7 +369,27 @@ where
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Invalid`] names the first option with an unusable value.
+    /// [`ConfigError::Invalid`] names the first option with an unusable value:
+    ///
+    /// - a `max_batch_size`, `max_batch_weight`, `max_queued` or
+    ///   `max_concurrent_batches` of zero;
+    /// - an `accumulation_interval` or a timeout of zero;
+    /// - `pre_admission_timeout` with `Overflow::Reject`, under which nobody
+    ///   waits.
+    ///
+    /// ```
+    /// use limitful::{AsyncAccumulator, Batch, ConfigError};
+    /// use std::time::Duration;
+    ///
+    /// let no_window = AsyncAccumulator::builder(|numbers: Batch<u32>| async move {
+    ///     Ok::<_, std::io::Error>(numbers.iter().map(|n| Ok(*n)).collect())
+    /// })
+    /// .max_batch_size(100)
+    /// .accumulation_interval(Duration::ZERO)
+    /// .build();
+    /// let option = "accumulation_interval";
+    /// assert!(matches!(no_window, Err(ConfigError::Invalid { option: o, .. }) if o == option));
+    /// ```
     pub fn build(self) -> Result<AsyncAccumulator<I, T, E>, ConfigError> {
         let config = self.config;
         let at_least_one = |option, value: usize| {

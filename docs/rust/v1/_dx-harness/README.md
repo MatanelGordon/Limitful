@@ -61,8 +61,10 @@ and the published API agree.
 - An example of a later API on a v1 page gets `<!-- dx: after-v1 -->` on the
   line directly before its fence. The real mode skips it and the stub mode
   still checks it.
-- `real/Cargo.toml` names the third-party crates the examples use. Add a crate
-  there when a v1 example needs one.
+- `real/Cargo.toml` names `limitful` and its adapter crates by path, and the
+  third-party crates the examples use. Add a crate there when a v1 example
+  needs one.
 
-Both modes must pass. The stub mode stays, because the stubs are the only
-place where the later APIs are type checked.
+Both modes must pass. CI runs the real mode in the `docs-examples` job of
+`ci-rust.yml`. The stub mode stays, because the stubs are the only place where
+the later APIs are type checked.
