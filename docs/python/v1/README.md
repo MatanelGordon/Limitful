@@ -10,11 +10,12 @@ and never drops queued work without telling you.
 ```text
 pip install limitful                  # core: asyncio, Python 3.11+, no dependencies
 pip install "limitful[redis]"         # RedisSynchronization over redis-py's asyncio client
-pip install "limitful[otel]"          # OpenTelemetry metrics and spans (opentelemetry-api only)
 pip install "limitful[prometheus]"    # a prometheus_client collector
 ```
 
-> **Status: surface decided, implementation in progress** on this branch. The
+> **Status: v1 is built, with gaps** listed in the
+> [package README](../../../python/main/README.md): no OpenTelemetry extra among
+> them. The
 > questions these pages once left open are settled
 > ([owner decisions](./decisions.md#owner-decisions)): what cancellation and
 > shutdown do to running work ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)), raise by default
