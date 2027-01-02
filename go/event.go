@@ -25,10 +25,11 @@ const (
 	// shared job. It can arrive after that job's ItemComplete.
 	CallCoalesced
 	// CreditsSpent reports credits taken by a start: JobID, TaskName, Group,
-	// Size and Current.
+	// Size and Current. It can arrive after that job's ItemComplete.
 	CreditsSpent
 	// EligibilityDelayed reports a job held back by the rate: JobID, TaskName,
-	// Group and Duration, which is zero only if the delay is unknown.
+	// Group and Duration, which is zero only if the delay is unknown. It can
+	// arrive after that job's ItemComplete.
 	EligibilityDelayed
 	// QuotaAdjusted reports a change of the quota balance: Previous, Current.
 	QuotaAdjusted
@@ -126,7 +127,9 @@ type Event struct {
 	ControllerID string
 	// Duration is how long the reported work, or the wait for it, took.
 	Duration time.Duration
-	// Stage is where a timeout or a cancellation happened, or empty.
+	// Stage is where a timeout or a cancellation happened, or empty. An
+	// accumulator's item whose batch never started always has one from before
+	// the start, whatever refused the batch.
 	Stage Stage
 	// Err is the failure or refusal, or nil for a success.
 	Err error
