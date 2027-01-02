@@ -45,7 +45,9 @@ func directory(c limitful.Controller, lookup func(context.Context, int) (string,
 
 Only queued keys collide. Each wrapper owns a namespace; invoking another
 wrapper with the same key is independent. `ErrAlreadyQueued` rejects a
-duplicate instead of joining the original. Neither `ID` nor deduplication
+duplicate instead of joining the original. The option needs one of Limitful's
+own controllers, or a [`Named`](#name-an-operation) view of one: with any other
+`Controller`, every call returns `ErrInvalidConfig`. Neither `ID` nor deduplication
 makes a payment idempotent. To join the original instead, [share the job](#share-one-job-between-identical-calls).
 Don't wrap an already gated function in the same gate: with one slot the
 outer call would wait for itself.
@@ -103,19 +105,24 @@ func tenantSettings(c limitful.Controller, load func(context.Context, string) (S
 - There is one queue entry, one slot, one execution and one outcome. A failure
   reaches every caller too; it is not retried once per caller. Each join emits
   `CallCoalesced` with the shared job's ID.
-- Nothing is cached. After the outcome is delivered, the next call starts a
-  new job.
-- Every caller receives the same value, so treat it as read-only. The key must
-  cover everything the function depends on, including a tenant or user it
-  takes from the context. Use it for reads, never for a payment.
+- Nothing is cached. Once the job has its outcome, the next call starts a new
+  one. While a controller drains, a call can still join a live job, because
+  that adds no work.
+- Every caller receives the same value, so treat it as read-only. The job sees
+  the input and the context values of the call that started it, so the key must
+  cover everything the result depends on, including a tenant or user taken
+  from the context. Use it for reads, never for a payment.
 - Each caller keeps its own context ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
-  One that is cancelled or runs out of time leaves alone with `ErrCancelled`;
-  the job is cancelled only when every caller has left.
+  One that is cancelled or runs out of time leaves alone with `ErrCancelled`,
+  even the one that started the job: the job has neither its cancellation nor
+  its deadline. When the last caller leaves, the job is cancelled, and the next
+  call starts a new one.
 - A wrapped function has no `JobOptions`, so a shared call has no priority,
   cost, ID or latest start. To bound one caller's wait, give its context a
   deadline.
 - `WithShareJobBy` and `WithDeduplicateBy` answer the same question
-  differently. A wrapper with both returns `ErrInvalidConfig` from every call,
+  differently, and both need Limitful's own controllers. A wrapper with both,
+  or on any other `Controller`, returns `ErrInvalidConfig` from every call,
   because `Wrap` itself has no error result.
 
 ## Name an operation

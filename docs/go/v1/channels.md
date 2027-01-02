@@ -28,19 +28,24 @@ type MapResult[I, O any] struct {
 }
 ```
 
-- **Bounded.** At most `workers` calls are submitted at once, and memory is
-  constant however many inputs there are: `workers` goroutines and two
-  unbuffered channels, no result slice. `workers < 1` panics, like
+- **Bounded.** At most `workers` calls are outstanding, and at most `workers`
+  inputs are in memory, however many there are and however slow the loop is:
+  an input is read only when a worker is free, and a worker is free again once
+  the loop has taken its result. `workers < 1` panics, like
   `make(chan T, -1)`, because it is a programming error.
-- **Every input is accounted for.** Each input yields exactly one
-  `MapResult` unless the loop stops early. Calls the context cancels are
-  still reported, as `ErrCancelled` results.
+- **Every input is accounted for.** Each input that is read yields exactly one
+  `MapResult` unless the loop stops early. When the context ends, the
+  remaining inputs are still read and reported as `ErrCancelled`, so a partial
+  run cannot look complete. Break out of the loop if the input has no end.
 - **Early exit cleans up.** Breaking out of the loop (or returning from it)
-  stops feeding, cancels every outstanding call, queued or running, and waits
-  for those calls before the `for` statement finishes. A function that ignores
-  its context [can outlive its call](controller.md#who-stops-what); the
-  controller's `Close` waits for it.
-- **Completion order.** Carry an index in `I` when you need input order.
+  cancels every outstanding call, queued or running. The `for` statement
+  finishes once those calls have returned and the input sequence has stopped.
+  `Map` cannot interrupt a sequence that blocks, so let it watch a context
+  that you cancel before you leave the loop. A function that ignores its context
+  [can outlive its call](controller.md#who-stops-what); the controller's
+  `Close` waits for it.
+- **Completion order.** Calls are not submitted strictly in input order
+  either. Carry an index in `I` when you need it.
 - **Bounded by you, not the gate.** `workers` bounds this loop's
   submissions; other callers share the gate. Keep `workers` at or below the
   controller's concurrency plus `WithMaxQueued` if this loop alone must never
@@ -77,12 +82,12 @@ func Reprice(ctx context.Context, pricing limitful.Controller, skus iter.Seq[str
 ```
 
 How it works, in case you need a variant (ordered results, a different
-result type): a feeder goroutine ranges over `inputs` and sends on an
-unbuffered channel until a `stop` channel closes; `workers` goroutines call
-the wrapped function and send each result unless `stop` closed; a closer
-waits for the workers and closes the results channel; and a deferred step in
-the iterator closes `stop`, cancels the context and drains the results
-channel, which is what makes early exit wait. For lazy, one-at-a-time reads
+result type): one goroutine ranges over `inputs`. Before each read it takes
+one of `workers` places, and for each input it starts a goroutine that makes
+the call, sends the result and then gives the place back. Once the input has
+ended and every call has returned, it closes the results channel. A deferred
+step in the iterator cancels the context and drains that channel, which is
+what makes early exit wait. For lazy, one-at-a-time reads
 that stop at the first match, use [`iter.Seq2`](#lazy-reads-with-iterseq2);
 for error-only work with first-error cancellation, use
 [errgroup](integrations.md).

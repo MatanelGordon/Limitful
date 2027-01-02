@@ -32,8 +32,7 @@ func uploads(log *slog.Logger) (*limitful.ThroughputController, error) {
 ```
 
 `DefaultOverclockPolicy(nominal)` states only the normal value. It rises to the
-ceiling after sustained utilization, throughput and real demand; one busy
-sample is not enough.
+ceiling when demand lasts, for at most a minute at a time.
 
 ## How it behaves
 
@@ -46,21 +45,44 @@ sample is not enough.
 
 The [controller validates and clamps](../../utilities/adaptive-capacity-policy.md)
 every proposal outside scheduling locks, so no policy can raise the ceiling.
-Quota and other gates still win.
+Quota and other gates still win. These rules hold for every policy:
+
+- It is asked **once per second**, and only while there is work or the limit is
+  still settling.
+- A lower target applies **at once**. A higher one applies after **ten
+  evaluations in a row** have asked for more.
+- No target above `Nominal` is followed while the `WithSafety` reading is unsafe
+  or stale, or after an outcome that could not be classified.
+
+`DefaultOverclockPolicy` adds the decision, and a limit on its length:
+
+| Step | Condition |
+| --- | --- |
+| Enter | Jobs wait although at least 90% of the limit is in use, for ten evaluations, and a job succeeded meanwhile |
+| Leave | Less than 80% of nominal is in use, one `Throttled` or `Overloaded` outcome, or an unsafe or stale reading |
+| At most | One minute above nominal, then a one-minute cooldown |
+
+With any other policy `Nominal` equals the ceiling, so there is no overclock
+to limit. The numbers are fixed, not options, while the shared design leaves
+them [open](../../utilities/adaptive-capacity-policy.md#open-items).
 
 A setup that can run but makes no sense is a warning, not an error: with a
 nominal of 120 and a ceiling of 100 there is no room to overclock, and the gate
 runs at 100. `Warnings() []ConfigWarning` on rate and throughput controllers
 returns what the check found. Limitful does not log it, so read it at startup.
-`ParallelWorkers` does not accept a policy yet.
+A nominal of zero or less is an error, `ErrInvalidConfig`.
+
+Two combinations are not supported yet and return `ErrInvalidConfig`:
+`WithAdaptive` on `ParallelWorkers`, and `WithAdaptive` together with
+[`WithSynchronization`](synchronization-provider.md).
 
 `Propose` receives one consistent sample, not a live statistics handle:
 
 | `Observation` fields | Type and unit |
 | --- | --- |
 | `Nominal`, `Effective`, `Minimum`, `Maximum` | `int`, slots, workers or credits per configured period |
-| `Queued`, `Throttled`, `Overloaded` | `int`, pending jobs now and classified counts during the sample |
-| `Utilization`, `Throughput` | `float64`, fraction of capacity used and completed units per second |
+| `Queued`, `Throttled`, `Overloaded` | `int`, pending jobs now and classified counts during the sample. Jobs that started before the last reduction are not counted, so one burst lowers the limit once |
+| `Utilization`, `Throughput` | `float64`, share of `Effective` in use now and jobs completed per second, without `CallerError` and `Ignore` outcomes |
 | `Interval` | `time.Duration`, sample length |
 | `Safe`, `Fresh` | `bool`, cached safety and validity flags |
 
@@ -168,16 +190,15 @@ func (p nightly) Check(ceiling int) []limitful.ConfigWarning {
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `WithAdaptive` | `AdaptiveCapacityPolicy` | absent | The controller's own number stays the hard ceiling |
-| `DefaultOverclockPolicy` | `nominal int` | — | The shipped policy; jumps from nominal to the ceiling and back |
+| `DefaultOverclockPolicy` | `nominal int` | — | The shipped policy; jumps from nominal to the ceiling and back, [by these rules](#how-it-behaves) |
 | `WithClassify` | `func(error) OutcomeClass` | no inferred pressure | `Success`, `Throttled`, `Overloaded`, `TransientFailure`, `CallerError`, `Ignore` |
 | `WithSafety` | `func() (safe, fresh bool)` | absent | Cached safe and fresh flags, never remote I/O |
-| Dwell, cooldown, stale limits and thresholds | durations and ratios | [Undecided](../../utilities/adaptive-capacity-policy.md#open-items) | Distinct enter/exit boundaries, hysteresis |
 
 ## Errors and outcomes
 
-Reject invalid settings at construction. Invalid proposals, policy panics,
-stale inputs or a safety veto return to nominal and emit diagnostics rather
-than overriding a job result. Translate absence to an unsafe reading explicitly.
+Invalid settings are refused at construction. A target outside the bounds is
+clamped. A policy, classifier or safety function that panics is reported as
+`Failed` and ends an overclock; it never changes a job's result. Translate absence to an unsafe reading explicitly.
 
 ```go
 package examples
@@ -205,7 +226,7 @@ work or resets queue deadlines.
 Use `WithSafety(safety(p))` with a [Probe](probe.md). A retry predicate may
 use the same domain classification, but a retryable blip need not lower
 capacity.
-Here stale health prevents an increase even when there is plenty of demand.
+Here stale health prevents or ends an overclock even when demand is high.
 
 ```go
 package examples
@@ -230,7 +251,15 @@ func guarded(p *limitful.Probe[bool]) (*limitful.ThroughputController, error) {
 
 The owner publishes `CapacityChanged` and `CapacityRejected`. Read its
 `Snapshot().Nominal`, `.Effective`, `.Minimum`, `.Maximum` and `.Reason`.
-Use bounded reason codes, never input strings or raw error messages.
+
+| Who decided | `Reason` |
+| --- | --- |
+| `DefaultOverclockPolicy` | `sustained-demand`, `demand-fell`, `throttled`, `overloaded`, `unsafe`, `stale` |
+| The controller, when it lowers the limit | `expired`, `unsafe`, `stale`, `safety-failed`, `policy-failed`, `classifier-failed`, `shutdown` |
+| The controller, when it refuses a target | `not-sustained`, `no-success`, `cooling-down`, `above-ceiling`, `below-minimum`, or the reason for doubt |
+
+Your own policy adds its codes; an empty one becomes `custom`. Keep them few
+and fixed, never input strings or raw error messages.
 
 ## Testing
 
