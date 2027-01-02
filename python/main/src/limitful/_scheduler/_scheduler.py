@@ -59,6 +59,12 @@ class Scheduler:
     waiting, queued, reserved or running, and cancelled work has really ended.
     A job's `done` does not say that. It runs after the job's events, and not at
     all if a listener of those submitted again.
+
+    `on_busy`, when set, is called whenever a job moves and the queue has work.
+    `on_ran`, when set, is called once for each launched job that says something
+    about what it called: with `None` for a success, else with its failure or
+    its execution timeout. Not for a cancelled job. It runs once the capacity
+    is released and before that capacity is offered again.
     """
 
     def __init__(
@@ -78,6 +84,8 @@ class Scheduler:
         self.gates = tuple(gates)
         self.group = group
         self.on_idle = on_idle
+        self.on_busy: Callable[[], None] | None = None
+        self.on_ran: Callable[[BaseException | None], None] | None = None
         # Had a job since `on_idle` was last due, so a refusal alone never reports it.
         self._was_busy = False
         self._dispatcher = dispatcher
@@ -486,9 +494,22 @@ class Scheduler:
             job.resolve()  # only a cancelled caller is unanswered, and it has left
         self._ended[outcome] += 1
         error = raised if isinstance(raised, Exception) else None
-        self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
-        self._report_idle()
-        self._dispatcher.pump()
+        try:
+            self._tell_ran(job, raised)
+        finally:
+            # A stop signal from the hook's user code must not strand the queue.
+            self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
+            self._report_idle()
+            self._dispatcher.pump()
+
+    def _tell_ran(self, job: Job, raised: BaseException | None) -> None:
+        if self.on_ran is None:
+            return
+        if job.cancel_reason is None:
+            self.on_ran(raised)
+        elif job.cancel_reason is CancelReason.EXECUTION_TIMEOUT:
+            # Not the callers' instance: what the hook does to it stays with the hook.
+            self.on_ran(TimedOutError("execution", source=self.source, job_id=job.id))
 
     # -- where this scheduler stands ---------------------------------------------
 
@@ -496,6 +517,8 @@ class Scheduler:
         busy = not self.idle
         self._was_busy = self._was_busy or busy
         self._dispatcher.track(self, queued=bool(len(self._ready) or self._waiting), busy=busy)
+        if busy and self.on_busy is not None:
+            self.on_busy()
 
     def _report_idle(self) -> None:
         if not self._was_busy or not self.idle:
