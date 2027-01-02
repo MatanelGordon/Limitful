@@ -2,33 +2,61 @@ package limitful
 
 import "time"
 
-type strategyKind int
+// StrategyKind tells the throughput strategies apart.
+type StrategyKind int
 
 const (
-	strategyFixed strategyKind = iota + 1
-	strategySliding
-	strategyBucket
+	// FixedWindowKind is the kind of [FixedWindow].
+	FixedWindowKind StrategyKind = iota + 1
+	// SlidingWindowKind is the kind of [SlidingWindow].
+	SlidingWindowKind
+	// TokenBucketKind is the kind of [TokenBucket].
+	TokenBucketKind
 )
+
+// String returns the kind's stable lower-case name.
+func (k StrategyKind) String() string {
+	switch k {
+	case FixedWindowKind:
+		return "fixed-window"
+	case SlidingWindowKind:
+		return "sliding-window"
+	case TokenBucketKind:
+		return "token-bucket"
+	}
+	return "unknown"
+}
 
 // ThroughputStrategy says how a rate is enforced. Choose one with
 // [FixedWindow], [SlidingWindow] or [TokenBucket]; the zero value is refused.
 type ThroughputStrategy struct {
-	kind     strategyKind
+	kind     StrategyKind
 	capacity int // token bucket only
 }
 
-// FixedWindow allows the limit in each consecutive period. Two full windows
-// may touch, so up to twice the limit can start around a boundary.
-func FixedWindow() ThroughputStrategy { return ThroughputStrategy{kind: strategyFixed} }
+// FixedWindow allows the limit in each consecutive period, counted from the
+// controller's creation. Two full windows may touch, so up to twice the limit
+// can start around a boundary.
+func FixedWindow() ThroughputStrategy { return ThroughputStrategy{kind: FixedWindowKind} }
 
-// SlidingWindow allows the limit in every interval of one period's length.
-func SlidingWindow() ThroughputStrategy { return ThroughputStrategy{kind: strategySliding} }
+// SlidingWindow allows the limit in every interval of one period's length. It
+// remembers 4096 distinct start times exactly; in a busier period a later job
+// may wait up to 1/4096 of the period longer than the rule asks.
+func SlidingWindow() ThroughputStrategy { return ThroughputStrategy{kind: SlidingWindowKind} }
 
 // TokenBucket refills credits evenly at the configured rate and lets at most
 // capacity of them accumulate for a burst. The bucket starts full.
 func TokenBucket(capacity int) ThroughputStrategy {
-	return ThroughputStrategy{kind: strategyBucket, capacity: capacity}
+	return ThroughputStrategy{kind: TokenBucketKind, capacity: capacity}
 }
+
+// Kind returns which strategy it is, or zero for the zero value. A
+// [SynchronizationScope] reads it from a claim.
+func (s ThroughputStrategy) Kind() StrategyKind { return s.kind }
+
+// Capacity returns the capacity of a [TokenBucket], or zero for the other
+// strategies.
+func (s ThroughputStrategy) Capacity() int { return s.capacity }
 
 type quotaKind int
 
