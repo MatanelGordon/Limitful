@@ -1,4 +1,4 @@
-import type { Clock } from "../../clock.js";
+import type { Clock, ClockTimer } from "../../clock.js";
 import type { Duration } from "../../duration.js";
 import { createInMemorySynchronization } from "../../synchronization/in-memory.js";
 import type {
@@ -13,7 +13,8 @@ import type {
 import type { Effects } from "../effects.js";
 import type { Job } from "../job.js";
 import type { EventBody } from "../reporter.js";
-import { readDecision, readRelease } from "./read-answer.js";
+import { ClaimReturns } from "./claim-returns.js";
+import { readDecision, readRelease, SHORTEST_DELAY } from "./read-answer.js";
 
 /** Connects a scheduler to a synchronization scope. */
 export type ClaimSource = Readonly<{
@@ -31,6 +32,8 @@ export type ClaimSource = Readonly<{
 type Hooks = Readonly<{
   /** A denied claim may succeed now. */
   onCapacity: () => void;
+  /** The scope owes one answer less. */
+  onAnswer: () => void;
   announce: (event: EventBody) => void;
 }>;
 
@@ -41,7 +44,8 @@ type Answer<Value> =
 /** A grant together with the request behind it, because the scope may return any claim. */
 export type Grant = Readonly<{
   request: SynchronizationClaim;
-  claim: GrantedClaim;
+  /** What to release. Undefined if the scope has never heard of it. */
+  claim: GrantedClaim | undefined;
 }>;
 
 /** What the scope, or the local share in its place, decided about a job. */
@@ -49,11 +53,22 @@ export type Permission =
   | Readonly<{ type: "granted"; grant: Grant }>
   | Extract<ClaimDecision, Readonly<{ type: "denied" }>>;
 
-/** Nothing stands in the way of asking again at once. */
-const ASK_AGAIN: Permission = {
+const askAgainAfter = (delay: number): Permission => ({
   type: "denied",
-  retry: { type: "after", delay: 0 as Duration },
-};
+  retry: { type: "after", delay: delay as Duration },
+});
+
+/** Nothing stands in the way of asking again at once. */
+const ASK_AGAIN = askAgainAfter(0);
+
+/**
+ * With this many failed releases, the scope is not asked any more, because
+ * every claim that fails may add another one.
+ */
+const MOST_FAILED_RELEASES = 1_024;
+
+/** How long closing waits for answers, once no job is left. */
+const LONGEST_WAIT = 2_000;
 
 /**
  * Asks a scope for permission and gives it back, whatever the scope does.
@@ -71,12 +86,20 @@ export class ClaimDesk {
   readonly #effects: Effects;
   readonly #hooks: Hooks;
   readonly #local: InMemoryScope;
+  readonly #returns: ClaimReturns;
   readonly #stopping = new AbortController();
+  /** Claims without an answer. */
+  readonly #asked = new Set<SynchronizationClaim>();
   readonly #stopListening: () => void;
   #reservations = 0;
-  #releasing = 0;
+  /** Grants to give back once the current state change is complete. */
+  #unsent = 0;
+  #waitTimer: ClockTimer | undefined;
+  #isFinished = false;
   /** Counts the times capacity may have become free. */
   #signals = 0;
+  /** Denials in a row that a signal had overtaken. */
+  #outdated = 0;
   /** The scope failed the last time it was asked. */
   #isBroken = false;
   #lastSeen: CoordinatedSnapshot;
@@ -103,19 +126,25 @@ export class ClaimDesk {
       clock,
       share: (limit) => limit / (this.#look().instances ?? 1),
     }).scope("local share");
+    this.#returns = new ClaimReturns({
+      clock,
+      release: async (claim) => {
+        const { signal } = new AbortController();
+        readRelease(await scope.release(claim, { signal }));
+      },
+      onFailure: (error) => this.#fail("release", error),
+      onHealth: () => this.#announceHealth(),
+      onAnswer: hooks.onAnswer,
+    });
     this.#announcedHealth = this.snapshot().health;
     const onSignal = (): void => {
       this.#signals++;
       this.#announceHealth();
+      this.#returns.hurry();
       hooks.onCapacity();
     };
     this.#local.onChange(onSignal);
     this.#stopListening = scope.onChange(onSignal);
-  }
-
-  /** True while the scope owes an answer. */
-  get isBusy(): boolean {
-    return this.deciding.size > 0 || this.#releasing > 0;
   }
 
   highestPendingCost(lane: number): number {
@@ -133,7 +162,8 @@ export class ClaimDesk {
     return Object.freeze({
       type: "coordinated",
       mode,
-      health: this.#isBroken ? "degraded" : health,
+      health:
+        this.#isBroken || this.#returns.openCount > 0 ? "degraded" : health,
       instances,
     });
   }
@@ -143,6 +173,7 @@ export class ClaimDesk {
     this.deciding.add(job);
     this.#effects.push(() => {
       const signals = this.#signals;
+      const outdated = this.#outdated;
       const permission = job.settled
         ? Promise.resolve(ASK_AGAIN)
         : this.#decide(this.#describe(job));
@@ -150,20 +181,49 @@ export class ClaimDesk {
         this.deciding.delete(job);
         // A signal that overtook the denial would otherwise be missed for good.
         const isOutdated = it.type === "denied" && this.#signals !== signals;
-        settle(isOutdated ? ASK_AGAIN : it);
+        this.#outdated = isOutdated ? outdated + 1 : 0;
+        // Some scopes signal with every denial. Asking those at once never ends.
+        const delay = outdated === 0 ? 0 : SHORTEST_DELAY;
+        settle(isOutdated ? askAgainAfter(delay) : it);
       });
     });
   }
 
-  /** Gives a grant back. `done` is called once nothing is held any longer. */
-  giveBack(grant: Grant, done: () => void): void {
-    this.#releasing++;
+  giveBack(grant: Grant): void {
+    this.#unsent++;
     this.#effects.push(() => {
-      void this.#release(grant).then(() => {
-        this.#releasing--;
-        done();
-      });
+      this.#unsent--;
+      this.#release(grant);
     });
+  }
+
+  /**
+   * Called when no job is left. Returns true once the scope has answered
+   * everything, or has taken too long. Until then, `onAnswer` follows.
+   */
+  finish(): boolean {
+    if (this.#isFinished) return true;
+    const isBusy = this.deciding.size > 0 || this.#unsent > 0;
+    if (!isBusy && this.#returns.finish()) {
+      this.#giveUp();
+      return true;
+    }
+    this.#waitTimer ??= this.#source.clock.setTimer(() => {
+      this.#giveUp();
+      this.#hooks.onAnswer();
+    }, LONGEST_WAIT);
+    return false;
+  }
+
+  /** From here on, an answer that is still missing counts as a failure. */
+  #giveUp(): void {
+    this.#isFinished = true;
+    this.#waitTimer?.cancel();
+    this.#returns.stop();
+    this.stop();
+    for (const request of this.#asked) {
+      this.#release({ request, claim: { request, coordinated: false } });
+    }
   }
 
   /** Tells the scope that the answers it still owes are of no use. */
@@ -204,42 +264,54 @@ export class ClaimDesk {
 
   async #decide(request: SynchronizationClaim): Promise<Permission> {
     const { signal } = this.#stopping;
+    if (this.#returns.openCount >= MOST_FAILED_RELEASES) {
+      return this.#decideLocally(request, undefined);
+    }
+    this.#asked.add(request);
     const answer = await attempt(
       () => this.#source.scope.claim(request, { signal }),
       readDecision,
     );
+    this.#asked.delete(request);
     if (answer.ok) {
       this.#setBroken(false);
+      // Remembers how many processes there are, for when the scope is lost.
+      this.#look();
       if (answer.value.type === "denied") return answer.value;
       const { claim } = answer.value;
       this.#local.adopt({ request, coordinated: claim.coordinated });
       return { type: "granted", grant: { request, claim } };
     }
-    const grant = { request, claim: { request, coordinated: false } };
-    if (!signal.aborted) {
-      this.#fail("claim", answer.error);
-      this.#setBroken(true);
-      const local = readDecision(await this.#local.claim(request, { signal }));
-      if (local.type === "granted") {
-        return { type: "granted", grant };
-      }
-      // The scope may have granted the claim before it failed.
-      await this.#release(grant);
-      return local;
+    // The scope may have granted the claim before it failed.
+    const claim = { request, coordinated: false };
+    if (signal.aborted) {
+      this.#release({ request, claim });
+      return ASK_AGAIN;
     }
-    await this.#release(grant);
-    return ASK_AGAIN;
+    this.#fail("claim", answer.error);
+    this.#setBroken(true);
+    return this.#decideLocally(request, claim);
   }
 
-  async #release({ claim, request }: Grant): Promise<void> {
+  async #decideLocally(
+    request: SynchronizationClaim,
+    claim: GrantedClaim | undefined,
+  ): Promise<Permission> {
+    const { signal } = this.#stopping;
+    const local = readDecision(await this.#local.claim(request, { signal }));
+    if (local.type === "granted") {
+      return { type: "granted", grant: { request, claim } };
+    }
+    this.#release({ request, claim });
+    return local;
+  }
+
+  #release({ claim, request }: Grant): void {
     const { signal } = new AbortController();
     // Releasing what is not held is harmless, so nobody has to know who granted it.
     void this.#local.release({ request, coordinated: false }, { signal });
-    const answer = await attempt(
-      () => this.#source.scope.release(claim, { signal }),
-      readRelease,
-    );
-    if (!answer.ok) this.#fail("release", answer.error);
+    if (claim === undefined) this.#hooks.onAnswer();
+    else void this.#returns.giveBack(claim);
   }
 
   #setBroken(isBroken: boolean): void {
@@ -272,13 +344,12 @@ export class ClaimDesk {
   #look(): CoordinatedSnapshot {
     try {
       const { health, instances } = this.#source.scope.snapshot();
+      const isKnown = Number.isFinite(instances) && Number(instances) >= 1;
       this.#lastSeen = {
         ...this.#lastSeen,
         health: health === "healthy" ? "healthy" : "degraded",
-        instances:
-          Number.isFinite(instances) && Number(instances) >= 1
-            ? instances
-            : undefined,
+        // In an outage a scope may no longer know it, and the share needs it.
+        instances: isKnown ? instances : this.#lastSeen.instances,
       };
     } catch {
       this.#lastSeen = { ...this.#lastSeen, health: "degraded" };

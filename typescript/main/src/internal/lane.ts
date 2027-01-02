@@ -26,6 +26,8 @@ export class Lane {
   #deniedCost = 0;
   /** Queued jobs, including the ones a scope is deciding on. */
   queued = 0;
+  /** The ones a scope is deciding on. They have a slot already, so the limit bounds them. */
+  claiming = 0;
   inFlight = 0;
   readonly #bands: (JobList | undefined)[] = Array.from({ length: BANDS });
 
@@ -35,7 +37,7 @@ export class Lane {
   }
 
   get hasRoom(): boolean {
-    return this.queued < this.options.maxQueued;
+    return this.queued - this.claiming < this.options.maxQueued;
   }
 
   /** When a synchronization scope lets this lane ask for a job of this cost. */

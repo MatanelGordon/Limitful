@@ -110,6 +110,7 @@ export class Scheduler {
       options.claims &&
       new ClaimDesk(options.claims, options.controllerId, this.#effects, {
         onCapacity: () => this.#change(() => this.#unblockLanes()),
+        onAnswer: () => this.wake(),
         announce: (body) =>
           this.#effects.change(() => this.#reporter.emit(() => body)),
       });
@@ -199,12 +200,18 @@ export class Scheduler {
       return;
     }
     this.#listenForAbort(job);
-    if (this.#claims === undefined && this.#canStart(lane, job.cost)) {
+    const canStart = this.#canStart(lane, job.cost);
+    if (this.#claims === undefined && canStart) {
       this.#reporter.countAccepted();
       this.#reserve(job, lane, this.now);
       this.#launch(job);
     } else if (lane.hasRoom) {
       this.#enqueue(job, lane);
+      if (canStart && (job.timer?.at ?? Infinity) <= this.now) {
+        // Without a scope it would start now, so the answer may take its time.
+        this.timers.remove(job.timer);
+        job.isLastChance = true;
+      }
       this.#pump();
     } else {
       job.stage = "waiting";
@@ -366,7 +373,7 @@ export class Scheduler {
     return (
       this.accepting &&
       !this.#pumping &&
-      lane.queued === 0 &&
+      lane.queued === lane.claiming &&
       lane.waiting.length === 0 &&
       !this.#yielding &&
       lane.blockedUntil(cost) <= now &&
@@ -453,6 +460,7 @@ export class Scheduler {
     job.list?.remove(job);
     if (this.#claims !== undefined) {
       job.stage = "claiming";
+      lane.claiming++;
       this.#reserve(job, lane, now);
       // A cancelled job still waits for its answer: a grant has to be given back.
       this.#claims.request(job, (permission) =>
@@ -612,6 +620,7 @@ export class Scheduler {
 
   #leaveQueue(job: Job, lane: Lane): void {
     lane.queued--;
+    if (job.stage === "claiming") lane.claiming--;
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
     this.timers.remove(job.timer);
     job.timer = undefined;
@@ -674,7 +683,12 @@ export class Scheduler {
         now,
       );
       if (job.settled) return;
+      if (job.isLastChance) {
+        this.expire(job);
+        return;
+      }
       job.stage = "queued";
+      lane.claiming--;
       lane.restore(job);
       return;
     }
@@ -693,7 +707,7 @@ export class Scheduler {
     if (grant === undefined) return;
     job.grant = undefined;
     this.#unblockLanes();
-    this.#claims?.giveBack(grant, () => this.wake());
+    this.#claims?.giveBack(grant);
   }
 
   #unblockLanes(): void {
@@ -749,8 +763,8 @@ export class Scheduler {
     if (
       (this.#state !== "draining" && this.#state !== "cancelling") ||
       this.#running.size > 0 ||
-      this.#claims?.isBusy ||
-      this.lanes.some((lane) => lane.queued > 0)
+      this.lanes.some((lane) => lane.queued > 0) ||
+      this.#claims?.finish() === false
     ) {
       return;
     }
