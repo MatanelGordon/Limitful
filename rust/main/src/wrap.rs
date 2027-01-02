@@ -82,7 +82,7 @@ where
     /// Lets concurrent calls with the same key share one job and its outcome.
     ///
     /// Use it for reads that may be repeated, such as loading settings. The outcome
-    /// is not cached: once the work has ended, a call starts a new job, even a call
+    /// is not cached: once the job has ended, a call starts a new job, even a call
     /// made by a listener that hears the job finish. Your error reaches every
     /// caller as `Error::Task(Arc<E>)`.
     ///
@@ -129,7 +129,7 @@ impl<I, F, D> Controlled<I, F, D> {
             options,
             task_name: self.name.clone(),
             dedupe: self.key.as_ref().map(|key| key(input)),
-            deadline_only_checked: false,
+            callers: None,
         }
     }
 }

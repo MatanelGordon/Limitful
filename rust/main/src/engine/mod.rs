@@ -4,6 +4,7 @@
 //! wakers) never runs while it is held: a commit collects its effects and runs
 //! them after unlocking.
 
+mod callers;
 mod ceiling;
 mod credits;
 mod gate;
@@ -28,6 +29,7 @@ use asyncband::completion::{Completer, Completion};
 use tokio::{runtime::Handle, sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use callers::Callers;
 pub(crate) use ceiling::Ceiling;
 pub(crate) use credits::{Balance, Change, Credits, Rate, Spacing};
 pub(crate) use gate::{Gate, Readiness};
@@ -59,9 +61,9 @@ pub(crate) struct Request {
     pub(crate) task_name: Option<Arc<str>>,
     /// A queued job with the same name and key makes this one a duplicate.
     pub(crate) dedupe: Option<String>,
-    /// The deadline may refuse the job, but does not expire it: it belongs to one of
-    /// several callers.
-    pub(crate) deadline_only_checked: bool,
+    /// The callers of a job that several share. The deadline in `options` may then
+    /// refuse the job, but the deadlines and tokens that stop it are theirs.
+    pub(crate) callers: Option<Arc<Callers>>,
 }
 
 /// A caller-supplied function that lowers the effective concurrency.
@@ -149,11 +151,15 @@ struct Job {
     priority: i32,
     cost: u32,
     submitted: Instant,
-    /// The start deadline.
+    /// The start deadline. For a shared job, the latest among its callers.
     start_by: Option<Instant>,
+    /// When the controller's own limit on the current wait ends.
+    timeout: Option<Instant>,
     /// When the current stage times out, mirrored in `State::expiries`.
     expiry: Option<Instant>,
     cancellation: Option<CancellationToken>,
+    /// Who shares the job, if it is shared.
+    callers: Option<Arc<Callers>>,
     dedupe: Option<DedupeKey>,
     /// The runtime the job was submitted from, which can take the timer task.
     runtime: Option<Handle>,
@@ -634,6 +640,14 @@ impl Watch {
     pub(crate) fn starts_now(&self) -> bool {
         self.engine.resume();
         self.started().is_some()
+    }
+
+    /// The job's callers changed, or its token fired. A job that nobody wants any
+    /// more leaves the queue now, not only when it reaches the head.
+    pub(crate) fn review(&self) {
+        let seq = self.ticket.seq;
+        self.engine
+            .commit(|engine, state, effects| engine.review(state, effects, seq));
     }
 
     /// The stage that a caller leaving now is in.

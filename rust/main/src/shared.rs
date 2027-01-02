@@ -17,7 +17,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
     BoxFuture, CancelStage, Clock, Error, JobId, JobOptions, Run, StartDeadline, TimeoutStage,
-    engine::{Admission, Request, Watch},
+    engine::{Admission, Callers, Request, Watch},
     error::Refusal,
     wrap::KeyFn,
 };
@@ -45,17 +45,15 @@ enum Ending<T, E> {
 }
 
 /// The jobs in flight, by key. No user code runs while it is locked.
-struct Jobs<T, E>(Mutex<HashMap<String, Entry<T, E>>>);
-
-struct Entry<T, E> {
-    job: Arc<Shared<T, E>>,
-    callers: usize,
-}
+struct Jobs<T, E>(Mutex<HashMap<String, Arc<Shared<T, E>>>>);
 
 struct Shared<T, E> {
     id: JobId,
     ending: Completion<Ending<T, E>>,
+    /// Fired when the last caller leaves, which drops running work.
     cancellation: CancellationToken,
+    /// Who is attached. The engine reads it before it starts the job.
+    callers: Arc<Callers>,
     /// Set once the job is accepted.
     watch: OnceLock<Watch>,
 }
@@ -176,23 +174,17 @@ where
         };
 
         let clock = Arc::clone(self.admission.clock());
-        let (seat, completer) = jobs.sit(&key, &caller_id);
-        let job = Arc::clone(&seat.job);
         let mut start_by = deadline.and_then(|deadline| deadline.resolve(clock.now()));
+        let (caller, completer) = jobs.sit(&key, &caller_id, start_by, cancellation.as_ref());
+        let job = Arc::clone(&caller.seat.job);
         if let Some(completer) = completer {
-            let free = FreeKey(seat.again());
             let publisher = Publisher {
-                seat: seat.again(),
+                seat: caller.seat.again(),
                 completer: Some(completer),
             };
-            let mut caller = Some(Caller(seat));
+            let mut caller = Some(caller);
             let f = self.f;
-            let work = async move {
-                // Dropped when the work ends, however it ends, and so before the
-                // job is announced finished.
-                let _free = free;
-                f(input).await
-            };
+            let work = async move { f(input).await };
             let start = Start {
                 admission: self.admission.clone(),
                 name: self.name,
@@ -204,20 +196,24 @@ where
             };
             return Ok(Attached::new(caller, cancellation, start_by, &*clock));
         }
-        let caller = Caller(seat);
         let watch = job.watch.get();
-        if watch.is_some_and(|watch| watch.started().is_some()) {
+        let waits = watch.filter(|watch| watch.started().is_none());
+        if watch.is_some() && waits.is_none() {
             // A job that has started meets every deadline, even one already past.
             start_by = None;
         }
-        let hopeless = start_by
-            .is_some_and(|start_by| watch.is_some_and(|watch| !watch.may_start_by(start_by)));
+        let hopeless =
+            start_by.is_some_and(|start_by| waits.is_some_and(|job| !job.may_start_by(start_by)));
         if hopeless {
             drop(caller);
             return refuse(Error::DeadlineUnreachable);
         }
         self.admission
             .announce_coalesced(self.name.clone(), job.id.clone(), caller_id);
+        // The job's deadline is now the latest among its callers, this one included.
+        if let Some(job) = waits {
+            job.review();
+        }
         Ok(Attached::new(caller, cancellation, start_by, &*clock))
     }
 
@@ -233,7 +229,7 @@ where
             },
             task_name: self.name,
             dedupe: None,
-            deadline_only_checked: false,
+            callers: None,
         };
         // A job whose token has fired is never accepted; if it were, dropping it
         // here would take it out again.
@@ -275,7 +271,7 @@ impl Start {
                 },
                 task_name: self.name.clone(),
                 dedupe: None,
-                deadline_only_checked: true,
+                callers: Some(Arc::clone(&job.callers)),
             })
         };
         let mut admitted = submit(deadline);
@@ -292,6 +288,10 @@ impl Start {
             Ok(admitted) => {
                 if let Some(watch) = admitted.watch() {
                     let _ = job.watch.set(watch);
+                }
+                // Whoever joined before the watch existed could not tell the engine.
+                if let Some(watch) = job.watch.get().filter(|job| job.started().is_none()) {
+                    watch.review();
                 }
                 let token = job.cancellation.clone();
                 self.runtime.spawn(async move {
@@ -333,32 +333,42 @@ impl<T, E> Jobs<T, E> {
         self: &Arc<Self>,
         key: &str,
         caller_id: &JobId,
-    ) -> (Seat<T, E>, Option<Completer<Ending<T, E>>>) {
+        start_by: Option<Instant>,
+        cancellation: Option<&CancellationToken>,
+    ) -> (Caller<T, E>, Option<Completer<Ending<T, E>>>) {
         let mut jobs = self.lock();
-        let mut created = None;
-        let entry = jobs.entry(key.to_owned()).or_insert_with(|| {
-            let (completer, ending) = completion::new();
-            created = Some(completer);
-            Entry {
-                job: Arc::new(Shared {
-                    id: caller_id.clone(),
-                    ending,
-                    cancellation: CancellationToken::new(),
-                    watch: OnceLock::new(),
-                }),
-                callers: 0,
-            }
-        });
-        entry.callers += 1;
-        let seat = Seat {
+        let seat = |job: &Arc<Shared<T, E>>| Seat {
             jobs: Arc::clone(self),
             key: key.to_owned(),
-            job: Arc::clone(&entry.job),
+            job: Arc::clone(job),
         };
-        (seat, created)
+        // A job that the engine took out is over, even if it is still listed: the
+        // engine says so before it announces the end, so nobody joins it after.
+        let joined = jobs.get(key).and_then(|job| {
+            let number = job.callers.attach(start_by, cancellation.cloned())?;
+            Some((seat(job), number))
+        });
+        if let Some((seat, number)) = joined {
+            return (Caller { seat, number }, None);
+        }
+        let (completer, ending) = completion::new();
+        let job = Arc::new(Shared {
+            id: caller_id.clone(),
+            ending,
+            cancellation: CancellationToken::new(),
+            callers: Arc::default(),
+            watch: OnceLock::new(),
+        });
+        let first = job.callers.attach(start_by, cancellation.cloned());
+        let caller = Caller {
+            seat: seat(&job),
+            number: first.unwrap_or_default(),
+        };
+        jobs.insert(key.to_owned(), job);
+        (caller, Some(completer))
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry<T, E>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Shared<T, E>>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -381,48 +391,45 @@ impl<T, E> Seat<T, E> {
     }
 
     /// Takes one caller off the job. The last one cancels it.
-    fn leave(&self) {
-        {
+    fn leave(&self, number: u64) {
+        let last = {
             let mut jobs = self.jobs.lock();
-            let Some(entry) = jobs.get_mut(&self.key).filter(|entry| self.is(entry)) else {
-                return;
-            };
-            entry.callers -= 1;
-            if entry.callers > 0 {
-                return;
+            let left = self.job.callers.detach(number);
+            // Nobody can join a job that is over, or one that its last caller left.
+            if left != Some(false) && jobs.get(&self.key).is_some_and(|job| self.is(job)) {
+                jobs.remove(&self.key);
             }
-            jobs.remove(&self.key);
+            let Some(last) = left else { return };
+            last
+        };
+        // A job that has not started hears of it now: it leaves the queue at once
+        // if nobody wants it any more, and otherwise its deadline follows those
+        // who are left.
+        let watch = self.job.watch.get();
+        if let Some(job) = watch.filter(|job| job.started().is_none()) {
+            job.review();
         }
-        self.job.cancellation.cancel();
+        if last {
+            self.job.cancellation.cancel();
+        }
     }
 
     /// Whether the job still has callers.
     fn is_taken(&self) -> bool {
         let jobs = self.jobs.lock();
-        jobs.get(&self.key).is_some_and(|entry| self.is(entry))
+        jobs.get(&self.key).is_some_and(|job| self.is(job))
     }
 
     /// Takes the job off the map, so that the next call starts a new one.
     fn remove(&self) {
         let mut jobs = self.jobs.lock();
-        if jobs.get(&self.key).is_some_and(|entry| self.is(entry)) {
+        if jobs.get(&self.key).is_some_and(|job| self.is(job)) {
             jobs.remove(&self.key);
         }
     }
 
-    fn is(&self, entry: &Entry<T, E>) -> bool {
-        Arc::ptr_eq(&entry.job, &self.job)
-    }
-}
-
-/// Frees the job's key when dropped. The work holds it, so a call made once the
-/// work is over starts a new job, even a call made by a listener that hears
-/// the job finish.
-struct FreeKey<T, E>(Seat<T, E>);
-
-impl<T, E> Drop for FreeKey<T, E> {
-    fn drop(&mut self) {
-        self.0.remove();
+    fn is(&self, job: &Arc<Shared<T, E>>) -> bool {
+        Arc::ptr_eq(job, &self.job)
     }
 }
 
@@ -435,8 +442,8 @@ struct Publisher<T, E> {
 
 impl<T, E> Publisher<T, E> {
     fn publish(&mut self, ending: Ending<T, E>) {
-        // First off the map, if the job never ran: a call from now on must not
-        // see an old outcome.
+        // The job is over for the engine, so nobody can join it any more. Its
+        // place in the map goes before the outcome does.
         self.seat.remove();
         if let Some(completer) = self.completer.take() {
             let _ = completer.complete(ending);
@@ -483,7 +490,9 @@ fn repeat_panic(message: Option<&str>) -> ! {
 /// One caller's view of a shared job.
 ///
 /// Dropping it detaches this caller only. When the last caller is gone, the job is
-/// cancelled: removed if it is queued, its work dropped if it is running.
+/// cancelled: removed at once if it has not started, its work dropped if it is
+/// running. A job never starts once every caller has left, has a fired token or
+/// has a deadline that passed, whether or not any of them was polled since.
 ///
 /// If the runtime that runs the job shuts down, the callers that remain get
 /// [`Error::Cancelled`] with the stage the job was in.
@@ -506,12 +515,16 @@ struct Attached<T, E> {
     caller: Caller<T, E>,
 }
 
-/// Counts one caller for as long as it exists.
-struct Caller<T, E>(Seat<T, E>);
+/// One attached caller, for as long as it exists.
+struct Caller<T, E> {
+    seat: Seat<T, E>,
+    /// Its number among the job's callers.
+    number: u64,
+}
 
 impl<T, E> Drop for Caller<T, E> {
     fn drop(&mut self) {
-        self.0.leave();
+        self.seat.leave(self.number);
     }
 }
 
@@ -522,7 +535,7 @@ impl<T: Clone + Send + Sync + 'static, E: Send + Sync + 'static> Attached<T, E> 
         start_by: Option<Instant>,
         clock: &dyn Clock,
     ) -> Self {
-        let job = Arc::clone(&caller.0.job);
+        let job = Arc::clone(&caller.seat.job);
         Self {
             ending: Box::pin(async move { job.outcome().await }),
             cancelled: cancellation.map(|token| Box::pin(token.cancelled_owned())),
@@ -534,16 +547,20 @@ impl<T: Clone + Send + Sync + 'static, E: Send + Sync + 'static> Attached<T, E> 
 
 impl<T, E> Attached<T, E> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<T, E>> {
-        let job = &self.caller.0.job;
+        let job = &self.caller.seat.job;
         let watch = job.watch.get();
         if let Some((start_by, sleep)) = &mut self.deadline {
-            let started = watch.and_then(Watch::started);
-            let missed = match started {
-                Some(started) => started > *start_by,
+            let mut started = watch.and_then(Watch::started);
+            let due = started.is_none() && sleep.as_mut().poll(cx).is_ready();
+            if due {
                 // A start at this very moment is still in time: let it happen first.
-                None if sleep.as_mut().poll(cx).is_ready() => !watch.is_some_and(Watch::starts_now),
-                None => false,
-            };
+                // The engine starts the job only if a caller is in time for it.
+                started = watch
+                    .filter(|job| job.starts_now())
+                    .and_then(Watch::started);
+            }
+            // A start after the deadline is somebody else's.
+            let missed = started.map_or(due, |started| started > *start_by);
             if missed {
                 let stage = TimeoutStage::QueueWait;
                 // Unless the job ended before it ever started: then that is the outcome.
