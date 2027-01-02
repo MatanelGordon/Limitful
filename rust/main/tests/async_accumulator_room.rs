@@ -381,7 +381,7 @@ async fn a_crowd_of_waiters_costs_one_wait_each() {
     assert!(waits <= 2 * CROWD as usize, "{waits} waits");
 }
 
-// ACK-1, AA-021: the same when the controller refuses every batch, which ends no backlog early for it
+// ACK-1, RAA-2, AA-021: the same when the controller refuses every batch: one fresh window for all after the first refusal, then the rest fail
 #[tokio::test(start_paused = true)]
 async fn a_crowd_of_waiters_before_a_refusing_controller_costs_one_wait_each() {
     let limit = RateController::builder(1).build().unwrap();
@@ -389,8 +389,8 @@ async fn a_crowd_of_waiters_before_a_refusing_controller_costs_one_wait_each() {
     let probe = Probe::open();
     let (outcomes, elapsed, waits) = crowd(under_weight(&probe).controller(limit)).await;
     assert!(outcomes.iter().all(|each| *each == Err(Error::Closed)));
-    assert_eq!(elapsed, WINDOW);
-    assert!(waits <= 2 * CROWD as usize, "{waits} waits");
+    assert_eq!(elapsed, 2 * WINDOW);
+    assert!(waits <= 3 * CROWD as usize, "{waits} waits");
 }
 
 // ACK-2, JO-012: a queued item behind the head that is past its deadline gives its place to the waiting caller at that moment
@@ -439,4 +439,56 @@ async fn a_late_timer_does_not_time_out_a_waiter_beside_room() {
     let third = tokio::spawn(acc.submit(3));
     let got = within(third, "the caller of item 3").await;
     assert_eq!(got.unwrap(), Ok(6));
+}
+
+// RAA-2, AA-021: one busy moment of the controller fails the batch it refused, not the callers that then enter the queue with their window already over
+#[tokio::test(start_paused = true)]
+async fn one_refusal_does_not_cascade_through_the_waiting_room() {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = under_weight(&probe)
+        .max_queued(10)
+        .overflow(Overflow::UnboundedWait)
+        .controller(limit.clone())
+        .weigh_by(|_| 1, 1000, OverMaxPolicy::Reject)
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let callers: Vec<_> = (0..100).map(|n| tokio::spawn(acc.submit(n))).collect();
+    tokio::time::sleep(WINDOW + MS).await;
+    held.finish(()).await; // the controller is free again
+    let ended = within(futures::future::join_all(callers), "every caller").await;
+    let outcomes: Vec<_> = ended.into_iter().map(Result::unwrap).collect();
+    assert!(
+        outcomes[..10]
+            .iter()
+            .all(|each| *each == Err(Error::QueueFull))
+    );
+    assert_eq!(outcomes[10..], doubled(10..100));
+    assert_eq!(start.elapsed(), 2 * WINDOW);
+}
+
+// RAA-2, ACK-1: after a refusal, a caller far back in the waiting room still keeps the fresh window itself
+#[tokio::test(start_paused = true)]
+async fn a_caller_behind_unpolled_waiters_is_served_after_a_refusal() {
+    let limit = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&limit).await;
+    let probe = Probe::open();
+    let acc = under_weight(&probe)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let mut left_alone: Vec<_> = (1..=5).map(|n| acc.submit(n)).collect();
+    for submit in &mut left_alone {
+        assert!(poll!(submit).is_pending());
+    }
+    let start = Instant::now();
+    let sixth = tokio::spawn(acc.submit(6));
+    tokio::time::sleep(WINDOW + MS).await;
+    assert_eq!(counts(&acc), (2, 2, 0), "[1, 2] were refused");
+    held.finish(()).await;
+    let got = within(sixth, "the caller behind the head waiter").await;
+    assert_eq!(got.unwrap(), Ok(12));
+    assert_eq!(start.elapsed(), 2 * WINDOW);
 }

@@ -89,7 +89,8 @@ where
         let (&head_seq, head) = self.queue.first_key_value()?;
         let whole = self.open.planned();
         let covers = |upto: Option<u64>| upto.is_some_and(|upto| head_seq <= upto);
-        let window_ends = head.handed_over_at.checked_add(limits.interval);
+        let own = head.handed_over_at.checked_add(limits.interval);
+        let window_ends = own.max(self.window_floor);
         if let Some(full) = whole.full {
             Some((full, whole))
         } else if covers(self.flush_upto) {
@@ -170,9 +171,27 @@ where
     /// Gives back the batching slot of a task that formed no batch. No batch
     /// has run in it, so nothing queued has waited for one: it marks no
     /// backlog, and what is not due yet waits for its window.
-    pub(super) fn release(&mut self, task: u64) {
-        if self.admitting.as_ref().is_some_and(|(id, _)| *id == task) {
+    /// Whether `task` was still the one that asks: one whose wait was withdrawn
+    /// holds nothing any more.
+    pub(super) fn release(&mut self, task: u64) -> bool {
+        let asking = self.admitting.as_ref().is_some_and(|(id, _)| *id == task);
+        if asking {
             self.admitting = None;
+            self.slots_held = self.slots_held.saturating_sub(1);
+        }
+        asking
+    }
+
+    /// Withdraws the wait for the controller once the queue has emptied: no
+    /// credit is spent on nothing, and a drain does not wait for the
+    /// controller. A cancel-pending shutdown has signalled the task itself, and
+    /// waits for it.
+    pub(super) fn withdraw_admission(&mut self, effects: &mut Effects<I>) {
+        if !self.queue.is_empty() || self.phase == ControllerState::Cancelling {
+            return;
+        }
+        if let Some((_, token)) = self.admitting.take() {
+            effects.tokens.push(token);
             self.slots_held = self.slots_held.saturating_sub(1);
         }
     }
@@ -322,9 +341,8 @@ where
     }
 
     /// Fails the batch at the head of the queue with `refusal`: the controller
-    /// refused to run it. That also ends a backlog: no batch ran, so what is
-    /// not due for another reason waits for its window, and one busy moment of
-    /// the controller does not fail it early.
+    /// refused to run it. That also ends a backlog: no batch ran. What is left
+    /// gets a [fresh window](Self::give_fresh_window).
     pub(super) fn refuse_batch(
         &mut self,
         limits: &Limits,
@@ -334,10 +352,47 @@ where
         let Some((_, planned)) = self.next(limits) else {
             return;
         };
-        for (_, entry) in self.take_head(planned.count) {
+        let batch = self.take_head(planned.count);
+        let oldest = batch.first().map(|(seq, _)| *seq);
+        for (_, entry) in batch {
             self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
         }
         self.backlog_upto = None;
+        self.give_fresh_window(limits, oldest, effects);
+    }
+
+    /// After a batch that was refused, or whose admission panicked, what is
+    /// still queued or waiting gets one interval before it is asked for again.
+    /// Without it, callers that have used their window would be due as they
+    /// enter the queue, and one busy moment would fail them all. A batch whose
+    /// `oldest` item has had that interval gives no second one, so a controller
+    /// that goes on refusing does not hold the waiting room for ever, and each
+    /// item is given it at most once.
+    fn give_fresh_window(
+        &mut self,
+        limits: &Limits,
+        oldest: Option<u64>,
+        effects: &mut Effects<I>,
+    ) {
+        if oldest.is_none_or(|oldest| oldest <= self.fresh_upto) {
+            return;
+        }
+        let waiting = self.waiting.keys().next_back();
+        let Some(last) = waiting.max(self.queue.keys().next_back()).copied() else {
+            return;
+        };
+        self.fresh_upto = last;
+        self.window_floor = self.now.checked_add(limits.interval);
+        // Their callers may have seen their own window already.
+        for entry in self.waiting.values() {
+            let due = self.waiting_due(entry);
+            effects.wakers.extend(entry.slot.schedule(due));
+        }
+        for (&seq, entry) in &self.queue {
+            effects
+                .wakers
+                .extend(entry.slot.schedule(self.wake_at(seq)));
+        }
     }
 
     /// A function behind the controller panicked while `task` asked it to
@@ -353,8 +408,10 @@ where
         if self.admitting.as_ref().is_none_or(|(id, _)| *id != task) {
             return;
         }
+        let mut oldest = None;
         if let Some((_, planned)) = self.next(limits) {
-            for (_, entry) in self.take_head(planned.count) {
+            for (seq, entry) in self.take_head(planned.count) {
+                oldest = oldest.or(Some(seq));
                 let job_id = entry.job_id;
                 let outcome = JobOutcome::Panicked;
                 self.hub
@@ -367,6 +424,7 @@ where
         }
         self.backlog_upto = None;
         self.release(task);
+        self.give_fresh_window(limits, oldest, effects);
     }
 
     /// Fails the queued items up to number `upto` with `refusal`: their batch

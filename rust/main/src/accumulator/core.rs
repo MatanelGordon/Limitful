@@ -203,6 +203,7 @@ where
                 break;
             }
         }
+        state.withdraw_admission(effects);
         state.watch_room(effects);
         state.close_if_done(effects);
     }
