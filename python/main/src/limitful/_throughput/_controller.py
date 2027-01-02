@@ -2,6 +2,7 @@
 
 import functools
 import warnings
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -10,7 +11,7 @@ from typing import Any, Literal, TypeVar, TypeVarTuple, Unpack, overload
 
 from .._adaptive import AdaptiveCapacityPolicy
 from .._adaptive._driver import AdaptiveDriver, build_engine
-from .._errors import ControllerClosedError, LimitfulWarning
+from .._errors import ControllerClosedError, LimitfulWarning, describe
 from .._events import OutcomeClass
 from .._options import (
     DEFAULT_MAX_QUEUED,
@@ -46,6 +47,11 @@ Ts = TypeVarTuple("Ts")
 
 _REJECT = Reject()  # frozen, so one instance serves every controller
 
+# The controller that takes each scope's share, by the scope's id. Weak, so that
+# nothing is kept alive, and a live controller holds its scope, so that the id
+# cannot have passed to another object.
+_borrowers: "weakref.WeakValueDictionary[int, ThroughputController]" = weakref.WeakValueDictionary()
+
 
 @dataclass(frozen=True, slots=True)
 class ThroughputControllerOptions:
@@ -78,7 +84,8 @@ class ThroughputController(QueueController):
     moves the rate that is enforced, never above `limit`, and never touches the
     quota or a bucket's capacity; `classify` tells it what each failure meant.
 
-    With `synchronization=`, which must be a loose scope, this process holds its
+    With `synchronization=`, which must be a loose scope that no other open
+    `ThroughputController` of this process uses, this process holds its
     share of `limit`: the scope's `local_share` if it has one, else `limit` divided
     by the live instances. With more instances than `limit`, the scope's split
     gives some of them nothing; without one, each starts one job per
@@ -113,6 +120,7 @@ class ThroughputController(QueueController):
     ) -> None:
         if synchronization is not None:
             _require_loose(synchronization)
+            self._require_unshared(synchronization)
             # Each would be held by every instance in full: refuse, never ignore.
             if quota is not None:
                 raise ValueError("quota is not supported with synchronization")
@@ -171,7 +179,9 @@ class ThroughputController(QueueController):
             else LooseShare(
                 synchronization,
                 dispatcher=lambda: self._dispatcher,
-                rate=lambda: (gate.limit, gate.per),
+                # A fixed window keeps its old limit until the boundary.
+                rate=lambda: (min(gate.limit, gate.limit_in_force(time.now())), gate.per),
+                next_change=lambda: gate.changes_at(time.now()),
             )
         )
         self._scope = synchronization
@@ -208,6 +218,20 @@ class ThroughputController(QueueController):
                 busy=lambda: not queue.idle,
             )
             self._adaptive.follow(queue)
+        if synchronization is not None:
+            # Last, so that a construction that fails leaves the scope free.
+            _borrowers[id(synchronization)] = self
+
+    @staticmethod
+    def _require_unshared(scope: SynchronizationScope) -> None:
+        # Each controller meters the process's whole share, so two would start twice it.
+        holder = _borrowers.get(id(scope))
+        if holder is not None and holder._state != "closed":
+            raise ValueError(
+                f"scope {describe(scope.name)} already has an open ThroughputController "
+                f"({describe(holder.name)}), and a second one would exceed the shared limit: "
+                "use that one for all the work of this scope, or await its aclose() first"
+            )
 
     def _set_effective_limit(self, limit: int) -> None:
         self._allowed = limit
@@ -216,7 +240,7 @@ class ThroughputController(QueueController):
     def _enforce(self) -> None:
         limit = self._allowed
         if self._share is not None:
-            limit = min(limit, self._share.of(self._gate.limit))
+            limit = min(limit, self._share.of())
         if limit != self._gate.effective_limit:
             self._gate.set_effective_limit(self._clock.now(), limit)
 
@@ -387,6 +411,8 @@ class ThroughputController(QueueController):
     def snapshot(self) -> ThroughputControllerSnapshot:
         """Counts, limits and balances at this moment, as a frozen value."""
         queue = self._queue
+        if self._share is not None:
+            self._share.refresh()  # a window boundary may have passed with no job
         reading = self._gate.reading(self._clock.now())
         # A change to a fixed window waits for its boundary; until then the old limit holds.
         effective = min(reading.effective_limit, reading.limit_in_force)

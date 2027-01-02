@@ -57,6 +57,7 @@ class LooseShare:
         *,
         dispatcher: Callable[[], Dispatcher],
         rate: Callable[[], tuple[int, float]],
+        next_change: Callable[[], float | None],
     ) -> None:
         self._scope = scope
         self._dispatcher = dispatcher
@@ -65,7 +66,8 @@ class LooseShare:
         self._waiting_ready: asyncio.Task[None] | None = None
         self._ready = False
         self.apply: Callable[[], None] = lambda: None
-        self._rate = rate  # the configured limit and period
+        self._rate = rate  # the limit in force and the period
+        self._next_change = next_change  # when that limit changes by itself
         self.live_instances = max(1, scope.status().live_instances)
         # Whether a failed watch was already reported, until the scope recovers.
         self._watch_reported = False
@@ -77,9 +79,9 @@ class LooseShare:
         self._last: tuple[float, int] | None = None
         self._undo: tuple[Request, tuple[float, int] | None] | None = None
 
-    def of(self, limit: int) -> int:
+    def of(self) -> int:
         """The rate for the throughput gate, which cannot go below one."""
-        return max(1, self._part(limit))
+        return max(1, self._part(self._rate()[0]))
 
     def idle(self) -> bool:
         """Whether the scope gives this process none of the limit."""
@@ -90,7 +92,7 @@ class LooseShare:
         return limit // self.live_instances if own is None else own
 
     def refresh(self) -> bool:
-        """Take the scope's count; true if it changed."""
+        """Take the scope's count and apply the share; true if the count or share changed."""
         status = self._scope.status()
         live = max(1, status.live_instances)
         healthy = status.state == "healthy"
@@ -101,33 +103,37 @@ class LooseShare:
             live = max(live, self.live_instances)  # blind: the share must not grow
         self.live_instances = live
         seen = (live, self._part(self._rate()[0]))
+        # Every time: `update` may have applied another share than the one last seen.
+        self.apply()
         if seen == self._seen:
             return False
         self._seen = seen
-        self.apply()
         return True
 
     def check(self, request: Request, now: float) -> Blocked | None:
-        # Only for a real job, which proves a running loop; a query may have none.
+        # Only a real job proves a running loop; a query may have none.
         if isinstance(request, Job):
             if self._watcher is None or self._watcher.done():
                 self._watcher = asyncio.get_running_loop().create_task(
                     self._watch(), context=context_without_job()
                 )
             if not self._known():
-                if self._waiting_ready is None or self._waiting_ready.done():
-                    self._waiting_ready = asyncio.get_running_loop().create_task(
-                        self._await_ready(), context=context_without_job()
-                    )
+                self._start_wait()
                 return Blocked()  # woken by `_await_ready`
             if self.refresh():
                 self._dispatcher().pump()
         elif not self._known():
+            self._start_wait()  # a caller may submit only once a query says yes
             return Blocked()
+        else:
+            self.refresh()
         free = self._free_at()
+        change = self._next_change()
         if free is None:
-            return Blocked()
-        return Blocked(free) if free > now + TIME_SLACK else None
+            return Blocked(change)  # else woken by a signal
+        if free <= now + TIME_SLACK:
+            return None
+        return Blocked(free if change is None else min(free, change))
 
     def commit(self, request: Request, now: float) -> None:
         self._undo = (request, self._last)
@@ -160,6 +166,17 @@ class LooseShare:
             probe: Callable[[], bool] | None = getattr(self._scope, "is_ready", None)
             self._ready = probe is None or probe()
         return self._ready
+
+    def _start_wait(self) -> None:
+        """Wait for the scope's first count, if a loop is running to wait on."""
+        if self._waiting_ready is None or self._waiting_ready.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # a query outside a loop: a later one will start it
+            self._waiting_ready = loop.create_task(
+                self._await_ready(), context=context_without_job()
+            )
 
     async def _await_ready(self) -> None:
         wait: Callable[[], Awaitable[None]] = getattr(self._scope, "ready")  # noqa: B009

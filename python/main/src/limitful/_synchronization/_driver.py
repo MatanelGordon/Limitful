@@ -359,6 +359,9 @@ class ClaimDriver:
                 for claim in claims[first + _RESENT_AT_ONCE :]:
                     self._park(claim)
                 return
+        # The backend took them all: an idle controller has no claim to learn it from.
+        if not self._unreconciled and self._scope.status().state == "healthy":
+            self._recover()
 
     # -- health and changes -------------------------------------------------------
 

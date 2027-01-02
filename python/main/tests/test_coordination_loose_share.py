@@ -8,7 +8,8 @@ from _coordination_helpers import FakeScope
 from _redis_helpers import Link, healthcheck
 from _throughput_controller_helpers import Starts
 
-from limitful import RateController, SlidingWindow, ThroughputController
+from limitful import FixedWindow, RateController, SlidingWindow, ThroughputController
+from limitful._resource import CloseMode
 from limitful.redis import LooseRedisSynchronization, Outage
 from limitful.testing import FakeRedisAdapter, ManualClock, settle
 
@@ -212,3 +213,109 @@ async def test_a_decode_error_from_claim_is_an_outage(clock: ManualClock, error:
     starts = Starts(clock)
     async with RateController(1, synchronization=scope, clock=clock) as controller:
         assert await controller.run(starts.job, "a") == "a"
+
+
+# SP-027: a second controller on one scope would take the whole share again.
+@pytest.mark.parametrize("mode", ["drain", "cancel-pending"])
+async def test_a_second_controller_on_one_scope_is_refused_until_the_first_has_closed(
+    clock: ManualClock, mode: CloseMode
+) -> None:
+    server = FakeRedisAdapter(clock=clock)
+    async with healthcheck(server, clock, instance_id="one") as health:
+        sync = LooseRedisSynchronization(healthcheck=health, clock=clock)
+        async with sync:
+            first = _controller(sync.scope("api"), 10, 60.0, clock)
+            with pytest.raises(ValueError, match="already has an open ThroughputController"):
+                _controller(sync.scope("api"), 10, 60.0, clock)  # one name, one object
+            _controller(sync.scope("other"), 10, 60.0, clock)  # another limit
+            starts = Starts(clock)
+            tasks = [asyncio.create_task(first.run(starts.job, "x")) for _ in range(11)]
+            await settle()
+            closing = asyncio.create_task(first.aclose(mode=mode))
+            await settle()
+            if mode == "drain":  # still starting work at the full share
+                with pytest.raises(ValueError, match="already has an open"):
+                    _controller(sync.scope("api"), 10, 60.0, clock)
+                await clock.advance(60.0)
+            await closing
+            await asyncio.gather(*tasks, return_exceptions=True)
+            _controller(sync.scope("api"), 10, 60.0, clock)
+
+
+async def test_a_failed_construction_leaves_the_scope_free(clock: ManualClock) -> None:
+    scope = FakeScope(mode="loose")
+    with pytest.raises(ValueError, match="limit"):
+        _controller(scope, 0, 60.0, clock)
+    async with _controller(scope, 1, 60.0, clock):
+        pass
+
+
+# update() stages a fixed window's limit: the share is of the limit in force until then.
+def _windowed(scope: FakeScope, limit: int, clock: ManualClock) -> ThroughputController:
+    return ThroughputController(
+        limit, 60.0, strategy=FixedWindow(), synchronization=scope, clock=clock
+    )
+
+
+async def test_a_raised_limit_waits_for_the_window_boundary(clock: ManualClock) -> None:
+    controller = _windowed(FakeScope(mode="loose", live=2), 10, clock)
+    starts = Starts(clock)
+    tasks = [asyncio.create_task(controller.run(starts.job, "x")) for _ in range(60)]
+    try:
+        await settle()
+        await controller.update(limit=100)
+        await settle()
+        assert len(starts.log) == 5
+        assert controller.snapshot().effective_limit == 5
+        await clock.advance(60.0)
+        assert len(starts.log) == 55
+        assert controller.snapshot().effective_limit == 50
+    finally:
+        await controller.aclose(mode="cancel-pending")
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_a_snapshot_after_the_boundary_has_the_new_share(clock: ManualClock) -> None:
+    async with _windowed(FakeScope(mode="loose", live=2), 10, clock) as controller:
+        await controller.update(limit=100)
+        await clock.advance(60.0)
+        assert controller.snapshot().synchronization.local_share == 50
+
+
+# With no share of the limit in force, only the boundary can start the queued job.
+async def test_a_share_that_begins_at_the_boundary_starts_the_queue(clock: ManualClock) -> None:
+    class Second(FakeScope):  # the second of two instances, split by rank
+        def local_share(self, limit: int) -> int:
+            return limit // 2
+
+    controller = _windowed(Second(mode="loose", live=2), 1, clock)
+    starts = Starts(clock)
+    task = asyncio.create_task(controller.run(starts.job, "a"))
+    try:
+        await settle()
+        await controller.update(limit=10)
+        await settle()
+        assert starts.log == []
+        await clock.advance(60.0)
+        assert starts.times == [60.0]
+    finally:
+        await controller.aclose(mode="cancel-pending")
+        await asyncio.gather(task, return_exceptions=True)
+    assert clock.pending_timers == 0
+
+
+# A caller that submits only when `can_start_now()` says so must get to start work.
+async def test_can_start_now_turns_true_without_a_prior_submission(clock: ManualClock) -> None:
+    server = FakeRedisAdapter(clock=clock)
+    health = healthcheck(server, clock, instance_id="one")
+    sync = LooseRedisSynchronization(healthcheck=health, clock=clock)  # starts on first use
+    controller = _controller(sync.scope("api"), 10, 60.0, clock)
+    try:
+        assert not controller.can_start_now()  # nothing is known yet
+        await clock.advance(1.0)
+        assert controller.can_start_now()
+    finally:
+        await controller.aclose(mode="cancel-pending")
+        await sync.aclose()
+        await health.aclose()
+    assert clock.pending_timers == 0

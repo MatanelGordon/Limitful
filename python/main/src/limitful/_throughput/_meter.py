@@ -134,6 +134,11 @@ class ThroughputGate(TimeGate):
         pace = self._pace
         return pace.limit_in_force(now) if isinstance(pace, FixedWindowGate) else pace.limit
 
+    def changes_at(self, now: float) -> float | None:
+        """When `limit_in_force` will next change by itself, or `None` if it will not."""
+        pace = self._pace
+        return pace.changes_at(now) if isinstance(pace, FixedWindowGate) else None
+
     @property
     def effective_limit(self) -> int:
         """The credits per period that starts are held to: `limit` or less."""
