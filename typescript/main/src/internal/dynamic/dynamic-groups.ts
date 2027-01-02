@@ -29,7 +29,7 @@ import type { Destination, Refusal, Route } from "../wrap.js";
 import { GlobalLimit } from "./global-limit.js";
 import { Group, shareClock } from "./group.js";
 import type { GroupPolicy, PolicySource } from "./group-policy.js";
-import type { OpenReturns } from "../synchronization/claim-returns.js";
+import { createOpenReturns } from "../synchronization/claim-returns.js";
 import { combineSynchronization } from "./synchronization-summary.js";
 
 export type DynamicGroupsOptions = Readonly<{
@@ -83,7 +83,7 @@ export class DynamicGroups {
    * A group that is evicted stays open until its scope has taken every claim
    * back. Only closing the owner ends that sooner.
    */
-  readonly #openReturns: OpenReturns = { count: 0, isPatient: true };
+  readonly #openReturns = createOpenReturns(true);
   /** Keys whose group is being configured and built right now. */
   readonly #resolving = new Set<string>();
   readonly #nextGroupNumber = createCounter();

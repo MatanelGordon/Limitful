@@ -11,7 +11,13 @@ import type {
 import type { Effects } from "../effects.js";
 import type { Job } from "../job.js";
 import type { EventBody } from "../reporter.js";
-import { ClaimReturns, type OpenReturns } from "./claim-returns.js";
+import {
+  ClaimReturns,
+  createOpenReturns,
+  mayAsk,
+  type OpenReturns,
+  returnsOf,
+} from "./claim-returns.js";
 import { LocalLimit } from "./local-limit.js";
 import { readDecision, readRelease, SHORTEST_DELAY } from "./read-answer.js";
 
@@ -66,12 +72,6 @@ const askAgainAfter = (delay: number): Permission => ({
 /** Nothing stands in the way of asking again at once. */
 const ASK_AGAIN = askAgainAfter(0);
 
-/**
- * With this many failed releases, the scope is not asked any more, because
- * every claim that fails may add another one.
- */
-const MOST_FAILED_RELEASES = 1_024;
-
 /** How long closing, and a job that may only start at once, wait for an answer. */
 export const LONGEST_WAIT = 2_000;
 
@@ -91,7 +91,10 @@ export class ClaimDesk {
   readonly #hooks: Hooks;
   readonly #local: LocalLimit;
   readonly #returns: ClaimReturns;
+  /** Of this controller and those that belong to it. */
   readonly #openReturns: OpenReturns;
+  /** Of everyone among them who uses the same scope. */
+  readonly #scopeReturns: ReturnType<typeof returnsOf>;
   readonly #stopping = new AbortController();
   /** Aborts when nobody waits any longer for the releases under way. */
   #releasing = new AbortController();
@@ -109,6 +112,8 @@ export class ClaimDesk {
   #outdated = 0;
   /** The scope failed the last time it was asked. */
   #isBroken = false;
+  /** The last claim was decided without asking, because too many releases are open. */
+  #isNotAsking = false;
   #lastSeen: CoordinatedSnapshot;
   #announcedHealth: CoordinatedSnapshot["health"];
 
@@ -126,16 +131,21 @@ export class ClaimDesk {
     this.#local = new LocalLimit(
       (limit) => limit / (this.#look().instances ?? 1),
     );
-    this.#openReturns = source.openReturns ?? { count: 0, isPatient: false };
+    this.#openReturns = source.openReturns ?? createOpenReturns(false);
+    this.#scopeReturns = returnsOf(this.#openReturns, scope);
     this.#returns = new ClaimReturns({
       clock,
-      tally: this.#openReturns,
+      tallies: [this.#openReturns, this.#scopeReturns],
       release: async (claim) => {
         const { signal } = this.#releasing;
         readRelease(await scope.release(claim, { signal }));
       },
       onFailure: (error) => this.#fail("release", error),
-      onHealth: () => this.#announceHealth(),
+      onHealth: () => {
+        // With nothing of its own open, it is no longer a reason not to ask.
+        if (this.#returns.openCount === 0) this.#isNotAsking = false;
+        this.#announceHealth();
+      },
       onAnswer: hooks.onAnswer,
     });
     this.#announcedHealth = this.snapshot().health;
@@ -187,7 +197,9 @@ export class ClaimDesk {
       type: "coordinated",
       mode,
       health:
-        this.#isBroken || this.#returns.openCount > 0 ? "degraded" : health,
+        this.#isBroken || this.#isNotAsking || this.#returns.openCount > 0
+          ? "degraded"
+          : health,
       instances,
     });
   }
@@ -290,7 +302,9 @@ export class ClaimDesk {
 
   async #decide(request: SynchronizationClaim): Promise<Permission> {
     const { signal } = this.#stopping;
-    if (this.#openReturns.count >= MOST_FAILED_RELEASES) {
+    if (!mayAsk(this.#openReturns, this.#scopeReturns)) {
+      this.#isNotAsking = true;
+      this.#announceHealth();
       return this.#decideLocally(request, undefined);
     }
     this.#asked.add(request);
@@ -300,7 +314,10 @@ export class ClaimDesk {
     );
     this.#asked.delete(request);
     if (answer.ok) {
-      this.#setBroken(false);
+      this.#scopeReturns.hasAnswered = true;
+      this.#isBroken = false;
+      this.#isNotAsking = false;
+      this.#announceHealth();
       // Remembers how many processes there are, for when the scope is lost.
       this.#look();
       if (answer.value.type === "denied") return answer.value;
@@ -316,7 +333,8 @@ export class ClaimDesk {
       return ASK_AGAIN;
     }
     this.#fail("claim", answer.error);
-    this.#setBroken(true);
+    this.#isBroken = true;
+    this.#announceHealth();
     return this.#decideLocally(request, claim);
   }
 
@@ -337,12 +355,6 @@ export class ClaimDesk {
     this.#local.release({ request, coordinated: false });
     if (claim === undefined) this.#hooks.onAnswer();
     else void this.#returns.giveBack(claim);
-  }
-
-  #setBroken(isBroken: boolean): void {
-    if (this.#isBroken === isBroken) return;
-    this.#isBroken = isBroken;
-    this.#announceHealth();
   }
 
   /** For a scope that was degraded already, when nobody could listen yet. */
