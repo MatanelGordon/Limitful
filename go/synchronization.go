@@ -20,8 +20,9 @@ type Capabilities struct {
 	// AtomicConcurrencyClaim, AtomicGroupedClaim and
 	// AtomicThroughputReservation check and commit one claim indivisibly.
 	AtomicConcurrencyClaim, AtomicGroupedClaim, AtomicThroughputReservation bool
-	// Leases expire without their owner. IdempotentIdentities make a repeated
-	// claim or release harmless.
+	// Leases expire without their owner. With IdempotentIdentities a request that
+	// reaches the backend twice takes nothing twice, and a repeated release is
+	// harmless.
 	Leases, IdempotentIdentities bool
 	// AuthoritativeTime comes from the backend. ConfigurationEpoch versions
 	// shared configuration.
@@ -36,10 +37,14 @@ type Capabilities struct {
 // is a rate claim, which spends Cost credits. A rate claim that also has a
 // GlobalConcurrency does both in one step: it spends credits and holds a slot.
 type SynchronizationClaim struct {
-	// ID identifies one request for permission. It is unique within the process
-	// that makes it, so a provider qualifies it with the identity of its
-	// instance. Repeating a request returns the original decision and takes
-	// nothing more. Asking again after a denial is a new request with a new ID.
+	// ID identifies one request for permission. No two requests of a process
+	// have the same one, whichever utilities make them, and asking again after a
+	// denial is a new request. What a used ID gets is not defined.
+	//
+	// IDs of different processes are often equal, so a provider qualifies them
+	// with an identity of its instance that is new after every restart. If its
+	// transport can deliver a request late or twice, it makes sure by itself
+	// that such a copy takes nothing.
 	ID string
 	// Group is the group's name, or empty for an ungrouped controller. Limit
 	// applies to one group.
@@ -56,15 +61,12 @@ type SynchronizationClaim struct {
 	// Strategy is the rate's strategy, set only together with Per.
 	Strategy ThroughputStrategy
 	// Epoch is the version of the configuration behind the claim. A claim older
-	// than the newest epoch seen for its group never gets more than the newest
-	// configuration allows, at least while some utility is registered with the
-	// scope's Notify. Claims of one epoch have the same configuration. If they do
-	// not, none gets more than its own allows, and it may get less.
+	// than the newest epoch known for its group never gets more than the newest
+	// configuration allows. The scope knows an epoch at least as long as the
+	// group has claims that hold a slot or credits that are spent. Claims of one
+	// epoch have the same configuration. If they do not, none gets more than its
+	// own allows, and it may get less.
 	Epoch uint64
-	// Divisor divides every limit of the claim. Zero means one. Utilities leave
-	// it alone: it is how a provider asks an [InMemoryScope] to enforce one
-	// instance's part of a limit.
-	Divisor int
 }
 
 // GrantedClaim is a successful claim. It has no expiry: the provider keeps the
@@ -80,6 +82,8 @@ type ClaimDecision struct {
 	Granted *GrantedClaim
 	// RetryAfter is how long after a denial to ask again. It is a duration on
 	// the backend's clock, because instants of two machines cannot be compared.
+	// If a rate denied the claim, it is the time after which the claim fits,
+	// provided that nobody else spends credits until then.
 	//
 	// Zero is a promise: the scope calls the functions registered with Notify
 	// as soon as the claim could succeed. A scope that may not learn of that,
@@ -100,6 +104,8 @@ type ClaimDecision struct {
 // claim's whole limit.
 type SynchronizationScope interface {
 	Name() string
+	// Capabilities returns what holds for this scope. Another scope of the same
+	// provider may declare something else.
 	Capabilities() Capabilities
 	// Snapshot returns the health behind the scope's decisions now.
 	Snapshot() ProviderSnapshot
@@ -112,18 +118,24 @@ type SynchronizationScope interface {
 	// gives it back.
 	Claim(ctx context.Context, claim SynchronizationClaim) (ClaimDecision, error)
 	// Release gives back the slot of a job that has ended. Spent credits stay
-	// spent. Releasing twice, or a claim that is not held, is harmless. After an
-	// error the provider keeps trying by itself.
+	// spent. Releasing twice, or a claim that is not held, is harmless. An error
+	// is only there to be reported: the provider keeps trying by itself, and the
+	// caller does not call again.
 	Release(ctx context.Context, grant GrantedClaim) error
 	// Withdraw gives back everything a claim took, credits included, because
 	// its job never started. It is otherwise like Release.
 	Withdraw(ctx context.Context, grant GrantedClaim) error
 	// Notify calls changed whenever a denied claim may succeed now or Snapshot
 	// has changed: a claim was given back, this instance's part of a limit grew,
-	// or the health changed. Calls come from any goroutine, also during a call
-	// to Claim, Release or Withdraw, and never under a lock of the provider. They
-	// may be spurious. The returned function ends them, except for one already
-	// under way; calling it again does nothing.
+	// the health changed, or the provider is closed. Calls may be spurious.
+	//
+	// They come from any goroutine, also from one that is inside Claim, Release,
+	// Withdraw or Close, before that returns. The provider holds no lock
+	// meanwhile, so changed may call the scope. The caller must not hold a lock
+	// that changed needs.
+	//
+	// No call begins after stop has returned. Stop does not wait for one that is
+	// under way, and calling it again does nothing.
 	Notify(changed func()) (stop func())
 }
 
@@ -148,14 +160,17 @@ type SynchronizationProvider interface {
 	// Scope returns the budget with this name. Equal names share one budget. An
 	// empty name is refused where the scope is used.
 	Scope(name string) SynchronizationScope
+	// Capabilities returns what holds for every scope.
 	Capabilities() Capabilities
 	Snapshot() ProviderSnapshot
 	// Subscribe returns a stream of [Degraded], [Reconciling] and [Recovered]
 	// events, and of [Failed] ones for errors that no caller receives. An
 	// [EventSource] implements it.
 	Subscribe(buffer int) *Subscription
-	// Close gives back every claim this instance still holds, leaves the
-	// membership and returns when that is done or has failed for good.
+	// Close gives back every claim this instance still holds and leaves the
+	// membership. Then it calls the functions registered with Notify, so that
+	// whoever waits for capacity learns that none will come, and ends the
+	// subscriptions. It returns when that is done or has failed for good.
 	Close()
 	// Done returns a channel that is closed when Close has finished.
 	Done() <-chan struct{}

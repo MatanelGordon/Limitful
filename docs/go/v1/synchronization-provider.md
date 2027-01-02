@@ -60,6 +60,13 @@ denial with `RetryAfter time.Duration`: a wait on the backend's clock, because
 instants of two machines cannot be compared. Zero promises a notification
 instead. A grant does not expire; the provider keeps it alive.
 
+Claim IDs are unique over all utilities of a process and never used again.
+Different processes do use equal ones, so a provider qualifies them with an
+identity of its instance that is new after every restart. A notification may
+come from inside `Claim`, `Release`, `Withdraw` or `Close`, so hold no lock
+there that `changed` needs. `Close` notifies too, before it ends the
+subscriptions.
+
 ## Recipes
 
 ### Separate independent budgets
@@ -143,7 +150,8 @@ func bank(p limitful.SynchronizationProvider) (*limitful.GroupedRateController[s
 `limitfultest/providertest` checks a provider against the contract. It runs the
 cases that your `Subject` has controls for: `Join` for several instances,
 `Crash` for one that dies, and `Outage` for a lost backend. Without a control
-its cases are skipped.
+its cases are skipped. Late or repeated requests of your own transport are for
+your own tests.
 
 ```go
 package examples
@@ -176,9 +184,10 @@ func TestProvider(t *testing.T) {
 
 Two building blocks save work. `NewEventSource(id, clock)` implements
 `Subscribe`. An `InMemoryScope`, which `InMemorySynchronization.Scope` returns,
-enforces this instance's part of a limit during an outage: hand it each claim
-with `Divisor` set to the number of instances, and `Adopt` the claims your
-backend has granted.
+enforces this instance's part of a limit during an outage: ask its `ClaimPart`
+with the number of instances as the divisor, and `Adopt` the claims your
+backend has granted. A part is never less than one slot, so more instances
+than slots exceed a limit together.
 
 ## Options and defaults
 

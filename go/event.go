@@ -70,12 +70,12 @@ const (
 	CapacityRejected
 	// Refreshed reports one probe refresh: Duration and Err.
 	Refreshed
-	// Degraded reports a lost synchronization backend: Reason and Current (the
-	// local share).
+	// Degraded reports a lost synchronization backend: Current, the number that
+	// every limit is divided by from now on.
 	Degraded
 	// Reconciling reports that recovery from an outage began.
 	Reconciling
-	// Recovered reports that global coordination resumed: Current.
+	// Recovered reports that global coordination resumed: Current, as above.
 	Recovered
 )
 

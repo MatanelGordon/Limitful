@@ -123,30 +123,29 @@ func TestRefundAfterTheCreditsCameBackChangesNothing(t *testing.T) {
 	}
 }
 
-// SP-008: a repeated claim hears the original answer, and the memory for that
-// is bounded.
-func TestAnswerLogForgetsTheOldest(t *testing.T) {
-	var log answerLog
+// Only the latest spends are remembered, so the memory for them is bounded.
+func TestSpendLogForgetsTheOldest(t *testing.T) {
+	var log spendLog
 	key := func(n int) claimKey { return claimKey{id: strconv.Itoa(n)} }
-	for n := range rememberedAnswers {
-		log.add(key(n), claimAnswer{})
+	for n := range rememberedSpends {
+		log.add(key(n), nil, rateSpend{})
 	}
 	log.remove(key(0))
-	log.add(key(0), claimAnswer{}) // takes the place of the removed one
+	log.add(key(0), nil, rateSpend{}) // takes the place of the removed one
 	if _, ok := log.get(key(0)); !ok {
 		t.Error("the oldest place was cleared although its key is new")
 	}
-	log.add(key(-1), claimAnswer{}) // takes the place of 1
+	log.add(key(-1), nil, rateSpend{}) // takes the place of 1
 	if _, ok := log.get(key(1)); ok {
 		t.Error("1 is still remembered")
 	}
-	if len(log.byKey) > rememberedAnswers || len(log.ring) != rememberedAnswers {
-		t.Errorf("%d answers, %d places", len(log.byKey), len(log.ring))
+	if len(log.byKey) > rememberedSpends || len(log.ring) != rememberedSpends {
+		t.Errorf("%d claims, %d places", len(log.byKey), len(log.ring))
 	}
 }
 
 // Scopes and groups that hold nothing are forgotten, so that names made from
-// tenants do not pile up. What still counts is kept.
+// tenants do not pile up, whatever the epoch. What still counts is kept.
 func TestUnusedScopesAndGroupsAreForgotten(t *testing.T) {
 	p, err := NewInMemorySynchronization()
 	if err != nil {
@@ -155,7 +154,7 @@ func TestUnusedScopesAndGroupsAreForgotten(t *testing.T) {
 	defer p.Close()
 	ask := func(scope, group, id string) ClaimDecision {
 		t.Helper()
-		decision, err := p.Scope(scope).Claim(t.Context(), SynchronizationClaim{ID: id, Group: group, Limit: 1, Cost: 1})
+		decision, err := p.Scope(scope).Claim(t.Context(), SynchronizationClaim{ID: id, Group: group, Limit: 1, Cost: 1, Epoch: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,8 +206,8 @@ func TestSpentRateIsNotForgotten(t *testing.T) {
 	now := time.Unix(1_000, 0)
 	for _, strategy := range []ThroughputStrategy{FixedWindow(), SlidingWindow(), TokenBucket(2)} {
 		scope := newSharedScope()
-		claim := SynchronizationClaim{ID: "1", Limit: 2, Cost: 1, Per: time.Second, Strategy: strategy, Divisor: 4}
-		if scope.claim(claimKey{id: "1"}, claim, now).Granted == nil {
+		claim := SynchronizationClaim{ID: "1", Limit: 2, Cost: 1, Per: time.Second, Strategy: strategy}
+		if decision, _ := scope.claim(claimKey{id: "1"}, claim, 4, now); decision.Granted == nil {
 			t.Fatal("denied")
 		}
 		// One start costs four of two credits, which takes two periods.

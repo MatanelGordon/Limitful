@@ -3,6 +3,7 @@ package providertest_test
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
@@ -13,21 +14,24 @@ import (
 type backend struct {
 	clock     *limitfultest.ManualClock
 	store     *limitful.InMemorySynchronization // keeps the store; not an instance
+	down      bool
 	instances []*instance
+	calls     atomic.Int64 // about single claims
 }
 
 // instance is a provider on a backend, made only of what the module exports.
 type instance struct {
 	limitful.SynchronizationProvider // its membership and claims in the backend
+	backend                          *backend
 	loose                            bool
 	local                            *limitful.InMemorySynchronization
 	events                           *limitful.EventSource
 
-	mu   sync.Mutex
-	down bool
-	live int // when the outage began
+	mu     sync.Mutex
+	health limitful.ProviderSnapshot // during an outage
 	// counted is what the backend has to know about after an outage.
-	counted map[countedKey]limitful.SynchronizationClaim
+	counted  map[countedKey]limitful.SynchronizationClaim
+	watchers map[*func()]struct{}
 }
 
 type countedKey struct{ scope, id string }
@@ -40,10 +44,14 @@ func (b *backend) open(t *testing.T, loose bool) *instance {
 	}
 	i := &instance{
 		SynchronizationProvider: remote,
+		backend:                 b,
 		loose:                   loose,
 		local:                   inMemory(t, b.clock),
 		events:                  limitful.NewEventSource("test", b.clock),
-		counted:                 make(map[countedKey]limitful.SynchronizationClaim),
+		// Without a backend it does not know about any instance.
+		health:   limitful.ProviderSnapshot{LimitDivisor: 1, Degraded: b.down},
+		counted:  make(map[countedKey]limitful.SynchronizationClaim),
+		watchers: make(map[*func()]struct{}),
 	}
 	b.instances = append(b.instances, i)
 	return i
@@ -51,23 +59,45 @@ func (b *backend) open(t *testing.T, loose bool) *instance {
 
 func (b *backend) outage(t *testing.T, down bool) {
 	t.Helper()
+	b.down = down
 	for _, i := range b.instances {
-		i.mu.Lock()
-		i.down, i.live = down, i.members()
-		if !down && !i.loose {
-			for key, claim := range i.counted {
-				if err := i.SynchronizationProvider.Scope(key.scope).(*limitful.InMemoryScope).Adopt(claim); err != nil {
-					t.Error(err)
-				}
-			}
+		if down {
+			live := i.members()
+			i.become(limitful.ProviderSnapshot{LiveInstances: live, LimitDivisor: live, Degraded: true}, limitful.Degraded)
+			continue
 		}
-		i.mu.Unlock()
-		// An instance that comes and goes makes the local scopes notify.
-		guest, err := i.local.Join()
-		if err != nil {
-			t.Fatal(err)
+		health := i.Snapshot()
+		health.Reconciling = true
+		i.become(health, limitful.Reconciling)
+		i.reconcile(t)
+		i.become(limitful.ProviderSnapshot{}, limitful.Recovered)
+	}
+}
+
+// reconcile tells an accurate instance's backend what started without it.
+func (i *instance) reconcile(t *testing.T) {
+	t.Helper()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for key, claim := range i.counted {
+		if err := i.SynchronizationProvider.Scope(key.scope).(*limitful.InMemoryScope).Adopt(claim, 1); err != nil {
+			t.Error(err)
 		}
-		guest.Close()
+	}
+}
+
+// become changes the health and tells everybody.
+func (i *instance) become(health limitful.ProviderSnapshot, kind limitful.EventKind) {
+	i.mu.Lock()
+	i.health = health
+	watchers := make([]*func(), 0, len(i.watchers))
+	for w := range i.watchers {
+		watchers = append(watchers, w)
+	}
+	i.mu.Unlock()
+	i.events.Emit(limitful.Event{Kind: kind, Current: max(health.LimitDivisor, 1)})
+	for _, w := range watchers {
+		(*w)()
 	}
 }
 
@@ -94,12 +124,12 @@ func (i *instance) Close() {
 func (i *instance) Snapshot() limitful.ProviderSnapshot {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.down {
-		return limitful.ProviderSnapshot{LiveInstances: i.live, LimitDivisor: i.live, Degraded: true}
+	if i.health.Degraded {
+		return i.health
 	}
 	s := limitful.ProviderSnapshot{LiveInstances: i.members(), LimitDivisor: 1}
 	if i.loose {
-		s.LimitDivisor = s.LiveInstances
+		s.LimitDivisor = max(s.LiveInstances, 1)
 	}
 	return s
 }
@@ -123,14 +153,18 @@ func (s *scope) Snapshot() limitful.ProviderSnapshot { return s.owner.Snapshot()
 
 func (s *scope) Claim(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
 	now := s.Snapshot()
-	part := claim
-	part.Divisor = now.LiveInstances
+	if s.owner.loose {
+		return s.local.ClaimPart(ctx, claim, now.LimitDivisor)
+	}
 	var decision limitful.ClaimDecision
 	var err error
-	if s.owner.loose || now.Degraded {
-		decision, err = s.local.Claim(ctx, part)
-	} else if decision, err = s.SynchronizationScope.Claim(ctx, claim); decision.Granted != nil {
-		err = s.local.Adopt(part)
+	if now.Degraded {
+		decision, err = s.local.ClaimPart(ctx, claim, now.LimitDivisor)
+	} else {
+		s.owner.backend.calls.Add(1)
+		if decision, err = s.SynchronizationScope.Claim(ctx, claim); decision.Granted != nil {
+			err = s.local.Adopt(claim, max(now.LiveInstances, 1))
+		}
 	}
 	if decision.Granted == nil || err != nil {
 		return decision, err
@@ -138,21 +172,30 @@ func (s *scope) Claim(ctx context.Context, claim limitful.SynchronizationClaim) 
 	s.owner.mu.Lock()
 	defer s.owner.mu.Unlock()
 	s.owner.counted[countedKey{s.Name(), claim.ID}] = claim
-	return limitful.ClaimDecision{Granted: &limitful.GrantedClaim{Claim: claim}}, nil
+	return decision, nil
 }
 
 func (s *scope) Release(ctx context.Context, grant limitful.GrantedClaim) error {
 	if grant.Claim.Per == 0 {
 		s.forget(grant)
 	}
-	_ = s.local.Release(ctx, grant)
-	return s.SynchronizationScope.Release(ctx, grant)
+	return s.giveBack(ctx, grant, limitful.SynchronizationScope.Release)
 }
 
 func (s *scope) Withdraw(ctx context.Context, grant limitful.GrantedClaim) error {
 	s.forget(grant)
-	_ = s.local.Withdraw(ctx, grant)
-	return s.SynchronizationScope.Withdraw(ctx, grant)
+	return s.giveBack(ctx, grant, limitful.SynchronizationScope.Withdraw)
+}
+
+func (s *scope) giveBack(
+	ctx context.Context, grant limitful.GrantedClaim,
+	back func(limitful.SynchronizationScope, context.Context, limitful.GrantedClaim) error,
+) error {
+	if err := back(s.local, ctx, grant); err != nil || s.owner.loose {
+		return err
+	}
+	s.owner.backend.calls.Add(1)
+	return back(s.SynchronizationScope, ctx, grant)
 }
 
 func (s *scope) forget(grant limitful.GrantedClaim) {
@@ -161,7 +204,19 @@ func (s *scope) forget(grant limitful.GrantedClaim) {
 	delete(s.owner.counted, countedKey{s.Name(), grant.Claim.ID})
 }
 
+// Notify hears of the backend's claims and members, of the local ones, and of
+// the health.
 func (s *scope) Notify(changed func()) func() {
 	stopRemote, stopLocal := s.SynchronizationScope.Notify(changed), s.local.Notify(changed)
-	return func() { stopRemote(); stopLocal() }
+	i := s.owner
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.watchers[&changed] = struct{}{}
+	return func() {
+		stopRemote()
+		stopLocal()
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		delete(i.watchers, &changed)
+	}
 }
