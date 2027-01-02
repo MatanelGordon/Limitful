@@ -2,6 +2,8 @@ package limitful
 
 import (
 	"context"
+	"math"
+	"math/bits"
 	"strconv"
 	"time"
 )
@@ -80,6 +82,31 @@ func (it *batchItem[I, O]) stage() Stage {
 	return Queued
 }
 
+// endStage returns the stage for the event about a settled item. The error alone
+// does not say whether a batch ran: its function may return the same refusal of
+// a controller as the one that keeps a batch from starting.
+func (it *batchItem[I, O]) endStage() Stage {
+	refusal, own := it.receipt.err.(*Error) //nolint:errorlint // only the item's own error, never a cause
+	if own && refusal.Stage != "" {
+		return refusal.Stage
+	}
+	// Without a stage of its own, the item ended together with its batch, and
+	// began no longer changes.
+	if it.batch == nil || it.batch.began {
+		return ""
+	}
+	if task, ok := it.receipt.err.(*TaskError); ok { //nolint:errorlint // as above
+		if refusal, ok := task.Err.(*Error); ok { //nolint:errorlint // only the controller's own refusal
+			switch refusal.Stage {
+			case PreAdmission, QueueWait, Queued:
+				return refusal.Stage
+			case Execution, Executing: // not of this batch
+			}
+		}
+	}
+	return Queued
+}
+
 // lapsed returns why an item that is about to start must not, or nil. Neither
 // the watch on its context nor its timer may have fired yet.
 func (it *batchItem[I, O]) lapsed(now time.Time) error {
@@ -97,6 +124,7 @@ func (it *batchItem[I, O]) lapsed(now time.Time) error {
 type itemList[I, O any] struct {
 	first, last *batchItem[I, O]
 	len         int
+	weight      weightSum
 }
 
 func (l *itemList[I, O]) add(it *batchItem[I, O]) {
@@ -108,6 +136,7 @@ func (l *itemList[I, O]) add(it *batchItem[I, O]) {
 	}
 	l.last = it
 	l.len++
+	l.weight = l.weight.plus(weigh(it.weight))
 }
 
 // remove takes it, which must be in the list, out of it.
@@ -124,6 +153,32 @@ func (l *itemList[I, O]) remove(it *batchItem[I, O]) {
 	}
 	it.prev, it.next = nil, nil
 	l.len--
+	l.weight = l.weight.minus(weigh(it.weight))
+}
+
+// weightSum is the exact total of any number of weights. Two items may weigh
+// more together than an int, or three than a uint64, can hold.
+type weightSum struct{ high, low uint64 }
+
+// weigh returns the sum of one weight, which is not negative.
+func weigh(weight int) weightSum { return weightSum{low: uint64(weight)} }
+
+func (s weightSum) plus(other weightSum) weightSum {
+	low, carry := bits.Add64(s.low, other.low, 0)
+	return weightSum{s.high + other.high + carry, low}
+}
+
+func (s weightSum) minus(other weightSum) weightSum {
+	low, borrow := bits.Sub64(s.low, other.low, 0)
+	return weightSum{s.high - other.high - borrow, low}
+}
+
+// int returns the total, or the largest int if it is above that.
+func (s weightSum) int() int {
+	if s.high > 0 || s.low > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(s.low)
 }
 
 // batchLimits bounds one batch. Zero means no bound.

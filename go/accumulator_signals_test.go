@@ -3,6 +3,7 @@ package limitful_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -385,6 +386,13 @@ func TestAccumulatorLeavesNoTimer(t *testing.T) {
 		if n := clock.Pending(); n != 0 {
 			t.Errorf("%d timers while idle", n)
 		}
+		ctx, cancel := context.WithCancel(t.Context())
+		gone := enqueueWith(ctx, t, a, 9)
+		cancel()
+		wantRefusals(t, limitful.ErrCancelled, limitful.Queued, gone)
+		if n := clock.Pending(); n != 0 {
+			t.Errorf("%d timers after the only item has left", n)
+		}
 		enqueue(t, a, 2, 3, 4)
 		d.call(t, 1)
 		closed := closingAny(a, limitful.Drain)
@@ -395,4 +403,158 @@ func TestAccumulatorLeavesNoTimer(t *testing.T) {
 			t.Errorf("%d timers after Close", n)
 		}
 	})
+}
+
+// stale is a context that has ended without saying so on its channel, as a
+// context does between its end and the run of its AfterFunc.
+type stale struct {
+	context.Context
+	err error
+}
+
+func (s *stale) Err() error { return s.err }
+
+// QA-009 without the help of the scheduler: the caller has left, its AfterFunc
+// has not run yet, and the batch becomes full.
+func TestEndedContextIsInNoBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		a := newPlain(t, d.batch, 2, time.Minute, hooks{})
+		defer a.Close(limitful.Drain)
+		gone := &stale{Context: context.WithoutCancel(t.Context())}
+		left := enqueueWith(gone, t, a, 1)
+		gone.err = context.Canceled
+		stayed := enqueue(t, a, 2, 3)
+		wantRefusals(t, limitful.ErrCancelled, limitful.Queued, left)
+		d.wantBatches(t, []int{2, 3})
+		d.call(t, 0).succeed()
+		wantValues(t, stayed, 20, 30)
+	})
+}
+
+// QA-004: room in the queue goes to the callers that wait for it, in the order
+// they came, whether a batch or a leaving item makes it.
+func TestRoomGoesToWaitingCallersInOrder(t *testing.T) {
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		a := build(t, d.batch, 2, time.Minute, hooks{}, limitful.WithMaxQueued(2),
+			limitful.WithOverflow(limitful.Wait), limitful.WithMaxWaiting(3), limitful.WithQueueWaitTimeout(10*time.Second))
+		defer a.Close(limitful.Drain)
+		ctx, cancel := context.WithCancel(t.Context())
+		enqueue(t, a, 1, 2)
+		leaves, late := enqueueWith(ctx, t, a, 3), enqueue(t, a, 4)
+		admitted := make(chan int, 3)
+		for _, item := range []int{5, 6, 7} {
+			go func() {
+				enqueueWith(t.Context(), t, a, item)
+				admitted <- item
+			}()
+			synctest.Wait()
+		}
+		wantAdmitted := func(want ...int) {
+			t.Helper()
+			synctest.Wait()
+			var got []int
+			for range len(admitted) {
+				got = append(got, <-admitted)
+			}
+			slices.Sort(got) // those admitted together return in any order
+			if !slices.Equal(got, want) {
+				t.Errorf("admitted %v, want %v", got, want)
+			}
+		}
+		wantAdmitted()
+		pass(5 * time.Second)
+		cancel()
+		wantRefusals(t, limitful.ErrCancelled, limitful.Queued, leaves)
+		wantAdmitted(5)
+		pass(5 * time.Second)
+		wantRefusals(t, limitful.ErrTimedOut, limitful.QueueWait, late...)
+		wantAdmitted(6)
+		d.call(t, 0).succeed()
+		d.wantBatches(t, []int{1, 2}, []int{5, 6})
+		wantAdmitted(7)
+		d.call(t, 1).succeed()
+		d.call(t, 2).succeed()
+		d.wantBatches(t, []int{1, 2}, []int{5, 6}, []int{7})
+	})
+}
+
+// A batch that starts makes room for more than one waiting caller at once.
+func TestABatchMakesRoomForSeveralCallers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		a, err := limitful.NewAsyncAccumulator(d.batch, 2, time.Minute,
+			limitful.WithMaxQueued(2), limitful.WithOverflow(limitful.UnboundedWait))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close(limitful.Drain)
+		enqueue(t, a, 1, 2, 3, 4)
+		for _, item := range []int{5, 6} {
+			go func() { enqueueWith(t.Context(), t, a, item) }()
+		}
+		synctest.Wait()
+		d.call(t, 0).succeed()
+		if s := a.Snapshot(); s.Queued != 2 || s.Waiting != 0 {
+			t.Errorf("%d queued, %d waiting", s.Queued, s.Waiting)
+		}
+		d.call(t, 1).succeed()
+		d.call(t, 2).succeed()
+	})
+}
+
+// QA-007: the pre-admission timeout ends with the admission. From then on the
+// queue-wait timeout counts, from its start.
+func TestAdmissionEndsThePreAdmissionTimeout(t *testing.T) {
+	clocks := map[string]limitful.Clock{"stopped timer": laggingClock{}, "timer that cannot be stopped": unstoppableClock{}}
+	for name, clock := range clocks {
+		t.Run(name, func(t *testing.T) {
+			forBoth(t, func(t *testing.T, build builder) {
+				var d desk
+				a := build(t, d.batch, 1, time.Minute, hooks{}, limitful.WithMaxQueued(1), limitful.WithClock(clock),
+					limitful.WithOverflow(limitful.UnboundedWait),
+					limitful.WithPreAdmissionTimeout(10*time.Second), limitful.WithQueueWaitTimeout(20*time.Second))
+				defer a.Close(limitful.Drain)
+				enqueue(t, a, 1)
+				enqueue(t, a, 2)
+				entered := make(chan receipt, 1)
+				go func() { entered <- enqueueWith(t.Context(), t, a, 3) }()
+				pass(5 * time.Second)
+				d.call(t, 0).succeed()
+				third := <-entered
+				pass(20*time.Second - 1)
+				wantOpen(t, third)
+				pass(1)
+				wantRefusals(t, limitful.ErrTimedOut, limitful.QueueWait, third)
+				d.call(t, 1).succeed()
+			})
+		})
+	}
+	// Without a queue-wait timeout, an admitted item waits as long as it takes.
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		a := build(t, d.batch, 1, time.Minute, hooks{}, limitful.WithMaxQueued(1),
+			limitful.WithOverflow(limitful.UnboundedWait), limitful.WithPreAdmissionTimeout(10*time.Second))
+		defer a.Close(limitful.Drain)
+		enqueue(t, a, 1, 2)
+		entered := make(chan receipt, 1)
+		go func() { entered <- enqueueWith(t.Context(), t, a, 3) }()
+		synctest.Wait()
+		d.call(t, 0).succeed()
+		pass(time.Hour)
+		d.call(t, 1).succeed()
+		d.call(t, 2).succeed()
+		wantValues(t, []receipt{<-entered}, 30)
+	})
+}
+
+// unstoppableClock fires every timer, like one whose function already runs when
+// Stop is called.
+type unstoppableClock struct{}
+
+func (unstoppableClock) Now() time.Time { return time.Now() }
+func (unstoppableClock) AfterFunc(d time.Duration, fn func()) func() bool {
+	time.AfterFunc(d, fn)
+	return func() bool { return false }
 }

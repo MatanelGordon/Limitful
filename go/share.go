@@ -112,7 +112,7 @@ func (s *sharing[O]) attach(ctx context.Context, key string, fn func(context.Con
 		if _, unsettled := j.stage(); unsettled && !j.closing() {
 			j.callers++
 			s.mu.Unlock()
-			s.controller.emit(Event{Kind: CallCoalesced, JobID: j.id})
+			s.announceJoin(j)
 			return j
 		}
 	}
@@ -124,12 +124,27 @@ func (s *sharing[O]) attach(ctx context.Context, key string, fn func(context.Con
 	return j
 }
 
+// announceJoin reports a caller that j has counted in, and counts it out again
+// if the observer ends its goroutine.
+func (s *sharing[O]) announceJoin(j *sharedJob[O]) {
+	stays := false
+	defer func() {
+		if stays {
+			return
+		}
+		if _, last, _ := s.leave(j); last {
+			j.cancel(errGoexit)
+		}
+	}()
+	s.controller.emit(Event{Kind: CallCoalesced, JobID: j.id})
+	stays = true
+}
+
 // run submits the job on a goroutine of its own, because every caller may
 // leave before the others.
 func (s *sharing[O]) run(ctx context.Context, j *sharedJob[O], fn func(context.Context) (O, error)) {
-	// Deferred, because the key function of a group runs here too, and if it
-	// calls runtime.Goexit, nothing after submit does.
-	j.err = &TaskError{Err: errGoexit}
+	// The steps are deferred, because observers and the key function of a group
+	// run here too, and may leave through runtime.Goexit.
 	defer func() {
 		s.mu.Lock()
 		s.forget(j)
@@ -138,11 +153,37 @@ func (s *sharing[O]) run(ctx context.Context, j *sharedJob[O], fn func(context.C
 		j.cancel(nil)
 	}()
 	var r result[O]
+	returned := false
+	defer func() {
+		if !returned {
+			j.follow(ctx, &r)
+		}
+	}()
 	j.value, j.err = r.of(s.controller.submit(ctx, submission{
 		options: JobOptions{ID: j.id},
 		fn:      r.keep(fn),
 		track:   &j.track,
 	}))
+	returned = true
+}
+
+// follow brings in the outcome of j after an observer has ended the submission.
+// The engine's job, if there is one, goes on regardless.
+func (j *sharedJob[O]) follow(ctx context.Context, r *result[O]) {
+	t := j.track.Load()
+	if t == nil {
+		j.err = &TaskError{Err: errGoexit}
+		return
+	}
+	defer func() { // cancel calls the observer too
+		<-t.done
+		j.value, j.err = r.of(t.err)
+	}()
+	select {
+	case <-t.done:
+	case <-ctx.Done():
+		t.engine.cancel(t, causeOf(ctx))
+	}
 }
 
 // forget makes j unavailable to later calls. The lock is held.
@@ -150,6 +191,23 @@ func (s *sharing[O]) forget(j *sharedJob[O]) {
 	if s.jobs[j.key] == j { // and not already a newer one
 		delete(s.jobs, j.key)
 	}
+}
+
+// leave counts a caller of j out. It returns where the job is and whether nobody
+// waits for it any more, or false if the outcome is on its way.
+func (s *sharing[O]) leave(j *sharedJob[O]) (stage Stage, last, unsettled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stage, unsettled = j.stage()
+	if !unsettled {
+		return stage, false, false
+	}
+	j.callers--
+	last = j.callers == 0
+	if last {
+		s.forget(j)
+	}
+	return stage, last, true
 }
 
 // wait returns the outcome of j, or a cancellation when ctx ends first.
@@ -160,19 +218,11 @@ func (s *sharing[O]) wait(ctx context.Context, j *sharedJob[O]) (O, error) {
 	case <-ctx.Done():
 	}
 	var none O
-	s.mu.Lock()
-	stage, unsettled := j.stage()
+	stage, last, unsettled := s.leave(j)
 	if !unsettled { // the outcome is on its way
-		s.mu.Unlock()
 		<-j.done
 		return j.value, j.err
 	}
-	j.callers--
-	last := j.callers == 0
-	if last {
-		s.forget(j)
-	}
-	s.mu.Unlock()
 	if !last {
 		return none, &Error{Kind: ErrCancelled, Stage: stage, JobID: j.id, Cause: causeOf(ctx)}
 	}
