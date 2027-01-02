@@ -13,7 +13,7 @@ export class SharedSignals<Member> {
   readonly #onAbort: (members: Iterable<Member>, reason: unknown) => void;
   readonly #bySignal = new Map<AbortSignal, Members<Member>>();
 
-  /** `onAbort` gets the members that are left, oldest first. It may remove them. */
+  /** `onAbort` gets the members that are left, oldest first. It may remove any of them. */
   constructor(onAbort: (members: Iterable<Member>, reason: unknown) => void) {
     this.#onAbort = onAbort;
   }
@@ -42,8 +42,12 @@ export class SharedSignals<Member> {
   #listen(signal: AbortSignal): Members<Member> {
     const present = new Set<Member>();
     const onAbort = (): void => {
-      this.#bySignal.delete(signal);
-      if (present.size > 0) this.#onAbort(present, signal.reason);
+      if (present.size === 0) return;
+      try {
+        this.#onAbort(present, signal.reason);
+      } finally {
+        this.#bySignal.delete(signal);
+      }
     };
     signal.addEventListener("abort", onAbort, { once: true });
     return {
