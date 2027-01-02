@@ -243,6 +243,45 @@ describe.skipIf(REDIS_URL === undefined)(
       },
     );
 
+    // SP-015: a rule that goes keeps its later reset
+    it.each(["is taken over later", "meets one that stays"] as const)(
+      "does not reset before the rule that goes would have, which %s",
+      async (way) => {
+        const { clock, forget, take } = both();
+        const isKept = way === "is taken over later";
+        const period = ms(isKept ? 40_000 : 20_000);
+        const ten: Quota = {
+          type: "reset",
+          capacity: 10,
+          credits: 10,
+          every: period,
+        };
+        // Another quota, which the scope still has when the rule is gone.
+        const twenty: Quota = { ...ten, capacity: 20, credits: 20 };
+        const stays = wide(isKept ? twenty : ten);
+        const goes = { ...wide(ten), limit: 200 };
+        const bare = { ...online, limit: 1_000 };
+        const cost = isKept ? 8 : 4;
+        await take("goes", bare);
+        await take("stays", stays);
+        clock.skip(30_000);
+        expect(await take("goes", goes, cost, 2)).toEqual(each(cost));
+        await forget("goes");
+        if (isKept) {
+          expect(await take("stays", stays, 10)).toEqual(each(10));
+          clock.skip(2_000);
+          expect(await take("next", goes)).toEqual(each(1));
+          clock.skip(9_000);
+        } else clock.skip(11_000);
+        const id = isKept ? "next" : "stays";
+        const rule = isKept ? goes : stays;
+        // Past the earlier reset, but not yet past that of the rule that is gone.
+        expect(await take(id, rule, 10)).toEqual(each(0));
+        clock.skip(30_000);
+        expect(await take(id, rule, 10)).toEqual(each(10));
+      },
+    );
+
     // SP-015, SP-029: whoever joins, leaves or changes
     it("decides like the in-memory limit in any order", async () => {
       for (let seed = 1; seed <= 12; seed++) {

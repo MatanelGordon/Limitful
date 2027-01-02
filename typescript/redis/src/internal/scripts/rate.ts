@@ -37,7 +37,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "2e645f01077bba22d0f4a350e9638258087862dc",
+  "f719848b611238413cde968a133a1f8f8d1ef77d",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -143,9 +143,8 @@ if state then
   now = math.max(now, state.time)
 end
 
--- What a cost takes from the limit of a rule. One that can never fit at once
--- takes all of it, and the rest is paid for with time. A quota counts up to
--- 'quotaMost', what it holds when whole, however small the limit is.
+-- A cost that can never fit the limit at once takes all of it, and is paid for
+-- with time. A quota counts up to 'quotaMost', however small the limit is.
 local function charge(rule, cost) return math.min(cost, rule.most) end
 
 local function creditsOf(rule, entry, most)
@@ -371,14 +370,20 @@ local function countUsers()
   return users
 end
 
--- Lowers a rule to what another one with the same quota has left.
-local function lower(rule, other)
+-- Lowers a rule to what another one of the same quota has left, and if that one
+-- is 'gone', keeps the later reset, unless a 'new' rule has more left than it.
+local function lower(rule, other, gone)
   advanceQuota(rule)
   advanceQuota(other)
-  if other.balance < rule.balance then
+  local isLess = other.balance < rule.balance
+  local applied = isLess and other.applied or rule.applied
+  if gone and rule.quota ~= 'manual' and not (isLess and gone == 'new') then
+    applied = math.max(rule.applied, other.applied)
+  end
+  if isLess or applied ~= rule.applied then
     -- Earlier starts are not part of it, so a refund must not add to it.
-    rule.balance, rule.applied, rule.quoted =
-      other.balance, other.applied, state.last
+    rule.balance = math.min(rule.balance, other.balance)
+    rule.applied, rule.quoted = applied, state.last
   end
 end
 
@@ -399,12 +404,11 @@ local function leave(rule)
   if rule.quota == 'none' then return end
   local quota = quotaOf(rule)
   local rules = sharing(quota)
-  for _, other in ipairs(rules) do lower(other, rule) end
+  for _, other in ipairs(rules) do lower(other, rule, 'gone') end
   if #rules > 0 then return end
-  advanceQuota(rule)
   local known = spent[quota]
-  if known then advanceQuota(known) end
-  if not known or rule.balance <= known.balance then spent[quota] = rule end
+  if known then lower(rule, known, 'gone') end
+  spent[quota] = rule
 end
 
 -- A new rule has no more left of its quota than a rule that is in force, or one
@@ -415,7 +419,7 @@ local function takeOver(rule)
   for _, other in ipairs(sharing(quota)) do lower(rule, other) end
   local gone = spent[quota]
   if not gone then return end
-  lower(rule, gone)
+  lower(rule, gone, 'new')
   spent[quota] = nil
   redis.call('HDEL', STATE, 'quota|' .. quota)
 end

@@ -126,13 +126,16 @@ export class SharedMeter {
       if (quota === undefined) continue;
       const staying = this.#sharing(quota.key);
       // A rule may have been charged less for a large job than one that goes.
-      for (const meter of staying) meter.restoreQuota(quota.clone(), now);
+      for (const meter of staying) {
+        meter.takeInQuota(quota.clone(), now, false);
+      }
       if (staying.length > 0) continue;
       const known = this.#spent.get(quota.key);
-      // The least is left.
-      if (known === undefined || quota.balance(now) <= known.balance(now)) {
-        this.#spent.set(quota.key, quota.clone());
-      }
+      const left = quota.clone();
+      this.#spent.set(
+        quota.key,
+        known === undefined ? left : left.takeIn(known, now, false),
+      );
     }
   }
 
@@ -187,7 +190,7 @@ export class SharedMeter {
     const spent = this.#spent.get(key);
     if (spent === undefined) return;
     this.#spent.delete(key);
-    meter.restoreQuota(spent, now);
+    meter.takeInQuota(spent, now, true);
   }
 }
 

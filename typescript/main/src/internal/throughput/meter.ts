@@ -76,6 +76,11 @@ export class ThroughputMeter {
     if (left.balance(now) < this.#quota.balance(now)) this.#quota = left;
   }
 
+  /** As {@link QuotaLedger.takeIn}, for a quota that this meter has. */
+  takeInQuota(gone: QuotaLedger, now: number, isNew: boolean): void {
+    this.#quota = this.#quota?.takeIn(gone, now, isNew);
+  }
+
   /**
    * Never NaN: a time that cannot be worked out is not one to start at.
    * `quotaCost` differs from `cost` if the limit cannot hold all of a job.

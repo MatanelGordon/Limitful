@@ -428,6 +428,44 @@ describe("a quota that rules of a scope share", () => {
     expect(await drain("small", small)).toBe(9);
   });
 
+  // SP-015: a rule that goes keeps its later reset
+  it.each(["is taken over later", "meets one that stays"] as const)(
+    "does not reset before the rule that goes would have, which %s",
+    async (way) => {
+      const { clock, scope, take } = sharedScope();
+      const isKept = way === "is taken over later";
+      const period = seconds(isKept ? 40 : 20);
+      const ten: Quota = {
+        type: "reset",
+        capacity: 10,
+        credits: 10,
+        every: period,
+      };
+      // Another quota, which the scope still has when the rule is gone.
+      const twenty: Quota = { ...ten, capacity: 20, credits: 20 };
+      const stays = withQuota(isKept ? twenty : ten);
+      const goes = { ...withQuota(ten), limit: 200 };
+      const bare = { ...online, limit: 1_000 };
+      await take("goes", bare);
+      await take("stays", stays);
+      clock.skip(30_000);
+      expect(await take("goes", goes, isKept ? 8 : 4, 2)).toBeGreaterThan(0);
+      scope.forgetRule("goes");
+      if (isKept) {
+        expect(await take("stays", stays, 10)).toBe(10);
+        clock.skip(2_000);
+        expect(await take("next", goes)).toBe(1);
+        clock.skip(9_000);
+      } else clock.skip(11_000);
+      const id = isKept ? "next" : "stays";
+      const rule = isKept ? goes : stays;
+      // Past the earlier reset, but not yet past that of the rule that is gone.
+      expect(await take(id, rule, 10)).toBe(0);
+      clock.skip(30_000);
+      expect(await take(id, rule, 10)).toBe(10);
+    },
+  );
+
   // SP-015: whoever joins, leaves or changes, one period grants one quota
   it.each(Array.from({ length: 40 }, (_, seed) => seed + 1))(
     "grants no more than the quota in any order (seed %i)",
