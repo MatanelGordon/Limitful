@@ -88,6 +88,9 @@ func TestNamesAreStable(t *testing.T) {
 		ShutdownMode(9).String():           "shutdown-mode(9)",
 		UnboundedWait.String():             "unbounded-wait",
 		Overflow(9).String():               "overflow(9)",
+		SamplingImmediate.String():         "immediate",
+		SamplingDeferred.String():          "deferred",
+		StartupSampling(9).String():        "startup-sampling(9)",
 		(ConfigWarning{"A", "b"}).String(): "A: b",
 	} {
 		if got != want {

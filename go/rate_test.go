@@ -71,6 +71,7 @@ func TestBurstCompletesWithoutTimePassing(t *testing.T) {
 }
 
 // RC-006: a failure reaches its own caller, as a TaskError around the cause.
+// ER-004, ER-005: a TaskError is what wraps the function's own error.
 // RC-007: the queue and the other jobs go on.
 // RC-009: a failed job is not run again.
 func TestFailureIsIsolated(t *testing.T) {

@@ -3,11 +3,14 @@ package limitful
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 )
 
 // WithMaxQueued bounds the number of admitted jobs waiting to start. The
-// default is 1024. Size it as concurrency × tolerable wait ÷ job latency.
+// default is 1024. Size it as concurrency × tolerable wait ÷ job latency. A
+// [DeferredRetryQueue] has no such jobs: there it bounds all unfinished ones,
+// those that run included.
 func WithMaxQueued(n int) QueueBoundOption {
 	return option{"WithMaxQueued", positive(n), func(c *config) { c.maxQueued = n }}
 }
@@ -29,12 +32,15 @@ func WithMaxWaiting(n int) QueueOption {
 }
 
 // WithPreAdmissionTimeout bounds the time a caller waits outside a full queue.
+// After that the caller gets [ErrTimedOut] at [PreAdmission] and the job never
+// runs. Without it there is no limit. It needs [Wait] or [UnboundedWait].
 func WithPreAdmissionTimeout(d time.Duration) QueueOption {
 	return option{"WithPreAdmissionTimeout", positiveDuration(d), func(c *config) { c.preAdmissionTimeout = d }}
 }
 
 // WithQueueWaitTimeout bounds the time a job spends queued. An expired job is
-// removed and never runs.
+// removed and never runs, and its caller gets [ErrTimedOut] at [QueueWait].
+// Without it there is no limit.
 func WithQueueWaitTimeout(d time.Duration) QueueOption {
 	return option{"WithQueueWaitTimeout", positiveDuration(d), func(c *config) { c.queueWaitTimeout = d }}
 }
@@ -152,7 +158,19 @@ const (
 	SamplingDeferred
 )
 
-// WithStartupSampling sets when the first sample runs.
+// String returns the value's stable lower-case name.
+func (s StartupSampling) String() string {
+	switch s {
+	case SamplingImmediate:
+		return "immediate"
+	case SamplingDeferred:
+		return "deferred"
+	}
+	return "startup-sampling(" + strconv.Itoa(int(s)) + ")"
+}
+
+// WithStartupSampling sets when the first sample runs. The default is
+// [SamplingImmediate].
 func WithStartupSampling(when StartupSampling) WorkerOption {
 	problem := ""
 	if when != SamplingImmediate && when != SamplingDeferred {
@@ -195,6 +213,7 @@ func (q Quota) problem() string {
 }
 
 // WithGlobalConcurrency bounds the jobs running across all groups together.
+// Without it only the limits of the groups apply.
 func WithGlobalConcurrency(n int) GlobalOption {
 	return option{"WithGlobalConcurrency", positive(n), func(c *config) { c.globalConcurrency = n }}
 }
@@ -286,7 +305,8 @@ func WithRetryPriority(priority RetryPriority) RetryPolicyOption {
 	return option{"WithRetryPriority", priority.problem(), func(c *config) { c.retryPriority = priority }}
 }
 
-// WithRandom replaces the source of randomness. It returns values in [0, 1).
+// WithRandom replaces the source of randomness of [RetryPriorityProbabilistic],
+// its only use. It returns values in [0, 1).
 func WithRandom(random func() float64) RetryPolicyOption {
 	return option{"WithRandom", notNil(random), func(c *config) { c.random = random }}
 }
