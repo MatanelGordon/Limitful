@@ -121,10 +121,10 @@ func (b *batcher[I, O]) run(x *itemBatch[I, O]) {
 
 // runAdmitted is the job that a controller runs. The first call runs the batch;
 // a controller that calls again gets the same result.
-func (b *batcher[I, O]) runAdmitted(work context.Context, x *itemBatch[I, O]) error {
+func (b *batcher[I, O]) runAdmitted(work context.Context, x *itemBatch[I, O]) (err error) {
 	var fx batchEffects[I, O]
 	b.mu.Lock()
-	first := !x.began && !x.ended
+	first := !x.began // after the end, no item is left to keep
 	if first {
 		now := b.config.clock.Now()
 		kept := make([]*batchItem[I, O], 0, x.open)
@@ -146,16 +146,19 @@ func (b *batcher[I, O]) runAdmitted(work context.Context, x *itemBatch[I, O]) er
 	}
 	began := x.began
 	b.mu.Unlock()
+	// Deferred, because an observer may end this goroutine in apply, and a batch
+	// that began is certain to run.
+	defer func() {
+		if first {
+			b.call(work, x)
+		}
+		if began {
+			<-x.returned
+			err = x.err
+		}
+	}()
 	b.apply(&fx)
-
-	if !began {
-		return errBatchNotRun
-	}
-	if first {
-		b.call(work, x)
-	}
-	<-x.returned
-	return x.err
+	return errBatchNotRun // unless it began
 }
 
 // call calls the batch function and matches its outcomes to the items.
@@ -202,8 +205,8 @@ func failWith[I, O any](cause error) func(*batchItem[I, O]) error {
 	}
 }
 
-// conclude waits until the function has returned, gives every caller that still
-// waits its outcome, and gives the slot back.
+// conclude gives every caller that still waits its outcome, and gives the slot
+// back once the function has returned.
 func (b *batcher[I, O]) conclude(x *itemBatch[I, O]) {
 	defer x.cancel(nil)
 	var fx batchEffects[I, O]
@@ -223,16 +226,26 @@ func (b *batcher[I, O]) conclude(x *itemBatch[I, O]) {
 		b.settleOpen(x, b.config.clock.Now(), &fx, failWith[I, O](x.failure(controlled)))
 	}
 	b.mu.Unlock()
+	// Deferred, because an observer may end this goroutine in apply.
+	defer b.finish(x)
 	b.apply(&fx)
-	<-x.returned
+}
 
-	fx = batchEffects[I, O]{}
+// finish waits until the function of a batch has returned and settles what is
+// left.
+func (b *batcher[I, O]) finish(x *itemBatch[I, O]) {
+	<-x.returned
+	var fx batchEffects[I, O]
 	b.mu.Lock()
 	now := b.config.clock.Now()
-	b.settleReturned(x, now, &fx)
+	unheard := b.settleReturned(x, now, &fx)
 	b.end(x, now, &fx)
 	b.mu.Unlock()
 	b.apply(&fx)
+	// Last and without the lock, because errors.Is calls methods of the error.
+	if unheard && !x.stoppedBy(x.err) {
+		b.hub.emit(x.failed(now, Event{Size: len(x.items), Err: &TaskError{Err: x.err}}))
+	}
 }
 
 func isDone(done <-chan struct{}) bool {
@@ -254,17 +267,20 @@ func (b *batcher[I, O]) end(x *itemBatch[I, O], now time.Time, fx *batchEffects[
 	b.pump(now, fx)
 }
 
+// failed completes the event about an error that reaches no caller.
+func (x *itemBatch[I, O]) failed(now time.Time, e Event) Event {
+	e.Kind, e.BatchID, e.Duration, e.Stage = Failed, x.id, now.Sub(x.since), Executing
+	return e
+}
+
 // settleReturned settles the remaining items of a batch whose function has
 // returned. It notes the items whose callers missed what the function did, and
-// reports errors that reach nobody.
-func (b *batcher[I, O]) settleReturned(x *itemBatch[I, O], now time.Time, fx *batchEffects[I, O]) {
+// announces their own errors. It reports whether the function failed and nobody
+// has heard of it.
+func (b *batcher[I, O]) settleReturned(x *itemBatch[I, O], now time.Time, fx *batchEffects[I, O]) (unheard bool) {
 	failure := x.failure(b.config.controller != nil)
 	fail := failWith[I, O](failure)
 	missed := &Compensation[I, O]{Err: x.err, TimedOut: x.timedOut, Cancelled: x.cancelled}
-	lost := func(e Event) {
-		e.Kind, e.BatchID, e.Duration, e.Stage = Failed, x.id, now.Sub(x.since), Executing
-		fx.events = append(fx.events, e)
-	}
 	for i, it := range x.items {
 		informed := false
 		switch {
@@ -290,16 +306,14 @@ func (b *batcher[I, O]) settleReturned(x *itemBatch[I, O], now time.Time, fx *ba
 		if x.err == nil {
 			missed.Results = append(missed.Results, x.results[i])
 			if err := x.results[i].Err; err != nil {
-				lost(Event{JobID: it.id(), Err: failWith[I, O](err)(it)})
+				fx.events = append(fx.events, x.failed(now, Event{JobID: it.id(), Err: failWith[I, O](err)(it)}))
 			}
 		}
-	}
-	if x.err != nil && len(missed.Items) == len(x.items) && !x.stoppedBy(x.err) {
-		lost(Event{Size: len(x.items), Err: &TaskError{Err: x.err}})
 	}
 	if b.functions.Compensate != nil && len(missed.Items) > 0 {
 		x.compensation = missed
 	}
+	return x.err != nil && len(missed.Items) == len(x.items)
 }
 
 // stoppedBy reports whether err only says that the function's context ended. A
@@ -321,4 +335,62 @@ func (b *batcher[I, O]) compensate(x *itemBatch[I, O]) {
 		}
 	}()
 	err = protect(func() error { return b.functions.Compensate(context.Background(), *x.compensation) })
+}
+
+// violation is a reply of a batch function, or a behaviour of a controller,
+// that breaks its contract.
+type violation struct{ reason string }
+
+func (v *violation) Error() string { return v.reason }
+
+// Is reports whether target is [ErrContractViolation].
+func (v *violation) Is(target error) bool { return target == ErrContractViolation }
+
+func violated(format string, args ...any) error { return &violation{fmt.Sprintf(format, args...)} }
+
+// correlate returns one outcome for each item, in the items' order, or why the
+// outcomes do not match the items.
+func (b *batcher[I, O]) correlate(items []*batchItem[I, O], outcomes []Outcome[O]) ([]Outcome[O], error) {
+	if b.functions.InputKey != nil {
+		return correlateByKey(items, outcomes)
+	}
+	if len(outcomes) > len(items) || len(outcomes) < len(items) && !b.config.lenient {
+		return nil, violated("the batch function returned %d outcomes for %d items", len(outcomes), len(items))
+	}
+	matched := make([]Outcome[O], len(items))
+	for i := copy(matched, outcomes); i < len(matched); i++ {
+		matched[i].Err = violated("the batch function returned outcomes for only the first %d of %d items", len(outcomes), len(items))
+	}
+	return matched, nil
+}
+
+// correlateByKey leaves the keys out of its errors: they may be personal data.
+func correlateByKey[I, O any](items []*batchItem[I, O], outcomes []Outcome[O]) ([]Outcome[O], error) {
+	wanted := make(map[string]int, len(items))
+	for _, it := range items {
+		wanted[it.key]++
+	}
+	byKey := make(map[string][]Outcome[O], len(items))
+	for i, o := range outcomes {
+		if wanted[o.Key] == 0 {
+			return nil, violated("outcome %d of %d has a key that no item has", i+1, len(outcomes))
+		}
+		byKey[o.Key] = append(byKey[o.Key], o)
+	}
+	used := make(map[string]int, len(wanted))
+	matched := make([]Outcome[O], len(items))
+	for i, it := range items {
+		switch found := byKey[it.key]; len(found) {
+		case 0:
+			return nil, violated("no outcome has the key of item %d of %d", i+1, len(items))
+		case 1:
+			matched[i] = found[0]
+		case wanted[it.key]:
+			matched[i] = found[used[it.key]]
+			used[it.key]++
+		default:
+			return nil, violated("%d outcomes share the key of %d items", len(found), wanted[it.key])
+		}
+	}
+	return matched, nil
 }

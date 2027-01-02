@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -288,5 +289,92 @@ func TestControllerThatCallsTooLate(t *testing.T) {
 			t.Error("a batch that never ran reported success")
 		}
 		d.wantBatches(t)
+	})
+}
+
+// QA-008, QA-017 under a controller: an item whose queue-wait time is over
+// does not run when the controller admits its batch, even when the timer is
+// late.
+func TestLateTimerUnderAController(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		c := newRate(t, 1)
+		defer c.Close(limitful.Drain)
+		a := newPlain(t, d.batch, 1, time.Minute, hooks{}, limitful.WithController(c),
+			limitful.WithQueueWaitTimeout(10*time.Second), limitful.WithClock(laggingClock{time.Hour}))
+		defer a.Close(limitful.Drain)
+		other := hold(t.Context(), c)
+		late := enqueue(t, a, 1)
+		pass(11 * time.Second)
+		wantOpen(t, late...)
+		other.finish(nil)
+		wantRefusals(t, limitful.ErrTimedOut, limitful.QueueWait, late...)
+		d.wantBatches(t)
+	})
+}
+
+// An item in a batch that the controller holds back times out on time, not
+// when the controller finally admits the batch.
+func TestHeldItemTimesOutOnTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		c := newRate(t, 1)
+		defer c.Close(limitful.Drain)
+		a := newPlain(t, d.batch, 1, time.Minute, hooks{}, limitful.WithController(c), limitful.WithQueueWaitTimeout(10*time.Second))
+		defer a.Close(limitful.Drain)
+		other := hold(t.Context(), c)
+		held := enqueue(t, a, 1)
+		pass(10 * time.Second)
+		wantRefusals(t, limitful.ErrTimedOut, limitful.QueueWait, held...)
+		other.finish(nil)
+		d.wantBatches(t)
+	})
+}
+
+// A controller that fails after the function has succeeded: the callers hear
+// the controller, and compensation gets what the function did.
+func TestCompensationWhenOnlyTheControllerFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broken := errors.New("broken")
+		var undo compensator
+		c := controllerFunc(func(ctx context.Context, fn func(context.Context) error) error { _ = fn(ctx); return broken })
+		a := newPlain(t, tenfold, 2, time.Minute, hooks{Compensate: undo.compensate}, limitful.WithController(c))
+		receipts := enqueue(t, a, 1, 2)
+		wantFailures(t, broken, receipts...)
+		a.Close(limitful.Drain)
+		got := undo.only(t)
+		if !slices.Equal(got.Items, []int{1, 2}) || len(got.Results) != 2 || got.Results[1].Value != 20 || got.Err != nil {
+			t.Errorf("unexpected compensation %+v", got)
+		}
+	})
+}
+
+// A controller that calls the function twice at the same time gets the one
+// result for both calls, and not before it is there.
+func TestControllerThatCallsTwiceAtOnce(t *testing.T) {
+	down := errors.New("database is down")
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		second := make(chan error, 1)
+		c := controllerFunc(func(ctx context.Context, fn func(context.Context) error) error {
+			go func() {
+				synctest.Wait()
+				second <- fn(ctx)
+			}()
+			return fn(ctx)
+		})
+		a := build(t, d.batch, 1, time.Minute, hooks{}, limitful.WithController(c))
+		receipts := enqueue(t, a, 1)
+		pass(time.Second)
+		if len(second) != 0 {
+			t.Errorf("the second call returned %v while the batch ran", <-second)
+		}
+		d.call(t, 0).answer(nil, down)
+		if err := <-second; err != down {
+			t.Errorf("the second call returned %v", err)
+		}
+		wantFailures(t, down, receipts...)
+		d.wantBatches(t, []int{1})
+		a.Close(limitful.Drain)
 	})
 }

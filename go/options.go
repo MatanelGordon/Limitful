@@ -244,13 +244,23 @@ func WithMaxConcurrentBatches(n int) BatchOption {
 }
 
 // WithItemExecutionTimeout bounds how long a caller waits for its item once
-// the batch has started. The batch itself goes on.
+// the batch has started. The batch itself goes on, as it does after
+// [WithBatchExecutionTimeout].
 func WithItemExecutionTimeout(d time.Duration) BatchOption {
 	return option{"WithItemExecutionTimeout", positiveDuration(d), func(c *config) { c.itemTimeout = d }}
 }
 
-// WithBatchExecutionTimeout fails every caller still waiting for a batch that
-// has run for d. The batch keeps its slot until its function returns.
+// WithBatchExecutionTimeout releases every caller still waiting for a batch
+// that has run for d, with [ErrTimedOut] at the stage [Execution]. It does not
+// stop the batch: the function's context stays alive and the batch keeps its
+// slot until the function returns. A function that hangs therefore holds up
+// every later batch, and Close, for good, so it must bound itself as well:
+//
+//	func(ctx context.Context, rows []Row) ([]limitful.Outcome[int64], error) {
+//		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+//		defer cancel()
+//		return insertRows(ctx, rows)
+//	}
 func WithBatchExecutionTimeout(d time.Duration) BatchOption {
 	return option{"WithBatchExecutionTimeout", positiveDuration(d), func(c *config) { c.batchTimeout = d }}
 }
@@ -261,7 +271,11 @@ func WithLenient(on bool) BatchOption {
 	return option{"WithLenient", "", func(c *config) { c.lenient = on }}
 }
 
-// WithController runs every batch under a controller.
+// WithController runs every batch under a controller. When the controller does
+// not let a batch start, its items fail with a [*TaskError], and the Stage of
+// their [ItemComplete] events says where the batch waited: the stage of the
+// controller's refusal, or [Queued] if that has none. An item whose batch
+// failed while it ran has no Stage.
 func WithController(controller Controller) BatchOption {
 	return option{"WithController", notNil(controller), func(c *config) { c.controller = controller }}
 }
