@@ -2,6 +2,7 @@ package limitful
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -39,9 +40,13 @@ func (p RetryPriority) problem() string {
 }
 
 // ExponentialBackoff waits base before the first retry and twice the previous
-// wait before each later one, up to maximum. It adds no jitter, so clients that
-// fail together also retry together. A negative base counts as zero.
+// wait before each later one, up to maximum. A maximum of zero or less sets no
+// limit. A base of zero or less means no wait at all. It adds no jitter, so
+// clients that fail together also retry together.
 func ExponentialBackoff(base, maximum time.Duration) Backoff {
+	if maximum <= 0 {
+		maximum = math.MaxInt64
+	}
 	return func(a Attempt) time.Duration {
 		wait := max(base, 0)
 		for n := 1; n < a.Number && wait > 0; n++ {

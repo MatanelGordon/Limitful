@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -77,7 +78,7 @@ func TestDeferredRetryReportsSuccess(t *testing.T) {
 			t.Fatalf("got %d events", len(events))
 		}
 		e := events[0]
-		if e.Kind != limitful.RetryFinished || e.Err != nil || e.Size != 3 || e.JobID == "" || e.ControllerID == "" ||
+		if e.Kind != limitful.RetryFinished || e.Err != nil || e.Attempts != 3 || e.JobID == "" || e.ControllerID == "" ||
 			!e.OccurredAt.Equal(start.Add(2*time.Minute)) {
 			t.Errorf("got %+v", e)
 		}
@@ -100,7 +101,7 @@ func TestDeferredRetryReportsFailure(t *testing.T) {
 		enqueue(t, q, alwaysOffline)
 		q.Close(limitful.Drain)
 		events := got.all()
-		if len(events) != 1 || events[0].Size != 2 {
+		if len(events) != 1 || events[0].Attempts != 2 {
 			t.Fatalf("got %+v", events)
 		}
 		exhausted, ok := errors.AsType[*limitful.RetryExhaustedError](events[0].Err)
@@ -129,6 +130,61 @@ func TestDeferredRetryBoundsUnfinishedJobs(t *testing.T) {
 			t.Errorf("%d receipts for 3 accepted jobs", n)
 		}
 	})
+}
+
+// A callback at capacity can hand its job on, and Close still waits for it.
+func TestATerminalCallbackCanSubmitAFollowUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q *limitful.DeferredRetryQueue
+		followed := false
+		q, err := limitful.NewDeferredRetryQueue(func(e limitful.Event) {
+			if e.Err == nil {
+				<-time.After(time.Hour) // a slow callback
+				followed = true
+				return
+			}
+			if err := q.Submit(t.Context(), nothing); err != nil {
+				t.Errorf("follow-up: %v", err)
+			}
+		}, limitful.WithMaxQueued(1), limitful.WithAttempts(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueue(t, q, alwaysOffline)
+		synctest.Wait()
+		q.Close(limitful.Drain)
+		if !followed {
+			t.Error("Close did not wait for the callback")
+		}
+	})
+}
+
+func TestSubmitWithNamesTheJob(t *testing.T) {
+	q, got := newDeferred(t, limitful.WithMaxQueued(1))
+	release := make(chan struct{})
+	job := limitful.JobOptions{ID: "order-17"}
+	if err := q.SubmitWith(t.Context(), job, func(context.Context) error { <-release; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	full := refusalOf(t, q.SubmitWith(t.Context(), limitful.JobOptions{ID: "order-18"}, mustNotRun(t)))
+	if full.Kind != limitful.ErrQueueFull || full.JobID != "order-18" {
+		t.Errorf("got %v", full)
+	}
+	for name, job := range map[string]limitful.JobOptions{
+		"Priority": {Priority: 1},
+		"Cost":     {Cost: new(1)},
+		"Deadline": {Deadline: time.Now().Add(time.Hour)},
+	} {
+		err := q.SubmitWith(t.Context(), job, mustNotRun(t))
+		if !errors.Is(err, limitful.ErrInvalidJobOptions) || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	close(release)
+	q.Close(limitful.Drain)
+	if events := got.all(); len(events) != 1 || events[0].JobID != "order-17" {
+		t.Errorf("got %+v", events)
+	}
 }
 
 func TestSubmitContextBoundsAcceptanceOnly(t *testing.T) {
@@ -182,7 +238,7 @@ func TestCancelPendingEndsWaitingAndRunningJobs(t *testing.T) {
 				continue // the job that ignored the cancellation
 			}
 			cancelled++
-			if !errors.Is(e.Err, limitful.ErrCancelled) || !errors.Is(e.Err, limitful.ErrClosed) || e.Size != 1 {
+			if !errors.Is(e.Err, limitful.ErrCancelled) || !errors.Is(e.Err, limitful.ErrClosed) || e.Attempts != 1 {
 				t.Errorf("got %+v", e)
 			}
 		}
@@ -228,6 +284,7 @@ func TestNoRetryAfterCancelPending(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithDelay(time.Hour))
 		release := make(chan struct{})
 		enqueue(t, q, func(context.Context) error { <-release; return errRetryOffline })
+		synctest.Wait()
 		go q.Close(limitful.CancelPending)
 		synctest.Wait()
 		close(release)
@@ -255,7 +312,7 @@ func TestCancelPendingWhileDecidingToRetry(t *testing.T) {
 		synctest.Wait()
 		close(decide)
 		<-q.Done()
-		if events := got.all(); len(events) != 1 || !errors.Is(events[0].Err, limitful.ErrCancelled) || events[0].Size != 1 {
+		if events := got.all(); len(events) != 1 || !errors.Is(events[0].Err, limitful.ErrCancelled) || events[0].Attempts != 1 {
 			t.Errorf("got %+v", events)
 		}
 	})
@@ -303,7 +360,7 @@ func TestADeferredRetryWithoutDelayNeedsNoTimer(t *testing.T) {
 	q, got := newDeferred(t, limitful.WithDelay(0), limitful.WithClock(clock))
 	enqueue(t, q, alwaysOffline)
 	q.Close(limitful.Drain)
-	if events := got.all(); len(events) != 1 || events[0].Size != 3 {
+	if events := got.all(); len(events) != 1 || events[0].Attempts != 3 {
 		t.Errorf("got %+v", events)
 	}
 }
@@ -318,7 +375,7 @@ func TestDeferredRetrySettlesAJobThatNeverReturns(t *testing.T) {
 			enqueue(t, q, fn)
 			q.Close(limitful.Drain)
 			events := got.all()
-			if len(events) != 1 || events[0].Size != 1 {
+			if len(events) != 1 || events[0].Attempts != 1 {
 				t.Fatalf("got %+v", events)
 			}
 			if _, ok := events[0].Err.(*limitful.TaskError); !ok {
@@ -336,6 +393,9 @@ func TestAPanickingTerminalCallbackIsReported(t *testing.T) {
 	sub := q.Subscribe(4)
 	enqueue(t, q, func(context.Context) error { return nil })
 	q.Close(limitful.Drain)
+	if n := len(sub.Events); n != 2 {
+		t.Fatalf("%d events, want 2", n)
+	}
 	failed, finished := <-sub.Events, <-sub.Events
 	if _, ok := failed.Err.(*limitful.PanicError); !ok || failed.Kind != limitful.Failed || failed.JobID != finished.JobID {
 		t.Errorf("got %+v", failed)
@@ -371,6 +431,10 @@ func TestInvalidDeferredRetryQueue(t *testing.T) {
 	q, _ := newDeferred(t)
 	if err := q.Submit(t.Context(), nil); !errors.Is(err, limitful.ErrInvalidConfig) {
 		t.Errorf("nil function: %v", err)
+	}
+	var none context.Context
+	if err := q.Submit(none, nothing); !errors.Is(err, limitful.ErrInvalidConfig) {
+		t.Errorf("nil context: %v", err)
 	}
 	q.Close(limitful.Drain) // an unused queue closes at once
 }
