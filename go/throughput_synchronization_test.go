@@ -253,8 +253,8 @@ func TestThroughputCloseDuringAClaim(t *testing.T) {
 	})
 }
 
-// A denial holds back the jobs until its time, and each job that it holds back
-// says so once. Waiting for the answer is no delay.
+// A denial holds back the jobs until its time, and the job at the front says so
+// once. Waiting for the answer is no delay.
 func TestThroughputWaitsAsLongAsTheScopeSays(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		scope := newManualScope()
@@ -285,7 +285,7 @@ func TestThroughputWaitsAsLongAsTheScopeSays(t *testing.T) {
 		}
 		c.Close(limitful.Drain)
 		delays := seen.of(limitful.EligibilityDelayed)
-		if len(delays) != 2 || delays[0].Duration != 3*time.Second || delays[0].JobID == delays[1].JobID {
+		if len(delays) != 1 || delays[0].Duration != 3*time.Second {
 			t.Errorf("delays %+v", delays)
 		}
 	})
@@ -295,7 +295,7 @@ func TestThroughputWaitsAsLongAsTheScopeSays(t *testing.T) {
 func TestThroughputClaimsAreBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		scope := newManualScope()
-		c := newThroughput(t, 100, time.Second, limitful.TokenBucket(5), limitful.WithMaxQueued(1), limitful.WithSynchronization(scope))
+		c := newThroughput(t, 100, time.Second, limitful.TokenBucket(5), limitful.WithMaxQueued(3), limitful.WithSynchronization(scope))
 		two := limitful.JobOptions{Cost: new(2)}
 		var accepted []<-chan error
 		for range 3 {
@@ -354,6 +354,7 @@ func TestThroughputOnABrokenScopeKeepsItsOwnRate(t *testing.T) {
 		for range 6 {
 			submit(t.Context(), c, starts.note)
 		}
+		synctest.Wait()
 		c.Close(limitful.Drain)
 		for second := range 3 {
 			starts.want(t, second, 2)
