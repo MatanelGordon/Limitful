@@ -328,3 +328,119 @@ func TestFailedCompensationIsAnEvent(t *testing.T) {
 		}
 	})
 }
+
+// AA-039: the markers say what stopped the batch, and nothing else does.
+func TestCompensationMarkers(t *testing.T) {
+	type marks struct{ timedOut, cancelled bool }
+	for name, test := range map[string]struct {
+		options []limitful.BatchOption
+		// during happens while the batch runs.
+		during func(a accumulator, c *limitful.RateController, leave func())
+		want   marks
+	}{
+		"an item's timeout": {
+			[]limitful.BatchOption{limitful.WithItemExecutionTimeout(time.Second)},
+			func(accumulator, *limitful.RateController, func()) { pass(time.Second) },
+			marks{},
+		},
+		"the batch's timeout and then an item's": {
+			[]limitful.BatchOption{limitful.WithItemExecutionTimeout(2 * time.Second), limitful.WithBatchExecutionTimeout(time.Second)},
+			func(accumulator, *limitful.RateController, func()) { pass(2 * time.Second) },
+			marks{timedOut: true},
+		},
+		"the batch's timeout after every caller has left": {
+			[]limitful.BatchOption{limitful.WithBatchExecutionTimeout(time.Second)},
+			func(_ accumulator, _ *limitful.RateController, leave func()) { leave(); pass(time.Second) },
+			marks{timedOut: true},
+		},
+		"a drain": {
+			nil,
+			func(a accumulator, _ *limitful.RateController, leave func()) { leave(); closingAny(a, limitful.Drain) },
+			marks{},
+		},
+		"the end of the graceful period": {
+			[]limitful.BatchOption{limitful.WithGracefulShutdownPeriod(time.Second)},
+			func(a accumulator, _ *limitful.RateController, _ func()) {
+				closingAny(a, limitful.Drain)
+				pass(time.Second)
+			},
+			marks{cancelled: true},
+		},
+		"a shutdown of the controller": {
+			nil,
+			func(_ accumulator, c *limitful.RateController, _ func()) { closingAny(c, limitful.CancelPending) },
+			marks{},
+		},
+		"the controller's timeout": {
+			nil,
+			func(_ accumulator, _ *limitful.RateController, leave func()) { leave(); pass(time.Minute) },
+			marks{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forBoth(t, func(t *testing.T, build builder) {
+				var d desk
+				var undo compensator
+				c := newRate(t, 1, limitful.WithExecutionTimeout(time.Minute))
+				a := build(t, d.batch, 1, time.Minute, hooks{Compensate: undo.compensate},
+					append(test.options, limitful.WithController(c))...)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				enqueueWith(ctx, t, a, 1)
+				call := d.call(t, 0)
+				test.during(a, c, func() { cancel(); synctest.Wait() })
+				call.succeed()
+				got := undo.only(t)
+				if got := (marks{got.TimedOut, got.Cancelled}); got != test.want {
+					t.Errorf("got %+v, want %+v", got, test.want)
+				}
+				a.Close(limitful.Drain)
+				c.Close(limitful.Drain)
+			})
+		})
+	}
+}
+
+// AA-037: a caller that leaves in the instant the function returns gets no
+// value, so its item is compensated too.
+func TestCompensationForACallerThatLeavesLast(t *testing.T) {
+	forBoth(t, func(t *testing.T, build builder) {
+		var undo compensator
+		ctx, cancel := context.WithCancel(t.Context())
+		batch := func(work context.Context, items []int) (outcomes, error) {
+			cancel()
+			return tenfold(work, items)
+		}
+		a := build(t, batch, 2, time.Minute, hooks{Compensate: undo.compensate})
+		defer a.Close(limitful.Drain)
+		left := enqueueWith(ctx, t, a, 1)
+		stayed := enqueue(t, a, 2)
+		wantRefusals(t, limitful.ErrCancelled, limitful.Executing, left)
+		wantValues(t, stayed, 20)
+		if got := undo.only(t); !slices.Equal(got.Items, []int{1}) || !slices.Equal(got.Results, outcomes{{Value: 10}}) {
+			t.Errorf("unexpected compensation %+v", got)
+		}
+	})
+}
+
+// The graceful period counts from the first Close, whatever later calls ask
+// for, and covers a batch that the drain itself starts.
+func TestAccumulatorGracefulPeriodStartsOnce(t *testing.T) {
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		a := build(t, d.batch, 2, time.Minute, hooks{}, limitful.WithGracefulShutdownPeriod(10*time.Second))
+		receipts := enqueue(t, a, 1) // its window is open
+		closed := closingAny(a, limitful.Drain)
+		d.wantBatches(t, []int{1})
+		for _, mode := range []limitful.ShutdownMode{limitful.Drain, limitful.CancelPending} {
+			pass(4 * time.Second)
+			closingAny(a, mode)
+		}
+		pass(2*time.Second - 1)
+		wantOpen(t, receipts...)
+		pass(1)
+		wantRefusals(t, limitful.ErrCancelled, limitful.Executing, receipts...)
+		d.call(t, 0).succeed()
+		<-closed
+	})
+}

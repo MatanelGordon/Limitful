@@ -2,7 +2,6 @@ package limitful
 
 import (
 	"context"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,10 +33,10 @@ type batcher[I, O any] struct {
 	queue   itemList[I, O]
 	waiting itemList[I, O] // callers outside a full queue
 	batches map[*itemBatch[I, O]]struct{}
-	held    int // items in batches that the controller has not admitted
-	// queuedWeight is the weight of all queued items, held ones included;
-	// heldWeight is the part of the held ones.
-	queuedWeight, heldWeight uint64
+	// held counts the items in batches that the controller has not admitted, and
+	// heldWeight is what they weigh.
+	held       int
+	heldWeight weightSum
 	// window is open while the queued items wait for more to join them. Without
 	// one, they start as soon as a slot is free.
 	window *batchWindow
@@ -71,9 +70,6 @@ func newBatcher[I, O any](
 		return nil, invalid("interval", "must be positive, got %v", interval)
 	case functions.InputKey != nil && c.lenient:
 		return nil, invalid("WithLenient", "cannot be combined with InputKey: a missing key always fails the batch")
-	case c.has("WithSynchronization"):
-		return nil, invalid("WithSynchronization",
-			"items cannot move between instances; to share a limit on batches, give WithController a synchronized controller")
 	}
 	if err := c.checkOverflow(); err != nil {
 		return nil, err
@@ -103,34 +99,42 @@ type stoppedBatch[I, O any] struct {
 	cause error
 }
 
+// apply does what fx says. An observer may end this goroutine through
+// runtime.Goexit, as t.FailNow does, so whatever others wait for is deferred.
 func (b *batcher[I, O]) apply(fx *batchEffects[I, O]) {
 	for _, s := range fx.stopped {
 		s.batch.cancel(s.cause)
 	}
+	if len(fx.settled) > 0 {
+		defer b.deliver(fx.settled)
+	}
+	defer func() {
+		for _, x := range fx.started {
+			go b.run(x)
+		}
+	}()
 	for _, e := range fx.events {
 		b.hub.emit(e)
 	}
-	for _, x := range fx.started {
-		go b.run(x)
-	}
-	if len(fx.settled) > 0 {
-		b.deliver(fx.settled)
-	}
 }
 
-// deliver announces outcomes and releases the callers.
+// deliver announces outcomes and then releases the callers.
 func (b *batcher[I, O]) deliver(items []*batchItem[I, O]) {
+	defer b.releaseCallers(items)
 	for _, it := range items {
 		if it.unwatch != nil {
 			it.unwatch()
 		}
 		if !b.hub.silent() {
-			e := Event{Kind: ItemComplete, JobID: it.id(), Duration: it.spent, Err: it.receipt.err}
-			if refusal, ok := e.Err.(*Error); ok { //nolint:errorlint // only the item's own error, never a cause
-				e.Stage = refusal.Stage
-			}
-			b.hub.emit(e)
+			b.hub.emit(Event{Kind: ItemComplete, JobID: it.id(), Duration: it.spent, Stage: it.endStage(), Err: it.receipt.err})
 		}
+	}
+}
+
+// releaseCallers hands out the receipts of settled items and tells the flushes
+// and Close.
+func (b *batcher[I, O]) releaseCallers(items []*batchItem[I, O]) {
+	for _, it := range items {
 		close(it.receipt.done)
 	}
 	b.mu.Lock()
@@ -147,7 +151,6 @@ func (b *batcher[I, O]) hasSlot() bool { return len(b.batches) < b.config.maxCon
 func (b *batcher[I, O]) queueItem(it *batchItem[I, O], now time.Time) {
 	it.state, it.since = itemQueued, now
 	b.queue.add(it)
-	b.queuedWeight += uint64(it.weight)
 	b.armExpiry(it, b.config.queueWaitTimeout, now)
 }
 
@@ -175,8 +178,7 @@ func (b *batcher[I, O]) pump(now time.Time, fx *batchEffects[I, O]) {
 // full reports that waiting for more items is pointless: the first batch is
 // complete, or the queue takes no more.
 func (b *batcher[I, O]) full() bool {
-	weight := int(min(b.queuedWeight-b.heldWeight, math.MaxInt))
-	return b.limits.reached(b.queue.len, weight) || b.depth() >= b.config.maxQueued
+	return b.limits.reached(b.queue.len, b.queue.weight.int()) || b.depth() >= b.config.maxQueued
 }
 
 // dropLapsed settles the queued items that must not start any more, and reports
@@ -233,7 +235,7 @@ func (b *batcher[I, O]) formBatch(now time.Time, fx *batchEffects[I, O]) {
 		b.queue.remove(it)
 		it.state = itemHeld
 		b.held++
-		b.heldWeight += uint64(it.weight)
+		b.heldWeight = b.heldWeight.plus(weigh(it.weight))
 		items = append(items, it)
 		total += it.weight
 	}
@@ -278,7 +280,6 @@ func (b *batcher[I, O]) settle(it *batchItem[I, O], err error, now time.Time, fx
 		close(it.admitted)
 	case itemQueued:
 		b.queue.remove(it)
-		b.queuedWeight -= uint64(it.weight)
 		if b.queue.len == 0 {
 			b.closeWindow()
 		}
@@ -299,8 +300,7 @@ func (b *batcher[I, O]) settle(it *batchItem[I, O], err error, now time.Time, fx
 // unhold counts an item that stops being queued inside a held batch.
 func (b *batcher[I, O]) unhold(it *batchItem[I, O]) {
 	b.held--
-	b.heldWeight -= uint64(it.weight)
-	b.queuedWeight -= uint64(it.weight)
+	b.heldWeight = b.heldWeight.minus(weigh(it.weight))
 }
 
 // leave settles an item because its caller has left.
@@ -367,5 +367,5 @@ func (b *batcher[I, O]) snapshot() (BatchSnapshot, int) {
 		s.BatchSize++
 		total += it.weight
 	}
-	return s, int(min(b.queuedWeight, math.MaxInt))
+	return s, b.queue.weight.plus(b.heldWeight).int()
 }
