@@ -18,7 +18,11 @@ type Settings = Required<{
     CloseOnSignalsOptions[Name]
   >;
 }> &
-  Readonly<{ work: readonly Closable[]; providers: readonly Closable[] }>;
+  Readonly<{
+    /** Groups close one after the other, and the members of a group together. */
+    work: readonly (readonly Closable[])[];
+    providers: readonly (readonly Closable[])[];
+  }>;
 
 /**
  * One Ctrl+C can arrive twice: the terminal sends SIGINT to npm and to the
@@ -117,9 +121,10 @@ export function createShutdown(settings: Settings): Shutdown {
   };
 
   const run = async (signal: Signal): Promise<void> => {
-    for (const resource of work) {
+    for (const group of work) {
       if (isCancelled) break;
-      await Promise.race([close(resource, "drain"), drainStopped]);
+      const drained = Promise.all(group.map((it) => close(it, "drain")));
+      await Promise.race([drained, drainStopped]);
     }
     state = "ending";
     graceTimer?.cancel();
@@ -127,8 +132,8 @@ export function createShutdown(settings: Settings): Shutdown {
     // No step may use up the time of the steps after it.
     const half = (): number => (endBy - clock.now()) / 2;
 
-    if (isCancelled) await closeWithin(half(), work);
-    for (const provider of providers) await closeWithin(half(), [provider]);
+    if (isCancelled) await closeWithin(half(), work.flat());
+    for (const group of providers) await closeWithin(half(), group);
     if (!(await isDoneWithin(endBy - clock.now(), clean()))) {
       report({ type: "cleanup-timed-out" });
     }

@@ -14,6 +14,14 @@ export type Closable = Readonly<{
   close(options?: CloseOptions): PromiseLike<Result<void, object>>;
 }>;
 
+/**
+ * What to close, in this order. The members of an inner list close at the same
+ * time.
+ */
+export type CloseOnSignalsResources = readonly (
+  Closable | readonly Closable[]
+)[];
+
 /** What went wrong while closing. The process ends all the same. */
 export type ShutdownError =
   /** `close()` gave an error or threw. */
@@ -59,13 +67,21 @@ const MARK = Symbol.for("@limitful/node");
  *   after the drain. Signals within half a second count as one press.
  *
  * The resources close one after the other, so list first what uses the others:
- * an accumulator, then its controller, then its synchronization provider.
+ * an accumulator, then its controller, then its synchronization provider. Put
+ * controllers that do not need each other in an inner list. They close at the
+ * same time, so that none of them takes new calls while another one drains.
+ *
+ * @example
+ * closeOnSignals([emails, [controllerA, controllerB], provider], {
+ *   gracePeriod: seconds(15),
+ *   onError: (error) => console.error(error),
+ * });
  *
  * Call it once, with everything. It returns a function that removes the signal
  * handlers. That function does nothing once a signal has arrived.
  */
 export function closeOnSignals(
-  resources: readonly Closable[],
+  resources: CloseOnSignalsResources,
   options: CloseOnSignalsOptions,
 ): () => void {
   const { work, providers } = readResources(resources);
@@ -109,32 +125,49 @@ export function closeOnSignals(
   };
 }
 
+type Group = readonly Closable[];
+
 /** Splits the list before the first provider. What follows it only closes. */
-function readResources(resources: readonly Closable[]): {
-  work: readonly Closable[];
-  providers: readonly Closable[];
+function readResources(resources: CloseOnSignalsResources): {
+  work: readonly Group[];
+  providers: readonly Group[];
 } {
   if (!Array.isArray(resources)) {
     throw new TypeError("closeOnSignals needs an array of resources to close.");
   }
-  const all: readonly Closable[] = Array.from(new Set(resources));
-  for (const [index, resource] of all.entries()) {
-    if (!hasMethod(resource, "close")) {
-      throw new TypeError(`resources[${index}] has no close() method.`);
-    }
-  }
-  const found = all.findIndex((it) => hasMethod(it, "scope"));
-  const firstProvider = found === -1 ? all.length : found;
-  const providers = all.slice(firstProvider);
-  if (
-    providers.some((it) => hasMethod(it, "wrap") || hasMethod(it, "submit"))
-  ) {
+  const seen = new Set<Closable>();
+  const groups = resources.map((entry: Closable | Group, index) => {
+    const isGroup = isList(entry);
+    return (isGroup ? entry : [entry]).filter((resource, inner) => {
+      if (!hasMethod(resource, "close")) {
+        const path = isGroup ? `[${index}][${inner}]` : `[${index}]`;
+        throw new TypeError(`resources${path} has no close() method.`);
+      }
+      const isNew = !seen.has(resource);
+      seen.add(resource);
+      return isNew;
+    });
+  });
+  const found = groups.findIndex((group) => group.some(isProvider));
+  const firstProvider = found === -1 ? groups.length : found;
+  const providers = groups.slice(firstProvider);
+  if (providers.flat().some(usesProvider)) {
     throw new TypeError(
-      "List a synchronization provider after the controllers, accumulators and retry queues. They need it until they are closed.",
+      "List a synchronization provider after the controllers, accumulators and retry queues, and not in one inner list with them. They need it until they are closed.",
     );
   }
-  return { work: all.slice(0, firstProvider), providers };
+  return { work: groups.slice(0, firstProvider), providers };
 }
+
+// `Array.isArray` alone does not tell a readonly array from the other type.
+const isList = (entry: Closable | Group): entry is Group =>
+  Array.isArray(entry);
+
+const isProvider = (resource: Closable): boolean =>
+  hasMethod(resource, "scope");
+
+const usesProvider = (resource: Closable): boolean =>
+  hasMethod(resource, "wrap") || hasMethod(resource, "submit");
 
 const hasMethod = (value: unknown, name: string): boolean =>
   typeof (value as Record<string, unknown> | null | undefined)?.[name] ===
