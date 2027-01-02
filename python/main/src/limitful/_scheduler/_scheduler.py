@@ -219,7 +219,8 @@ class Scheduler:
             )
         if self._waiting or self.queued >= self.settings.max_queued:
             # An expired entry may still hold a place, and waiters go in first.
-            self._dispatcher.pump()
+            self._dispatcher.touch(self)
+            self._dispatcher.pump_changed()
             if not self._accepting:
                 self._refuse_closed(task_name, job_id)  # a listener of that pump closed us
         direct = not self._waiting and self.queued < self.settings.max_queued
@@ -231,7 +232,7 @@ class Scheduler:
         # clock has moved on: without this, `deadline=0` could never start.
         self._arriving = job
         try:
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
         finally:
             self._arriving = None
         # A parked job that got in meanwhile has been announced by the pump.
@@ -353,7 +354,7 @@ class Scheduler:
         now = self._clock.now()
         if (stage := self._overdue(job, now)) is not None:
             self._time_out(job, stage)
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
             return False
         del self._reserved[job]
         job.move(JobState.RUNNING)
@@ -361,6 +362,7 @@ class Scheduler:
         self._started += 1
         job.started_at = now
         job.stop_timer()
+        self._track()  # one place fewer in use: a waiting caller may move in
         if self.settings.execution_timeout is not None:
             job.timer = self._dispatcher.timers.call_at(
                 now + self.settings.execution_timeout,
@@ -375,7 +377,7 @@ class Scheduler:
         except BaseException as error:
             # The work never began: its own job fails and gives its gates back.
             self._finished(job, None, error, False)
-        self._dispatcher.pump()  # the queue has a free place
+        self._dispatcher.pump_changed()  # the queue has a free place
         return True
 
     def unreserve(self, job: Job) -> bool:
@@ -390,7 +392,7 @@ class Scheduler:
         job.move(JobState.QUEUED)
         self._ready.restore(job)
         self._track()
-        self._dispatcher.pump()
+        self._dispatcher.pump_changed()
         return True
 
     # -- ending ---------------------------------------------------------------
@@ -446,7 +448,7 @@ class Scheduler:
         """
         if job.state in _NOT_LAUNCHED:
             self._withdraw(job, "cancelled", None)
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
         else:
             self.cancel_running(job, CancelReason.CALLER)
 
@@ -488,10 +490,11 @@ class Scheduler:
         ):
             # Exactly at its deadline a job may still start, and the gate's own
             # wake-up for this instant was armed after this timer.
-            self._dispatcher.pump()
+            self._dispatcher.touch(self)
+            self._dispatcher.pump_changed()
         if job.state in _NOT_LAUNCHED:
             self._time_out(job, stage)
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
 
     def _time_out(self, job: Job, stage: TimeoutStage) -> None:
         self._withdraw(job, "timed-out", TimedOutError(stage, source=self.source, job_id=job.id))
@@ -518,6 +521,7 @@ class Scheduler:
         grants, job.grants = job.grants, ()
         for gate in grants:
             gate.cancel(job)
+        self._dispatcher.released(grants)
 
     def _finished(
         self, job: Job, value: object, raised: BaseException | None, from_job: bool
@@ -530,6 +534,7 @@ class Scheduler:
         grants, job.grants = job.grants, ()
         for gate in grants:
             gate.release(job)
+        self._dispatcher.released(grants)
         outcome: JobOutcome
         if job.cancel_reason is None:
             outcome = "succeeded" if raised is None else "failed"
@@ -546,7 +551,7 @@ class Scheduler:
             # A stop signal from the hook's user code must not strand the queue.
             self._announce.finished(job, outcome, self._clock.now() - job.started_at, error)
             self._report_idle()
-            self._dispatcher.pump()
+            self._dispatcher.pump_changed()
 
     def _tell_ran(self, job: Job, raised: BaseException | None) -> None:
         if self.on_ran is None:
@@ -562,7 +567,12 @@ class Scheduler:
     def _track(self) -> None:
         busy = not self.idle
         self._was_busy = self._was_busy or busy
-        self._dispatcher.track(self, queued=bool(len(self._ready) or self._waiting), busy=busy)
+        self._dispatcher.track(
+            self,
+            queued=bool(len(self._ready) or self._waiting),
+            busy=busy,
+            waiting=bool(self._waiting),
+        )
         if busy and self.on_busy is not None:
             self.on_busy()
 
