@@ -323,9 +323,14 @@ to scan the keywords to learn what `limit` means
 | `synchronization` | This group's scope; needs the rate capabilities | This group's scope; needs the throughput capabilities |
 | `clock` | Overrides the owner's `clock` for this child only | Same |
 
-- **Not wired yet.** `GroupConfig` refuses `adaptive=` and `synchronization=`
-  with `ValueError`, so `classify=` is never called. A child `clock` other than
-  the owner's is refused with `ValueError` when the group is first used.
+- **Adaptation is per group.** With `adaptive=`, each live group has its own
+  policy state and effective limit, its own `limit` is the ceiling, and the
+  policy's warnings are reported when the group is created. An evicted group
+  forgets its state: the next one of that key starts again at nominal. Adaptive
+  events name the controller in `source` and do not yet name the group.
+- **Not wired yet.** `GroupConfig` refuses `synchronization=` with `ValueError`.
+  A child `clock` other than the owner's is refused with `ValueError` when the
+  group is first used.
 - `GroupConfig(...)` itself is not a public constructor. A throughput-only
   argument on `GroupConfig.rate`, `GroupConfig.throughput` without `strategy`,
   or either constructor without `max_queued`, is a type error, and a

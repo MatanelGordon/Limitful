@@ -4,8 +4,10 @@ import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from datetime import timedelta
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
+from .._adaptive import AdaptiveCapacityPolicy
+from .._adaptive._engine import require_policy
 from .._errors import describe
 from .._events import OutcomeClass
 from .._options import (
@@ -28,10 +30,8 @@ from .._time import Clock, duration_seconds, optional_seconds
 
 _REJECT = Reject()  # frozen, so one instance serves every group
 
-# The adaptive policy and synchronization scope protocols are not written yet.
-# Nothing enforces either for a dynamic group, so `_build` refuses a value. The
-# tickets that wire them narrow these aliases and lift the refusal.
-AdaptivePolicy = object
+AdaptivePolicy = AdaptiveCapacityPolicy[Any]
+# Nothing enforces a scope for a dynamic group yet, so `_build` refuses a value.
 SyncScope = object
 
 
@@ -233,9 +233,10 @@ class GroupConfig:
 
     @classmethod
     def _build(cls, **values: object) -> Self:
-        for name in ("adaptive", "synchronization"):
-            if values[name] is not None:
-                raise ValueError(f"{name}= is not supported for dynamic groups yet")
+        if values["synchronization"] is not None:
+            raise ValueError("synchronization= is not supported for dynamic groups yet")
+        if values["adaptive"] is not None:
+            require_policy(values["adaptive"])
         _check_queue_options(
             max_queued=values["max_queued"],
             overflow=values["overflow"],

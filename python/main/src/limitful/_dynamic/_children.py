@@ -3,10 +3,13 @@
 A new policy kind is one more child class and one branch in `build_child`.
 """
 
+import warnings
 from collections.abc import Callable
 from typing import cast
 
-from .._errors import InvalidJobOptionsError
+from .._adaptive._driver import AdaptiveDriver, build_engine
+from .._adaptive._engine import AdaptiveEngine
+from .._errors import InvalidJobOptionsError, LimitfulWarning
 from .._events import EventHub, ResourceState
 from .._groups import GroupConfig
 from .._options import ParsedJobOptions, StartEstimate, Strategy
@@ -18,7 +21,7 @@ from .._snapshots import (
     ThroughputControllerSnapshot,
 )
 from .._throughput._meter import ThroughputGate, build_gate
-from .._throughput._metered import MeteredScheduler, require_possible
+from .._throughput._metered import MeteredScheduler, require_possible, utilization
 
 _NONE_YET = JobTotals(0, 0, 0, 0, 0, 0, 0)
 
@@ -30,7 +33,7 @@ class UnsupportedGroupError(ValueError):
 class _Child:
     """What every group has: its config, its scheduler and its place in the ledger."""
 
-    __slots__ = ("_retire", "config", "folded", "scheduler")
+    __slots__ = ("_retire", "config", "driver", "folded", "scheduler")
 
     def __init__(
         self, config: GroupConfig, scheduler: Scheduler, retire: "Callable[[Child], None]"
@@ -40,11 +43,19 @@ class _Child:
         # How much of the scheduler's counts the ledger already holds.
         self.folded = _NONE_YET
         self._retire = retire
+        # Samples this group's adaptive policy; `None` without one.
+        self.driver: AdaptiveDriver | None = None
 
     @property
     def idle(self) -> bool:
         """Nothing is waiting, queued or running, cancelled work included."""
         return self.scheduler.idle
+
+    def close(self) -> None:
+        """Leave the dispatcher. The group table calls this once, on an idle group."""
+        if self.driver is not None:
+            self.driver.stop()  # the adapted limit goes with the group
+        self._retire(cast("Child", self))  # every child is one of the two
 
 
 class RateChild(_Child):
@@ -61,10 +72,6 @@ class RateChild(_Child):
     ) -> None:
         super().__init__(config, scheduler, retire)
         self._gate = gate
-
-    def close(self) -> None:
-        """Leave the dispatcher. The group table calls this once, on an idle group."""
-        self._retire(self)
 
     def check_cost(self, cost: int, *, given: bool) -> None:
         """A rate group spends no credits (D-116)."""
@@ -112,10 +119,6 @@ class ThroughputChild(_Child):
         super().__init__(config, scheduler, retire)
         self._gate = gate
         self._now = now
-
-    def close(self) -> None:
-        """Leave the dispatcher, and with it the group's spend history."""
-        self._retire(self)
 
     def check_cost(self, cost: int, *, given: bool) -> None:
         """Refuse a cost this group could never grant."""
@@ -181,6 +184,11 @@ def build_child(
         queue_wait_timeout=config.queue_wait_timeout,
         execution_timeout=config.execution_timeout,
     )
+    # Before anything is attached: a warning raised as an error must leave nothing behind.
+    engine = build_engine(config.adaptive, ceiling=config.limit, classify=config.classify)
+    if engine is not None:
+        for message in engine.check():
+            warnings.warn(message, LimitfulWarning, stacklevel=2)
     if config.per is not None:
         clock = dispatcher.clock
         meter = build_gate(
@@ -201,12 +209,73 @@ def build_child(
             group=key,
             on_idle=on_idle,
         )
-        return ThroughputChild(config, metered, meter, retire, clock.now)
-    gate = ConcurrencyGate(config.limit)
+        child: Child = ThroughputChild(config, metered, meter, retire, clock.now)
+        if engine is not None:
+            child.driver = _adapt_rate(engine, meter, metered, config.smooth, dispatcher, hub)
+        return child
+    gate = ConcurrencyGate(config.limit if engine is None else engine.effective)
     scheduler = Scheduler(
         dispatcher, hub, settings, source=source, gates=(gate,), group=key, on_idle=on_idle
     )
-    return RateChild(config, scheduler, gate, retire)
+    child = RateChild(config, scheduler, gate, retire)
+    if engine is not None:
+        child.driver = _adapt_concurrency(engine, gate, scheduler, dispatcher, hub)
+    return child
+
+
+def _adapt_concurrency(
+    engine: AdaptiveEngine,
+    gate: ConcurrencyGate,
+    scheduler: Scheduler,
+    dispatcher: Dispatcher,
+    hub: EventHub,
+) -> AdaptiveDriver:
+    def set_limit(limit: int) -> None:
+        gate.limit = limit
+
+    driver = AdaptiveDriver(
+        engine,
+        dispatcher=dispatcher,
+        hub=hub,
+        source=scheduler.source,
+        set_limit=set_limit,
+        utilization=lambda: gate.in_use / gate.limit,
+        queued=lambda: scheduler.queued,
+        busy=lambda: not scheduler.idle,
+    )
+    driver.follow(scheduler)
+    return driver
+
+
+def _adapt_rate(
+    engine: AdaptiveEngine,
+    gate: ThroughputGate,
+    scheduler: MeteredScheduler,
+    smooth: bool,
+    dispatcher: Dispatcher,
+    hub: EventHub,
+) -> AdaptiveDriver:
+    clock = dispatcher.clock
+
+    def set_limit(limit: int) -> None:
+        if limit != gate.effective_limit:
+            gate.set_effective_limit(clock.now(), limit)
+
+    set_limit(engine.effective)
+    driver = AdaptiveDriver(
+        engine,
+        dispatcher=dispatcher,
+        hub=hub,
+        source=scheduler.source,
+        set_limit=set_limit,
+        utilization=lambda: utilization(
+            gate, head_cost=scheduler.head_cost(), smooth=smooth, now=clock.now()
+        ),
+        queued=lambda: scheduler.queued,
+        busy=lambda: not scheduler.idle,
+    )
+    driver.follow(scheduler)
+    return driver
 
 
 def _folded(base: JobTotals, now: JobTotals, before: JobTotals) -> JobTotals:
