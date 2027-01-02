@@ -274,13 +274,15 @@ asyncio.run(main())
 
 ## Prometheus
 
+Install `limitful[prometheus]` (prometheus_client 0.20 or newer).
 `prometheus_client` serves scrapes from its own thread, and Limitful objects are
 not thread-safe ([runtime model](./README.md#runtime-model)). So the collector
-never calls `snapshot()` from the scrape thread. `LimitfulCollector` is an async
-context manager that copies its targets' frozen snapshots **on the event loop**
-every `every` seconds and publishes them as one immutable tuple; a scrape only
-reads that reference. Register it after entering it, and on the way out stop
-the HTTP server and unregister the collector **before** its targets close.
+never calls `snapshot()` from the scrape thread. `LimitfulCollector(targets,
+*, every=5.0, clock=None)` is an async context manager that copies the numbers
+of its targets' snapshots **on the event loop**, once on entry and then every
+`every` seconds, and publishes them as one immutable tuple; a scrape only reads
+that reference. Register it after entering it, and on the way out stop the HTTP
+server and unregister the collector **before** its targets close.
 The `SIGTERM` handler below is the application's own ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ```python
@@ -313,11 +315,43 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The collector exposes, per utility `name`: `limitful_in_flight`,
-`limitful_queued`, `limitful_waiting`, `limitful_effective_limit`, the
-`limitful_jobs_total{outcome=...}` counters from `totals`, and
-`limitful_snapshot_age_seconds` so a stale copy is visible. Dynamic group names
-are never labels. Values are at most `every` seconds old.
+### What is exposed
+
+Every sample has a `name` label, the utility's `name`. A target is anything with
+a `name` and a `snapshot()`.
+
+| Metric | Type | Snapshot field |
+| --- | --- | --- |
+| `limitful_in_flight` | gauge | `in_flight` |
+| `limitful_queued` | gauge | `queued` |
+| `limitful_waiting` | gauge | `waiting_for_queue` |
+| `limitful_effective_limit` | gauge | `effective_concurrency` (jobs at once), else `effective_limit` (jobs per period) |
+| `limitful_jobs_total{outcome=...}` | counter | `totals`: `succeeded`, `failed`, `rejected`, `cancelled`, `timed-out` |
+| `limitful_snapshot_age_seconds` | gauge | how long ago the values were copied |
+
+A metric is emitted only when the snapshot has its field; nothing is guessed. An
+accumulator has no `in_flight` (it counts batches, not jobs), a
+`DeferredRetryQueue` gives its totals, and a `Probe`, a synchronization provider
+and a dynamic group controller give only the age. `accepted` and `started` are
+not outcomes, so they are not in `jobs_total`. Group names are never labels, and
+no value of yours (a probed value, an error) is copied.
+
+### Behavior
+
+- Two targets with the same `name` are a `ValueError` at construction: their
+  samples could not be told apart. For the same reason one registry accepts only
+  one `LimitfulCollector`; give it all the targets.
+- Nothing is copied or started before `async with`.
+- Leaving the block (or `aclose()`) stops the refresh. A scrape after that still
+  returns the last copy, and its age keeps growing; unregister the collector to
+  stop exposing it.
+- A `snapshot()` that raises is reported to
+  `loop.call_exception_handler`. The other targets are still copied, and the
+  failing one keeps its last values with a growing age.
+- A closed target is still copied.
+- Values are at most `every` seconds old while the loop is responsive. A blocked
+  loop copies nothing, and the age shows it.
+- An injected `clock` has its `now()` called from the scrape thread.
 
 ## Differences from TypeScript and C#
 
