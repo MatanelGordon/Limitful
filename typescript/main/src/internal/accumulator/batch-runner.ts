@@ -41,6 +41,9 @@ export type RunnerHost = Readonly<{
 export class BatchRunner {
   /** Every batch that holds a slot, also before its function is called. */
   readonly batches = new Set<Batch>();
+  /** Items in batches that the controller has not started yet, and their weight. */
+  heldItems = 0;
+  heldWeight = 0;
   /** Compensation functions that have not ended. */
   compensating = 0;
   readonly #call: BatchFunction<object, unknown, object>;
@@ -62,13 +65,37 @@ export class BatchRunner {
     );
   }
 
+  /** Batches whose function runs. */
+  get running(): number {
+    let running = 0;
+    for (const { startedAt } of this.batches) {
+      if (startedAt !== undefined) running++;
+    }
+    return running;
+  }
+
   /** Takes a slot and calls the function, as soon as the controller allows it. */
   start(batch: Batch): void {
     this.batches.add(batch);
+    this.heldItems += batch.pending;
+    this.heldWeight += batch.pendingWeight;
     const controlled = this.#controlled;
     if (controlled === undefined) void this.#run(batch, batch.abort.signal);
     else {
       this.#host.effects.push(() => void this.#submit(controlled, batch));
+    }
+  }
+
+  /** Notes that an item has its outcome. A batch that nobody waits for does not start. */
+  leave({ batch, weight }: Item): void {
+    if (batch === undefined) return;
+    batch.pending--;
+    batch.pendingWeight -= weight;
+    if (batch.startedAt !== undefined) return;
+    this.heldItems--;
+    this.heldWeight -= weight;
+    if (batch.pending === 0) {
+      this.stop(batch, batch.interruptedBy ?? "abandoned");
     }
   }
 
@@ -105,13 +132,19 @@ export class BatchRunner {
         { batch },
         { id: batch.id, signal: batch.abort.signal },
       );
-      if (result.ok) return;
-      cause = result.error;
+      cause = result.ok
+        ? new Error("The controller reported success before the batch ended.")
+        : result.error;
     } catch (error) {
       cause = error;
     }
+    this.#giveUp(batch, cause);
+  }
+
+  /** Releases the callers of a batch that did not run to its end. */
+  #giveUp(batch: Batch, cause: unknown): void {
+    if (batch.ended) return;
     this.#host.change(() => {
-      if (batch.ended) return;
       const error = batchFailed(batch, cause);
       if (batch.startedAt !== undefined) {
         // The controller stopped waiting, but the function may still run.
@@ -124,16 +157,32 @@ export class BatchRunner {
     });
   }
 
-  /** Resolves when the batch function has really ended. */
+  /**
+   * Settles when the batch function has really ended, and rejects if the batch
+   * failed, so that a controller sees what happened. A batch runs only once, also
+   * if a controller calls this twice.
+   */
   #run(batch: Batch, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve) => {
+    if (batch.run !== undefined) return batch.run;
+    let resolve!: () => void;
+    let reject!: (cause: unknown) => void;
+    batch.run = new Promise<void>((onEnd, onFailure) => {
+      resolve = onEnd;
+      reject = onFailure;
+    });
+    // This also covers a batch that could not begin.
+    batch.run.catch((cause: unknown) => this.#giveUp(batch, cause));
+    try {
       this.#host.change(() => {
         this.#begin(batch);
         this.#host.effects.push(() => {
-          void this.#invoke(batch, signal).then(resolve);
+          this.#invoke(batch, signal).then(resolve, reject);
         });
       });
-    });
+    } catch (cause) {
+      reject(cause);
+    }
+    return batch.run;
   }
 
   #begin(batch: Batch): void {
@@ -144,6 +193,8 @@ export class BatchRunner {
     if (batch.items.length === 0) return;
     const startedAt = now();
     batch.startedAt = startedAt;
+    this.heldItems -= batch.pending;
+    this.heldWeight -= batch.pendingWeight;
     for (const item of batch.items) {
       item.stage = "executing";
       this.#host.timers.remove(item.timer);
@@ -178,6 +229,7 @@ export class BatchRunner {
     ];
   }
 
+  /** Throws if the batch failed. */
   async #invoke(batch: Batch, signal: AbortSignal): Promise<void> {
     // An event listener may have sent everyone away since the batch began.
     if (batch.pending === 0) {
@@ -196,18 +248,19 @@ export class BatchRunner {
     } catch (cause) {
       ending = { type: "failed", cause };
     }
-    this.#host.change(() => this.#end(batch, ending));
+    const error = batchErrorOf(batch, ending);
+    this.#host.change(() => this.#end(batch, ending, error));
+    if (error !== undefined) throw new LimitfulException(error);
   }
 
   /** `ending` is undefined if the function was not called after all. */
-  #end(batch: Batch, ending: Correlated | undefined): void {
+  #end(batch: Batch, ending: Correlated | undefined, error?: BatchError): void {
     batch.ended = true;
     this.batches.delete(batch);
     for (const timer of batch.timers) this.#host.timers.remove(timer);
     const { startedAt } = batch;
     if (startedAt === undefined) return;
 
-    const error = batchErrorOf(batch, ending);
     const results = ending?.type === "matched" ? ending.results : [];
     // Their callers gave up while the batch was running.
     const abandoned = batch.items.flatMap((item, index) =>
@@ -221,11 +274,10 @@ export class BatchRunner {
         error === undefined ? outcomeOf(batch, results[index]) : fail(error),
       );
     });
-    const durationMs = this.#host.now() - startedAt;
     this.#host.reporter.emit(() => ({
       type: "batch-finished",
       batchId: batch.id,
-      durationMs,
+      durationMs: this.#host.now() - startedAt,
       ...(error === undefined ? {} : { error }),
     }));
     const { compensate } = this.#settings;
@@ -284,14 +336,14 @@ const contractViolated = (batch: Batch, reason: string): BatchError =>
 
 function batchErrorOf(
   batch: Batch,
-  ending: Correlated | undefined,
+  ending: Correlated,
 ): BatchError | undefined {
-  switch (ending?.type) {
+  switch (ending.type) {
     case "failed":
       return batchFailed(batch, ending.cause);
     case "violated":
       return contractViolated(batch, ending.reason);
-    default:
+    case "matched":
       return undefined;
   }
 }

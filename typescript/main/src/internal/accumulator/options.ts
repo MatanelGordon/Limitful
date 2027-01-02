@@ -53,6 +53,17 @@ export function readAccumulatorOptions<
   owner: Owner;
   warnings: readonly ConfigurationWarning[];
 } {
+  // Callers without type checks may leave them out.
+  if (typeof given !== "object" || (given as unknown) === null) {
+    throw new TypeError(
+      "The options must be an object with accumulationInterval and a batch bound, such as maxBatchSize.",
+    );
+  }
+  if ("executionTimeout" in given && given.executionTimeout !== undefined) {
+    throw new TypeError(
+      "executionTimeout does not apply to an accumulator. Use itemExecutionTimeout or batchExecutionTimeout.",
+    );
+  }
   // The caller's types already match each other. Inside, they are only passed on.
   const options = given as unknown as AsyncAccumulatorOptions<
     object,
@@ -141,10 +152,12 @@ function readBounds(
     };
   }
   requireFunction("weight", weight);
-  const policy = overMax?.type ?? "reject";
+  // A plain string has no type, and must not pass for the default.
+  const policy =
+    overMax === undefined ? "reject" : (overMax as OverMaxPolicy | null)?.type;
   if (policy !== "reject" && policy !== "run-alone") {
     throw new TypeError(
-      `overMax.type must be "reject" or "run-alone". Received ${String(policy)}.`,
+      `overMax.type must be "reject" or "run-alone", as in { type: "run-alone" }. Received ${String(policy)}.`,
     );
   }
   return {

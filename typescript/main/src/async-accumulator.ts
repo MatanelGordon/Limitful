@@ -25,13 +25,20 @@ import type { LimitfulPromise, LimitfulResult, Result } from "./result.js";
 
 export type BatchContext = Readonly<{
   batchId: string;
-  /** Aborted when the batch times out or the accumulator stops running work. */
+  /**
+   * Aborted when the batch times out, the accumulator stops running work, or the
+   * controller gives up on the batch. Its `reason` is a `LimitfulException` whose
+   * `error` says which.
+   */
   signal: AbortSignal;
 }>;
 
 /**
  * Handles a whole batch in one call and returns one {@link Result} per input. It
  * may be wrapped by `withRetry` or a controller.
+ *
+ * Never await `flush()` or `close()` of the same accumulator in here. They wait
+ * for this call to end, so neither would.
  */
 export type BatchFunction<
   Input extends object,
@@ -63,6 +70,7 @@ export type BatchBounds<Input extends object> =
       maxBatchSize?: number | undefined;
       /** The weight of an item: a whole number of at least 1. It runs once per item, when it is submitted. */
       weight: (input: Readonly<Input>) => number;
+      /** An item that does not fit opens the next batch, which starts at once if a slot is free. */
       maxBatchWeight: number;
       /** Defaults to rejecting the item. */
       overMax?: OverMaxPolicy | undefined;
@@ -125,13 +133,19 @@ export type AsyncAccumulatorOptions<
     /**
      * Cleans up after a batch whose callers timed out or cancelled while it ran.
      * It runs once, when that batch has really ended. The work may or may not have happened.
+     * Never await `close()` in here: it waits for this function.
      */
     compensate?:
       | ((
           context: CompensationContext<Input, Value, Failure>,
         ) => Awaitable<void>)
       | undefined;
-    /** Every batch is one job of this controller. It is borrowed, and stays open. */
+    /**
+     * Every batch is one job of this controller. It is borrowed, and stays open.
+     * A batch that fails is a failed job there, as `task-threw`. Its `cause` is a
+     * `LimitfulException` with the batch's `error` and, as `cause`, what the batch
+     * function threw.
+     */
     controller?: BatchController | undefined;
     clock?: Clock | undefined;
   }>;
@@ -244,11 +258,12 @@ export type AccumulatorEvent =
 
 export type AccumulatorSnapshot = Readonly<{
   state: ControllerState;
-  /** Items whose batch has not started. */
+  /** Items whose batch has not started, also while the controller holds it back. */
   queued: number;
   /** Their total weight. Without a `weight` function, every item weighs 1. */
   queuedWeight: number;
   waitingForQueue: number;
+  /** Batches that have started and not ended. */
   inFlightBatches: number;
   totals: Readonly<{
     accepted: number;
@@ -280,6 +295,9 @@ export interface AsyncAccumulator<
   /**
    * Sends everything that is queued without waiting for more, and resolves when
    * every item submitted so far has its result. Results go to their own callers.
+   *
+   * While all batch slots are busy, there is nothing to send yet: items that
+   * arrive before a slot is free may still join the same batch.
    */
   flush(
     options?: Readonly<{ signal?: AbortSignal | undefined }>,
