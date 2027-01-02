@@ -160,6 +160,20 @@ describe("refunding when the allowance was full in between", () => {
     expect(meter.quota?.balance(10)).toBe(5);
   });
 
+  it("does not count a start that never was after a change to a window", () => {
+    const old = meterOf(bucket);
+    old.spend(1, 0);
+    old.spend(1, 100);
+    old.refund(1, 100);
+    const meter = old.replaceRule(
+      { ...old.rule, limit: 3, strategy: { type: "sliding-window" } },
+      1_000,
+    );
+    // The one start that happened counts, at the time of the last one known.
+    expect(meter.available(1_099)).toBe(2);
+    expect(meter.available(1_100)).toBe(3);
+  });
+
   // A model that forgets refunded starts and plays the rest from the beginning
   it.each<[string, ThroughputStrategy, Quota?]>([
     ["sliding window", { type: "sliding-window" }],

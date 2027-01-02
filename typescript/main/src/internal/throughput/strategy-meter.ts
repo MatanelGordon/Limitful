@@ -487,8 +487,10 @@ class TokenBucket implements StrategyMeter {
   }
 
   refund(cost: number, spentAt: number): void {
-    this.#fullAt =
-      this.#log.refund(cost, spentAt - this.#origin) ?? this.#fullAt;
+    const fullAt = this.#log.refund(cost, spentAt - this.#origin);
+    if (fullAt === undefined) return;
+    this.#fullAt = fullAt;
+    this.#past = { ...this.#past, cost: this.#past.cost - cost };
   }
 
   follows(limit: number, per: number, capacity: number): boolean {
