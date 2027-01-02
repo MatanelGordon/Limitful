@@ -19,8 +19,8 @@ use std::{
 };
 
 use limitful::{
-    Clock, ControllerEvent, JobHandle, JobOutcome, RateController, Subscription,
-    ThroughputController,
+    Clock, Controller, ControllerEvent, DynamicGroupController, DynamicKey, JobHandle, JobOutcome,
+    RateController, Subscription, ThroughputController,
 };
 use tokio::{sync::oneshot, time::Instant};
 
@@ -45,6 +45,22 @@ impl<T: Send + 'static> Held<T> {
 
 /// Starts a job and returns once it is running.
 pub async fn hold(limit: &RateController) -> Held {
+    let (started, running) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let job = limit.spawn(async move {
+        let _ = started.send(());
+        let _ = held.await;
+        Ok(())
+    });
+    running.await.expect("the job starts");
+    Held {
+        job,
+        release: Some(release),
+    }
+}
+
+/// [`hold`] for any controller, such as one group of a dynamic controller.
+pub async fn hold_in(limit: &impl Controller) -> Held {
     let (started, running) = oneshot::channel();
     let (release, held) = oneshot::channel();
     let job = limit.spawn(async move {
@@ -136,6 +152,12 @@ impl Observed for ThroughputController {
     }
 }
 
+impl<K: DynamicKey> Observed for DynamicGroupController<K> {
+    fn listen(&self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Subscription {
+        self.subscribe(listener)
+    }
+}
+
 impl Log<ControllerEvent> {
     /// The outcome of each finished job, by id.
     pub fn outcomes(&self) -> Vec<(String, JobOutcome)> {
@@ -149,6 +171,8 @@ impl Log<ControllerEvent> {
     }
 }
 
+// Awaited by most test files; the lint fires in those that do not use it.
+#[allow(clippy::unused_async)]
 pub async fn ok() -> Result<(), Infallible> {
     Ok(())
 }

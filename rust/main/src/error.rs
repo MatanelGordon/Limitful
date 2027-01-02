@@ -3,30 +3,83 @@
 use std::{convert::Infallible, error::Error as StdError, fmt, sync::Arc};
 
 /// Where a job was when it was cancelled.
+///
+/// Only [`Executing`](Self::Executing) means that the work had started, so only
+/// then may it have had an effect.
+///
+/// ```
+/// use limitful::{CancelStage, CancellationToken, Error, JobOptions, RateController};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(1).build()?;
+/// let token = CancellationToken::new();
+/// token.cancel(); // fired before the job is submitted
+/// let options = JobOptions::new().cancellation(token);
+/// let outcome = limit.run_with(options, async { Ok::<_, std::io::Error>(()) }).await;
+/// let stage = CancelStage::PreAdmission;
+/// assert!(matches!(outcome, Err(Error::Cancelled { stage: s }) if s == stage));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancelStage {
-    /// Waiting for room in a full queue. The work never started.
+    /// Before the job entered the queue: its token had already fired when it
+    /// was submitted, or its caller was waiting for room in a full queue. The
+    /// work never started.
     PreAdmission,
     /// In the queue. The work never started.
     Queued,
-    /// Running. The work future was dropped and is never polled again.
+    /// Running. The work future was dropped and is never polled again. Effects
+    /// it already caused remain.
+    ///
+    /// From [`Retry`](crate::Retry) it is about the whole operation: some attempt
+    /// may have run, also when the cancellation came during a wait or while a
+    /// later attempt was queued.
     Executing,
 }
 
-/// Which stage timeout expired.
+/// Which stage ran out of time.
+///
+/// Each stage has its own timeout on a controller's builder. Only
+/// [`Execution`](Self::Execution) means that the work had started.
+///
+/// ```
+/// use limitful::{Error, RateController, TimeoutStage};
+/// use std::time::Duration;
+///
+/// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(1)
+///     .execution_timeout(Duration::from_secs(5))
+///     .build()?;
+/// let stuck = limit.run(std::future::pending::<Result<(), std::io::Error>>()).await;
+/// let stage = TimeoutStage::Execution;
+/// assert!(matches!(stuck, Err(Error::TimedOut { stage: s }) if s == stage));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimeoutStage {
-    /// Waiting for room in a full queue.
+    /// The `pre_admission_timeout` passed while the caller waited for room in
+    /// a full queue. The job never entered the queue.
     PreAdmission,
-    /// In the queue, including a start deadline that passed before launch.
+    /// The `queue_wait_timeout` passed in the queue, or the job's start
+    /// deadline passed before it could start. The work never started.
     QueueWait,
-    /// Running. The work future was dropped; effects it already caused remain.
+    /// The `execution_timeout` passed while the work ran. The work future was
+    /// dropped; effects it already caused remain.
     Execution,
 }
 
 /// Why a job has no value.
 ///
-/// `E` is your own error type. It arrives unchanged in [`Error::Task`].
+/// `E` is your own error type. It arrives unchanged in [`Error::Task`]. Every
+/// other variant is an outcome the library produced.
+///
+/// The enum is `#[non_exhaustive]`, so a `match` needs a catch-all arm.
+/// `Error<E>` implements [`std::error::Error`] when `E` does, so `?` converts
+/// it into `Box<dyn Error>`.
 ///
 /// A message never repeats what [`source`](std::error::Error::source) returns,
 /// so a report of the whole chain, as `anyhow` prints one, names each cause
@@ -34,6 +87,34 @@ pub enum TimeoutStage {
 /// error's source. A variant that wraps a cause, such as
 /// [`Error::BatchFailed`], says only what it adds and returns the cause from
 /// `source`.
+///
+/// # Examples
+///
+/// ```
+/// use limitful::{Error, RateController, TimeoutStage};
+///
+/// #[derive(Debug)]
+/// struct Declined;
+///
+/// async fn charge(limit: &RateController) -> &'static str {
+///     match limit.run(async { Err::<(), _>(Declined) }).await {
+///         Ok(()) => "charged",
+///         Err(Error::Task(Declined)) => "card declined",
+///         // The work started and its answer never arrived: it may have succeeded.
+///         Err(Error::TimedOut { stage: TimeoutStage::Execution }) => "unknown, reconcile",
+///         // Refused at admission: the work never started.
+///         Err(error) if error.is_rejection() => "busy, try again later",
+///         Err(_) => "not charged",
+///     }
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(4).build()?;
+/// assert_eq!(charge(&limit).await, "card declined");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error<E> {
@@ -94,9 +175,12 @@ pub enum Error<E> {
         /// The batch function's error.
         error: Arc<E>,
     },
-    /// Every retry attempt failed.
+    /// Retrying ended after these failures: no attempt was left,
+    /// [`Retry`](crate::Retry) declined to repeat the last one, or a refusal or a
+    /// deadline ended it after an attempt may have run.
     RetryExhausted {
-        /// One error per attempt, oldest first.
+        /// One error per attempt, oldest first. A deadline that ended retrying
+        /// between two attempts is one more at the end.
         errors: Vec<Error<E>>,
     },
     /// Your work returned an error. Its message and its source are those of
@@ -113,6 +197,22 @@ impl<E> Error<E> {
     ///
     /// A job that timed out or was cancelled while waiting also never started,
     /// but it is not a rejection.
+    ///
+    /// This is about one job. The result of a retried operation is a rejection
+    /// only if no attempt started: once one may have run,
+    /// [`Retry`](crate::Retry) returns [`RetryExhausted`](Self::RetryExhausted)
+    /// or [`Cancelled`](Self::Cancelled) instead, and neither is one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{Error, TimeoutStage};
+    ///
+    /// assert!(Error::<std::io::Error>::QueueFull.is_rejection());
+    /// assert!(Error::<std::io::Error>::Closed.is_rejection());
+    /// let timed_out = Error::<std::io::Error>::TimedOut { stage: TimeoutStage::QueueWait };
+    /// assert!(!timed_out.is_rejection());
+    /// ```
     #[must_use]
     pub fn is_rejection(&self) -> bool {
         match self {
@@ -233,6 +333,24 @@ impl<E> Error<Error<E>> {
     /// others still hold it gets an [`Error::ContractViolation`] that names the
     /// batch; match the [`Error::BatchFailed`] before flattening to read the
     /// cause through its `Arc`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use limitful::{Error, RateController};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let per_host = RateController::builder(2).build()?;
+    /// let overall = RateController::builder(16).build()?;
+    /// // The outer controller admits first. Each layer adds one `Error` level.
+    /// let nested: Result<u8, Error<Error<&str>>> =
+    ///     overall.run(per_host.run(async { Err("refused") })).await;
+    /// let flat: Result<u8, Error<&str>> = nested.map_err(Error::flatten);
+    /// assert_eq!(flat, Err(Error::Task("refused")));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn flatten(self) -> Error<E> {
         self.map_task(&mut |error| match error {
@@ -302,6 +420,17 @@ impl<E: StdError + 'static> StdError for Error<E> {
 }
 
 /// A builder was given a value it cannot use.
+///
+/// `build` returns it before anything runs, and its message names the option
+/// and says what is accepted.
+///
+/// ```
+/// use limitful::{ConfigError, RateController};
+///
+/// let error = RateController::builder(0).build().unwrap_err();
+/// assert!(matches!(error, ConfigError::Invalid { option: "concurrency", .. }));
+/// assert_eq!(error.to_string(), "invalid `concurrency`: must be at least 1");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {

@@ -14,7 +14,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::{CancelStage, JobId, TimeoutStage, error::Refusal};
+use crate::{CancelStage, GroupPolicy, JobId, TimeoutStage, error::Refusal};
 
 /// Where a utility is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,6 +123,31 @@ pub enum CapacityReason {
 macro_rules! controller_events {
     ($($(#[$doc:meta])* $variant:ident { $($(#[$field_doc:meta])* $field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
         /// One transition of a controller, as an owned value.
+        ///
+        /// Every variant carries `controller_id`, the controller's name, and
+        /// `occurred_at`, the time by the controller's clock. The enum is
+        /// `#[non_exhaustive]`, so a `match` needs a catch-all arm.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use limitful::{ControllerEvent, JobOutcome, RateController};
+        ///
+        /// let limit = RateController::builder(8)
+        ///     .name("payments")
+        ///     .on_event(|event| match event {
+        ///         ControllerEvent::JobRejected { reason, .. } => {
+        ///             eprintln!("rejected: {reason:?}");
+        ///         }
+        ///         ControllerEvent::JobFinished { outcome: JobOutcome::Failed, duration, .. } => {
+        ///             eprintln!("failed after {duration:?}");
+        ///         }
+        ///         _ => {}
+        ///     })
+        ///     .build()?;
+        /// # let _ = limit;
+        /// # Ok::<(), limitful::ConfigError>(())
+        /// ```
         #[derive(Clone, Debug)]
         #[non_exhaustive]
         pub enum ControllerEvent {
@@ -251,6 +276,29 @@ controller_events! {
         /// What moved it.
         reason: CapacityReason,
     },
+    /// A dynamic controller created the child of a group, on the first
+    /// submission for its key.
+    GroupCreated {
+        /// The group's key, as text.
+        group: String,
+        /// The policy `configure_group` chose for it.
+        policy: GroupPolicy,
+    },
+    /// A dynamic controller removed an idle group to make room for another.
+    GroupEvicted {
+        /// The group's key, as text.
+        group: String,
+        /// How long the group had been without work.
+        idle_for: Duration,
+    },
+    /// A dynamic controller refused a new group, because every group slot is
+    /// taken by a group that is still in use.
+    GroupCapacityReached {
+        /// The refused key, as text.
+        group: String,
+        /// The groups in use, which is the configured maximum.
+        active_groups: usize,
+    },
     /// The controller moved to another lifecycle state.
     ControllerStateChanged {
         /// The previous state.
@@ -269,25 +317,58 @@ controller_events! {
 
 /// Keeps a listener attached. Dropping it detaches the listener.
 ///
-/// From then on the listener is not called again, also not for events that were
-/// committed before and are still waiting for delivery. One exception: a call
+/// A controller's `subscribe` returns it. Keep it for as long as the listener
+/// should be called, or [`detach`](Self::detach) it to keep the listener for
+/// the utility's life.
+///
+/// Once it is dropped the listener is not called again, also not for events
+/// that were committed before and are still waiting for delivery. One exception: a call
 /// that another thread has already begun, or is just beginning, still completes.
 ///
 /// A listener that owns a handle to its own utility keeps it alive, and the
 /// utility keeps the listener: neither is freed while the other lives. Drop
 /// the `Subscription` to break that circle, or capture a `Weak` or a channel
 /// instead of the handle.
+///
+/// ```
+/// use limitful::RateController;
+///
+/// let limit = RateController::builder(8).build()?;
+/// let subscription = limit.subscribe(|event| println!("{event:?}"));
+/// drop(subscription); // the listener is not called any more
+///
+/// limit.subscribe(|event| println!("{event:?}")).detach(); // stays attached
+/// # Ok::<(), limitful::ConfigError>(())
+/// ```
 #[must_use = "dropping a Subscription detaches its listener at once"]
 pub struct Subscription(Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Subscription {
     /// A subscription that runs `on_drop` when it is dropped, for adapters that
     /// attach something of their own.
+    ///
+    /// `on_drop` runs at most once, and not at all after
+    /// [`detach`](Self::detach).
+    ///
+    /// ```
+    /// use limitful::Subscription;
+    /// use std::sync::{
+    ///     Arc,
+    ///     atomic::{AtomicBool, Ordering},
+    /// };
+    ///
+    /// let removed = Arc::new(AtomicBool::new(false));
+    /// let flag = Arc::clone(&removed);
+    /// let subscription = Subscription::new(move || flag.store(true, Ordering::Relaxed));
+    /// drop(subscription);
+    /// assert!(removed.load(Ordering::Relaxed));
+    /// ```
     pub fn new(on_drop: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self(Some(Box::new(on_drop)))
     }
 
-    /// Keeps the listener attached for the utility's lifetime.
+    /// Keeps the listener attached for the utility's lifetime. The closure
+    /// given to [`new`](Self::new) is dropped without being called.
     pub fn detach(mut self) {
         self.0 = None;
     }

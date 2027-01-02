@@ -1,15 +1,17 @@
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RetryPriority {
-    Full,
-    None,
-    Probabilistic(f64),
-}
+#[non_exhaustive]
 pub struct RetryContext<'a, E> {
     pub attempt: u32,
     pub error: &'a Error<E>,
     pub elapsed: Duration,
+}
+impl<E> RetryContext<'_, E> {
+    /// From `0.0` up to, not including, `1.0`; from `Retry::random` when that is set,
+    /// and brought into that range whatever the source returns.
+    pub fn random(&self) -> f64 {
+        todo!()
+    }
 }
 pub struct Attempt {
     pub attempt: u32,
@@ -70,7 +72,7 @@ impl<E> Retry<E> {
     ) -> Self {
         todo!()
     }
-    pub fn with_backoff_schedule<S: Iterator<Item = Duration>>(
+    pub fn with_backoff_schedule<S: Iterator<Item = Duration> + Send + 'static>(
         f: impl Fn() -> S + Send + Sync + 'static,
     ) -> Self {
         todo!()
@@ -84,7 +86,7 @@ impl<E> Retry<E> {
         todo!()
     }
     options!(classify: impl Fn(&Error<E>) -> OutcomeClass + Send + Sync + 'static,
-        retry_priority: RetryPriority, random: impl Fn() -> f64 + Send + Sync + 'static,
+        random: impl Fn() -> f64 + Send + Sync + 'static,
         clock: impl Clock, on_event: impl Fn(&RetryEvent<'_,E>) + Send + Sync + 'static);
     pub async fn run<T, Fut>(&self, work: impl FnMut() -> Fut) -> Result<T, Error<E>>
     where
@@ -93,7 +95,8 @@ impl<E> Retry<E> {
         todo!()
     }
     /// Per-call options: the cancellation token interrupts backoff and stops retry (D-012);
-    /// `attempt.job_options()` copies these options into every attempt.
+    /// `attempt.job_options()` copies these options into every attempt. Once an attempt may
+    /// have run, the result is never a rejection and a cancellation is `Executing`.
     pub async fn run_with<T, Fut>(
         &self,
         options: JobOptions,

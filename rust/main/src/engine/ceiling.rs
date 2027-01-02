@@ -23,7 +23,6 @@ struct State {
 }
 
 impl Ceiling {
-    #[expect(dead_code, reason = "used by dynamic groups")]
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -34,7 +33,6 @@ impl Ceiling {
         }
     }
 
-    #[expect(dead_code, reason = "used by dynamic groups")]
     pub(crate) fn limit(&self) -> usize {
         self.limit
     }
@@ -55,7 +53,7 @@ impl Ceiling {
     }
 
     /// Whether job `seq` could take a slot now. Takes nothing.
-    pub(super) fn has_room(&self, seq: u64) -> bool {
+    pub(crate) fn has_room(&self, seq: u64) -> bool {
         let state = self.lock();
         let older_waits = state
             .waiting

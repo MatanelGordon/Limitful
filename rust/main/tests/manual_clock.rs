@@ -115,6 +115,8 @@ async fn advancing_past_the_end_of_time_panics() {
 
 struct ReadsClock(ManualClock);
 
+// Not a no-op waker: dropping it reads the clock.
+#[allow(clippy::manual_noop_waker)]
 impl Wake for ReadsClock {
     fn wake(self: Arc<Self>) {}
 }

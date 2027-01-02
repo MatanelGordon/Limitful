@@ -223,7 +223,7 @@ async fn a_rejection_names_its_reason() {
     let once = limit
         .wrap(|()| ok())
         .name("sync")
-        .deduplicate_by(|_| "all".to_owned());
+        .deduplicate_by(|()| "all".to_owned());
     let first = once.spawn(());
     let twin = once.call(()).await;
     assert_eq!(twin, Err(Error::AlreadyQueued { key: "all".into() }));
@@ -476,7 +476,7 @@ fn closed_waits_for_the_last_events() {
         futures::executor::block_on(job)
     });
     was_entered.recv_timeout(PATIENCE).unwrap();
-    let mut closed = Box::pin(limit.closed());
+    let mut closed = std::pin::pin!(limit.closed());
     assert!(
         closed.as_mut().poll(&mut cx).is_pending(),
         "closed before its listeners saw the end"

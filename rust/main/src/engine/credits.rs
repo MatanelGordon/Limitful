@@ -12,14 +12,17 @@ use super::{
     gate::Readiness,
     window::{Rule, Window},
 };
-use crate::throughput::{Pacing, Quota, QuotaChange};
+use crate::throughput::{Pacing, Quota, QuotaChange, Setting};
+
+/// Replaced sliding rules that are still enforced, at most. More are merged.
+const MAX_OLDER: usize = 8;
 
 /// A checked `ThroughputUpdate`. `None` keeps the current setting.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Change {
     pub(crate) rule: Rule,
     pub(crate) pacing: Option<Pacing>,
-    pub(crate) minimum: Option<Duration>,
+    pub(crate) minimum: Option<Setting<Duration>>,
     pub(crate) quota: Option<QuotaChange>,
 }
 
@@ -96,6 +99,35 @@ impl Credits {
             Some(quota) => rate.min(quota.capacity()),
             None => rate,
         }
+    }
+
+    /// The most a job may cost and still start by waiting, under the newest
+    /// configuration. A quota that resets to less than its capacity gets higher
+    /// only through an adjustment. A manual quota counts in full: its credit
+    /// comes by hand by design.
+    fn max_by_waiting(&self) -> u32 {
+        match self.quota.as_ref().and_then(Balance::newest) {
+            Some(Quota::Reset { credits, .. }) => self.max_cost().min(credits),
+            _ => self.max_cost(),
+        }
+    }
+
+    /// Whether replacing this configuration by `next` leaves a queued job of this
+    /// cost unable to start by waiting. If so: the cost, the option of `next`
+    /// that it is too expensive for, and the most that a job may cost. A job
+    /// that already waits for an adjustment is not in the way.
+    pub(crate) fn strands(&self, next: &Self, cost: u32) -> Option<(u32, &'static str, u32)> {
+        let most = next.max_by_waiting();
+        if cost <= next.max_cost() && (cost <= most || cost > self.max_by_waiting()) {
+            return None;
+        }
+        let rule = next.rate.newest();
+        let option = match rule.capacity() {
+            _ if cost <= rule.max_cost() => "quota",
+            Some(_) => "strategy",
+            None => "limit",
+        };
+        Some((cost, option, most))
     }
 
     /// Credits a job could spend now, ignoring spacing.
@@ -199,6 +231,7 @@ impl Rate {
         if let Some(next) = self.next.take_if(|next| next.at <= now) {
             self.rule = next.rule;
             self.window = next.window;
+            // The switch waited for the last of them.
             self.older.clear();
         }
         self.older.retain(|&(_, until)| until > now);
@@ -252,31 +285,38 @@ impl Rate {
     /// Stages a new rule so that no start comes earlier than both rules allow.
     pub(crate) fn update(&mut self, rule: Rule, now: Instant) {
         self.roll(now);
-        self.next = None;
+        // A switch that is staged keeps its moment: the same update sent again and
+        // again must not put it off for ever.
+        let staged = self.next.take().map(|next| next.at);
+        let old = self.rule;
         match &mut self.window {
-            Window::Sliding(_) if rule.is_sliding() => {
-                if let Some(until) = now.checked_add(self.rule.per) {
-                    let old = self.rule;
-                    self.older
-                        .retain(|(each, _)| each.limit < old.limit || each.per > old.per);
-                    self.older.push((old, until));
+            Window::Sliding(log) if rule.is_sliding() => {
+                log.reach_back(old, rule, now);
+                if let Some(until) = now.checked_add(old.per) {
+                    self.keep(old, until);
                 }
                 self.rule = rule;
             }
             Window::Bucket(bucket) if rule.capacity().is_some() => {
-                bucket.change(self.rule, rule, now);
+                bucket.change(old, rule, now);
                 self.rule = rule;
             }
             window => {
-                let at = match window {
-                    Window::Fixed { start, .. } => start.checked_add(self.rule.per),
-                    Window::Sliding(_) | Window::Bucket(_) => now.checked_add(self.rule.per),
+                let boundary = match window {
+                    Window::Fixed { start, .. } => start.checked_add(old.per),
+                    Window::Sliding(_) | Window::Bucket(_) => now.checked_add(old.per),
                 };
                 // An unreachable boundary keeps the old rule for good.
-                let Some(at) = at else { return };
-                let carries = rule.strategy != self.rule.strategy;
+                let Some(at) = staged.or(boundary) else {
+                    return;
+                };
+                // Replaced sliding rules are enforced to their end, so the switch
+                // waits for the last of them.
+                let lapses = self.older.iter().map(|&(_, until)| until);
+                let at = lapses.fold(at, Instant::max);
+                let carries = rule.strategy != old.strategy;
                 let window = if carries {
-                    window.hand_over(self.rule, rule, at, now)
+                    window.hand_over(old, rule, at, now)
                 } else {
                     Window::open(rule, at)
                 };
@@ -286,6 +326,23 @@ impl Rate {
                     window,
                     carries,
                 });
+            }
+        }
+    }
+
+    /// Keeps enforcing a replaced sliding rule until `until`. Beyond `MAX_OLDER`
+    /// rules, the two oldest become one that is as strict as both and lasts as
+    /// long as the later one.
+    fn keep(&mut self, old: Rule, until: Instant) {
+        self.older
+            .retain(|(each, _)| each.limit < old.limit || each.per > old.per);
+        self.older.push((old, until));
+        if self.older.len() > MAX_OLDER {
+            let (oldest, lapses) = self.older.remove(0);
+            if let Some((next, until)) = self.older.first_mut() {
+                next.limit = next.limit.min(oldest.limit);
+                next.per = next.per.max(oldest.per);
+                *until = (*until).max(lapses);
             }
         }
     }
@@ -342,9 +399,13 @@ impl Spacing {
     }
 
     /// After a change, the next start obeys the stricter of the old and new spacing.
-    fn change(&mut self, pacing: Option<Pacing>, minimum: Option<Duration>, rate: &Rate) {
+    fn change(&mut self, pacing: Option<Pacing>, minimum: Option<Setting<Duration>>, rate: &Rate) {
         self.pacing = pacing.unwrap_or(self.pacing);
-        self.minimum = minimum.or(self.minimum);
+        self.minimum = match minimum {
+            Some(Setting::To(spacing)) => Some(spacing),
+            Some(Setting::Remove) => None,
+            None => self.minimum,
+        };
         if let Some((at, cost)) = self.last {
             let spaced = Some(later(at, self.after(cost, rate)));
             self.not_before = self.not_before.max(spaced);
@@ -485,249 +546,4 @@ pub(super) fn nanos(nanos: u128) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::throughput::{Start, ThroughputStrategy};
-
-    const MS: Duration = Duration::from_millis(1);
-
-    /// A small deterministic generator, so a failure always reproduces.
-    struct Dice(u64);
-
-    impl Dice {
-        fn roll(&mut self, sides: u32) -> u32 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            u32::try_from(self.0 % u64::from(sides)).unwrap_or(0)
-        }
-    }
-
-    fn credits(rule: Rule, now: Instant) -> Credits {
-        Credits {
-            rate: Rate::new(rule, now),
-            spacing: Spacing::new(Pacing::Burst, None),
-            quota: None,
-            generation: 1,
-        }
-    }
-
-    fn rule(limit: u32, per: u32, strategy: ThroughputStrategy) -> Rule {
-        Rule {
-            limit,
-            per: MS * per,
-            strategy,
-        }
-    }
-
-    /// Starts random jobs as early as allowed and returns them as (ms, cost).
-    /// At step `change_at` the rule becomes `then`.
-    fn simulate(
-        dice: &mut Dice,
-        first: Rule,
-        change: Option<(usize, Rule)>,
-    ) -> (Vec<(Duration, u32)>, Duration) {
-        let zero = Instant::now();
-        let mut now = zero;
-        let mut changed_at = Duration::MAX;
-        let mut credits = credits(first, now);
-        let mut starts = Vec::new();
-        for step in 0..60 {
-            if let Some((_, rule)) = change.filter(|&(at, _)| at == step) {
-                let (pacing, minimum, quota) = (None, None, None);
-                credits.update(
-                    &Change {
-                        rule,
-                        pacing,
-                        minimum,
-                        quota,
-                    },
-                    now,
-                );
-                changed_at = now - zero;
-            }
-            if dice.roll(4) == 0 {
-                now += MS * dice.roll(150);
-            }
-            let cost = 1 + dice.roll(credits.max_cost());
-            let predicted = credits.start_of_last([cost], now);
-            match credits.readiness(cost, now) {
-                Readiness::Ready => assert_eq!(predicted, Some(now)),
-                Readiness::At(at) => {
-                    assert!(at > now);
-                    assert_eq!(predicted, Some(at));
-                    // The moment before is still too early: no start is delayed for nothing.
-                    let before = at - Duration::from_nanos(1);
-                    assert_ne!(credits.clone().readiness(cost, before), Readiness::Ready);
-                    now = at;
-                    assert_eq!(credits.readiness(cost, now), Readiness::Ready);
-                }
-                Readiness::Blocked => panic!("cost {cost} must be startable"),
-            }
-            credits.spend(cost, now);
-            starts.push((now - zero, cost));
-        }
-        (starts, changed_at)
-    }
-
-    /// The most credits started in any half-open span of `per`.
-    fn busiest(starts: &[(Duration, u32)], per: Duration) -> u32 {
-        let spans = starts.iter().map(|&(from, _)| {
-            let inside = starts
-                .iter()
-                .filter(|(at, _)| (from..from + per).contains(at));
-            inside.map(|(_, cost)| cost).sum()
-        });
-        spans.max().unwrap_or(0)
-    }
-
-    // TC-002: no span of one period holds more than the limit
-    #[test]
-    fn a_sliding_window_never_exceeds_its_limit() {
-        for seed in 1..200 {
-            let mut dice = Dice(seed);
-            let rule = rule(
-                1 + dice.roll(9),
-                1 + dice.roll(99),
-                ThroughputStrategy::SlidingWindow,
-            );
-            let (starts, _) = simulate(&mut dice, rule, None);
-            assert!(busiest(&starts, rule.per) <= rule.limit, "seed {seed}");
-        }
-    }
-
-    // TC-001: no aligned window holds more than the limit
-    #[test]
-    fn a_fixed_window_never_exceeds_its_limit() {
-        for seed in 1..200 {
-            let mut dice = Dice(seed);
-            let rule = rule(
-                1 + dice.roll(9),
-                1 + dice.roll(99),
-                ThroughputStrategy::FixedWindow,
-            );
-            let (starts, _) = simulate(&mut dice, rule, None);
-            let window = |at: Duration| at.as_nanos() / rule.per.as_nanos();
-            for &(at, _) in &starts {
-                let same = starts
-                    .iter()
-                    .filter(|(each, _)| window(*each) == window(at));
-                assert!(
-                    same.map(|(_, cost)| cost).sum::<u32>() <= rule.limit,
-                    "seed {seed}"
-                );
-            }
-        }
-    }
-
-    // TC-003: any span holds at most the stored burst plus what arrived meanwhile
-    #[test]
-    fn a_token_bucket_never_exceeds_burst_plus_refill() {
-        for seed in 1..200 {
-            let mut dice = Dice(seed);
-            let capacity = 1 + dice.roll(9);
-            let strategy = ThroughputStrategy::token_bucket(capacity, Start::Full);
-            let rule = rule(1 + dice.roll(9), 1 + dice.roll(99), strategy);
-            let (starts, _) = simulate(&mut dice, rule, None);
-            for (i, &(from, _)) in starts.iter().enumerate() {
-                let mut spent = 0_u128;
-                for &(at, cost) in &starts[i..] {
-                    spent += u128::from(cost) * rule.per.as_nanos();
-                    let refilled = at.saturating_sub(from).as_nanos() * u128::from(rule.limit);
-                    let allowed = u128::from(capacity) * rule.per.as_nanos() + refilled;
-                    assert!(spent <= allowed, "seed {seed}");
-                }
-            }
-        }
-    }
-
-    // A raised or lowered sliding limit never lets a span exceed the looser rule,
-    // and spans that began after the change keep to the new one
-    #[test]
-    fn a_changed_sliding_window_obeys_both_rules() {
-        for seed in 1..400 {
-            let mut dice = Dice(seed);
-            let sliding = ThroughputStrategy::SlidingWindow;
-            let old = rule(1 + dice.roll(9), 1 + dice.roll(99), sliding);
-            let new = rule(1 + dice.roll(9), 1 + dice.roll(99), sliding);
-            let (starts, changed_at) = simulate(&mut dice, old, Some((30, new)));
-            let before: Vec<_> = starts
-                .iter()
-                .copied()
-                .filter(|s| s.0 < changed_at + old.per)
-                .collect();
-            assert!(busiest(&before, old.per) <= old.limit, "seed {seed}");
-            let after: Vec<_> = starts[30..].to_vec();
-            assert!(busiest(&after, new.per) <= new.limit, "seed {seed}");
-        }
-    }
-
-    // Every pair of strategies keeps every job startable through a change
-    #[test]
-    fn every_strategy_change_hands_over() {
-        for seed in 1..400 {
-            let mut dice = Dice(seed);
-            let mut any = || {
-                let strategy = match dice.roll(3) {
-                    0 => ThroughputStrategy::FixedWindow,
-                    1 => ThroughputStrategy::SlidingWindow,
-                    _ => ThroughputStrategy::token_bucket(1 + dice.roll(9), Start::Full),
-                };
-                rule(1 + dice.roll(9), 1 + dice.roll(99), strategy)
-            };
-            let (old, new) = (any(), any());
-            simulate(&mut dice, old, Some((30, new)));
-        }
-    }
-
-    #[test]
-    fn a_switch_is_not_a_fresh_allowance() {
-        let now = Instant::now();
-        let mut credits = credits(rule(4, 100, ThroughputStrategy::SlidingWindow), now);
-        credits.spend(1, now);
-        let fixed = rule(4, 1_000, ThroughputStrategy::FixedWindow);
-        credits.rate.update(fixed, now);
-        credits.spend(3, now + MS * 50);
-        // All four starts were less than one new period ago when the window opens.
-        assert_eq!(credits.available(now + MS * 100), 0);
-        assert_eq!(credits.available(now + MS * 1_100), 4);
-    }
-
-    #[test]
-    fn a_long_log_is_merged_and_stays_strict() {
-        let now = Instant::now();
-        let limit = 10_000;
-        let mut credits = credits(rule(limit, 60_000, ThroughputStrategy::SlidingWindow), now);
-        for n in 0..limit {
-            let at = now + MS * n;
-            assert_eq!(credits.readiness(1, at), Readiness::Ready);
-            credits.spend(1, at);
-        }
-        let Readiness::At(next) = credits.readiness(1, now + MS * limit) else {
-            panic!("the window is full");
-        };
-        let exact = now + MS * 60_000;
-        assert!(
-            next >= exact && next < exact + MS * 50,
-            "{:?}",
-            next - exact
-        );
-    }
-
-    #[test]
-    fn refill_rounds_towards_later_without_drift() {
-        let now = Instant::now();
-        let strategy = ThroughputStrategy::token_bucket(1, Start::Empty);
-        let mut credits = credits(rule(3, 1_000, strategy), now);
-        let mut at = now;
-        for _ in 0..3_000 {
-            at = match credits.readiness(1, at) {
-                Readiness::At(next) => next,
-                other => panic!("expected a wait, got {other:?}"),
-            };
-            credits.spend(1, at);
-        }
-        let exact = now + Duration::from_secs(1_000);
-        assert!(at >= exact && at - exact < Duration::from_nanos(3_001));
-    }
-}
+mod tests;

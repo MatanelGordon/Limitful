@@ -128,7 +128,7 @@ mode).
 
 | Utility | Event enum | Delivered via |
 | --- | --- | --- |
-| `AsyncAccumulator` | `AccumulatorEvent` (`BatchStarted`, `BatchFinished`, `BatchExceeded`, `MaxBatch`, `ItemFinished`, `ItemRejected`, `CompensationFailed`, `Sample`) | `on_event`, `subscribe` |
+| `AsyncAccumulator` | `AccumulatorEvent` (`BatchStarted`, `BatchFinished`, `BatchExceeded`, `MaxBatch`, `ItemFinished`, `ItemRejected`, `CompensationFailed`). There is no periodic `Sample` in v1: the spec's sample interval is [not decided](../../subsystems/observability.md#open-items), so read `snapshot()` on your own schedule | `on_event`, `subscribe` |
 | `Retry` | `RetryEvent<'_, E>` (`AttemptFailed`, `Succeeded`, `Exhausted`, `Stopped`) — borrows the error | `on_event` |
 | `Probe` (after v1) | `ProbeEvent` (`Refreshed`, `RefreshFailed`, `BecameStale`) | `on_event` (builder), `subscribe` (live handle) |
 | Synchronization providers (v1.1) | `SynchronizationEvent` (`Degraded`, `Recovered`, `MembershipChanged`, `PeerEvicted`) | `subscribe` on the provider |
@@ -150,10 +150,11 @@ pub fn readiness(limit: &RateController) -> bool {
 
 | Snapshot | Highlights |
 | --- | --- |
-| `RateSnapshot` | `state`, `concurrency`, `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`, `totals`, `synchronization`, `listener_panics` |
-| `ThroughputSnapshot` | `limit`, `per`, `strategy`, `effective_limit`, `credits_available`, `quota_balance`, `next_eligible_in`, `queued`, `generation` |
-| `DynamicSnapshot` | `active_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure` — never a list of keys |
-| `AccumulatorSnapshot` | `queued`, `current_batch_size`, `current_batch_weight: Option<u32>`, `in_flight_batches` |
+| `RateSnapshot` | `state`, `concurrency`, `effective_concurrency`, `in_flight`, `queued`, `waiting_for_queue`, `totals`, `listener_panics`, `sampler_panics` |
+| `ThroughputSnapshot` | `state`, `limit`, `per`, `strategy`, `credits_available`, `quota_balance: Option<u32>`, `next_eligible_in: Option<Duration>`, `in_flight`, `queued`, `waiting_for_queue`, `generation`, `totals`, `listener_panics` |
+| `DynamicSnapshot` | `state`, `active_groups`, `rate_groups`, `throughput_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure` — never a list of keys |
+| `GroupSnapshot` | `concurrency: Option<usize>` (`None` for a throughput group or a key with no group), `in_flight`, `queued`, `waiting_for_queue` |
+| `AccumulatorSnapshot` | `queued`, `queued_weight: Option<u64>`, `current_batch_size`, `current_batch_weight: Option<u32>` (both weights are `None` without `weigh_by`), `in_flight_batches`, `listener_panics` |
 | `ProbeSnapshot<T>` (after v1) | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
 
 ## tracing

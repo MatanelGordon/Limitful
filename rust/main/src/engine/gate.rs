@@ -27,7 +27,7 @@ pub(crate) enum Gate {
 
 impl Gate {
     /// `now` must not go back between calls.
-    pub(super) fn readiness(&mut self, cost: u32, in_flight: usize, now: Instant) -> Readiness {
+    pub(crate) fn readiness(&mut self, cost: u32, in_flight: usize, now: Instant) -> Readiness {
         match self {
             Self::Slots { effective, .. } if in_flight < *effective => Readiness::Ready,
             Self::Slots { .. } => Readiness::Blocked,
@@ -36,7 +36,7 @@ impl Gate {
     }
 
     /// The job's cost, or why it can never run here.
-    pub(super) fn cost(&self, options: &JobOptions) -> Result<u32, Refusal> {
+    pub(crate) fn cost(&self, options: &JobOptions) -> Result<u32, Refusal> {
         let invalid = |reason| Err(Error::InvalidJobOptions { reason });
         match (self, options.cost) {
             (Self::Slots { .. }, None) => Ok(1),
