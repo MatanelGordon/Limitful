@@ -9,8 +9,8 @@ use super::{
     next_seq, ticket::Phase,
 };
 use crate::{
-    CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, Error, JobId,
-    JobOutcome, Overflow, Shutdown, TimeoutStage, error::Refusal,
+    CancelCause, CancelStage, ControllerEvent, ControllerState, Error, JobId, JobOutcome, Overflow,
+    TimeoutStage, error::Refusal,
 };
 
 /// The most jobs started under one hold of the lock. The rest follows at once.
@@ -31,7 +31,6 @@ impl Engine {
             callers,
         } = request;
         let job_id = options.id.clone().unwrap_or_else(JobId::generate);
-        let has_runtime = state.timer.attach();
         if state.phase == ControllerState::Created {
             self.enter(state, ControllerState::Running);
         }
@@ -44,10 +43,13 @@ impl Engine {
         let dedupe = dedupe.map(|key| (task_name.clone(), key));
         // A twin that was cancelled or ran out of time will never run, though its
         // caller may not have taken it out yet: it does not hold the key.
-        if let Some(twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {
-            self.drop_if_stale(state, effects, *twin);
+        if let Some(&twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {
+            // Its place is free now, whatever becomes of the newcomer.
+            if self.drop_if_stale(state, effects, twin) {
+                self.pump(state, effects);
+            }
         }
-        let accepted = self.check(state, &options, dedupe.as_ref(), start_by, has_runtime);
+        let accepted = self.check(state, &options, dedupe.as_ref(), start_by);
         let cost = match accepted {
             Ok(cost) => cost,
             Err(refusal) => return Err(self.reject(state, job_id, task_name, refusal)),
@@ -68,7 +70,7 @@ impl Engine {
             cancellation: options.cancellation,
             callers,
             dedupe,
-            runtime: tokio::runtime::Handle::try_current().ok(),
+            runtime: None,
         };
         if job.is_cancelled() {
             self.announce_finished(state, &job, cancelled(CancelStage::PreAdmission));
@@ -77,7 +79,7 @@ impl Engine {
             });
         }
 
-        state.jobs.insert(seq, job);
+        state.admit_job(seq, job);
         // A shared job takes its deadline from its callers, who may all be gone.
         if self.settle_callers(state, effects, seq, false) {
             return Err(ticket.refusal());
@@ -90,7 +92,7 @@ impl Engine {
         let refusal = loop {
             let refusal = match self.settings.overflow {
                 _ if state.queue.len() < state.max_queued => {
-                    self.enqueue(state, seq);
+                    self.enqueue(state, effects, seq);
                     self.pump(state, effects);
                     return Ok(ticket);
                 }
@@ -99,7 +101,7 @@ impl Engine {
                     Error::WaitingRoomFull
                 }
                 Overflow::Wait { .. } | Overflow::UnboundedWait => {
-                    self.park(state, seq);
+                    self.park(state, effects, seq);
                     return Ok(ticket);
                 }
             };
@@ -111,7 +113,10 @@ impl Engine {
             swept = true;
             self.pump(state, effects);
         };
-        state.jobs.remove(&seq);
+        // It was never queued and never waited: only its runtime knows of it.
+        if let Some(job) = state.jobs.remove(&seq) {
+            state.timers.leave(job.runtime);
+        }
         // Only if this job is the one the engine waits with at the shared
         // ceiling. A queued head keeps its place in that line.
         if state.registered == Some(seq) {
@@ -130,7 +135,6 @@ impl Engine {
         options: &crate::JobOptions,
         dedupe: Option<&super::DedupeKey>,
         start_by: Option<Instant>,
-        has_runtime: bool,
     ) -> Result<u32, Refusal> {
         if state.phase != ControllerState::Running {
             return Err(Error::Closed);
@@ -143,7 +147,9 @@ impl Engine {
             || self.settings.queue_wait_timeout.is_some()
             || self.settings.execution_timeout.is_some()
             || self.settings.graceful_shutdown_period.is_some();
-        if timed && !has_runtime {
+        // The timers of this job run on the runtime of this call, and no other
+        // runtime is relied on: one seen before may be idle or gone by now.
+        if timed && tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::InvalidJobOptions {
                 reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime; submit from inside one"
                     .into(),
@@ -165,18 +171,26 @@ impl Engine {
         Ok(cost)
     }
 
-    /// Applies everything that became due, then starts what may start.
+    /// Applies everything that became due, in the order in which it became
+    /// due, then starts what may start.
     pub(super) fn advance(&self, state: &mut State, effects: &mut Effects) {
-        // A start allowed at this very moment wins over a deadline at this moment.
-        self.pump(state, effects);
+        // Once the grace period is over nothing starts, however late this look
+        // is (D-248). Until then, a start allowed at this very moment wins over
+        // a deadline at this moment.
+        let grace_over = state.abort_at.filter(|&at| at <= state.now);
+        if grace_over.is_none() {
+            self.pump(state, effects);
+        }
+        let until = grace_over.unwrap_or(state.now);
         while let Some(&(at, seq)) = state.expiries.first() {
             // A start that waits for the next batch still wins over its deadline.
-            if at > state.now || effects.more {
+            let starts_wait = grace_over.is_none() && effects.more;
+            if at > until || starts_wait {
                 break;
             }
             self.expire(state, effects, seq);
         }
-        if state.abort_at.is_some_and(|at| at <= state.now) {
+        if grace_over.is_some() {
             self.abort_everything(state, effects);
         }
         self.pump(state, effects);
@@ -202,10 +216,7 @@ impl Engine {
 
     fn start_ready(&self, state: &mut State, effects: &mut Effects) {
         loop {
-            let next = state
-                .queue
-                .head()
-                .or_else(|| state.waiting.front().copied());
+            let next = state.queue.head().or_else(|| state.waiting.first());
             if let Some(seq) = next {
                 if self.drop_if_stale(state, effects, seq) {
                     continue;
@@ -236,14 +247,14 @@ impl Engine {
         if state.queue.len() >= state.max_queued {
             return false;
         }
-        let Some(&seq) = state.waiting.front() else {
+        let Some(seq) = state.waiting.first() else {
             return false;
         };
         // A caller that was cancelled or waited too long never enters, even
         // when room appears before its own task or the timer notices.
         if !self.drop_if_stale(state, effects, seq) {
-            state.waiting.pop_front();
-            self.enqueue(state, seq);
+            state.waiting.remove(seq);
+            self.enqueue(state, effects, seq);
         }
         true
     }
@@ -255,7 +266,7 @@ impl Engine {
         }
         let Some(job) = state.jobs.get(&seq) else {
             state.queue.remove(seq);
-            state.waiting.retain(|&each| each != seq);
+            state.waiting.remove(seq);
             return true;
         };
         if job.is_cancelled() {
@@ -322,8 +333,8 @@ impl Engine {
     fn start(&self, state: &mut State, effects: &mut Effects, seq: u64) {
         if state.queue.head() == Some(seq) {
             state.queue.pop();
-        } else if state.waiting.front() == Some(&seq) {
-            state.waiting.pop_front();
+        } else {
+            state.waiting.remove(seq);
         }
         state.in_flight += 1;
         effects.starts += 1;
@@ -332,7 +343,7 @@ impl Engine {
             .settings
             .execution_timeout
             .and_then(|d| now.checked_add(d));
-        state.set_expiry(seq, expiry);
+        state.set_expiry(effects, seq, expiry);
         let Some(job) = state.jobs.get_mut(&seq) else {
             return;
         };
@@ -360,7 +371,7 @@ impl Engine {
     }
 
     /// Puts a job in the queue and starts its queue-wait clock.
-    fn enqueue(&self, state: &mut State, seq: u64) {
+    fn enqueue(&self, state: &mut State, effects: &mut Effects, seq: u64) {
         let now = state.now;
         let Some(job) = state.jobs.get_mut(&seq) else {
             return;
@@ -375,7 +386,7 @@ impl Engine {
         let (dedupe, ticket) = (job.dedupe.clone(), Arc::clone(&job.ticket));
         state.keys.extend(dedupe.map(|key| (key, seq)));
         state.queue.push(seq, priority);
-        state.set_expiry(seq, earliest(timeout, start_by));
+        state.set_expiry(effects, seq, earliest(timeout, start_by));
         let queue_depth = state.queue.len();
         self.announce(state, |controller_id, occurred_at| {
             ControllerEvent::JobQueued {
@@ -390,7 +401,7 @@ impl Engine {
     }
 
     /// Lets a caller wait outside a full queue.
-    fn park(&self, state: &mut State, seq: u64) {
+    fn park(&self, state: &mut State, effects: &mut Effects, seq: u64) {
         let now = state.now;
         let Some(job) = state.jobs.get_mut(&seq) else {
             return;
@@ -403,14 +414,15 @@ impl Engine {
         job.timeout = timeout;
         let (start_by, dedupe) = (job.start_by, job.dedupe.clone());
         state.keys.extend(dedupe.map(|key| (key, seq)));
-        state.waiting.push_back(seq);
-        state.set_expiry(seq, earliest(timeout, start_by));
+        state.waiting.push(seq);
+        state.set_expiry(effects, seq, earliest(timeout, start_by));
     }
 
     /// The job's current stage ran out of time.
     fn expire(&self, state: &mut State, effects: &mut Effects, seq: u64) {
         let Some(job) = state.jobs.get(&seq) else {
-            state.expiries.retain(|&(_, each)| each != seq);
+            // Never the case: a job takes its entry along when it leaves.
+            state.expiries.pop_first();
             return;
         };
         // The deadline of a shared job moves with its callers: unless this is the
@@ -503,124 +515,6 @@ impl Engine {
         self.pump(state, effects);
     }
 
-    pub(super) fn shut_down(&self, state: &mut State, effects: &mut Effects, mode: Shutdown) {
-        let target = match (state.phase, mode) {
-            (ControllerState::Created | ControllerState::Running, Shutdown::Drain) => {
-                ControllerState::Draining
-            }
-            (
-                ControllerState::Created | ControllerState::Running | ControllerState::Draining,
-                Shutdown::CancelPending,
-            ) => ControllerState::Cancelling,
-            _ => return,
-        };
-        let period = self.settings.graceful_shutdown_period;
-        // The period counts from the first call, so escalating does not extend it.
-        if state.phase != ControllerState::Draining {
-            state.abort_at = period.and_then(|period| state.now.checked_add(period));
-        }
-        self.enter(state, target);
-        // Callers outside the queue were never admitted: refuse them.
-        for seq in std::mem::take(&mut state.waiting) {
-            let Some(job) = state.take(seq) else { continue };
-            effects
-                .wakers
-                .extend(job.ticket.set(Phase::Ended(Error::Closed)));
-            let (id, name) = (job.ticket.job_id.clone(), job.ticket.task_name.clone());
-            self.reject(state, id, name, Error::Closed);
-        }
-        if target == ControllerState::Cancelling {
-            self.cancel_queued(state, effects);
-            if period.is_none() {
-                self.abort_everything(state, effects);
-            }
-        }
-        self.pump(state, effects);
-    }
-
-    /// Shutdown has waited long enough.
-    fn abort_everything(&self, state: &mut State, effects: &mut Effects) {
-        state.abort_at = None;
-        self.cancel_queued(state, effects);
-        let stage = CancelStage::Executing;
-        let outcome = JobOutcome::Cancelled {
-            stage,
-            cause: CancelCause::Shutdown,
-        };
-        let running: Vec<u64> = state.jobs.keys().copied().collect();
-        for seq in running {
-            state.abort(effects, seq, Error::Cancelled { stage }, outcome);
-        }
-    }
-
-    fn cancel_queued(&self, state: &mut State, effects: &mut Effects) {
-        let stage = CancelStage::Queued;
-        let outcome = JobOutcome::Cancelled {
-            stage,
-            cause: CancelCause::Shutdown,
-        };
-        let queued: Vec<u64> = state.queue.iter().collect();
-        for seq in queued {
-            self.remove_unstarted(state, effects, seq, Error::Cancelled { stage }, outcome);
-        }
-    }
-
-    pub(super) fn close_if_done(&self, state: &mut State, effects: &mut Effects) {
-        let closing = matches!(
-            state.phase,
-            ControllerState::Draining | ControllerState::Cancelling
-        );
-        if closing && state.jobs.is_empty() {
-            self.enter(state, ControllerState::Closed);
-            state.abort_at = None;
-            effects.closed = state.closer.take();
-        }
-    }
-
-    pub(super) fn apply_sample(
-        &self,
-        state: &mut State,
-        effects: &mut Effects,
-        sampled: Option<usize>,
-        max_delta: usize,
-    ) {
-        // The controller closed while the sampler ran: nothing is left to report.
-        if state.phase == ControllerState::Closed {
-            return;
-        }
-        let (queued, in_flight) = (state.queue.len(), state.in_flight);
-        self.announce(state, |controller_id, occurred_at| {
-            ControllerEvent::Sample {
-                controller_id,
-                occurred_at,
-                queued,
-                in_flight,
-            }
-        });
-        let (Gate::Slots { limit, effective }, Some(sampled)) = (&mut state.gate, sampled) else {
-            return;
-        };
-        let from = *effective;
-        let to = sampled.clamp(1, *limit).clamp(
-            from.saturating_sub(max_delta),
-            from.saturating_add(max_delta),
-        );
-        if to == from {
-            return;
-        }
-        *effective = to;
-        self.announce(state, |controller_id, occurred_at| {
-            ControllerEvent::EffectiveConcurrencyChanged {
-                controller_id,
-                occurred_at,
-                from,
-                to,
-                reason: CapacityReason::Sampled,
-            }
-        });
-        self.pump(state, effects);
-    }
-
     /// Notes which job this engine waits for at the shared ceiling, if any, and
     /// withdraws the job it waited for before. Other engines may be waiting
     /// behind that one, so a withdrawal wakes them.
@@ -637,7 +531,7 @@ impl Engine {
         }
     }
 
-    fn enter(&self, state: &mut State, to: ControllerState) {
+    pub(super) fn enter(&self, state: &mut State, to: ControllerState) {
         let from = std::mem::replace(&mut state.phase, to);
         // A group's child is not a controller of its own to a listener.
         if self.settings.group.is_none() {
@@ -672,7 +566,9 @@ impl Engine {
 }
 
 impl State {
-    pub(super) fn set_expiry(&mut self, seq: u64, expiry: Option<Instant>) {
+    /// Notes when the job's current stage runs out of time. The job's own
+    /// future waits for that moment: it is woken if it has to wait for another.
+    pub(super) fn set_expiry(&mut self, effects: &mut Effects, seq: u64, expiry: Option<Instant>) {
         let Some(job) = self.jobs.get_mut(&seq) else {
             return;
         };
@@ -682,11 +578,24 @@ impl State {
         if let Some(at) = expiry {
             self.expiries.insert((at, seq));
         }
+        effects.wakers.extend(job.ticket.set_due(expiry));
+    }
+
+    /// Takes a job in, and notes the runtime it came from.
+    fn admit_job(&mut self, seq: u64, mut job: Job) {
+        job.runtime = self.timers.enter();
+        self.jobs.insert(seq, job);
     }
 
     /// Tells running work to stop. Its slot stays taken until the work is dropped.
-    fn abort(&mut self, effects: &mut Effects, seq: u64, refusal: Refusal, outcome: JobOutcome) {
-        self.set_expiry(seq, None);
+    pub(super) fn abort(
+        &mut self,
+        effects: &mut Effects,
+        seq: u64,
+        refusal: Refusal,
+        outcome: JobOutcome,
+    ) {
+        self.set_expiry(effects, seq, None);
         let Some(job) = self.jobs.get_mut(&seq) else {
             return;
         };
@@ -700,14 +609,19 @@ impl State {
     }
 
     /// Removes a job from everywhere but the counters.
-    fn take(&mut self, seq: u64) -> Option<Job> {
-        self.set_expiry(seq, None);
+    pub(super) fn take(&mut self, seq: u64) -> Option<Job> {
         let job = self.jobs.remove(&seq)?;
+        if let Some(at) = job.expiry {
+            self.expiries.remove(&(at, seq));
+        }
+        self.timers.leave(job.runtime);
         match job.place {
             Place::Queued => {
                 self.queue.remove(seq);
             }
-            Place::Waiting => self.waiting.retain(|&each| each != seq),
+            Place::Waiting => {
+                self.waiting.remove(seq);
+            }
             Place::Running { .. } => {}
         }
         if let Some(key) = &job.dedupe {

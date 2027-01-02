@@ -12,7 +12,12 @@ use std::{
 
 use tokio::time::Instant;
 
-use super::{Gate, Job, Place, Settings, State, credits::Credits, gate::Readiness, queue::Queue};
+use super::{
+    Gate, Job, Place, Settings, State,
+    credits::Credits,
+    gate::Readiness,
+    queue::{Queue, Room},
+};
 
 /// Stands for a job that is not submitted yet.
 pub(super) const NEWCOMER: u64 = u64::MAX;
@@ -33,7 +38,7 @@ pub(super) struct Line<'a, W> {
     pub(super) credits: &'a Credits,
     pub(super) queue: &'a Queue,
     /// Callers outside the full queue, in arrival order.
-    pub(super) outside: &'a VecDeque<u64>,
+    pub(super) outside: &'a Room,
     /// Every timeout of the engine, those of running jobs too.
     pub(super) expiries: &'a BTreeSet<(Instant, u64)>,
     pub(super) max_queued: usize,
@@ -68,7 +73,7 @@ where
     for seq in &line.cancelled {
         queue.remove(*seq);
     }
-    let outside = line.outside.iter().copied();
+    let outside = line.outside.iter();
     let newcomer = question.newcomer.map(|_| NEWCOMER);
     let mut replay = Replay {
         line,
@@ -107,7 +112,7 @@ impl State {
         };
         let waits = |job: &Job| !matches!(job.place, Place::Running { .. });
         // Only the jobs that wait are looked at: those that run may be many more.
-        let waiting = self.queue.iter().chain(self.waiting.iter().copied());
+        let waiting = self.queue.iter().chain(self.waiting.iter());
         let cancelled = |seq: &u64| self.jobs.get(seq).is_some_and(Job::is_cancelled);
         let line = Line {
             credits,
@@ -344,7 +349,7 @@ mod tests {
         let line = Line {
             credits: &credits(1, now),
             queue: &queue,
-            outside: &VecDeque::new(),
+            outside: &Room::default(),
             expiries: &BTreeSet::new(),
             max_queued: usize::MAX,
             queue_wait_timeout: None,
@@ -394,7 +399,7 @@ mod tests {
         let line = Line {
             credits: &credits(1, now),
             queue: &queue,
-            outside: &VecDeque::new(),
+            outside: &Room::default(),
             expiries: &expiries,
             max_queued: usize::MAX,
             queue_wait_timeout: None,

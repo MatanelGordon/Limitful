@@ -16,14 +16,15 @@ type ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
 | Guarantee | Carried by | Source |
 | --- | --- | --- |
 | At most `N` in flight | A count of running jobs, compared with the limit when a job starts | `engine/gate.rs`, `engine/schedule.rs` |
-| A sampled limit changes while jobs run | The effective limit is a number, clamped to `1..=N` and to `max_scaling_delta` per sample | `engine/schedule.rs` |
+| A sampled limit changes while jobs run | The effective limit is a number, clamped to `1..=N` and to `max_scaling_delta` per sample | `engine/sampling.rs` |
 | At most `limit` credits per period; quotas; pacing | Credit accounts, computed when asked and never by a ticking task | `engine/credits.rs`, `engine/window.rs` |
 | One in-flight ceiling shared by several engines | A count plus the engines waiting for a slot, ordered by the submission number of their next job | `engine/ceiling.rs` |
-| `max_queued` and the bounded waiting room | The lengths of the engine's queue and of its list of waiting callers | `engine/schedule.rs` |
-| Priority, first in first out, no starvation | An ordered set by priority and age, with a count of overtakes | `engine/queue.rs` |
-| Stage timeouts, start deadlines, the grace period, sampling | One timer task per engine, started when something becomes due | `engine/timer.rs` |
+| `max_queued` and the bounded waiting room | The lengths of the engine's queue and of its ordered set of waiting callers | `engine/queue.rs`, `engine/schedule.rs` |
+| Priority, first in first out, no starvation | An ordered set by priority and age, with a count of the starts that overtook the oldest job | `engine/queue.rs` |
+| Stage timeouts and start deadlines | Each job's own future waits for the moment, on the runtime that polls it, and then asks the engine | `engine/alarm.rs`, `engine/admitted.rs` |
+| Pacing, the grace period, sampling | A timer task of the engine on each runtime that has a job in it, started when something becomes due | `engine/timer.rs` |
 | One winner between a start, a timeout and a cancellation | Every change of a job's phase happens under the engine's lock | `engine/ticket.rs` |
-| `close(mode)` | A lifecycle state in the engine | `engine/schedule.rs` |
+| `close(mode)` | A lifecycle state in the engine | `engine/shutdown.rs` |
 | `closed()` | Asyncband `completion` | `engine/mod.rs`, `dynamic/registry.rs`, `accumulator/core.rs` |
 | One outcome for every caller of a shared job | Asyncband `completion`, plus Limitful's map of jobs in flight | `shared.rs` |
 | `JobHandle`: one answer, and a panic raised again | tokio's `JoinHandle` | `spawn.rs` |
@@ -45,12 +46,19 @@ Asyncband supplies one synchronization primitive, not a runtime.
 
 Every controller is a handle to one engine. The engine keeps its whole state
 behind one `std::sync::Mutex`: the gate, the queue, the waiting callers, the
-jobs, the lifecycle state and the timer's next wake-up. The lock is never held
-across an `.await`.
+jobs, the lifecycle state and the wake-ups of its timer tasks. The lock is
+never held across an `.await`.
 
 No user code runs while the lock is held. A change collects what it causes
-(wakers, events, the `closed()` completion, a wake-up for the shared ceiling)
-and runs it after unlocking. A sampler is called between two locked steps.
+(wakers, events, timer tasks to start, the `closed()` completion, a wake-up
+for the shared ceiling) and runs it after unlocking. A sampler is called
+between two locked steps. A waker is the caller's code too: a job's ticket
+clones and drops it with its own small lock released.
+
+Every change first applies what time alone has brought since the last one:
+expired deadlines and timeouts, credits that are back, the end of the grace
+period. So a late timer never lets a job start after its deadline, or after
+the grace period.
 
 The gate is an enum: slots for a `RateController`, credits for a
 `ThroughputController`. Both share the queue, the timeouts and the lifecycle.
@@ -73,14 +81,17 @@ admission guard, so the work future is dropped first.
 ## Admission
 
 The queue is Limitful's own code. It orders by priority, then by age, and
-starts the oldest job after eight starts in a row that overtook it. Deadlines
-and the three stage timeouts are entries in one ordered set of expiries.
+starts the oldest job after eight starts in a row that overtook it. The queue
+counts its starts and notes the count when a job arrives, so a job that
+leaves does not make the jobs behind it wait again. Deadlines and the three
+stage timeouts are entries in one ordered set of expiries.
 
 A new job is checked, inserted, and started at once if nothing is ahead of it
 and the gate agrees. Otherwise it enters the queue if there is room. With a
 full queue the overflow policy decides: the job is refused, or its caller
-waits in a list whose length is the waiting room's bound. As room appears,
-waiting callers move into the queue in arrival order.
+waits in an ordered set whose size is the waiting room's bound. As room
+appears, waiting callers move into the queue in arrival order. A caller that
+leaves costs a lookup, however many are waiting.
 
 A job that is queued or waiting holds no slot. Cancelling it, or letting its
 timeout pass, removes it under the lock, so it can never start later.
@@ -92,12 +103,32 @@ open. A `RateController` refuses an explicit `cost`.
 
 ## Timers
 
-An engine has at most one timer task. It is spawned, on the runtime that
-submitted work, when something becomes due: a stage timeout, a start
-deadline, the moment credits allow the next start, the end of the grace
-period, or the next sample. It sleeps on the controller's `Clock`, holds only
-a weak reference to the engine, and ends when nothing is due. A builder spawns
-nothing.
+Two things wait for time, and neither depends on a runtime other than the
+one that has the work.
+
+**A job times itself.** Its start deadline and its stage timeouts are awaited
+by the job's own future: the one `run` returned, or the task `spawn` started.
+The wait is a sleep on the controller's `Clock`, made on the runtime that
+polls the job and made again if another runtime polls it. When it ends, the
+future asks the engine, which decides under its lock: a start at that very
+moment wins, otherwise the job has timed out. A job whose future is not
+polled needs no timer to stay correct. The engine applies what is overdue at
+every change, so that job never starts late and holds no place against a
+newcomer; it is removed and announced at the next change.
+
+**The engine times what no job owns**: the moment credits allow the next
+start, the end of the grace period, and the next sample. For these it keeps
+one timer task on each runtime that has a job in it, found by the runtime's
+id. Each task does the same work for everybody, so a runtime that is idle,
+whose thread is blocked, or that has shut down delays nothing on the others.
+A task is spawned when something becomes due, sleeps on the controller's
+`Clock`, holds only a weak reference to the engine, and ends when nothing is
+due or when its runtime has no job left and another task is there. A builder
+spawns nothing.
+
+A job that needs a timer must therefore be submitted from inside a tokio
+runtime; otherwise it is refused with `InvalidJobOptions`. A runtime that an
+earlier call came from does not count.
 
 ## Lifecycle
 

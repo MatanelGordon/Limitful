@@ -506,6 +506,20 @@ just before launch, where an expired deadline is a `QueueWait` timeout, also
 for a caller that is still waiting for queue room. A `RateController` rejects
 at submission only a deadline that has already passed.
 
+**A job times itself.** Its deadline and its timeouts are timed by the task
+that awaits the job (`run`), or by the job's own task (`spawn`), on that
+task's runtime. No other runtime is involved, so a controller shared by
+several runtimes keeps every timeout when one of them is idle, blocked or
+shut down. Two things follow:
+
+- A job with a deadline, or on a controller with a timeout, a grace period, a
+  sampler or a throughput limit, must be submitted from inside a tokio
+  runtime. Outside one it is refused with `InvalidJobOptions`.
+- A `run` future that is not polled does not report its timeout until it is
+  polled again. Its job still never starts late, and it holds no place
+  against a newcomer: the controller takes out what is overdue at its next
+  change and announces it then.
+
 ## Errors and outcomes
 
 ```rust
@@ -554,7 +568,7 @@ impl Crm {
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
-| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, a failure that `Retry` declined to repeat followed earlier failures, or a refusal or a deadline ended it after an attempt may have run | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
+| `RetryExhausted { errors, ended_by }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, a failure that `Retry` declined to repeat followed earlier failures, or a refusal or a deadline ended it after an attempt may have run (`ended_by`) | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
 | `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
 
 `is_rejection()` is `true` exactly for the variants the controller refused at
@@ -562,22 +576,28 @@ admission — the job was never queued — which are also the reasons a
 `JobRejected` event carries. A job that timed out or was cancelled while
 waiting also never started, but it is not a rejection.
 
-`RetryExhausted { errors }` keeps every attempt's error, oldest first, so you
-can tell "the service failed three times" from "we never got a slot":
+`RetryExhausted { errors, ended_by }` keeps every attempt's error, oldest
+first, one per attempt, so you can tell "the service failed three times" from
+"we never got a slot". A deadline or a closed controller that ended retrying
+early is not an attempt: it is in `ended_by`.
 
 ```rust
 use limitful::Error;
 
 pub fn describe(error: &Error<PaymentError>) -> String {
     match error {
-        Error::RetryExhausted { errors } => {
+        Error::RetryExhausted { errors, ended_by } => {
             let started = errors
                 .iter()
                 .filter(|e| matches!(e, Error::Task(_)))
                 .count();
             let refused = errors.iter().filter(|e| e.is_rejection()).count();
+            let ending = match ended_by {
+                Some(ending) => format!("; then: {ending}"),
+                None => String::new(),
+            };
             format!(
-                "{} attempts: {started} reached the gateway, {refused} were refused at admission",
+                "{} attempts: {started} reached the gateway, {refused} were refused at admission{ending}",
                 errors.len()
             )
         }
@@ -943,6 +963,46 @@ handles ([RS-018](./decisions.md#rs-018-is-the-shared-controller-contract-a-rust
 | `JobHandle<T, E>` | any stage | Detached; the job continues and is reported through events |
 | `CoalescedCall<T, E>` | any stage | This caller detaches. The last caller to leave cancels the shared job: removed at once if it has not started, its work future dropped if running |
 | `closed()` | — | Nothing; shutdown continues |
+
+**A `run` future that exists holds its place, polled or not.** Running work
+keeps its slot until its future is dropped, and no timeout frees it earlier:
+an `execution_timeout` stops work by dropping it at the future's next poll. So
+a future you stopped polling, such as the losing branch of a `select!` over a
+pinned future, must be dropped before you ask the same controller again. On a
+controller with one slot the second call below would otherwise wait for ever.
+When the first job should finish on its own, `spawn` it instead.
+
+```rust
+use limitful::{Error, RateController};
+use std::time::Duration;
+
+pub async fn report(limit: &RateController, source: &Source) -> Result<Report, Error<SourceError>> {
+    let mut full = Box::pin(limit.run(source.full_report()));
+    tokio::select! {
+        report = &mut full => report,
+        () = tokio::time::sleep(Duration::from_secs(2)) => {
+            // `full` is no longer polled, but it exists: its job keeps the slot.
+            drop(full);
+            limit.run(source.summary()).await
+        }
+    }
+}
+
+// --- application types assumed by this example ---
+pub struct Source;
+pub struct Report;
+#[derive(Debug, thiserror::Error)]
+#[error("source error")]
+pub struct SourceError;
+impl Source {
+    async fn full_report(&self) -> Result<Report, SourceError> {
+        todo!()
+    }
+    async fn summary(&self) -> Result<Report, SourceError> {
+        todo!()
+    }
+}
+```
 
 ## Differences from TypeScript and C#
 

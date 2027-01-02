@@ -12,7 +12,7 @@ cargo add limitful
 cargo add tokio --features macros,rt-multi-thread,time
 ```
 
-Limitful runs on tokio 1.x and needs Rust 1.86 or newer. It has no optional
+Limitful runs on tokio 1.49 or newer and needs Rust 1.86 or newer. It has no optional
 features.
 
 ## Quick start
@@ -218,7 +218,9 @@ async fn main() -> Result<(), limitful::ConfigError> {
 
 By default only your own failure, `Error::Task`, is repeated. A cancellation
 is never retried. When no attempt is left, the result is
-`Error::RetryExhausted` with the error of every attempt, oldest first.
+`Error::RetryExhausted` with the error of every attempt in `errors`, oldest
+first. Its `ended_by` is `Some` when a deadline or a closed controller ended
+the retrying early.
 
 ### `DynamicGroupController`: a limit per tenant
 
