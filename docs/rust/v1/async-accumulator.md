@@ -67,6 +67,14 @@ impl Db {
   ([D-046](../../decisions.md#d-046-batching-runs-on-parallelworkers-with-no-fixed-cadence)).
   Their `BatchStarted` event carries `BatchReason::Backlog`. Items that arrive
   beside a free slot wait for their window as usual.
+- With `Overflow::Wait` or `UnboundedWait`, waiting callers enter the queue in
+  arrival order, in the same step that makes room: a batch leaves, or an item is
+  cancelled, dropped or times out
+  ([D-179](../../decisions.md#d-179-wait-mode-has-a-configurable-bounded-waiting-room)).
+  One that was waiting while every batching slot was busy is part of the
+  backlog. The caller at the head of the waiting room also keeps the window of
+  the batch at the head of the queue, so a queue whose own callers are not
+  polled does not hold it there.
 - Outcomes are positional by default: the `Vec` must have exactly one result
   per item, in order; anything else fails the batch with
   `Error::ContractViolation` ([D-181](../../decisions.md#d-181-batch-correlation-mismatches-fail-the-whole-batch-by-default)).

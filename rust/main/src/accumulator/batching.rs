@@ -154,11 +154,14 @@ where
     }
 
     /// Gives back a batching slot. What is queued at that moment while no slot
-    /// was free has waited for this one: it is a backlog, and starts at once.
+    /// was free, or waits for queue room, has waited for this one: it is a
+    /// backlog, and starts at once.
     fn free_slot(&mut self, limits: &Limits) {
         if self.slots_held >= limits.max_concurrent {
-            if let Some((last, _)) = self.queue.last_key_value() {
-                self.backlog_upto = Some(*last);
+            let waiting = self.waiting.keys().next_back().copied();
+            let last = waiting.max(self.queue.keys().next_back().copied());
+            if last.is_some() {
+                self.backlog_upto = last;
             }
         }
         self.slots_held = self.slots_held.saturating_sub(1);
