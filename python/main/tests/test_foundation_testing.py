@@ -310,3 +310,174 @@ def test_event_recorder_hands_out_copies() -> None:
     recorder.events.clear()
 
     assert len(recorder.events) == 1
+
+
+async def _chain(seen: list[int], length: int) -> None:
+    for step in range(length):
+        await asyncio.sleep(0)
+        seen.append(step)
+
+
+async def test_two_settles_at_once_both_finish() -> None:
+    first: list[int] = []
+    second: list[int] = []
+
+    async def run(seen: list[int], length: int) -> None:
+        task = asyncio.create_task(_chain(seen, length))
+        await settle()
+        await task
+
+    await asyncio.gather(run(first, 3), run(second, 30))
+
+    assert (len(first), len(second)) == (3, 30)
+
+
+async def test_a_settle_still_waits_for_work_while_another_settles() -> None:
+    seen: list[int] = []
+    work = asyncio.create_task(_chain(seen, 20))
+    other = asyncio.create_task(settle())
+
+    await settle()
+
+    assert len(seen) == 20
+    await asyncio.gather(work, other)
+
+
+async def test_a_cancelled_settle_does_not_count_afterwards() -> None:
+    other = asyncio.create_task(settle())
+    await asyncio.sleep(0)
+    other.cancel()
+    seen: list[int] = []
+    work = asyncio.create_task(_chain(seen, 10))
+
+    await settle()
+
+    assert len(seen) == 10
+    await work
+    with pytest.raises(asyncio.CancelledError):
+        await other
+
+
+async def test_a_task_woken_by_advance_can_settle() -> None:
+    clock = ManualClock()
+    seen: list[int] = []
+
+    async def woken() -> None:
+        await clock.sleep_until(1.0)
+        work = asyncio.create_task(_chain(seen, 10))
+        await settle()
+        seen.append(len(seen))
+        await work
+
+    task = asyncio.create_task(woken())
+
+    await clock.advance(1.0)
+
+    assert seen == [*range(10), 10]
+    assert task.done()
+
+
+async def test_two_clocks_can_advance_at_once() -> None:
+    first, second = ManualClock(), ManualClock()
+
+    await asyncio.gather(first.advance(1.0), second.advance(2.0))
+
+    assert (first.now(), second.now()) == (1.0, 2.0)
+
+
+async def test_one_clock_refuses_two_advances_at_once() -> None:
+    clock = ManualClock()
+    first = asyncio.create_task(clock.advance(1.0))
+    await asyncio.sleep(0)
+
+    with pytest.raises(RuntimeError, match="advance is already running"):
+        await clock.advance(1.0)
+    await first
+    await clock.advance(1.0)
+
+    assert clock.now() == 2.0
+
+
+async def test_a_cancelled_advance_frees_the_clock() -> None:
+    clock = ManualClock()
+    first = asyncio.create_task(clock.advance(1.0))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    await clock.advance(1.0)
+
+    assert clock.now() == 1.0
+
+
+@pytest.mark.parametrize(("step", "steps"), [(0.1, 10), (0.001, 1000)])
+async def test_small_steps_reach_a_deadline_at_a_large_time(step: float, steps: int) -> None:
+    start = 1.7e9
+    clock = ManualClock(start)
+    woken: list[tuple[str, float]] = []
+    task = _sleeper(clock, start + 1.0, woken, "t")
+
+    for _ in range(steps):
+        await clock.advance(step)
+
+    assert woken == [("t", start + 1.0)]
+    assert clock.now() >= start + 1.0
+    await task
+
+
+async def test_the_tolerance_grows_with_the_magnitude_of_the_time() -> None:
+    start = 1.7e9
+    clock = ManualClock(start)
+    woken: list[tuple[str, float]] = []
+    # One representable step above the target: about 2.4e-7 s, as float sums produce.
+    deadline = math.nextafter(start + 1.0, math.inf)
+    task = _sleeper(clock, deadline, woken, "t")
+
+    await clock.advance(1.0)
+
+    assert woken == [("t", deadline)]
+    await task
+
+
+async def test_cancelling_a_middle_sleeper_keeps_the_wake_order() -> None:
+    clock = ManualClock()
+    woken: list[tuple[str, float]] = []
+    # Armed in this order, dropping "2" leaves a broken heap unless it is repaired.
+    tasks = {
+        deadline: _sleeper(clock, float(deadline), woken, str(deadline))
+        for deadline in (1, 2, 4, 5, 3, 6)
+    }
+    await settle()
+
+    tasks[2].cancel()
+    await settle()
+    await clock.advance(10.0)
+
+    assert woken == [("1", 1.0), ("3", 3.0), ("4", 4.0), ("5", 5.0), ("6", 6.0)]
+
+
+async def test_an_advance_cancelled_part_way_leaves_time_where_it_stopped() -> None:
+    clock = ManualClock()
+    advancing: asyncio.Task[None]
+
+    async def cancel_at_one() -> None:
+        await clock.sleep_until(1.0)
+        advancing.cancel()
+
+    canceller = asyncio.create_task(cancel_at_one())
+    advancing = asyncio.create_task(clock.advance(5.0))
+    with pytest.raises(asyncio.CancelledError):
+        await advancing
+    assert clock.now() == 1.0
+
+    await clock.advance(2.0)
+
+    assert clock.now() == 3.0
+    await canceller
+
+
+@pytest.mark.parametrize("start", [math.nan, math.inf])
+def test_the_start_time_must_be_finite(start: float) -> None:
+    with pytest.raises(ValueError, match="start"):
+        ManualClock(start)

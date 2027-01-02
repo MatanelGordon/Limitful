@@ -331,7 +331,7 @@ class AttemptFailed(RetryEvent):
     attempt: int
     error: Exception
     classified_as: OutcomeClass
-    next_delay: float
+    next_delay: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1124,6 +1124,8 @@ _Classifier = Callable[[Exception, RetryContext], OutcomeClass]
 @dataclass(frozen=True, slots=True, init=False)
 class RetryPolicy:
     """Built only by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
+
+    Each attempt runs in its own task with a copy of the caller's context.
 
     A function it returns is an ordinary async function: controllers accept it
     (`controller.wrap(policy(fn))` is the documented usually-wrong order, PY-027).
