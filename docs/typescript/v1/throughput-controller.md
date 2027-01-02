@@ -208,6 +208,10 @@ refused at once with `deadline-unreachable`. A later cancellation, `update()` or
 many jobs are ahead to tell, the call is accepted, and expires in the queue if its
 deadline passes.
 
+With `adaptive`, a policy may lower the limit long enough for a queued call to
+expire. So only the queued calls that cannot expire count against a `startDeadline`,
+each as if the ceiling were in force.
+
 ## Limit concurrency too
 
 ```ts

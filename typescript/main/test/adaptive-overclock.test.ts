@@ -136,6 +136,76 @@ describe("throughput", () => {
     });
   });
 
+  // JO-018: a job ahead that the lowered limit lets expire leaves its credit
+  it("does not refuse a deadline behind a job that cannot start now", async () => {
+    let wanted = 1;
+    const control = manualPolicy({
+      every: milliseconds(200),
+      enterAfter: milliseconds(1),
+    });
+    control.propose = () => set(wanted);
+    const { clock, load, run, starts } = throughputSetup(control.policy, {
+      limit: 2,
+    });
+    load(1);
+    await clock.advance(1_200);
+    load(1);
+    await settle();
+    void run(item(1), within(100));
+    wanted = 2;
+    const call = run(item(2), within(900));
+    await clock.advance(3_000);
+    expect(await call).toMatchObject({ ok: true });
+    expect(starts).toEqual([0, 1_200, 1_600]);
+  });
+
+  // JO-018: the same, if the limit is lowered only after the deadline is set
+  it("does not count on a job ahead that the limit may be lowered for", async () => {
+    let wanted = 2;
+    const control = manualPolicy({
+      every: milliseconds(200),
+      enterAfter: milliseconds(1),
+    });
+    control.propose = () => set(wanted);
+    const { clock, load, run, starts } = throughputSetup(control.policy, {
+      limit: 2,
+    });
+    load(1);
+    await clock.advance(500);
+    load(1);
+    await settle();
+    void run(item(1), within(600));
+    const call = run(item(2), within(900));
+    wanted = 1;
+    await clock.advance(400);
+    wanted = 2;
+    await clock.advance(1_000);
+    expect(await call).toMatchObject({ ok: true });
+    expect(starts).toEqual([0, 500, 1_300]);
+  });
+
+  // JO-018: when jobs ahead may expire, costs must not be packed in one order only
+  it("does not refuse a deadline behind costs that a fair turn packs better", async () => {
+    const { clock, controller, run, starts } = throughputSetup(
+      manualPolicy().policy,
+      { limit: 10, strategy: { type: "fixed-window" } },
+    );
+    const submit = (cost: number, priority = 0) =>
+      void run(item(cost), { cost, priority });
+    submit(10);
+    // Seven starts from the queue make the next turn go to the oldest job.
+    for (const cost of [1, 1, 1, 1, 1, 1, 4]) submit(cost);
+    await clock.advance(1_000);
+    submit(3);
+    submit(6, 1);
+    submit(6, 1);
+    const last = run(item(0), { cost: 4, ...within(2_500) });
+    expect(controller.snapshot().queued).toBe(4);
+    await clock.advance(2_000);
+    expect(await last).toMatchObject({ ok: true });
+    expect(starts.slice(8)).toEqual([2_000, 2_000, 3_000, 3_000]);
+  });
+
   it("does not count work that waits for a stricter quota", async () => {
     const { policy, samples } = manualPolicy({ every: milliseconds(500) });
     const { clock, load } = throughputSetup(policy, {

@@ -70,13 +70,15 @@ export class ThroughputMeter {
     return this.#quota;
   }
 
+  /** Never NaN: a time that cannot be worked out is not one to start at. */
   eligibleAt(cost: number, now: number): number {
-    return Math.max(
+    const at = Math.max(
       this.#strategy.eligibleAt(cost, now),
       this.#quota?.eligibleAt(cost, now) ?? -Infinity,
       this.#pacedUntil,
       this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
     );
+    return Number.isNaN(at) ? Infinity : at;
   }
 
   spend(cost: number, now: number): void {

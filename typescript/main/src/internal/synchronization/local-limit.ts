@@ -141,7 +141,8 @@ export class LocalLimit {
   #reserve(key: string, request: ThroughputClaim, now: number): ClaimDecision {
     this.#follow(request, now);
     const at = this.#meter.reserve(key, request.cost, now);
-    if (at > now) {
+    // Also for a time that cannot be worked out, which is NaN.
+    if (!(at <= now)) {
       if (Number.isFinite(at)) {
         return this.#deny(key, {
           type: "after",

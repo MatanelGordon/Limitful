@@ -317,6 +317,27 @@ describe("a start deadline under the limit across groups", () => {
     task.succeed(4);
     expect((await last).ok).toBe(true);
   });
+
+  // DGC-018, DGC-032: only what is certain to go first counts against a deadline
+  it("is not refused for a turn that calls which expire may bring about", async () => {
+    const { clock, run, task } = setup({
+      configureGroup: () => perSecond(2),
+      globalConcurrency: 1,
+    });
+    void run(call(0));
+    // It goes ahead of the last call only if enough calls start before.
+    void run(call(1), { priority: 0 });
+    for (let id = 2; id < 9; id++) {
+      void run(call(id), { priority: 5, ...within(100) });
+    }
+    const last = run(call(9), { priority: 5, ...within(900) });
+    await clock.advance(200);
+    task.succeed(0);
+    await settle();
+    expect(task.started).toEqual([0, 9]);
+    task.succeed(9);
+    expect((await last).ok).toBe(true);
+  });
 });
 
 /** A small generator, so that a failure can be repeated. */

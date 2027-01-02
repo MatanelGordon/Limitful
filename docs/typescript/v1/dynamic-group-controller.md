@@ -140,7 +140,9 @@ scope can hold up other groups. After a denial, calls that already wait in other
 go first, unless their priority is lower.
 
 When a slot will be free is not known. A call that its own group cannot start before
-its `startDeadline` still fails at once with `deadline-unreachable`.
+its `startDeadline` still fails at once with `deadline-unreachable`. Only the queued
+calls of the group that go first for certain count here: those with the same or a
+higher priority that cannot expire.
 
 ## Errors
 
