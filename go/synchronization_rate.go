@@ -98,13 +98,25 @@ func (r *sharedRate) spend(charge int, now time.Time) rateSpend {
 	r.advance(now)
 	spent := rateSpend{at: now, credits: min(charge, r.most())}
 	if spent.credits < charge {
-		if until := now.Add(r.timeToEarn(float64(charge))); until.After(r.notBefore) {
+		if until := r.paidUntil(charge, now); until.After(r.notBefore) {
 			spent.notBefore, spent.before = until, r.notBefore
 			r.notBefore = until
 		}
 	}
 	r.take(spent.credits, now)
 	return spent
+}
+
+// paidUntil returns until when a charge that cannot be available at once holds
+// back what follows. Under a fixed window that is the end of the whole windows
+// it takes: were the rest of the last one free, it could be spent just before
+// the next one begins, again and again.
+func (r *sharedRate) paidUntil(charge int, now time.Time) time.Time {
+	if r.strategy.Kind() != FixedWindowKind {
+		return now.Add(r.timeToEarn(float64(charge)))
+	}
+	windows := min(int64((charge-1)/r.limit)+1, int64(math.MaxInt64/r.per))
+	return r.start.Add(time.Duration(windows) * r.per)
 }
 
 func (r *sharedRate) take(credits int, now time.Time) {

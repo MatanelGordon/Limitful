@@ -210,6 +210,26 @@ func TestPartOfARate(t *testing.T) {
 	})
 }
 
+// SP-019: under a fixed window a job that costs more than a part holds takes
+// whole windows. Were the rest of the last one free, it could be spent just
+// before the next window begins, again and again.
+func TestPartOfAFixedWindowPaysWithWholeWindows(t *testing.T) {
+	p, clock := newSync(t)
+	scope := partScope(p, "search", 3)
+	claim := func(cost int) limitful.SynchronizationClaim {
+		c := rateClaim(cost, 10)
+		c.Strategy = limitful.FixedWindow()
+		return c
+	}
+	mustClaim(t, scope, claim(5)) // 15 of 10 credits a minute
+	clock.Advance(90 * time.Second)
+	if wait := mustDeny(t, scope, claim(1)); wait != 30*time.Second {
+		t.Errorf("wait %v, want the rest of the second window", wait)
+	}
+	clock.Advance(30 * time.Second)
+	mustClaim(t, scope, claim(1))
+}
+
 // SP-006, SP-008: a claim that comes twice is counted once.
 func TestRepeatedClaimCountsOnce(t *testing.T) {
 	for name, claim := range map[string]func() limitful.SynchronizationClaim{

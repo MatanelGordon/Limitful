@@ -213,7 +213,8 @@ func (s *InMemoryScope) Claim(ctx context.Context, claim SynchronizationClaim) (
 // so that every instance can work. More instances than slots therefore exceed
 // the limit together, by one slot each. A part of a rate is exact in the long
 // run: a start costs its credits once for every instance, and one that costs
-// more than can be available at once starts alone and is paid for with time.
+// more than can be available at once starts alone and is paid for with time. A fixed window pays with
+// whole windows, so that the rate then stays below its part, not above it.
 //
 // The error also matches [ErrInvalidConfig] when divisor is not positive.
 func (s *InMemoryScope) ClaimPart(ctx context.Context, claim SynchronizationClaim, divisor int) (ClaimDecision, error) {
