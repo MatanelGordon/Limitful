@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { findExecutable } from '../../src/exec/lookup.js';
-import { planProcess } from '../../src/exec/plan.js';
+import { forMsysCommandLine, planProcess, planShellCommand } from '../../src/exec/plan.js';
 import type { PlanContext } from '../../src/exec/types.js';
 
 // Pure tests: platform and file system are injected, so the Windows rules run on every OS.
@@ -168,18 +168,26 @@ describe('planProcess: opt-in shell', () => {
     expect(plan).toMatchObject({ kind: 'spawn', file: ps5 });
   });
 
-  it('wraps PowerShell so the program exit code survives, keeping the command verbatim', () => {
+  it('wraps PowerShell so the program exit code survives, carrying the command as data', () => {
+    const command = 'node x.js # note \'quoted\' `tick` "dq"';
     const plan = planProcess(
-      { kind: 'shell', shell: 'powershell', commandLine: 'node x.js # note' },
+      { kind: 'shell', shell: 'powershell', commandLine: command },
       win([], { shellPaths: { powershell: 'C:\\ps5.exe' } }),
     );
     if (plan.kind !== 'spawn') throw new Error('expected a spawn plan');
     expect(plan.args.slice(0, 4)).toEqual(['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
     const script = plan.args[4] ?? '';
-    // Its own line, so a trailing comment cannot swallow the exit-code handling.
-    expect(script.split('\n')).toContain('node x.js # note');
-    expect(script).toContain('$limitfulCode');
-    expect(script.indexOf('node x.js # note')).toBeLessThan(script.indexOf('exit $limitfulCode'));
+    // The user's text travels as base64, so no character in it can break out of the wrapper.
+    expect(script).not.toContain('# note');
+    const encoded = /FromBase64String\('([A-Za-z0-9+/=]*)'\)/.exec(script)?.[1] ?? '';
+    expect(Buffer.from(encoded, 'base64').toString('utf8')).toBe(command);
+    expect(script).toContain('exit $limitfulCode');
+    expect(
+      planProcess(
+        { kind: 'shell', shell: 'powershell', commandLine: 'x'.repeat(30_000) },
+        win([], { shellPaths: { powershell: 'C:\\ps5.exe' } }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 126 });
   });
 
   it('runs cmd with /d /s /c and the line wrapped in quotes, verbatim', () => {
@@ -206,7 +214,7 @@ describe('planProcess: opt-in shell', () => {
     if (plan.kind !== 'spawn') throw new Error('expected a spawn plan');
     expect(plan.env).toMatchObject({ MSYS2_ARG_CONV_EXCL: '*', MSYS_NO_PATHCONV: '1' });
     // A run of n backslashes is sent as 2n-1: MSYS halves them (rounding up) on start.
-    expect(plan.args).toEqual(['-c', "echo '\\\\\\host\\share' a\\b"]);
+    expect(plan.args).toEqual(['-c', " echo '\\\\\\host\\share' a\\b"]);
     const elsewhere = planProcess(
       { kind: 'shell', shell: 'bash', commandLine: 'echo a\\\\b' },
       { platform: 'linux', env: {}, cwd: '/w' },
@@ -305,5 +313,106 @@ describe('planProcess: shell auto', () => {
       env: { ...WIN_ENV, SHELL: '/usr/bin/bash' },
     });
     expect(fileOf(planProcess(spec, ctx))).toBe('C:\\Program Files\\Git\\bin\\bash.exe');
+  });
+});
+
+describe('forMsysCommandLine', () => {
+  it('leaves runs before a double quote and at the end alone, doubles the rest to 2n-1', () => {
+    // The text always starts with a space, so Node quotes it and a trailing run is "before the
+    // closing quote", which the C runtime rules (and MSYS) take literally.
+    expect(forMsysCommandLine('a\\\\\\"b')).toBe(' a\\\\\\"b');
+    expect(forMsysCommandLine('a\\\\')).toBe(' a\\\\');
+    expect(forMsysCommandLine('a\\b')).toBe(' a\\b');
+    expect(forMsysCommandLine('a\\\\b')).toBe(' a\\\\\\b');
+    expect(forMsysCommandLine('a\\\\\\ b')).toBe(' a\\\\\\\\\\ b');
+  });
+});
+
+describe('cmd-backed plans', () => {
+  const cmdFiles = ['C:\\Program Files\\nodejs\\npm.cmd'];
+
+  it('refuses a UNC working directory, which cmd.exe silently replaces with C:\\Windows', () => {
+    const ctx = win(cmdFiles, { cwd: '\\\\server\\share\\dir' });
+    for (const spec of [
+      { kind: 'argv', command: 'npm', args: [] },
+      { kind: 'shell', shell: 'cmd', commandLine: 'dir' },
+    ] as const) {
+      const plan = planProcess(spec, ctx);
+      expect(plan).toMatchObject({ kind: 'error', code: 126 });
+      if (plan.kind === 'error') expect(plan.message).toMatch(/UNC/);
+    }
+    // Other programs and shells do not depend on cmd.exe's current directory.
+    expect(
+      planProcess(
+        { kind: 'argv', command: 'tool', args: [] },
+        win(['C:\\bin\\tool.exe'], { cwd: '\\\\server\\share' }),
+      ).kind,
+    ).toBe('spawn');
+  });
+
+  it('starts cmd.exe from SystemRoot when ComSpec is unset, never from PATH', () => {
+    const withoutComSpec = { ...WIN_ENV, ComSpec: undefined };
+    const planted = 'C:\\evil\\cmd.exe';
+    const ctx = win([...cmdFiles, planted], {
+      env: { ...withoutComSpec, PATH: 'C:\\evil;C:\\Program Files\\nodejs' },
+    });
+    for (const spec of [
+      { kind: 'argv', command: 'npm', args: [] },
+      { kind: 'shell', shell: 'cmd', commandLine: 'dir' },
+    ] as const) {
+      expect(planProcess(spec, ctx)).toMatchObject({
+        kind: 'spawn',
+        file: 'C:\\Windows\\System32\\cmd.exe',
+      });
+    }
+  });
+
+  it('refuses a .cmd whose path holds a paired %name%, which a batch file would expand again', () => {
+    const files = ['C:\\tools%x%\\run.cmd'];
+    const plan = planProcess(
+      { kind: 'argv', command: 'C:\\tools%x%\\run.cmd', args: [] },
+      win(files),
+    );
+    expect(plan).toMatchObject({ kind: 'error', code: 126 });
+    if (plan.kind === 'error') expect(plan.message).toContain('%');
+    const single = planProcess(
+      { kind: 'argv', command: 'C:\\100%\\run.cmd', args: [] },
+      win(['C:\\100%\\run.cmd']),
+    );
+    expect(single.kind).toBe('spawn');
+  });
+});
+
+describe('planShellCommand', () => {
+  it('builds the command with escaped values, for the shell that will run it', () => {
+    const plan = planShellCommand('bash', (esc) => `echo ${esc("it's")}`, {
+      platform: 'linux',
+      env: {},
+      cwd: '/w',
+    });
+    expect(plan).toMatchObject({ kind: 'spawn', file: 'bash', args: ['-c', "echo 'it'\\''s'"] });
+  });
+
+  it('turns a value the shell cannot carry into a 126 failure that names the value', () => {
+    const plan = planShellCommand('cmd', (esc) => `echo ${esc('say "hi"')}`, win([]));
+    expect(plan).toMatchObject({ kind: 'error', code: 126 });
+    if (plan.kind === 'error') expect(plan.message).toContain('say \\"hi\\"');
+  });
+
+  it('resolves auto before escaping, so the values are escaped for the shell that runs them', () => {
+    const plan = planShellCommand('auto', (esc) => `echo ${esc('a b')}`, {
+      platform: 'linux',
+      env: { SHELL: '/bin/bash' },
+      cwd: '/w',
+    });
+    expect(plan).toMatchObject({ kind: 'spawn', file: 'bash', args: ['-c', "echo 'a b'"] });
+  });
+
+  it('applies the platform rules: a carriage return is refused for bash on Windows', () => {
+    const ctx = win([], { shellPaths: { bash: 'C:\\Git\\bin\\bash.exe' } });
+    expect(planShellCommand('bash', (esc) => `echo ${esc('a\rb')}`, ctx)).toMatchObject({
+      kind: 'error',
+      code: 126,
+    });
   });
 });

@@ -41,6 +41,8 @@ export interface SpawnPlan {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
   readonly stdinIsTTY: boolean;
+  /** The command runs under cmd.exe (a `.cmd`/`.bat` target or the cmd shell). */
+  readonly usesCmd: boolean;
   /** For messages only: the program's name as the user wrote it. Never contains env values. */
   readonly display: string;
 }

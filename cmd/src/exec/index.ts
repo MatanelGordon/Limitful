@@ -6,7 +6,7 @@ export { mergeEnv } from './env.js';
 export type { Env } from './env.js';
 export { escapeForShell, ShellEscapeError } from './escape.js';
 export type { EscapableShell } from './escape.js';
-export { planProcess } from './plan.js';
+export { planProcess, planShellCommand } from './plan.js';
 export { printCaptured } from './print.js';
 export type { PrintMeta } from './print.js';
 export { runProcess } from './run.js';

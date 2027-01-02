@@ -62,6 +62,10 @@ const VALUES = [
   '{}',
   '~',
   'line1\nline2',
+  'cr\rhere',
+  'C:\\Program Files\\',
+  'a \\',
+  ' \\',
   // Git Bash rewrites arguments that look like Unix paths unless told not to.
   '/c/foo',
   '--opt=/x',
@@ -81,11 +85,11 @@ const VALUES = [
  * line break. PowerShell 7 and the POSIX shells carry everything.
  */
 const REFUSED: Record<ConcreteShell, readonly string[]> = {
-  bash: [],
-  sh: [],
+  bash: process.platform === 'win32' ? ['cr\rhere'] : [],
+  sh: process.platform === 'win32' ? ['cr\rhere'] : [],
   pwsh: [],
-  powershell: ['say "hi"', ''],
-  cmd: ['say "hi"', 'line1\nline2'],
+  powershell: ['say "hi"', '', 'C:\\Program Files\\', 'a \\', ' \\'],
+  cmd: ['say "hi"', 'line1\nline2', 'cr\rhere'],
 };
 
 /** Each tries to write canary.txt in the working directory if it escapes its quoting. */
@@ -214,6 +218,20 @@ describe.each(['pwsh', 'powershell'] as const)('shell %s exit codes', (shell) =>
     ['an explicit exit wins', () => 'exit 9', 9],
     ['a failing cmdlet alone is 1', () => failingCmdlet, 1],
     ['a trailing comment does not swallow the handling', () => `${exitWith(5)} # note`, 5],
+    [
+      'an earlier error does not hide the program exit code (7)',
+      () => `Write-Error x; ${exitWith(7)}`,
+      7,
+    ],
+    [
+      'an earlier failing cmdlet does not hide it either',
+      () => `${failingCmdlet}; ${exitWith(7)}`,
+      7,
+    ],
+    ['a program with 2>&1 keeps its exit code', () => `${exitWith(7)} 2>&1`, 7],
+    ['a multi-line command uses its last statement', () => `$a = 1\n${exitWith(4)}`, 4],
+    ['an empty command is 0', () => '', 0],
+    ['a throw is 1', () => 'throw "x"', 1],
   ];
   for (const [name, line, code] of cases) {
     maybe(`${name}${note}`, async () => {
@@ -221,6 +239,65 @@ describe.each(['pwsh', 'powershell'] as const)('shell %s exit codes', (shell) =>
       expect(result).toMatchObject({ kind: 'exit', code });
     });
   }
+});
+
+// Git Bash (MSYS) parses its own command line and halves runs of backslashes that are not
+// followed by a double quote; the tool compensates. These matrices run every run length in every
+// position through the real shell, for the command text and for values. Removing the
+// compensation (forMsysCommandLine) makes them fail.
+const RUNS = [0, 1, 2, 3, 4, 5, 6];
+const CONTEXTS: Record<string, (b: string) => string> = {
+  start: (b) => `${b}x`,
+  middle: (b) => `a${b}b`,
+  end: (b) => `a${b}`,
+  beforeSpace: (b) => `a${b} b`,
+  beforeDoubleQuote: (b) => `a${b}"b`,
+  beforeDoubleQuoteAtEnd: (b) => `a${b}"`,
+  beforeSingleQuote: (b) => `a${b}'b`,
+};
+
+describe.each(['bash', 'sh'] as const)('backslash runs through %s', (shell) => {
+  const ready = installed.get(shell) === true;
+  const maybe = ready ? it : it.skip;
+  const note = ready ? '' : ` [skipped: ${shell} is not installed here]`;
+  const run = (line: string) =>
+    runProcess(planProcess({ kind: 'shell', shell, commandLine: line }, contextFor()), {
+      mode: 'capture',
+    });
+
+  maybe(
+    `delivers values with runs of 0..6 backslashes in every position exactly${note}`,
+    async () => {
+      const values = Object.values(CONTEXTS).flatMap((make) =>
+        RUNS.map((n) => make('\\'.repeat(n))),
+      );
+      const result = await run(commandLine(shell, 'argdump.mjs', values));
+      if (result.kind !== 'exit') throw new Error(result.kind);
+      expect(JSON.parse(result.stdout.toString('utf8'))).toEqual(values);
+    },
+  );
+
+  // Unquoted backslashes in the command text are bash syntax: a run of n before a character
+  // leaves floor(n/2), and an odd run escapes that character; at the very end, ceil(n/2).
+  maybe(
+    `keeps runs of backslashes in the command text as bash itself would read them${note}`,
+    async () => {
+      for (const n of RUNS) {
+        const bs = '\\'.repeat(n);
+        const cases: [string, string][] = [
+          [`printf %s a${bs}`, `a${'\\'.repeat(Math.ceil(n / 2))}`],
+          [`printf %s a${bs}b`, `a${'\\'.repeat(Math.floor(n / 2))}b`],
+          [`printf %s ${bs}b`, `${'\\'.repeat(Math.floor(n / 2))}b`],
+        ];
+        if (n % 2 === 0) cases.push([`printf %s a${bs}"b"`, `a${'\\'.repeat(n / 2)}b`]);
+        for (const [line, expected] of cases) {
+          const result = await run(line);
+          if (result.kind !== 'exit') throw new Error(result.kind);
+          expect(result.stdout.toString('utf8'), line).toBe(expected);
+        }
+      }
+    },
+  );
 });
 
 describe('bash on Windows is Git for Windows, not WSL', () => {

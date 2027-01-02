@@ -40,6 +40,17 @@ export function resolveAutoShell(ctx: PlanContext): ConcreteShell {
   return locateShell('pwsh', ctx).kind === 'found' ? 'pwsh' : 'cmd';
 }
 
+/**
+ * The cmd.exe to start: `%ComSpec%`, else the one in `%SystemRoot%\System32`. Never a PATH
+ * lookup, so a cmd.exe planted in a PATH folder is never run.
+ */
+export function cmdExePath(ctx: PlanContext): string {
+  const comSpec = getEnv(ctx.env, 'ComSpec', 'win32');
+  if (comSpec !== undefined && comSpec !== '') return comSpec;
+  const root = getEnv(ctx.env, 'SystemRoot', 'win32') ?? 'C:\\Windows';
+  return path.win32.join(root, 'System32', 'cmd.exe');
+}
+
 export type ShellLocation =
   | { readonly kind: 'found'; readonly file: string }
   | { readonly kind: 'missing'; readonly message: string };
@@ -51,7 +62,7 @@ function locateOnWindows(shell: ConcreteShell, ctx: PlanContext): ShellLocation 
   const lookup = lookupContext(ctx);
   switch (shell) {
     case 'cmd':
-      return found(getEnv(ctx.env, 'ComSpec', 'win32') ?? 'cmd.exe');
+      return found(cmdExePath(ctx));
     case 'powershell': {
       const onPath = findExecutable('powershell', lookup);
       if (onPath !== undefined) return found(onPath);

@@ -31,6 +31,24 @@ describe('escapeForShell', () => {
     expect(escapeForShell('pwsh', 'say "hi"')).toBe('\'say "hi"\'');
   });
 
+  it('refuses, for Windows PowerShell 5.1, a value with a space that ends in a backslash', () => {
+    // 5.1 wraps it in quotes without doubling the backslash, so it swallows the next argument.
+    for (const value of ['C:\\Program Files\\', 'a \\', ' \\', 'a\tb\\', 'a b\\\\']) {
+      expect(() => escapeForShell('powershell', value), value).toThrow(/pwsh/);
+    }
+    expect(escapeForShell('powershell', 'C:\\dir\\')).toBe("'C:\\dir\\'");
+    expect(escapeForShell('pwsh', 'C:\\Program Files\\')).toBe("'C:\\Program Files\\'");
+  });
+
+  it('refuses a carriage return for bash and sh on Windows, where Git Bash drops it', () => {
+    for (const shell of ['bash', 'sh'] as const) {
+      expect(() => escapeForShell(shell, 'a\rb', 'win32')).toThrow(/carriage return/);
+      expect(escapeForShell(shell, 'a\rb', 'linux')).toBe("'a\rb'");
+      expect(escapeForShell(shell, 'a\nb', 'win32')).toBe("'a\nb'");
+    }
+    expect(escapeForShell('pwsh', 'a\rb', 'win32')).toBe("'a\rb'");
+  });
+
   it('cmd quotes like a .cmd argument and neutralises percent signs', () => {
     expect(escapeForShell('cmd', 'a b')).toBe('"a b"');
     expect(escapeForShell('cmd', '%PATH%')).toBe('""^%"PATH"^%""');

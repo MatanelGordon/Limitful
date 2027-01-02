@@ -12,6 +12,7 @@ import type { Readable } from 'node:stream';
 import { createCapture, DEFAULT_MAX_CAPTURE_BYTES, type Capture } from './capture.js';
 import { mergeEnv } from './env.js';
 import { killTree } from './kill.js';
+import { uncProblem } from './plan.js';
 import { createLineSplitter } from './lines.js';
 import type {
   OutputSinks,
@@ -120,6 +121,10 @@ export function runProcess(plan: ProcessPlan, options: RunOptions): Promise<Proc
     });
   }
   const cwd = options.cwd ?? plan.cwd;
+  const unc = plan.usesCmd && plan.platform === 'win32' ? uncProblem(cwd, plan.display) : undefined;
+  if (unc !== undefined) {
+    return Promise.resolve({ kind: 'spawn_error', code: 126, message: unc, interrupted: false });
+  }
   if (!isDirectory(cwd)) {
     return Promise.resolve({
       kind: 'spawn_error',

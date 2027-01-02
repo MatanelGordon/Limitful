@@ -290,12 +290,27 @@ limitful each -j 4 -- npm test {} ::: pkg-a pkg-b
 ```
 
 Some values cannot be passed safely to some Windows programs, and the tool refuses them
-(exit `126`, naming the value) instead of altering them. On Windows, a value containing a
-double quote cannot be passed safely to a `.cmd`/`.bat` program (`npm`, `npx` and most Node tool
-shims) or through `--shell cmd`, because `cmd.exe` reads such arguments twice. Through
-`--shell powershell` (Windows PowerShell 5.1), a double quote or an empty value cannot be passed
-either, because 5.1 drops them before the program starts; use `--shell pwsh`. `.exe` programs,
-`pwsh`, `bash`, and `sh` are unaffected.
+(exit `126`, naming the value) instead of altering them:
+
+- A value containing a double quote cannot be passed to a `.cmd`/`.bat` program (`npm`, `npx` and
+  most Node tool shims) or through `--shell cmd`, because `cmd.exe` reads such arguments twice.
+  A line break is refused there too, and so is a command line over 8000 characters.
+- Through `--shell powershell` (Windows PowerShell 5.1), an empty value, a double quote, or a value
+  with a space that ends in a backslash cannot be passed, because 5.1 alters them before the
+  program starts. Use `--shell pwsh`.
+- Through `--shell bash` or `sh` on Windows (Git Bash), a value containing a carriage return
+  cannot be passed, because Git Bash drops it.
+- A `.cmd`/`.bat` program, or `--shell cmd`, cannot run from a UNC working directory
+  (`\\server\share`): `cmd.exe` would silently run in `C:\Windows`.
+
+`.exe` programs and `pwsh` are unaffected. A `.cmd` script that re-parses its arguments itself (with
+`call`, or by reading `%~1` after special characters) may see `%` and `^` changed; values with `%`
+are passed with caret escaping, and nothing in a value is ever executed.
+
+With `--shell pwsh` or `powershell`, the exit code is the program's own when the last statement of
+the command is a program that failed, `0` when the last statement succeeded, and `1` when a cmdlet
+failed. A function or script block that fails inside reports `0` or `1`, not a program's code;
+use plain program calls as the last statement.
 
 (PowerShell needs `'{}'` quoted because it treats a bare `{}` as a script
 block; this is the one documented quirk, and `limitful` also accepts `@@` for

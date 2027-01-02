@@ -218,6 +218,44 @@ windowsOnly('Windows .cmd targets', () => {
     if (result.kind === 'spawn_error') expect(result.message).toMatch(/too long|8191|limit/i);
   });
 
+  it('never runs an injection payload through a batch file that re-parses with call', async () => {
+    // `call` expands %..% and doubles carets a second time, so a value may come out altered
+    // (documented in the README); what must never happen is that anything in it runs.
+    const dir = tempDir();
+    const node = `"${process.execPath}" "${fixture('argdump.mjs')}"`;
+    const callStar = writeBatch(dir, 'callstar.cmd', `call ${node} %*`);
+    const callSub = writeBatch(dir, 'callsub.cmd', `call :sub %*\r\nexit /b\r\n:sub\r\n${node} %*`);
+    const cwd = tempDir();
+    for (const file of [callStar, callSub]) {
+      for (const safe of ['plain', 'a b', 'a&b', 'a|b', '(x)']) {
+        expect(await argumentsSeen(file, [safe]), safe).toEqual([safe]);
+      }
+      for (const payload of [
+        '^&echo PWNED^>canary.txt^&',
+        '&echo PWNED>canary.txt&',
+        '%COMSPEC% /c echo PWNED>canary.txt',
+        '|echo PWNED>canary.txt',
+        '100%&echo PWNED>canary.txt',
+      ]) {
+        await runProcess(plan({ kind: 'argv', command: file, args: [payload] }), {
+          mode: 'capture',
+          cwd,
+        });
+      }
+    }
+    expect(existsSync(path.join(cwd, 'canary.txt'))).toBe(false);
+  });
+
+  it('refuses a UNC working directory, which cmd.exe would replace with C:\\Windows', async () => {
+    const { star } = batchFiles();
+    const result = await runProcess(plan({ kind: 'argv', command: star, args: ['x'] }), {
+      mode: 'capture',
+      cwd: '\\\\no-such-server\\share\\dir',
+    });
+    expect(result).toMatchObject({ kind: 'spawn_error', code: 126 });
+    if (result.kind === 'spawn_error') expect(result.message).toMatch(/UNC/);
+  });
+
   it('runs a real npm shim (npm is a .cmd) and a local .bin shim', async () => {
     const npm = await runProcess(plan({ kind: 'argv', command: 'npm', args: ['--version'] }), {
       mode: 'capture',

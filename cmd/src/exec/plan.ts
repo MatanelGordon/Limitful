@@ -6,10 +6,11 @@
 // that each argument stays one argument, and a value that cannot be passed faithfully fails the
 // plan instead of being changed (see wincmd.ts).
 
-import { getEnv } from './env.js';
+import { escapeForShell, ShellEscapeError } from './escape.js';
 import { findExecutable } from './lookup.js';
-import { lookupContext, locateShell, resolveAutoShell } from './shells.js';
+import { cmdExePath, lookupContext, locateShell, resolveAutoShell } from './shells.js';
 import { buildCmdCommandLine } from './wincmd.js';
+import type { ShellName } from '../config/types.js';
 import type {
   ConcreteShell,
   PlanContext,
@@ -26,9 +27,16 @@ const tooLong = (what: string, length: number): string =>
   `the ${what} command line is too long for cmd.exe (${String(length)} characters; the limit is 8191). ` +
   'Pass fewer or shorter values, or run an .exe directly';
 
+/** cmd.exe cannot start in a UNC directory: it silently falls back to C:\\Windows. */
+export function uncProblem(cwd: string, command: string): string | undefined {
+  return cwd.startsWith('\\\\')
+    ? `cannot run "${command}": the working directory ${cwd} is a UNC path, which cmd.exe does not support (it would run in C:\\Windows instead); run from a drive letter or a mapped drive`
+    : undefined;
+}
+
 const fail = (code: 126 | 127, message: string): PlanFailure => ({ kind: 'error', code, message });
 
-function base(ctx: PlanContext, display: string) {
+function base(ctx: PlanContext, display: string, usesCmd = false) {
   return {
     kind: 'spawn',
     platform: ctx.platform,
@@ -37,6 +45,7 @@ function base(ctx: PlanContext, display: string) {
       Object.entries(ctx.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
     ),
     stdinIsTTY: ctx.stdinIsTTY ?? process.stdin.isTTY,
+    usesCmd,
     display,
   } as const;
 }
@@ -44,7 +53,7 @@ function base(ctx: PlanContext, display: string) {
 /** A finished `cmd.exe /d /s /c "<line>"` start. `/s` strips exactly the outer quotes. */
 function viaCmd(line: string, cmdFile: string, ctx: PlanContext, display: string): SpawnPlan {
   return {
-    ...base(ctx, display),
+    ...base(ctx, display, true),
     file: cmdFile,
     args: [...CMD_SWITCHES, `"${line}"`],
     windowsVerbatimArguments: true,
@@ -71,8 +80,17 @@ function planDirect(command: string, args: readonly string[], ctx: PlanContext):
     if (line.value.length > CMD_LINE_LIMIT) {
       return fail(126, `cannot run "${command}": ${tooLong('batch file', line.value.length)}`);
     }
-    const cmdFile = getEnv(ctx.env, 'ComSpec', 'win32') ?? 'cmd.exe';
-    return viaCmd(line.value, cmdFile, ctx, command);
+    if (/%[^%]+%/.test(resolved)) {
+      // The batch file reads its own location as %~dp0; a paired %name% in it would be expanded
+      // a second time, so the file would not run where the caller pointed.
+      return fail(
+        126,
+        `cannot run "${command}": its path contains a %name% pair, which cmd.exe would expand again`,
+      );
+    }
+    const unc = uncProblem(ctx.cwd, command);
+    if (unc !== undefined) return fail(126, unc);
+    return viaCmd(line.value, cmdExePath(ctx), ctx, command);
   }
   return { ...base(ctx, command), file: resolved, args, windowsVerbatimArguments: false };
 }
@@ -80,32 +98,63 @@ function planDirect(command: string, args: readonly string[], ctx: PlanContext):
 /**
  * PowerShell ends `-Command` with exit code 1 whenever the last command failed, whatever code a
  * native program returned (Windows PowerShell 5.1 and PowerShell 7 alike). The wrapper hands the
- * program's own code back, so `retry-on` and the exit-code table mean the same in every shell:
+ * program's own code back, so `retry-on` and the exit-code table mean the same in every shell.
+ *
+ * What it reports: the command text runs unchanged, split before its last top-level statement.
  *  - the last statement succeeded: 0 (an earlier program's failure does not count);
- *  - it failed and PowerShell recorded an error (a failing cmdlet): 1;
- *  - it failed without an error record, so it was a program: that program's own code.
+ *  - it failed and added an error record (a failing cmdlet): 1;
+ *  - it failed without adding one, and `$LASTEXITCODE` is set: that program's own code.
+ * Known limits: a function or script block that fails inside reports 0 or 1, never a code;
+ * `$ErrorActionPreference = 'Stop'` and `throw` end the script with 1; a parse error is 1. Plain
+ * native commands as the last statement are the reliable case (as is `--shell pwsh`).
+ *
+ * The text travels as base64, so no character in it can break out of the wrapper.
  * `$LASTEXITCODE` and `$Error` are cleared first so only this command line counts.
  */
 export function withNativeExitCode(commandLine: string): string {
+  const encoded = Buffer.from(commandLine, 'utf8').toString('base64');
   return [
     '$global:LASTEXITCODE = $null',
     '$Error.Clear()',
-    commandLine,
-    '$limitfulOk = $?',
-    '$limitfulCode = $LASTEXITCODE',
+    `$limitfulText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encoded}'))`,
+    '$limitfulTokens = $null',
+    '$limitfulParseErrors = $null',
+    '$limitfulAst = [System.Management.Automation.Language.Parser]::ParseInput($limitfulText, [ref]$limitfulTokens, [ref]$limitfulParseErrors)',
+    '$limitfulStatements = @($limitfulAst.EndBlock.Statements)',
+    '$limitfulSplit = 0',
+    'if (@($limitfulParseErrors).Count -eq 0 -and $limitfulStatements.Count -gt 0) { $limitfulSplit = $limitfulStatements[$limitfulStatements.Count - 1].Extent.StartOffset }',
+    '$limitfulHead = $limitfulText.Substring(0, $limitfulSplit)',
+    '$limitfulLast = $limitfulText.Substring($limitfulSplit)',
+    'if ($limitfulHead.Trim().Length -gt 0) { Invoke-Expression $limitfulHead }',
+    '$limitfulBefore = $null',
+    'if ($Error.Count -gt 0) { $limitfulBefore = $Error[0] }',
+    'Invoke-Expression ($limitfulLast + "`n" + \'$limitfulOk = $?; $limitfulCode = $LASTEXITCODE\')',
+    '$limitfulAfter = $null',
+    'if ($Error.Count -gt 0) { $limitfulAfter = $Error[0] }',
+    // A program's stderr lines (2>&1) become error records of this type; they are not failures of a cmdlet.
+    '$limitfulCmdletFailed = (-not [object]::ReferenceEquals($limitfulBefore, $limitfulAfter)) -and ($limitfulAfter.Exception -isnot [System.Management.Automation.RemoteException])',
     'if ($limitfulOk) { exit 0 }',
-    'if ($null -ne $limitfulCode -and $limitfulCode -ne 0 -and $Error.Count -eq 0) { exit $limitfulCode }',
+    'if (-not $limitfulCmdletFailed -and $null -ne $limitfulCode -and $limitfulCode -ne 0) { exit $limitfulCode }',
     'exit 1',
   ].join('\n');
 }
 
+/** Windows refuses a command line longer than 32767 characters; PowerShell's wrapper adds ~1.4k. */
+const POWERSHELL_SCRIPT_LIMIT = 30_000;
+
 /**
- * Git for Windows' bash halves every run of backslashes it finds in its own command line
- * (rounding up: 2 become 1, 3 become 2), except before a double quote. A run of n is therefore
- * sent as 2n-1, which it turns back into n.
+ * Git for Windows' bash parses its own command line and halves every run of backslashes that is
+ * not followed by a double quote (rounding up: 2 become 1, 3 become 2). A run of n is therefore
+ * sent as 2n-1, which it turns back into n. Runs before a double quote follow the C runtime
+ * rules, as does a run at the very end, so they are left alone. That last part only holds when
+ * Node wraps the text in quotes, which it does when the text contains a space: the leading
+ * space added here guarantees it and is harmless to the shell.
  */
 export function forMsysCommandLine(commandLine: string): string {
-  return commandLine.replace(/\\+(?!")/g, (run) => '\\'.repeat(2 * run.length - 1));
+  const adjusted = commandLine.replace(/(\\+)([\s\S]?)/g, (_match, run: string, next: string) =>
+    next === '"' || next === '' ? run + next : '\\'.repeat(2 * run.length - 1) + next,
+  );
+  return ` ${adjusted}`;
 }
 
 function shellArguments(
@@ -143,13 +192,27 @@ function planShell(
   if (shell === 'cmd' && commandLine.length > CMD_LINE_LIMIT) {
     return fail(126, tooLong('cmd', commandLine.length));
   }
-  const plan = base(ctx, shell);
+  const args = shellArguments(shell, commandLine, ctx.platform === 'win32');
+  if (
+    (shell === 'pwsh' || shell === 'powershell') &&
+    (args[4] ?? '').length > POWERSHELL_SCRIPT_LIMIT
+  ) {
+    return fail(
+      126,
+      `the PowerShell command is too long to pass on a command line (${String(commandLine.length)} characters)`,
+    );
+  }
+  if (shell === 'cmd') {
+    const unc = uncProblem(ctx.cwd, 'cmd');
+    if (unc !== undefined) return fail(126, unc);
+  }
+  const plan = base(ctx, shell, shell === 'cmd');
   const posixOnWindows = ctx.platform === 'win32' && (shell === 'bash' || shell === 'sh');
   return {
     ...plan,
     env: posixOnWindows ? { ...plan.env, ...MSYS_NO_CONVERSION } : plan.env,
     file: location.file,
-    args: shellArguments(shell, commandLine, ctx.platform === 'win32'),
+    args,
     windowsVerbatimArguments: shell === 'cmd',
   };
 }
@@ -159,4 +222,26 @@ export function planProcess(spec: ProcessSpec, ctx: PlanContext): ProcessPlan {
   return spec.kind === 'argv'
     ? planDirect(spec.command, spec.args, ctx)
     : planShell(spec.shell, spec.commandLine, ctx);
+}
+
+/**
+ * Build a shell command from values and plan it, in one step. `compose` receives an `escape`
+ * function for the shell that will really run the command (`auto` is resolved first); a value
+ * that shell cannot carry faithfully becomes the same 126 failure as any other command that
+ * cannot be started, naming the value, instead of an exception.
+ */
+export function planShellCommand(
+  shell: Exclude<ShellName, 'none'>,
+  compose: (escape: (value: string) => string) => string,
+  ctx: PlanContext,
+): ProcessPlan {
+  const concrete: ConcreteShell = shell === 'auto' ? resolveAutoShell(ctx) : shell;
+  try {
+    const commandLine = compose((value) => escapeForShell(concrete, value, ctx.platform));
+    return planProcess({ kind: 'shell', shell: concrete, commandLine }, ctx);
+  } catch (error) {
+    if (error instanceof ShellEscapeError)
+      return fail(126, `cannot run with shell "${concrete}": ${error.message}`);
+    throw error;
+  }
 }
