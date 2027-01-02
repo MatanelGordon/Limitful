@@ -81,11 +81,11 @@ type (
 		GroupedOption
 		DynamicOption
 		WorkerOption
-		BatchOption
 	}
 	// ObservedOption applies to every utility that emits events.
 	ObservedOption interface {
 		CoordinatedOption
+		BatchOption
 		DeferredRetryOption
 		ProbeOption
 	}

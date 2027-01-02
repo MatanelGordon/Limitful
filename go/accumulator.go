@@ -109,8 +109,10 @@ type AsyncAccumulator[I, O any] struct {
 // [WithMaxQueued] items: raise that bound for larger batches.
 //
 // The error matches [ErrInvalidConfig] when an argument or option has an
-// invalid value, or options contradict each other. [WithSynchronization] is
-// refused: to share a limit on batches between instances, pass a synchronized
+// invalid value, or options contradict each other.
+//
+// Items cannot move between instances, so an accumulator does not take
+// [WithSynchronization]. To share a limit on batches, pass a synchronized
 // controller to [WithController].
 func NewAsyncAccumulator[I, O any](
 	batch func(ctx context.Context, items []I) ([]Outcome[O], error),
@@ -181,6 +183,9 @@ func (a *AsyncAccumulator[I, O]) Enqueue(ctx context.Context, input I) (*Receipt
 //
 // When ctx ends first, Flush returns an [*Error] of category [ErrCancelled] and
 // the batches go on. A nil ctx is an [ErrInvalidConfig].
+//
+// Do not call it from the batch function or an observer: it would wait for
+// outcomes that cannot arrive before that function has returned.
 func (a *AsyncAccumulator[I, O]) Flush(ctx context.Context) error { return a.batcher.flush(ctx) }
 
 // Snapshot returns the accumulator's state now.
