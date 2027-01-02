@@ -182,9 +182,21 @@ Creating `db.query` outside the job (`limit.run(fut.instrument(span))`) would
 start its clock before admission and include queueing.
 
 `limitful-telemetry` with its `tracing` feature turns **controller** events into
-`tracing` events under the `limitful` target (`queued_for`, `duration`,
-`outcome`, `reason` as fields); you install the subscriber. Accumulator, probe,
+`tracing` events under the `limitful` target (`queued_for_seconds`,
+`duration_seconds`, `outcome`, `reason` as fields); you install the subscriber.
+The group events of a `DynamicGroupController` are covered too. Accumulator, probe,
 and synchronization events have no adapter entry point yet: write the listener yourself, as below.
+
+- **Durations are numbers.** Every duration is an `f64` of seconds in a field
+  whose name ends in `_seconds`, so a log backend can compare and average it.
+- **Every event is a root event**, recorded outside any span. An event is
+  delivered on the thread that caused it
+  ([delivery guarantees](#delivery-guarantees)), which is often another job's
+  task: when one request's job ends and admits the next, the ending request
+  delivers the other job's `job started`. Recorded in the current span, it
+  would land in the wrong request's trace
+  ([D-092](../../decisions.md#d-092-user-traces-pass-through-cleanly-library-spans-are-targeted)).
+  Find a job's events by `job_id`.
 
 ```rust
 use limitful::{ControllerEvent, RateController};
@@ -194,14 +206,15 @@ pub fn trace_events(limit: &RateController) {
         .subscribe(limitful_telemetry::tracing::controller_listener())
         .detach();
 
-    // The same idea by hand, for the fields you care about:
+    // The same idea by hand, for the fields you care about. `parent: None` makes a root event:
+    // the span entered here may belong to another request.
     limit
         .subscribe(|event| match event {
             ControllerEvent::JobStarted { controller_id, job_id, queued_for, .. } => {
-                tracing::debug!(target: "limitful", %controller_id, %job_id, queued_ms = queued_for.as_millis() as u64, "job started");
+                tracing::debug!(target: "limitful", parent: None, %controller_id, %job_id, queued_for_seconds = queued_for.as_secs_f64(), "job started");
             }
             ControllerEvent::JobRejected { controller_id, reason, .. } => {
-                tracing::warn!(target: "limitful", %controller_id, ?reason, "job rejected");
+                tracing::warn!(target: "limitful", parent: None, %controller_id, ?reason, "job rejected");
             }
             _ => {}
         })
@@ -232,6 +245,8 @@ pub fn export(limit: RateController) -> tokio::task::JoinHandle<()> {
                 _ = every.tick() => limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot()),
             }
         }
+        // A gauge keeps its last value: leave the closed controller's, not what the last tick saw.
+        limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot());
     })
 }
 
@@ -252,7 +267,11 @@ pub fn by_hand(limit: &RateController) -> limitful::Subscription {
 `limitful_jobs_rejected_total{reason}`, `limitful_queue_wait_seconds`,
 `limitful_job_seconds`, gauges `limitful_in_flight`, `limitful_queued`,
 `limitful_effective_concurrency`, each with a `component` label. They cover
-controllers (events) and `RateSnapshot` (gauges) only. Hand-written listeners
+controllers (events) and `RateSnapshot` (gauges) only. A `metrics` gauge keeps
+the value it was last set to, which is why the loop above records once more
+after the controller has closed: `limitful_in_flight` and `limitful_queued` end
+at 0, and `limitful_effective_concurrency` keeps the capacity the controller
+had. Hand-written listeners
 on these pages use your application's own names (`payments.queue_wait_seconds`);
 the `metrics` Prometheus exporter renders the dots as underscores. Portable
 naming conventions are an [open item](../../subsystems/observability.md#open-items).
@@ -261,7 +280,7 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 
 | Function | Signature | What it does |
 | --- | --- | --- |
-| `limitful_telemetry::tracing::controller_listener()` | `-> impl Fn(&ControllerEvent) + Send + Sync + 'static` | One `tracing` event per controller event, target `limitful` |
+| `limitful_telemetry::tracing::controller_listener()` | `-> impl Fn(&ControllerEvent) + Send + Sync + 'static` | One root `tracing` event per controller event, target `limitful` |
 | `limitful_telemetry::metrics::controller_listener(component)` | `(component: &str) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Counters and histograms labelled `component`; the closure owns the label |
 | `limitful_telemetry::metrics::record_rate_snapshot(component, snapshot)` | `(component: &str, snapshot: &RateSnapshot)` | Sets the gauges once; call it on your own schedule |
 | `ControllerMetrics::new(meter)` | `(meter: &opentelemetry::metrics::Meter) -> ControllerMetrics`, then `.attributes(..)`, `.allow_task_names(..)` | Creates the instruments once |

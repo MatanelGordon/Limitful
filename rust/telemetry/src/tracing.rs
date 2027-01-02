@@ -24,33 +24,60 @@
 //! | Controller event | Level | Message | Other fields |
 //! | --- | --- | --- | --- |
 //! | `JobQueued` | `DEBUG` | `job queued` | `queue_depth` |
-//! | `JobStarted` | `DEBUG` | `job started` | `queued_for` |
-//! | `JobFinished` | `DEBUG` | `job finished` | `outcome`, `duration` |
+//! | `JobStarted` | `DEBUG` | `job started` | `queued_for_seconds` |
+//! | `JobFinished` | `DEBUG` | `job finished` | `outcome`, `duration_seconds` |
 //! | `JobRejected` | `WARN` | `job rejected` | `reason` |
 //! | `CallCoalesced` | `DEBUG` | `call coalesced` | `caller_id` |
 //! | `CreditsSpent` | `TRACE` | `credits spent` | `cost`, `remaining` |
-//! | `EligibilityDelayed` | `DEBUG` | `eligibility delayed` | `eligible_in` |
+//! | `EligibilityDelayed` | `DEBUG` | `eligibility delayed` | `eligible_in_seconds` |
 //! | `QuotaAdjusted` | `INFO` | `quota adjusted` | `balance` |
 //! | `ConfigurationUpdated` | `INFO` | `configuration updated` | `from_generation`, `to_generation` |
 //! | `EffectiveConcurrencyChanged` | `INFO` | `effective concurrency changed` | `from`, `to`, `reason` |
+//! | `GroupCreated` | `DEBUG` | `group created` | `group`, `policy` |
+//! | `GroupEvicted` | `DEBUG` | `group evicted` | `group`, `idle_for_seconds` |
+//! | `GroupCapacityReached` | `WARN` | `group capacity reached` | `group`, `active_groups` |
 //! | `ControllerStateChanged` | `INFO` | `controller state changed` | `from`, `to` |
 //! | `Sample` | `TRACE` | `sample` | `queued`, `in_flight` |
 //! | any later variant | `DEBUG` | `controller event` | `event`, the whole event |
 //!
-//! Names and numbers are recorded as strings and integers. Durations
-//! (`queued_for`, `duration`, `eligible_in`) and enums (`outcome`, `reason`,
-//! `from`, `to`) are recorded in their `Debug` form, for example `1.5s` and
-//! `TimedOut { stage: QueueWait }`. An absent `task_name`, `group` or
-//! `remaining` is an absent field.
+//! Names and counts are recorded as strings and integers. A duration is a
+//! number of seconds, as an `f64` in a field whose name ends in `_seconds`, so
+//! that a log backend can compare and average it: `queued_for_seconds = 1.5`.
+//! Enums and the group policy (`outcome`, `reason`, `from`, `to`, `policy`) are
+//! recorded in their `Debug` form, for example `TimedOut { stage: QueueWait }`.
+//! An absent `task_name`, `group` or `remaining` is an absent field.
 //!
 //! A failed job is reported at `DEBUG` like any other: its error went to its
-//! caller, who knows whether it matters.
+//! caller, who knows whether it matters. The group events are those of a
+//! `DynamicGroupController`; a group key is recorded as it is, so keep secrets
+//! out of keys.
+//!
+//! # Spans
+//!
+//! Every event is a root event: it is recorded outside any span, whichever span
+//! is entered where the listener runs. A controller delivers an event on the
+//! thread that caused it, and that is often not the job's own task. When one
+//! request's job ends and the next is admitted, the ending request's task
+//! delivers the other job's `job started`. Recorded in the current span, that
+//! event would show up in the wrong request's trace.
+//!
+//! To find a job's events, filter by `job_id`; `task_name` and `group` are there
+//! too when the job has them. To put something in your own span, do it in your
+//! own code: the work given to `run` is polled inside the caller's span.
 
 use ::tracing::{Level, event};
 use limitful::ControllerEvent;
 
 /// The target of every event this module emits.
 const TARGET: &str = "limitful";
+
+/// Emits one root event under the target. `parent: None` keeps it out of the
+/// span that is entered where the listener runs, which may be another job's.
+macro_rules! emit {
+    ($level:expr, $($fields:tt)+) => {
+        event!(target: TARGET, parent: None, $level, $($fields)+)
+    };
+}
 
 /// A listener that emits one `tracing` event per controller event, under the
 /// `limitful` target.
@@ -75,8 +102,7 @@ fn emit(controller_event: &ControllerEvent) {
             job_id,
             queue_depth,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::DEBUG,
             controller_id = &**controller_id,
             %job_id,
@@ -92,14 +118,13 @@ fn emit(controller_event: &ControllerEvent) {
             job_id,
             queued_for,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::DEBUG,
             controller_id = &**controller_id,
             %job_id,
             task_name = task_name.as_deref(),
             group = group.as_deref(),
-            ?queued_for,
+            queued_for_seconds = queued_for.as_secs_f64(),
             "job started"
         ),
         ControllerEvent::JobFinished {
@@ -110,15 +135,14 @@ fn emit(controller_event: &ControllerEvent) {
             outcome,
             duration,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::DEBUG,
             controller_id = &**controller_id,
             %job_id,
             task_name = task_name.as_deref(),
             group = group.as_deref(),
             ?outcome,
-            ?duration,
+            duration_seconds = duration.as_secs_f64(),
             "job finished"
         ),
         ControllerEvent::JobRejected {
@@ -128,8 +152,7 @@ fn emit(controller_event: &ControllerEvent) {
             job_id,
             reason,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::WARN,
             controller_id = &**controller_id,
             %job_id,
@@ -145,8 +168,7 @@ fn emit(controller_event: &ControllerEvent) {
             job_id,
             caller_id,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::DEBUG,
             controller_id = &**controller_id,
             %job_id,
@@ -160,8 +182,7 @@ fn emit(controller_event: &ControllerEvent) {
             cost,
             remaining,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::TRACE,
             controller_id = &**controller_id,
             cost,
@@ -172,20 +193,18 @@ fn emit(controller_event: &ControllerEvent) {
             controller_id,
             occurred_at,
             until,
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::DEBUG,
             controller_id = &**controller_id,
             // An `Instant` means nothing outside the process; the wait does.
-            eligible_in = ?until.saturating_duration_since(*occurred_at),
+            eligible_in_seconds = until.saturating_duration_since(*occurred_at).as_secs_f64(),
             "eligibility delayed"
         ),
         ControllerEvent::QuotaAdjusted {
             controller_id,
             balance,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::INFO,
             controller_id = &**controller_id,
             balance,
@@ -196,8 +215,7 @@ fn emit(controller_event: &ControllerEvent) {
             from_generation,
             to_generation,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::INFO,
             controller_id = &**controller_id,
             from_generation,
@@ -210,8 +228,7 @@ fn emit(controller_event: &ControllerEvent) {
             to,
             reason,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::INFO,
             controller_id = &**controller_id,
             from,
@@ -219,13 +236,48 @@ fn emit(controller_event: &ControllerEvent) {
             ?reason,
             "effective concurrency changed"
         ),
+        ControllerEvent::GroupCreated {
+            controller_id,
+            group,
+            policy,
+            ..
+        } => emit!(
+            Level::DEBUG,
+            controller_id = &**controller_id,
+            group = group.as_str(),
+            ?policy,
+            "group created"
+        ),
+        ControllerEvent::GroupEvicted {
+            controller_id,
+            group,
+            idle_for,
+            ..
+        } => emit!(
+            Level::DEBUG,
+            controller_id = &**controller_id,
+            group = group.as_str(),
+            idle_for_seconds = idle_for.as_secs_f64(),
+            "group evicted"
+        ),
+        ControllerEvent::GroupCapacityReached {
+            controller_id,
+            group,
+            active_groups,
+            ..
+        } => emit!(
+            Level::WARN,
+            controller_id = &**controller_id,
+            group = group.as_str(),
+            active_groups,
+            "group capacity reached"
+        ),
         ControllerEvent::ControllerStateChanged {
             controller_id,
             from,
             to,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::INFO,
             controller_id = &**controller_id,
             ?from,
@@ -237,8 +289,7 @@ fn emit(controller_event: &ControllerEvent) {
             queued,
             in_flight,
             ..
-        } => event!(
-            target: TARGET,
+        } => emit!(
             Level::TRACE,
             controller_id = &**controller_id,
             queued,
@@ -246,6 +297,6 @@ fn emit(controller_event: &ControllerEvent) {
             "sample"
         ),
         // `ControllerEvent` grows: a variant newer than this crate is still traced.
-        other => event!(target: TARGET, Level::DEBUG, event = ?other, "controller event"),
+        other => emit!(Level::DEBUG, event = ?other, "controller event"),
     }
 }
