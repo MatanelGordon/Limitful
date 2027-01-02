@@ -190,13 +190,15 @@ export class Membership implements RedisHealthcheck {
       }
       this.#hasJoined = true;
       const isRecovering = this.#health === "degraded";
-      this.#announceEvicted(reply.slice(2));
       this.#count(count);
+      this.#announceEvicted(reply.slice(2));
       // Nothing new starts until Redis knows what is running.
       if (isRecovering) this.#recovering = this.#beat;
       await this.#synchronize();
       if (!isRecovering || this.#closed !== undefined) return;
-      this.#changeHealth("healthy", count);
+      // Other processes may not be back yet. So a lower count than before the
+      // outage waits for the next heartbeat.
+      this.#changeHealth("healthy");
       this.#emit({ type: "recovered", instances: this.#instances });
     } catch (cause) {
       this.lost(cause, generation);
@@ -212,10 +214,9 @@ export class Membership implements RedisHealthcheck {
     }
   }
 
-  #changeHealth(health: SynchronizationHealth, count?: number): void {
+  #changeHealth(health: SynchronizationHealth): void {
     this.#health = health;
     this.#generation++;
-    if (count !== undefined) this.#count(count);
     for (const participant of Array.from(this.#participants)) {
       participant.healthChanged();
     }

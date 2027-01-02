@@ -79,10 +79,39 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     return { synchronization, events, scope: synchronization.scope("s") };
   };
 
-  it.each([
-    ["node-redis", nodeRedis],
-    ["ioredis", ioredis],
-  ])("runs every script through %s", async (_, connectTo) => {
+  const nodeRedisCluster = async () => {
+    const cluster = createCluster({ rootNodes: [{ url }] });
+    cluster.on("error", () => undefined);
+    await cluster.connect();
+    cleanups.push(() => cluster.destroy());
+    return createNodeRedisClusterAdapter(cluster);
+  };
+  const ioredisCluster = async () => {
+    const cluster = new Cluster([url]);
+    cleanups.push(() => cluster.disconnect());
+    return createIoredisAdapter(cluster);
+  };
+
+  it.for([
+    { client: "node-redis", connectTo: nodeRedis, isForCluster: false },
+    { client: "ioredis", connectTo: ioredis, isForCluster: false },
+    {
+      client: "node-redis cluster",
+      connectTo: nodeRedisCluster,
+      isForCluster: true,
+    },
+    {
+      client: "ioredis cluster",
+      connectTo: ioredisCluster,
+      isForCluster: true,
+    },
+  ])("runs every script through $client", async (client, { skip }) => {
+    const { connectTo, isForCluster } = client;
+    const isCluster = (await redis.client.info("cluster")).includes(
+      "cluster_enabled:1",
+    );
+    // Only a Redis in cluster mode can be used through a cluster client.
+    if (isForCluster && !isCluster) return skip();
     const prefix = redis.prefix();
     const { scope, synchronization } = start(await connectTo(), prefix);
     const plain = await take(scope, concurrency(1));
@@ -180,10 +209,13 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     expect((await ask(survivor.scope, concurrency(3))).type).toBe("denied");
 
     proxy.cut();
-    await vi.waitFor(async () => {
-      await take(survivor.scope, concurrency(3));
-    }, 20_000);
-    await take(survivor.scope, concurrency(3));
+    // The two leases may end at different times.
+    for (let freed = 0; freed < 2; freed++) {
+      await vi.waitFor(async () => {
+        await take(survivor.scope, concurrency(3));
+      }, 20_000);
+    }
+    expect((await ask(survivor.scope, concurrency(3))).type).toBe("denied");
     await vi.waitFor(() => {
       expect(survivor.events.map(({ type }) => type)).toEqual(["peer-evicted"]);
     }, 10_000);
@@ -239,6 +271,67 @@ describe.skipIf(REDIS_URL === undefined)("several processes on Redis", () => {
     expect(await redis.client.zCard(`${prefix}:claims-of:s`)).toBe(4);
     expect(await takeAll(b.scope, () => concurrency(6))).toHaveLength(2);
     expect(a.events.map(({ type }) => type)).toEqual(["degraded", "recovered"]);
+  });
+
+  // RDS-014, SP-034
+  it("leaves no claim behind when a stalled server catches up", async () => {
+    const prefix = redis.prefix();
+    const proxy = await startProxy(url);
+    cleanups.push(proxy.close);
+    const a = start(await nodeRedis(proxy.url), prefix, {
+      backendTimeout: ms(1_000),
+    });
+    const b = start(await nodeRedis(), prefix);
+    const held = await take(a.scope, concurrency(8));
+    await giveBack(b.scope, await take(b.scope, concurrency(8)));
+    await vi.waitFor(() => {
+      expect(a.scope.snapshot().instances).toBe(2);
+    }, 10_000);
+
+    // These claims reach Redis, but long after their jobs have ended.
+    proxy.stall();
+    const late = await Promise.all(
+      [1, 2, 3].map(async () => take(a.scope, concurrency(8))),
+    );
+    expect(a.scope.snapshot().health).toBe("degraded");
+    for (const claim of late) await giveBack(a.scope, claim);
+
+    proxy.resume();
+    await vi.waitFor(() => {
+      expect(a.scope.snapshot().health).toBe("healthy");
+    }, 15_000);
+    expect(await redis.client.zCard(`${prefix}:claims-of:s`)).toBe(1);
+    expect(await takeAll(b.scope, () => concurrency(8))).toHaveLength(7);
+    await giveBack(a.scope, held);
+    await take(b.scope, concurrency(8));
+  });
+
+  // RDS-014, SP-010
+  it("records what is running again after Redis lost its data", async () => {
+    const prefix = redis.prefix();
+    const processes = [
+      start(await nodeRedis(), prefix),
+      start(await ioredis(), prefix),
+    ];
+    for (const { scope } of processes) {
+      await takeAll(scope, () => concurrency(5), 2);
+    }
+    // Like FLUSHALL, but only what belongs to this test. The members go last,
+    // because a process looks for lost claims once it is no longer one.
+    for (const key of ["claims-of:s", "members"]) {
+      expect(await redis.client.del(`${prefix}:${key}`)).toBe(1);
+    }
+
+    for (const { events } of processes) {
+      await vi.waitFor(() => {
+        expect(events.map(({ type }) => type)).toEqual([
+          "degraded",
+          "recovered",
+        ]);
+      }, 10_000);
+    }
+    const last = item(processes, 1).scope;
+    expect(await takeAll(last, () => concurrency(5))).toHaveLength(1);
   });
 
   it("does not notice that the script cache was flushed", async () => {

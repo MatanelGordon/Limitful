@@ -176,7 +176,7 @@ describe("LooseRedisSynchronization", () => {
   });
 
   // RDS-011, SP-018, SP-011
-  it("keeps its last share during an outage and takes a new one after it", async () => {
+  it("keeps its last share during an outage and until the sample after it", async () => {
     const [a, b] = await joinTwo();
     redis.isDown = true;
     await clock.advance(70_000);
@@ -194,14 +194,36 @@ describe("LooseRedisSynchronization", () => {
       type: "coordinated",
       mode: "loose",
       health: "healthy",
-      instances: 1,
+      instances: 2,
     });
     expect(a.events.map(({ type }) => type)).toEqual([
       "degraded",
       "peer-evicted",
       "recovered",
     ]);
+    expect(await takeAll(a.scope, () => concurrency(6))).toHaveLength(0);
+    await clock.advance(60_000);
     expect(await takeAll(a.scope, () => concurrency(6))).toHaveLength(3);
+    expect(a.scope.snapshot().instances).toBe(1);
+  });
+
+  // RDS-006, RDS-014
+  it("does not take the share of processes that are not back yet", async () => {
+    const all = await join(3);
+    // Redis restarts without its data, and the processes return one by one.
+    redis.isDown = true;
+    await clock.advance(10_000);
+    redis.sets.clear();
+    redis.isDown = false;
+    for (const { adapter } of all) adapter.isDown = true;
+    let running = 0;
+    for (const { adapter, events, scope } of all) {
+      adapter.isDown = false;
+      await clock.advance(1_000);
+      expect(events.at(-1)).toMatchObject({ type: "recovered", instances: 3 });
+      running += (await takeAll(scope, () => concurrency(6))).length;
+    }
+    expect(running).toBe(6);
   });
 
   // SP-021

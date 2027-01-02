@@ -99,6 +99,8 @@ describe("RedisHealthcheck", () => {
     expect(evictions).toEqual([
       expect.objectContaining({
         instanceId: dead.healthcheck.snapshot().instanceId,
+        // Without the one that was removed.
+        instances: 2,
       }),
     ]);
   });
