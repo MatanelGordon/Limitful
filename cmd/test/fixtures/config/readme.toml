@@ -1,0 +1,45 @@
+# limitful.toml (committed; secrets stay in the environment)
+env-file = ".env"
+timeout  = "20m"                   # per attempt, every command
+
+[[sync]]
+id      = "lan"
+backend = "redis"
+url     = "${LAN_REDIS_URL}"
+key     = "team/nightly"
+mode    = "accurate"
+
+[[retry]]
+id       = "patient"
+attempts = 4
+delay    = "2s"
+backoff  = "exponential"
+max-delay = "1m"
+
+[[retry]]
+id       = "quick"
+attempts = 2
+
+[rate-controller]
+concurrency   = 8                  # overall ceiling, across all PCs on "lan"
+rate          = "20/s"
+sync-id       = "lan"
+retry-id      = "patient"
+default-group = "other"
+
+[rate-controller.groups.video]
+match       = ["**/*.mov", "**/*.mp4"]
+concurrency = 2
+retry-id    = "quick"              # this group retries differently
+
+[rate-controller.groups.image]
+match       = ["**/*.jpg", "**/*.png"]
+concurrency = 6
+
+[rate-controller.groups.other]
+concurrency = 2
+
+[async-accumulator]
+watch    = ["src/**/*.ts"]
+window   = "300ms"
+command  = ["tsc", "-p", "."]

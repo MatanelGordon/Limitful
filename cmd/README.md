@@ -388,6 +388,7 @@ extends = "ci"                     # inherit everything from `ci`, then override
 shell   = "pwsh"
 ```
 
+- A profile that is not selected is only checked for its structure (keys and types), never for its values: its `${...}` references are not expanded and its durations and references are not validated.
 - Single tables (`[rate-controller]`, `[async-accumulator]`) merge key by key.
 - `[[retry]]` and `[[sync]]` entries merge **by `id`**: the same id overrides single
   keys, a new id is added.
@@ -474,11 +475,11 @@ fast they start, and optionally per kind of input.
 
 `[rate-controller.groups.<name>]` gives a kind of input its own limit under the
 overall `concurrency` (the library's
-[GroupedRateController](../docs/utilities/grouped-rate-controller.md)).
+[GroupedRateController](../docs/utilities/grouped-rate-controller.md)). A group name uses letters, digits, `_` and `-` only.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `match` | none | Globs tested against the input text (`{}`). `*` is anything except `/`, `**` is anything |
+| `match` | required, unless it is the `default-group` | Globs tested against the input text (`{}`). `*` is anything except `/`, `**` is anything |
 | `concurrency` | required | This group's maximum |
 | `retry-id` | the controller's | Retry this group's jobs differently |
 | `params` | unset | Named values for this group's jobs; override the global `params` of the same name |
@@ -565,10 +566,10 @@ retry-on  = [1, 75]           # only these exit codes are worth retrying
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `id` | required if anything refers to it | Name used by `retry-id` and `--retry-id` |
+| `id` | required if anything refers to it | Name used by `retry-id` and `--retry-id`. Letters, digits, `_` and `-` only (ids and group names appear in environment variable names) |
 | `attempts` | `1` | Total runs per command, first run included |
 | `delay` | unset | Wait before the next attempt |
-| `backoff` | `"fixed"` | `fixed` waits `delay` every time. `exponential` doubles it each attempt and adds random jitter |
+| `backoff` | `"fixed"` | `fixed` waits `delay` every time. `exponential` doubles it each attempt and adds random jitter, and **requires `delay`** to start from |
 | `max-delay` | unset | Upper bound for `exponential` |
 | `retry-on` | any non-zero | Exit codes worth retrying; any other failure is final |
 
@@ -621,7 +622,7 @@ limitful each --from my-inputs.txt -- ./process {}
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `id` | **required**, unique | Name used by `sync-id` and `--sync-id` |
+| `id` | **required**, unique | Name used by `sync-id` and `--sync-id`. Letters, digits, `_` and `-` only (ids and group names appear in environment variable names) |
 | `backend` | required | `"redis"` (the only backend in v1) |
 | `url` | required | Connection string; use `${...}` |
 | `key` | required | Name of the shared limits. Machines with different keys do not affect each other |
@@ -710,8 +711,14 @@ Rules:
   the variable, the key, and the line. It never becomes an empty string.
 - `${NAME}` works the same on bash, PowerShell, and cmd, because the tool
   expands it, not the shell. Nothing needs escaping in the file.
-- `env-file = ".env"` (or a list) loads `KEY=value` files first. Real environment
-  variables win over file values, and later files win over earlier ones.
+- `env-file = ".env"` (or a list) loads `KEY=value` files first (`#` comments,
+  quotes and an `export` prefix are understood; there is no `${...}` inside the
+  file). Real environment variables win over file values, and later files win
+  over earlier ones. A listed file that does not exist is a configuration error.
+  The variables are used for `${...}` injection only; they are **not** added to
+  the environment of the commands that run (only `env` is).
+- A `[[sync]]` that nothing refers to is not expanded strictly: an unset variable
+  in it only produces a warning.
 - `limitful config` shows the *reference* (`${LIMITFUL_REDIS_URL}`), never the
   resolved value, so pasting its output into a chat or issue does not leak a secret.
 
@@ -742,6 +749,18 @@ Highest wins:
 4. The project `limitful.toml`
 5. The per-user `limitful.toml`
 6. Built-in defaults above
+
+Details of the environment layer: a value is converted to the key's type
+(integers, `true`/`false`, comma-separated lists for `watch`, `match`,
+`retry-on` and `env-file`), an empty variable is ignored, and `command` and
+`args` cannot be set this way. Other `LIMITFUL_*` variables are not read.
+`LIMITFUL_PARAM_<NAME>` sets the parameter `<NAME>` (spelled as in the file, else
+in lower case) and ranks above a group's `params`
+([params](#params)). `LIMITFUL_SYNC_<ID>_URL` (with `_KEY`, and optionally
+`_BACKEND`, `_MODE`) creates that sync when `limitful.toml` has none with that
+id; `key` is still required. A profile's own entries and the per-user file's
+profiles are visible from the project file, and the project wins when both
+define the same profile name.
 
 ## Exit codes
 
