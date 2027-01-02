@@ -949,7 +949,7 @@ For the accumulator's whole-batch case, between the two flat-enum shapes:
 `InvalidGroupConfiguration { group, reason }`,
 `BatchFailed { batch_id, error: Arc<E> }` (accumulators only: the whole batch
 failed, and every caller in it receives the same shared error),
-`RetryExhausted { errors }`, and `Task(E)` (your own failure — for an
+`RetryExhausted { errors, ended_by }`, and `Task(E)` (your own failure — for an
 accumulator, this item's own result). Accumulators therefore require
 `E: Send + Sync + 'static` and never `E: Clone`. `is_rejection()` is true exactly for the admission refusals — the
 variants a `JobRejected` event reports (`QueueFull`, `WaitingRoomFull`,
@@ -986,7 +986,7 @@ work is resumed only in the task that awaits its `JobHandle`.
   `E: Clone` off every accumulator. The round-1 shape (Option E) cost every
   real user an `Arc` around their error type — the devil's-advocate review
   (DA-RS-005) argued this and it holds.
-- **Retry needs no second type.** `RetryExhausted { errors: Vec<Error<E>> }`
+- **Retry needs no second type.** `RetryExhausted { errors: Vec<Error<E>>, ended_by: Option<Box<Error<E>>> }`
   keeps every attempt's error in order (D-017), and because it is the same
   `Error<E>`, retry output can be fed back into controllers and matched the
   same way.
@@ -1138,14 +1138,18 @@ retry is a spawned task running the policy. Option D is not shipped;
   `InvalidGroupConfiguration`, and the caller's deadline, which is
   `DeadlineUnreachable` and a missed deadline (below). `ContractViolation` is
   terminal too; D-250 does not list it, and it is a bug in a batch function.
+- A nested `RetryExhausted`, which D-250 lets a classifier opt in, is terminal
+  when one of the failures above ended the inner retry (its `ended_by`): a
+  closed controller and the caller's deadline stay "never overridable" one
+  level up. One that only ran out of attempts may be opted in.
 - `AlreadyQueued` and `UnmatchedGroup` are admission refusals. They are not
   retried by default, and a classifier may opt them in. An earlier text of
   this record kept them terminal because "a retry cannot usefully change any
   of them". That was wrong: a duplicate is accepted as soon as its twin has
   started.
 - A controller reports a missed start deadline as `TimedOut { stage:
-  QueueWait }` (`PreAdmission` in a waiting room), the same error as its own
-  `queue_wait_timeout`. `Retry` tells them apart by time: when the error
+  QueueWait }` wherever the job waited, in the queue or for room in it, the
+  same error as its own `queue_wait_timeout`. `Retry` tells them apart by time: when the error
   arrives and the attempt's deadline (the `at` instant, or the attempt's start
   plus `within`) has passed on the policy's clock, it is the caller's deadline
   and terminal. Before that it is the controller's timeout, which a classifier
@@ -1175,9 +1179,9 @@ before the start. `Retry` sees nothing but the error.
 
 - A declined failure, by the classifier or by the default rule, is returned as
   it is when it is the only failure. After earlier failures the result is
-  `RetryExhausted { errors }` with every error, oldest first, and the declined
-  one last ([RD-009](../../testing.md#retrydecorator-rd); D-017 leaves this
-  open).
+  `RetryExhausted { errors, ended_by: None }` with every error, oldest first,
+  and the declined one last ([RD-009](../../testing.md#retrydecorator-rd);
+  D-017 leaves this open).
 - A cancellation is terminal
   ([D-012](../../decisions.md#d-012-cancellation-is-terminal-during-retry)) and
   always a plain `Cancelled`, whoever cancelled. Its stage is `Executing` once
@@ -1191,13 +1195,22 @@ before the start. `Retry` sees nothing but the error.
 - Any other terminal failure is returned as itself while no attempt may have
   run. After that, one that says its own job never started (`Closed`,
   `DeadlineUnreachable`, a missed deadline, `InvalidJobOptions`,
-  `InvalidGroupConfiguration`) is the last of `RetryExhausted { errors }`.
-  `Error::is_rejection()` on the result is therefore `true` only if no attempt
-  started.
+  `InvalidGroupConfiguration`) is the `ended_by` of
+  `RetryExhausted { errors, ended_by }`. `errors` holds one error per attempt
+  and nothing else, so its length is the number of attempts made
+  ([D-010](../../decisions.md#d-010-the-retry-budget-is-named-attempts-and-includes-the-initial-execution));
+  the message counts those and names `ended_by`, and `source()` is the last
+  attempt's error. `Error::is_rejection()` on the result is therefore `true`
+  only if no attempt started. That holds as far as the attempts' errors tell:
+  an attempt that flattens two controllers and does work of its own between
+  them hides that work behind the inner refusal, which `Retry` cannot see.
+- A `ContractViolation` is returned as itself also after earlier attempts. It
+  is a bug in a batch function, not an exhausted retry, and says by itself
+  that work ran; the earlier errors are then in the events only.
 - An `at` deadline ends retrying between two attempts with
   `DeadlineUnreachable` when the next backoff would end after it, and with
   `TimedOut { stage: PreAdmission }` when the backoff's timer fired late. Both
-  follow the rule above: alone while nothing may have run, last in
+  follow the rule above: alone while nothing may have run, the `ended_by` of
   `RetryExhausted` after that.
 
 An earlier text of this record said that these results are the ones of the
@@ -1222,7 +1235,7 @@ has the whole table.
    `ContractViolation` and a missed deadline.
 5. A terminal failure after an attempt ran. TypeScript: returned as itself,
    `controller-closed` included. Rust: `Closed`, a refusal or a deadline is
-   the last of `RetryExhausted`.
+   the `ended_by` of `RetryExhausted`.
 6. A later attempt cancelled in the queue after work ran. TypeScript:
    `cancelled` with the stage `queued`. Rust: `Cancelled { stage: Executing }`.
 7. The token fires during an attempt that ignores it. TypeScript: answers
@@ -1235,8 +1248,11 @@ has the whole table.
 10. Smaller ones: TypeScript announces `attempt-failed` only, gives
     `retry-exhausted` a `reason` and an attempt count, shows the classifier
     every error so far, uses one job id for all attempts and reports a cancel
-    reason. Rust has none of these, announces how an operation ended, and
-    clamps a random source that leaves its range.
+    reason. Rust has no `reason`, no earlier errors for the classifier and no
+    cancel reason; its attempt count is `errors.len()`, its events carry one
+    `operation_id` for all attempts (TypeScript's `callId`) while each
+    attempt's job gets a new id unless `JobOptions::id` sets one. It announces
+    how an operation ended, and clamps a random source that leaves its range.
 
 The two agree that a cancelled backoff is `Executing` once work ran and
 `PreAdmission` after refusals only, and that a cancellation wins over a
@@ -1301,7 +1317,7 @@ across attempts; `StartDeadline::within` restarts at each submission.
   pushes policy construction to every call site and needs an import to be
   discovered.
 - **Every attempt's error survives.** `Retry` returns
-  `RetryExhausted { errors }` with all attempts (D-017) and stops at once on
+  `RetryExhausted { errors, .. }` with all attempts (D-017) and stops at once on
   cancellation (INV-5). tower's retry layer (Option D) sees only the latest
   error and knows nothing about terminal cancellation.
 - **It composes with everything that returns `Result<T, Error<E>>`**:
@@ -1323,11 +1339,13 @@ across attempts; `StartDeadline::within` restarts at each submission.
   `run_with(JobOptions::new(), |_| ...)`.
 - A caller that matches on a declined failure after a retry
   (`Err(Error::Task(..))`) must also look at the last of
-  `RetryExhausted { errors }`, because that is where it sits when earlier
-  attempts failed. The same holds for `Closed`, a refusal and a deadline once
+  `RetryExhausted { errors, .. }`, because that is where it sits when earlier
+  attempts failed. `Closed`, a refusal and a deadline are in `ended_by` once
   an attempt may have run.
-- `errors` is not one entry per attempt in every case: a deadline that refused
-  the next backoff is an entry of its own at the end.
+- `errors` is one entry per attempt in every case. An earlier shape put the
+  deadline that refused the next backoff at its end, which made the message
+  count an attempt that was never made and hid the real failure from
+  `source()`; `ended_by` was added for it before the first release.
 - A cancelled backoff after a failure that left no trace still reports
   `Executing`. That errs on the side of "the outcome is unknown", because
   `Retry` cannot know which failures of the caller leave no trace.

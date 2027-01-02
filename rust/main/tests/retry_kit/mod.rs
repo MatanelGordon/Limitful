@@ -37,8 +37,19 @@ pub fn failed(n: usize) -> Vec<Outcome> {
 
 /// What `n` failed attempts of [`down`] end in.
 pub fn exhausted(n: usize) -> Outcome {
-    let errors = vec![Error::Task("down"); n];
-    Err(Error::RetryExhausted { errors })
+    Err(all_failed(vec![Error::Task("down"); n]))
+}
+
+/// What an operation returns when its attempts failed with these errors and nothing else ended it.
+pub fn all_failed<E>(errors: Vec<Error<E>>) -> Error<E> {
+    let ended_by = None;
+    Error::RetryExhausted { errors, ended_by }
+}
+
+/// What it returns when `ending` ended it after attempts that failed with these errors.
+pub fn cut_short<E>(errors: Vec<Error<E>>, ending: Error<E>) -> Error<E> {
+    let ended_by = Some(Box::new(ending));
+    Error::RetryExhausted { errors, ended_by }
 }
 
 /// An attempt that fails at once.
@@ -47,19 +58,29 @@ pub async fn down() -> Outcome {
     Err(Error::Task("down"))
 }
 
-/// A hook that writes every event to `events`, a failed attempt as `attempt class next_delay`.
+/// A hook that writes every event to `events` without the operation's id, a failed attempt as
+/// `attempt class next_delay`.
 pub fn noting(
     events: &Log<String>,
 ) -> impl Fn(&RetryEvent<'_, &'static str>) + Send + Sync + 'static {
     let sink = events.clone();
-    move |event| match event {
-        RetryEvent::AttemptFailed {
-            attempt,
-            class,
-            next_delay,
-            ..
-        } => sink.push(format!("{attempt} {class:?} {next_delay:?}")),
-        other => sink.push(format!("{other:?}")),
+    move |event| {
+        sink.push(match *event {
+            RetryEvent::AttemptFailed {
+                attempt,
+                class,
+                next_delay,
+                ..
+            } => format!("{attempt} {class:?} {next_delay:?}"),
+            RetryEvent::Succeeded {
+                attempts, elapsed, ..
+            } => format!("Succeeded {{ attempts: {attempts}, elapsed: {elapsed:?} }}"),
+            RetryEvent::Exhausted {
+                attempts, elapsed, ..
+            } => format!("Exhausted {{ attempts: {attempts}, elapsed: {elapsed:?} }}"),
+            RetryEvent::Stopped { error, .. } => format!("Stopped {{ error: {error:?} }}"),
+            other => format!("{other:?}"),
+        });
     }
 }
 

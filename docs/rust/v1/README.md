@@ -249,9 +249,10 @@ pub async fn run_payments(
         Err(error) if may_have_charged(error) => {
             reconcile.push(order.idempotency_key.clone()); // look it up by key; never charge again blindly
         }
-        Err(error) => match ended_by(error) {
+        Err(error) => match last_failure(error) {
             Error::Task(GatewayError::Declined) => println!("card declined"),
-            other => eprintln!("charge failed: {other}"),
+            // What went wrong last, also when a deadline ended the retrying after it.
+            last => eprintln!("charge failed: {last}"),
         },
     }
 
@@ -270,15 +271,18 @@ fn may_have_charged<E>(error: &Error<E>) -> bool {
         | Error::Cancelled {
             stage: CancelStage::Executing,
         } => true,
-        Error::RetryExhausted { errors } => errors.iter().any(may_have_charged),
+        // What ended a retry early (`ended_by`) never started, so only the attempts count.
+        Error::RetryExhausted { errors, .. } => errors.iter().any(may_have_charged),
         _ => false,
     }
 }
 
-/// The failure that ended a retried call: alone, or the last of `RetryExhausted`.
-fn ended_by<E>(error: &Error<E>) -> &Error<E> {
+/// The failure of the last attempt of a retried call: the error itself, or the last of the
+/// `errors` of `RetryExhausted`. A deadline or a closed controller that cut the retrying short is
+/// not an attempt: it is in `ended_by`.
+fn last_failure<E>(error: &Error<E>) -> &Error<E> {
     match error {
-        Error::RetryExhausted { errors } => errors.last().unwrap_or(error),
+        Error::RetryExhausted { errors, .. } => errors.last().unwrap_or(error),
         other => other,
     }
 }
@@ -426,7 +430,7 @@ name is used as is.
 | Invalid job options | `invalid-call-options` | `InvalidJobOptionsError` | `Error::InvalidJobOptions { reason }` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Closed | `controller-closed` | `CancelledError(Shutdown)` | `Error::Closed` (the contract's `Closed` spelling, used everywhere) | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Task failure | `task-threw` with `cause` | `TaskFailedError(Cause)` | `Error::Task(E)` — your error, typed | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
-| Retry exhausted | `RetryExhaustedError` | aggregated error | `Error::RetryExhausted { errors: Vec<Error<E>> }`, oldest first | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
+| Retry exhausted | `RetryExhaustedError` | aggregated error | `Error::RetryExhausted { errors, ended_by }`: one error per attempt, oldest first, and what ended it early | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Whole-batch failure (accumulators) | — | — | `Error::BatchFailed { batch_id, error: Arc<E> }`; a per-item failure stays `Task(E)` | [RS-005](./decisions.md#rs-005-how-are-outcomes-and-errors-represented) |
 | Overflow | `{ type: "reject" }`, `{ type: "wait", maxWaiting }` | `Overflow` | `Overflow::Reject` (default), `Overflow::Wait { max_waiting }`, `Overflow::UnboundedWait` | [RS-004](./decisions.md#rs-004-how-are-utilities-constructed-and-validated) |
 | Shutdown modes | `close({ mode: "drain" \| "cancel-pending" })` | `StopAsync(mode)`, `DisposeAsync()` | `close(Shutdown::Drain \| Shutdown::CancelPending)`, then `closed().await` | [RS-008](./decisions.md#rs-008-how-do-lifecycle-and-shutdown-work-without-async-drop) |
