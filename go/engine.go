@@ -111,6 +111,7 @@ type engine struct {
 	claim claim // on the domain's ceiling
 	// emptied, if set, is called under the lock when the last job has left.
 	emptied func()
+	active  bool // a job has come since emptied was last called
 }
 
 // newEngine adds an engine to d, whose lock is held unless nobody else has it
@@ -249,6 +250,7 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 		e.settle(j, jobFinished, refusal, now, &fx)
 		return fx, true
 	}
+	e.active = true
 	if e.queue.len == 0 && !e.ceiling.full() && e.gate.check(now, j.cost).ready {
 		e.start(j, now, &fx)
 		return fx, true
@@ -396,7 +398,8 @@ func (e *engine) pump(now time.Time, fx *effects) {
 			e.startFront(j, now, fx)
 		}
 	}
-	if e.emptied != nil && e.empty() {
+	if e.emptied != nil && e.active && e.empty() {
+		e.active = false
 		e.emptied()
 	}
 }

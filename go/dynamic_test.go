@@ -316,6 +316,20 @@ func TestCancelledJobKeepsItsGroup(t *testing.T) {
 	})
 }
 
+// DGC-009: sampling is no work. A group that is sampled more often than its time
+// to live still goes when it has been idle that long.
+func TestSamplingKeepsNoGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sampled := slotsFor(2, limitful.WithSampleInterval(time.Second),
+			limitful.WithSample(func(context.Context, limitful.WorkerSnapshot) (int, error) { return 2, nil }))
+		c := newTenants(t, sampled, time.Minute, 1)
+		wantNil(t, c.For("a").Do(t.Context(), nothing))
+		elapse(time.Minute)
+		wantNil(t, c.For("b").Do(t.Context(), nothing))
+		c.Close(limitful.Drain)
+	})
+}
+
 // DGC-012: a job for a group that is due for eviction keeps it.
 func TestLateJobRevivesItsGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
