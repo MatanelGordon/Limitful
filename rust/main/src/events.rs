@@ -496,13 +496,16 @@ impl<V> Default for Lane<V> {
 
 type Then = Box<dyn FnOnce() + Send>;
 
+/// An event to deliver: its number, and the job that waits for it, if one does.
+type Queued<V> = (u64, V, Option<Arc<dyn Start>>);
+
 impl<V> Lane<V> {
     /// Nothing is queued, held or under way.
     fn is_idle(&self) -> bool {
         self.starts.is_empty() && self.queue.is_empty() && !self.delivering && self.holds == 0
     }
 
-    fn next(&mut self) -> Option<(u64, V, Option<Arc<dyn Start>>)> {
+    fn next(&mut self) -> Option<Queued<V>> {
         let start = self.starts.pop_front();
         let start = start.map(|(number, event, job)| (number, event, Some(job)));
         start.or_else(|| {

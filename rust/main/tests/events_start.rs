@@ -314,9 +314,10 @@ async fn a_call_cancelled_inside_a_listener_is_told_the_stage_of_the_job() {
     for queued in [false, true] {
         let limit = RateController::builder(1).max_queued(1).build().unwrap();
         let load = shared_load(&limit);
-        let held = match queued {
-            true => Some(common::hold(&limit).await),
-            false => None,
+        let held = if queued {
+            Some(common::hold(&limit).await)
+        } else {
+            None
         };
         let told = Arc::new(Mutex::new(None));
         let (again, slot) = (load.clone(), Arc::clone(&told));
