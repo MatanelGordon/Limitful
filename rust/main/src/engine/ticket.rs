@@ -7,7 +7,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::{JobId, error::Refusal};
+use crate::{CancelStage, JobId, error::Refusal};
 
 /// One submitted job, seen from its future.
 ///
@@ -28,6 +28,8 @@ struct Cell {
     /// for that moment itself, and then asks the engine.
     due: Option<Instant>,
     waker: Option<Waker>,
+    /// Where the job was when the engine took it out, if it never started.
+    taken_from: Option<CancelStage>,
 }
 
 /// What the job's future should do next.
@@ -68,6 +70,7 @@ impl Ticket {
                 started: None,
                 due: None,
                 waker: None,
+                taken_from: None,
             }),
         })
     }
@@ -128,6 +131,15 @@ impl Ticket {
                 stage: crate::CancelStage::Executing,
             },
         }
+    }
+
+    /// Notes where a job that never started was when it was taken out.
+    pub(super) fn take_from(&self, stage: CancelStage) {
+        self.lock().taken_from = Some(stage);
+    }
+
+    pub(super) fn taken_from(&self) -> Option<CancelStage> {
+        self.lock().taken_from
     }
 
     /// Moves to `phase` and returns who to wake once the engine is unlocked.

@@ -216,3 +216,51 @@ fn room_for_one() -> RateController {
         .build()
         .unwrap()
 }
+
+// QA-007: a job that the engine took out while it waited for room was never
+// admitted, and its caller hears the stage that the event names
+#[tokio::test]
+async fn a_cancelled_waiter_is_told_it_was_never_admitted() {
+    let limit = room_for_one();
+    let _held = hold(&limit).await;
+    let events = record(&limit);
+    let token = CancellationToken::new();
+    let options = JobOptions::new().id("a").cancellation(token.clone());
+    let load = share(&limit, loader());
+    let mut call = pin!(load.call_with(1, options));
+    assert!(poll!(call.as_mut()).is_pending());
+    token.cancel();
+    // Another job needs the room, so the engine takes the cancelled one out.
+    let mut other = pin!(limit.run(ok()));
+    assert!(poll!(other.as_mut()).is_pending());
+    let stage = CancelStage::PreAdmission;
+    let cause = CancelCause::Caller;
+    assert_eq!(
+        events.outcomes(),
+        [("a".into(), JobOutcome::Cancelled { stage, cause })]
+    );
+    assert_eq!(call.await, Err(Error::Cancelled { stage }));
+}
+
+// RS-021, QA-007: the same when the runtime of a waiting job goes away
+#[test]
+fn a_dropped_runtime_cancels_a_waiting_job_before_admission() {
+    let (gone, stays) = (runtime(false), runtime(false));
+    let limit = room_for_one();
+    let _held = stays.block_on(hold(&limit));
+    let events = record(&limit);
+    let load = share(&limit, loader());
+    let mut first = Box::pin(load.call_with(1, JobOptions::new().id("a")));
+    gone.block_on(async { assert!(poll!(first.as_mut()).is_pending()) });
+    let mut second = Box::pin(load.call(1));
+    stays.block_on(async { assert!(poll!(second.as_mut()).is_pending()) });
+    drop(gone);
+    let stage = CancelStage::PreAdmission;
+    let cause = CancelCause::Caller;
+    assert_eq!(
+        events.outcomes(),
+        [("a".into(), JobOutcome::Cancelled { stage, cause })]
+    );
+    assert_eq!(stays.block_on(second), Err(Error::Cancelled { stage }));
+    drop(first);
+}

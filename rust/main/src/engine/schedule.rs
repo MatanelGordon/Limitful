@@ -640,6 +640,9 @@ impl State {
             }
             Place::Running { .. } => {}
         }
+        if !matches!(job.place, Place::Running { .. }) {
+            job.ticket.take_from(job.place.cancel_stage());
+        }
         if let Some(key) = &job.dedupe {
             self.keys.remove(key);
         }
