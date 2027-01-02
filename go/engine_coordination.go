@@ -2,7 +2,7 @@ package limitful
 
 import (
 	"math"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,7 +14,7 @@ type coordination struct {
 	scope   SynchronizationScope
 	hub     *eventHub
 	engines []*engine
-	first   sync.Once
+	begun   atomic.Bool
 	stop    func() // ends the scope's notifications
 
 	// Guarded by the lock.
@@ -33,8 +33,29 @@ func (e *engine) coordinate(scope SynchronizationScope, template Synchronization
 	return c
 }
 
-// begin reports an outage that is older than the owner's first job.
-func (c *coordination) begin() { c.first.Do(c.look) }
+// begin reports an outage that is older than the owner's first job. It is not a
+// sync.Once: the other callers would wait for the observer, and one that submits
+// a job itself would wait forever.
+func (c *coordination) begin() {
+	if !c.begun.Load() && c.begun.CompareAndSwap(false, true) {
+		c.look()
+	}
+}
+
+// end leaves the scope.
+func (c *coordination) end() {
+	c.guard(c.stop)
+}
+
+// guard calls a function of the scope that returns no error. A panic in it is an
+// event.
+func (c *coordination) guard(call func()) (ok bool) {
+	err := protect(func() error { call(); return nil })
+	if err != nil {
+		c.hub.emit(Event{Kind: Failed, Reason: "synchronization", Err: err})
+	}
+	return err == nil
+}
 
 // changed hears that a denied claim may succeed now, or that the scope's health
 // has changed.
@@ -77,7 +98,11 @@ func (c *coordination) look() {
 		}
 	}()
 	for c.mustLook() {
-		now, phase := c.scope.Snapshot(), Recovered
+		var now ProviderSnapshot
+		if !c.guard(func() { now = c.scope.Snapshot() }) {
+			continue
+		}
+		phase := Recovered
 		switch {
 		case now.Reconciling:
 			phase = Reconciling

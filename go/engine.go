@@ -475,7 +475,7 @@ func (e *engine) canStart(options JobOptions) (time.Time, bool) {
 	defer e.Unlock()
 	now := e.config.clock.Now()
 	late := !options.Deadline.IsZero() && now.After(options.Deadline)
-	return now, !e.closing && !late && e.queue.len == 0 && !e.ceiling.full() && e.check(now, cost).ready
+	return now, !e.closing && !late && e.queue.len == e.queue.claiming.len && !e.ceiling.full() && e.check(now, cost).ready
 }
 
 // causeOf returns the error of an ended context together with its cause.

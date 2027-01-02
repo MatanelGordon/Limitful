@@ -233,12 +233,13 @@ func (c *RateController) finish() {
 		return
 	}
 	defer func() {
+		// Deferred, because the scope is caller code too.
+		defer close(c.done)
+		defer c.hub.close()
 		c.engine.wait()
 		if c.shared != nil {
-			c.shared.stop()
+			c.shared.end()
 		}
-		c.hub.close()
-		close(c.done)
 	}()
 	if c.adaptation != nil {
 		c.adaptation.stop()
