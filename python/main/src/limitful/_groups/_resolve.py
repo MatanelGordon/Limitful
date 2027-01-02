@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import cast
 
-from .._errors import GroupResolutionError, UnmatchedGroupError
+from .._errors import GroupResolutionError, UnmatchedGroupError, describe
 from ._config import Group
 
 
@@ -46,7 +46,9 @@ def static_groups(groups: object, *, default_group: object) -> Mapping[str, Grou
     if not copied:
         raise ValueError("groups must not be empty")
     if default_group is not None and _plain_name(default_group, "default_group") not in copied:
-        raise ValueError(f"default_group {default_group!r} is not one of the groups {list(copied)}")
+        raise ValueError(
+            f"default_group {describe(default_group)} is not one of the groups {list(copied)}"
+        )
     return MappingProxyType(copied)
 
 

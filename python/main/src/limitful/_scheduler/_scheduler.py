@@ -23,6 +23,7 @@ from .._errors import (
     TimedOutError,
     TimeoutStage,
     WaitingRoomFullError,
+    describe,
 )
 from .._events import EventHub, JobOutcome, RejectionReason
 from .._options import ParsedJobOptions, Reject, Wait
@@ -509,7 +510,7 @@ class Scheduler:
             self.on_idle()
         except Exception as error:  # the owner's bug must not disturb the scheduler
             asyncio.get_running_loop().call_exception_handler(
-                {"message": f"on_idle of {self.source!r} raised", "exception": error}
+                {"message": f"on_idle of {describe(self.source)} raised", "exception": error}
             )
 
     def announce_queued(self, job: Job) -> None:

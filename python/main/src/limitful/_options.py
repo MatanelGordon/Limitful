@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal, TypedDict
 
-from ._errors import InvalidJobOptionsError
+from ._errors import InvalidJobOptionsError, describe
 from ._time import duration_seconds
 
 # D-240: the portable queue bounds.
@@ -24,13 +24,15 @@ def require_int(value: object, name: str, *, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an int, got {type(value).__name__}")
     if value < minimum:
-        raise ValueError(f"{name} must be at least {minimum}, got {value}")
+        raise ValueError(f"{name} must be at least {minimum}, got {describe(value)}")
     return value
 
 
 def _require_balance(value: object, name: str, *, minimum: int, capacity: int) -> None:
     if require_int(value, name, minimum=minimum) > capacity:
-        raise ValueError(f"{name} must not exceed the capacity {capacity}, got {value}")
+        raise ValueError(
+            f"{name} must not exceed the capacity {describe(capacity)}, got {describe(value)}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,11 +207,11 @@ class ParsedJobOptions:
 def _job_option(key: str, value: object, *, allow_cost: bool) -> object:
     if key == "id":
         if not isinstance(value, str) or not value:
-            raise ValueError(f"id must be a non-empty string, got {value!r}")
+            raise ValueError(f"id must be a non-empty string, got {describe(value)}")
         return value
     if key == "priority":
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"priority must be an int, got {value!r}")
+            raise ValueError(f"priority must be an int, got {describe(value)}")
         return value
     if key == "deadline":
         return duration_seconds(value, "deadline", allow_zero=True)
@@ -235,7 +237,7 @@ def parse_job_options(
                 if method == "run"
                 else ""
             )
-            raise TypeError(f"{method}() got an unexpected keyword '{key}'{advice}")
+            raise TypeError(f"{method}() got an unexpected keyword {describe(key)}{advice}")
     if not options:
         return ParsedJobOptions()
     parsed: dict[str, object] = {}

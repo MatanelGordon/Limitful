@@ -65,28 +65,63 @@ async def test_cancelling_during_backoff_ends_the_wait(clock: ManualClock) -> No
     assert calls == 1
 
 
-# RD-007: the delay has just ended and the cancellation arrives before the task resumes.
-async def test_cancelling_at_the_instant_the_delay_ends(clock: ManualClock) -> None:
+# RD-007: the delay has just ended, and whichever tick the cancellation then lands on,
+# no attempt starts after it.
+@pytest.mark.parametrize("ticks", range(30))
+async def test_cancelling_at_the_instant_the_delay_ends(ticks: int, clock: ManualClock) -> None:
     calls = 0
+    asked = False
+    late = 0
     task: asyncio.Task[None]
 
     async def fn() -> None:
-        nonlocal calls
+        nonlocal calls, late
         calls += 1
+        late += asked
         raise ConnectionError("down")
 
-    async def cancel_at_ten() -> None:
+    async def cancel_after_ten() -> None:
+        nonlocal asked
         await clock.sleep_until(10.0)
-        task.cancel()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        asked = task.cancel()
 
-    canceller = asyncio.create_task(cancel_at_ten())
+    canceller = asyncio.create_task(cancel_after_ten())
     await settle()  # armed first, so it wakes first at the shared deadline
     task = asyncio.create_task(limitful.retry(delay=10.0, clock=clock).run(fn))
     await clock.advance(10.0)
     await canceller
+    await settle()
 
     assert task.cancelled()
-    assert calls == 1 and clock.pending_timers == 0
+    assert late == 0 and clock.pending_timers == 0
+    if ticks == 0:
+        assert calls == 1
+
+
+# RD-006, RD-007: an attempt's task starts a tick after it is made; a cancellation
+# that lands in between must still stop it.
+@pytest.mark.parametrize("ticks", range(30))
+async def test_no_attempt_starts_after_the_caller_was_cancelled(
+    ticks: int, clock: ManualClock
+) -> None:
+    asked = False
+    late = 0
+
+    async def fn() -> None:
+        nonlocal late
+        late += asked
+        raise ConnectionError("down")
+
+    task = asyncio.create_task(limitful.retry(attempts=100, delay=0, clock=clock).run(fn))
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+    asked = task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert late == 0
 
 
 async def test_a_zero_delay_still_lets_cancellation_in() -> None:
@@ -246,3 +281,42 @@ async def test_a_task_group_failure_inside_is_an_ordinary_failure() -> None:
         await limitful.retry(delay=0).run(fn)
 
     assert calls == 3
+
+
+# RD-006: a hook that cancels the caller delivers that cancellation once, so the
+# caller's own cleanup is not cancelled a second time.
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [(ConnectionError, 1), (ValueError, 3), (ConnectionError, 3)],
+    ids=["exhausted", "not-retried", "before-backoff"],
+)
+async def test_a_cancellation_from_a_hook_is_delivered_once(
+    failure: type[Exception], attempts: int, clock: ManualClock
+) -> None:
+    cleaned = False
+    task: asyncio.Task[None]
+
+    def cancel_the_caller(_: RetryEvent) -> None:
+        task.cancel()
+
+    async def fn() -> None:
+        raise failure("down")
+
+    policy = limitful.retry(
+        attempts=attempts, on=ConnectionError, on_event=cancel_the_caller, clock=clock
+    )
+
+    async def caller() -> None:
+        nonlocal cleaned
+        try:
+            await policy.run(fn)
+        finally:
+            await asyncio.sleep(0)
+            cleaned = True
+
+    task = asyncio.create_task(caller())
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned and task.cancelling() == 1
+    assert clock.pending_timers == 0

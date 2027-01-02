@@ -105,7 +105,12 @@ def test_every_public_class_and_function_is_documented() -> None:
 
 
 def test_testing_helpers_live_in_their_own_module() -> None:
-    assert sorted(limitful.testing.__all__) == ["EventRecorder", "ManualClock", "settle"]
+    assert sorted(limitful.testing.__all__) == [
+        "EventRecorder",
+        "FakeRedisAdapter",
+        "ManualClock",
+        "settle",
+    ]
     assert "ManualClock" not in limitful.__all__
 
 

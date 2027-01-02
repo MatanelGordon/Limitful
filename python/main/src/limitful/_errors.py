@@ -18,12 +18,21 @@ def _restore(cls: type[BaseException], args: tuple[object, ...]) -> BaseExceptio
     return error
 
 
+def describe(value: object) -> str:
+    """`repr(value)` for an error message, or the type's qualified name when that raises."""
+    try:
+        return repr(value)
+    except Exception:
+        # The message is about another failure, which this one must not replace.
+        return type(value).__qualname__
+
+
 def _provenance(source: str | None, job_id: str | None) -> str:
     parts: list[str] = []
     if source is not None:
-        parts.append(f"source={source!r}")
+        parts.append(f"source={describe(source)}")
     if job_id is not None:
-        parts.append(f"job_id={job_id!r}")
+        parts.append(f"job_id={describe(job_id)}")
     return f" ({', '.join(parts)})" if parts else ""
 
 
@@ -118,7 +127,9 @@ class AlreadyQueuedError(RejectedError):
         job_id: str | None = None,
     ) -> None:
         super().__init__(
-            message or f"a job with key {key!r} is already queued", source=source, job_id=job_id
+            message or f"a job with key {describe(key)} is already queued",
+            source=source,
+            job_id=job_id,
         )
         self.key = key
 
@@ -137,7 +148,7 @@ class UnmatchedGroupError(RejectedError):
         job_id: str | None = None,
     ) -> None:
         super().__init__(
-            message or f"no group named {group!r} and no default group",
+            message or f"no group named {describe(group)} and no default group",
             source=source,
             job_id=job_id,
         )
@@ -158,7 +169,7 @@ class GroupResolutionError(LimitfulError):
         job_id: str | None = None,
     ) -> None:
         super().__init__(
-            message or f"could not resolve group {group!r}", source=source, job_id=job_id
+            message or f"could not resolve group {describe(group)}", source=source, job_id=job_id
         )
         self.group = group
 
@@ -178,7 +189,8 @@ class OverweightItemError(RejectedError):
         job_id: str | None = None,
     ) -> None:
         super().__init__(
-            message or f"item weight {weight} exceeds max_batch_weight {max_batch_weight}",
+            message
+            or f"item weight {describe(weight)} exceeds max_batch_weight {describe(max_batch_weight)}",
             source=source,
             job_id=job_id,
         )
@@ -252,7 +264,9 @@ class TaskFailedError(LimitfulError):
         source: str | None = None,
         job_id: str | None = None,
     ) -> None:
-        super().__init__(message or f"the job failed: {cause!r}", source=source, job_id=job_id)
+        super().__init__(
+            message or f"the job failed: {describe(cause)}", source=source, job_id=job_id
+        )
         self.cause = cause
         self.__cause__ = cause
 
