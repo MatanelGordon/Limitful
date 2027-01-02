@@ -7,11 +7,18 @@ from typing import Any
 
 import pytest
 from _core_helpers import Bench, clean_loop, finished, spawn  # noqa: F401
-from _surface_helpers import TICKS, assert_nothing_left, close_within_one_settle, ticks
+from _surface_helpers import (
+    TICKS,
+    assert_nothing_left,
+    close_within_one_settle,
+    task_factory,  # noqa: F401
+    ticks,
+)
 
 from limitful import (
     ControllerClosedError,
     DeadlineUnreachableError,
+    Err,
     InvalidJobOptionsError,
     JobCancelledError,
     JobFinished,
@@ -22,6 +29,7 @@ from limitful import (
     Ok,
     QueueFullError,
     RateController,
+    TaskFailedError,
     TimedOutError,
     Wait,
     WaitingRoomFullError,
@@ -279,7 +287,7 @@ async def test_one_slot_value_is_entered_once(clock: ManualClock) -> None:
     await assert_nothing_left(controller, clock)
 
 
-async def test_an_error_in_the_block_is_the_callers_own_and_frees_the_slot(
+async def test_an_error_in_the_block_propagates_unchanged_and_frees_the_slot(
     clock: ManualClock, recorder: EventRecorder
 ) -> None:
     controller = RateController(1, clock=clock)
@@ -290,14 +298,68 @@ async def test_an_error_in_the_block_is_the_callers_own_and_frees_the_slot(
         async with controller.slot():
             raise failure
 
-    # The block is the caller's code, not a job it submitted: capture leaves it alone.
     with pytest.raises(ValueError) as raised:
-        await capture(use())
+        await use()
 
     assert raised.value is failure
     assert [(event.outcome, event.error) for event in finished(recorder.events)] == [
         ("failed", failure)
     ]
+    await assert_nothing_left(controller, clock)
+
+
+async def test_capture_sees_what_the_block_raised_as_that_jobs_failure(clock: ManualClock) -> None:
+    controller = RateController(1, clock=clock, name="blocks")
+    failure = ValueError("boom")
+
+    async def use() -> None:
+        async with controller.slot(id="mine"):
+            raise failure
+
+    outcome = await capture(use())
+
+    assert isinstance(outcome, Err)
+    assert isinstance(outcome.error, TaskFailedError)
+    assert outcome.error.cause is failure
+    assert (outcome.error.source, outcome.error.job_id) == ("blocks", "mine")
+    await assert_nothing_left(controller, clock)
+
+
+async def test_a_dependencys_refusal_inside_a_block_is_not_read_as_this_controllers(
+    clock: ManualClock,
+) -> None:
+    outer = RateController(1, clock=clock, name="outer")
+    inner = RateController(1, max_queued=1, clock=clock, name="inner")
+    gate = asyncio.Event()
+    holder = spawn(_hold(inner, gate))
+    queued = spawn(_hold(inner, gate))
+    await settle()
+
+    async def use() -> None:
+        async with outer.slot(), inner.slot():
+            pass
+
+    outcome = await capture(use())
+    gate.set()
+    await asyncio.gather(holder, queued)
+
+    assert isinstance(outcome, Err)
+    assert isinstance(outcome.error, TaskFailedError)
+    assert isinstance(outcome.error.cause, QueueFullError)
+    assert (outcome.error.source, outcome.error.cause.source) == ("outer", "inner")
+
+
+async def test_a_blocks_own_refusal_stays_a_refusal_under_capture(clock: ManualClock) -> None:
+    controller = RateController(1, execution_timeout=1.0, clock=clock, name="own")
+    gate = asyncio.Event()
+    block = asyncio.create_task(capture(_hold(controller, gate)))
+    await clock.advance(2.0)
+    gate.set()
+
+    outcome = await block
+
+    assert isinstance(outcome, Err)
+    assert isinstance(outcome.error, TimedOutError)
     await assert_nothing_left(controller, clock)
 
 
@@ -463,6 +525,7 @@ async def test_cancelling_the_caller_interrupts_the_block(
 
 
 @pytest.mark.parametrize("delay", TICKS)
+@pytest.mark.usefixtures("task_factory")
 async def test_cancelling_at_any_tick_around_the_grant_leaks_nothing(delay: int) -> None:
     clock = ManualClock()
     controller = RateController(1, execution_timeout=60.0, queue_wait_timeout=60.0, clock=clock)
@@ -487,6 +550,7 @@ async def test_cancelling_at_any_tick_around_the_grant_leaks_nothing(delay: int)
 
 
 @pytest.mark.parametrize("delay", TICKS)
+@pytest.mark.usefixtures("task_factory")
 async def test_cancelling_at_any_tick_of_a_free_slot_leaks_nothing(delay: int) -> None:
     clock = ManualClock()
     controller = RateController(1, clock=clock)

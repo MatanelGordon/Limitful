@@ -14,6 +14,7 @@ from contextvars import Token
 from types import TracebackType
 
 from .._options import JobInfo, ParsedJobOptions, reset_current_job, set_current_job
+from .._outcomes import mark_job_failure
 from ._jobs import CancelReason, Finished, Job
 from ._scheduler import Scheduler
 
@@ -117,7 +118,10 @@ class CallerSlot:
             scheduler.cancel_running(job, CancelReason.CALLER)
         execution.end(exc)
         # The block's own exception wins; only a block that ended normally hears the timeout.
-        if exc is None and job.cancel_reason is CancelReason.EXECUTION_TIMEOUT:
+        if isinstance(exc, Exception):
+            # It leaves in this frame, so `deliver` never sees it: mark it for `capture` here.
+            mark_job_failure(exc, source=scheduler.source, job_id=job.id)
+        elif exc is None and job.cancel_reason is CancelReason.EXECUTION_TIMEOUT:
             job.deliver(scheduler.source)
 
     def _restore_current_job(self) -> None:

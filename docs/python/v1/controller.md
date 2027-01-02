@@ -204,7 +204,9 @@ The controller never interrupts it, so `execution_timeout` cannot stop it: a
 block that outlasts it keeps its slot until it ends, is reported as
 `JobFinished(outcome="timed-out")`, and then raises
 `TimedOutError(stage="execution")` (an exception the block raised itself is kept
-instead). To stop the block, put `async with asyncio.timeout(...)` inside it. A
+instead). The block is the job: what it raises reaches you unchanged, and inside
+[`capture`](#values-on-request-capture) it is that job's failure,
+`Err(TaskFailedError(cause=...))`. To stop the block, put `async with asyncio.timeout(...)` inside it. A
 job submitted with `run` or `wrap` runs
 in a task the controller owns: cancelling you cancels it too, but you are
 released at once while it unwinds
@@ -314,6 +316,8 @@ What `map` does and does not promise:
   item holds its slot through every backoff. To retry, map the plain function
   with `capture=True` and submit the failed items again in a second `map`
   after a delay.
+- `items` is a synchronous iterable, possibly endless; an async iterable is a
+  `TypeError`.
 - `map` takes a one-argument function; bind the rest with `functools.partial`.
   Use `asyncio.to_thread` for blocking file reads: cancelling it stops the
   *wait*, not a read already running in its thread.

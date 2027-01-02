@@ -8,7 +8,15 @@ several queues uses them too.
 
 import functools
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable, Sequence
+from collections.abc import (
+    AsyncIterable,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Hashable,
+    Iterable,
+    Sequence,
+)
 from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
 
 from .._errors import describe
@@ -112,6 +120,10 @@ class QueueController(ControllerResource):
     ) -> MapScope[I, T]:
         """`ceiling` is the most the controller can hold: the limit on `max_pending`."""
         require_function(fn, "map")
+        # Untyped code can pass one; `iter` would only complain on entering the block.
+        given = cast("object", items)
+        if isinstance(given, AsyncIterable) and not isinstance(given, Iterable):
+            raise TypeError("map() takes an iterable, not an async iterable")
         if not isinstance(capture, bool):
             raise TypeError(f"capture must be a bool, got {type(capture).__name__}")
         return MapScope(

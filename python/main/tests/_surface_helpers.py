@@ -1,13 +1,34 @@
 """Loop ticks and the "nothing is left behind" check for the surface tests."""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+
+import pytest
+import pytest_asyncio
 
 from limitful import RateController
 from limitful.testing import ManualClock, settle
 
 # The ticket's sweep: every loop tick from before the grant to well after it.
 TICKS = range(31)
+
+
+@pytest_asyncio.fixture(params=["lazy", "eager"])
+async def task_factory(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Run a test under the default task factory and again under the eager one (3.12+)."""
+    if request.param == "lazy":
+        yield
+        return
+    eager = getattr(asyncio, "eager_task_factory", None)
+    if eager is None:
+        pytest.skip("eager task factories arrived in Python 3.12")
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(eager)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(previous)
 
 
 async def ticks(count: int) -> None:

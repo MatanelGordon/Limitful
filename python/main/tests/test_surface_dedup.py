@@ -6,7 +6,13 @@ from typing import Any
 
 import pytest
 from _core_helpers import Bench, clean_loop, spawn  # noqa: F401
-from _surface_helpers import TICKS, assert_nothing_left, close_within_one_settle, ticks
+from _surface_helpers import (
+    TICKS,
+    assert_nothing_left,
+    close_within_one_settle,
+    task_factory,  # noqa: F401
+    ticks,
+)
 
 from limitful import (
     AlreadyQueuedError,
@@ -304,6 +310,7 @@ def test_both_duplicate_policies_are_a_configuration_error() -> None:
 
 
 @pytest.mark.parametrize("delay", TICKS)
+@pytest.mark.usefixtures("task_factory")
 async def test_cancelling_at_any_tick_leaves_no_key_behind(delay: int) -> None:
     clock = ManualClock()
     controller = RateController(1, clock=clock)

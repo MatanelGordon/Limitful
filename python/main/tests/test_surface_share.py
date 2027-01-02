@@ -2,11 +2,18 @@
 
 import asyncio
 import itertools
-from collections.abc import Hashable
+from collections.abc import Awaitable, Callable, Hashable
+from typing import Any
 
 import pytest
 from _core_helpers import Bench, clean_loop, finished, spawn  # noqa: F401
-from _surface_helpers import TICKS, assert_nothing_left, close_within_one_settle, ticks
+from _surface_helpers import (
+    TICKS,
+    assert_nothing_left,
+    close_within_one_settle,
+    task_factory,  # noqa: F401
+    ticks,
+)
 
 from limitful import (
     CallCoalesced,
@@ -435,6 +442,7 @@ async def test_capture_of_a_shared_value(clock: ManualClock) -> None:
 
 @pytest.mark.parametrize("leaving", [(0,), (1,), (0, 1)], ids=["first", "second", "both"])
 @pytest.mark.parametrize("delay", TICKS)
+@pytest.mark.usefixtures("task_factory")
 async def test_cancelling_callers_at_any_tick_leaks_nothing(
     delay: int, leaving: tuple[int, ...]
 ) -> None:
@@ -463,3 +471,60 @@ async def test_cancelling_callers_at_any_tick_leaks_nothing(
     assert await wrapped("a") == "a"
     await assert_nothing_left(controller, clock)
     await close_within_one_settle(controller)
+
+
+@pytest.mark.usefixtures("task_factory")
+async def test_callers_who_all_leave_the_waiting_room_take_the_shared_job_with_them(
+    clock: ManualClock,
+) -> None:
+    bench = Bench()
+    controller = RateController(1, max_queued=1, overflow=Wait(max_waiting=1), clock=clock)
+    load = controller.wrap(bench.job, share_job_by=_by_name)
+    others = [spawn(controller.run(bench.job, name)) for name in ("x", "y")]
+    await settle()
+    callers = [spawn(load("a")) for _ in range(2)]
+    await settle()
+
+    callers[0].cancel()
+    await settle()
+    assert controller.snapshot().waiting_for_queue == 1
+    callers[1].cancel()
+    await settle()
+
+    assert all(caller.cancelled() for caller in callers)
+    assert controller.snapshot().waiting_for_queue == 0
+    bench.release("x", "y")
+    await asyncio.gather(*others)
+    assert "a" not in bench.started
+    await assert_nothing_left(controller, clock)
+
+
+@pytest.mark.parametrize("option", ["share_job_by", "deduplicate_by"])
+async def test_a_key_that_cannot_be_made_or_hashed_submits_nothing(
+    option: str, clock: ManualClock, recorder: EventRecorder
+) -> None:
+    bench = Bench()
+    controller = RateController(1, clock=clock)
+    controller.subscribe(recorder)
+    failure = LookupError("no key")
+
+    def broken(name: str) -> Hashable:
+        raise failure
+
+    def unhashable(name: str) -> Any:
+        return [name]
+
+    def wrapped(key_of: Callable[[str], Hashable]) -> Callable[[str], Awaitable[str]]:
+        if option == "share_job_by":
+            return controller.wrap(bench.job, share_job_by=key_of)
+        return controller.wrap(bench.job, deduplicate_by=key_of)
+
+    with pytest.raises(LookupError) as raised:
+        await wrapped(broken)("a")
+    assert raised.value is failure
+    with pytest.raises(TypeError, match="unhashable"):
+        await wrapped(unhashable)("a")
+
+    assert recorder.events == []
+    assert bench.started == []
+    await assert_nothing_left(controller, clock)

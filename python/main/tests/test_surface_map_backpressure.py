@@ -1,7 +1,8 @@
 """`map` against a full queue, and around jobs that timed out but still hold a slot."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+import itertools
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import AbstractAsyncContextManager
 
 import pytest
@@ -256,3 +257,59 @@ async def test_an_item_that_timed_out_waiting_to_enter_stops_the_feed(
     bench.release("x", "y")
     await asyncio.gather(*others)
     await assert_nothing_left(controller, clock)
+
+
+async def test_an_endless_input_is_never_pulled_past_the_window(clock: ManualClock) -> None:
+    controller = RateController(2, clock=clock)
+    pulled = 0
+
+    def forever() -> Iterator[int]:
+        nonlocal pulled
+        while True:
+            pulled += 1
+            yield pulled
+
+    async with controller.map(double, forever(), max_pending=3) as results:
+        for taken in range(1, 50):
+            assert await anext(results) == taken * 2
+            assert pulled == taken + 3
+
+    await assert_nothing_left(controller, clock)
+
+
+async def test_closing_a_generator_around_a_map_cancels_what_the_map_started(
+    clock: ManualClock,
+) -> None:
+    bench = Bench()
+    controller = RateController(2, clock=clock)
+
+    async def job(item: int) -> int:
+        if item:
+            await bench.job(str(item))
+        return item
+
+    async def pages() -> AsyncGenerator[int, None]:
+        async with controller.map(job, itertools.count(), max_pending=4) as results:
+            async for result in results:
+                yield result
+
+    stream = pages()
+    assert await anext(stream) == 0
+    await settle()
+    assert bench.running == 2
+    await stream.aclose()
+    await settle()
+
+    assert sorted(bench.cancelled) == ["1", "2"]
+    assert "3" not in bench.started
+    await assert_nothing_left(controller, clock)
+
+
+async def test_an_async_iterable_is_refused_when_map_is_called(clock: ManualClock) -> None:
+    controller = RateController(1, clock=clock)
+
+    async def numbers() -> AsyncGenerator[int, None]:
+        yield 1
+
+    with pytest.raises(TypeError, match=r"map\(\) takes an iterable, not an async"):
+        controller.map(double, numbers())  # type: ignore[call-overload]  # not a sync iterable

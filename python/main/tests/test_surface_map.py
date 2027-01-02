@@ -12,6 +12,7 @@ from _surface_helpers import (
     assert_nothing_left,
     close_within_one_settle,
     double,
+    task_factory,  # noqa: F401
     ticks,
 )
 
@@ -430,6 +431,7 @@ async def test_abandoned_waiting_submissions_leave_the_waiting_room(clock: Manua
 
 @pytest.mark.parametrize("delay", TICKS)
 @pytest.mark.parametrize("keep_going", [False, True], ids=["raise", "capture"])
+@pytest.mark.usefixtures("task_factory")
 async def test_cancelling_the_consumer_at_any_tick_leaks_nothing(
     delay: int, keep_going: bool
 ) -> None:
