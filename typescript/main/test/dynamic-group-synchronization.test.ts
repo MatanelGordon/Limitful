@@ -438,6 +438,32 @@ describe("eviction of a group with a scope", () => {
     expect(evictions(ofType)).toBe(1);
   });
 
+  // DGC-013: thousands of groups may go at once, and a scope is user code
+  it("asks no scope about its state to remove or close groups", async () => {
+    const { clock, controller, finishAll, ofType, run, scopeOf } =
+      setupShared();
+    let asked = 0;
+    const watch = (key: string): void => {
+      const scope = scopeOf(key);
+      const { snapshot } = scope;
+      scope.snapshot = () => {
+        asked++;
+        return snapshot();
+      };
+    };
+    for (const key of ["a", "b"]) {
+      watch(key);
+      void run(call(1, key));
+      await finishAll();
+      expect(asked).toBeGreaterThan(0);
+      asked = 0;
+      if (key === "a") await clock.advance(TTL);
+    }
+    expect(evictions(ofType)).toBe(1);
+    await controller.close().orThrow();
+    expect(asked).toBe(0);
+  });
+
   // SP-019: a new child would start with a whole local share
   it("waits until the local share is as good as new", async () => {
     const { clock, controller, finishAll, run, scopeOf, task } = setupShared(
