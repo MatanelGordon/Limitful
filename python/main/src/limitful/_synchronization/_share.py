@@ -38,6 +38,16 @@ def reported_share(scope: SynchronizationScope, limit: int) -> int | None:
     return None if own is None else own(limit)
 
 
+def report_watch_failure(scope: SynchronizationScope, error: Exception) -> None:
+    """Tell the application that a scope's changes can no longer be watched."""
+    asyncio.get_running_loop().call_exception_handler(
+        {
+            "message": f"wait_changed() of synchronization scope {scope.name!r} failed",
+            "exception": error,
+        }
+    )
+
+
 class LooseShare:
     """Follow the live instance count and report each change through `apply`."""
 
@@ -57,6 +67,9 @@ class LooseShare:
         self.apply: Callable[[], None] = lambda: None
         self._rate = rate  # the configured limit and period
         self.live_instances = max(1, scope.status().live_instances)
+        # Whether a failed watch was already reported, until the scope recovers.
+        self._watch_reported = False
+        self._healthy = True
         # The count and share last looked at.
         self._seen = (self.live_instances, self._part(rate()[0]))
         # When the last job started and what it cost; then the job it came from
@@ -80,7 +93,11 @@ class LooseShare:
         """Take the scope's count; true if it changed."""
         status = self._scope.status()
         live = max(1, status.live_instances)
-        if status.state != "healthy":
+        healthy = status.state == "healthy"
+        if healthy and not self._healthy:
+            self._watch_reported = False  # a later failure is a new outage
+        self._healthy = healthy
+        if not healthy:
             live = max(live, self.live_instances)  # blind: the share must not grow
         self.live_instances = live
         seen = (live, self._part(self._rate()[0]))
@@ -190,9 +207,13 @@ class LooseShare:
                 if self.refresh():  # a change made before it did
                     self._dispatcher().pump()
                 await waiting
+                self._watch_reported = False
             except ControllerClosedError:
                 return  # the share stays as it was
-            except Exception:  # backed off below; the next look reads the status
+            except Exception as error:  # backed off; the next look reads the status
+                if not self._watch_reported:
+                    self._watch_reported = True
+                    report_watch_failure(self._scope, error)
                 await clock.sleep_until(clock.now() + _BACKOFF)
             finally:
                 waiting.cancel()

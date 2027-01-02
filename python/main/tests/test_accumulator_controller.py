@@ -1,8 +1,11 @@
 """A borrowed controller that gates every batch call."""
 
 import asyncio
+import functools
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
+from types import SimpleNamespace
 from typing import Any, TypeVar, TypeVarTuple
 
 import pytest
@@ -13,7 +16,11 @@ from limitful import (
     BatchStarted,
     Compensation,
     Controller,
+    DynamicGroupController,
     Err,
+    Group,
+    GroupConfig,
+    GroupedRateController,
     JobCancelledError,
     JobFinished,
     JobInfo,
@@ -582,3 +589,83 @@ async def test_batches_do_not_inherit_the_job_that_built_the_accumulator(
         reset_current_job(token)
 
     assert seen == [None]
+
+
+def _grouped() -> GroupedRateController:
+    return GroupedRateController(groups={"a": Group(concurrency=1)}, default_group="a")
+
+
+def _dynamic() -> DynamicGroupController:
+    return DynamicGroupController(
+        configure_group=lambda _key: GroupConfig.rate(1, max_queued=1),
+        idle_time_to_live=1.0,
+        max_active_groups=2,
+    )
+
+
+@pytest.mark.parametrize("build", [_grouped, _dynamic])
+async def test_a_controller_whose_run_needs_a_group_is_refused_at_construction(
+    kind: Kind, build: Callable[[], object]
+) -> None:
+    controller = build()
+
+    with pytest.raises(TypeError) as refused:
+        make(kind, Batch(), clock=ManualClock(), controller=controller)
+
+    assert f"{type(controller).__name__}.run" in str(refused.value)
+    assert "'group'" in str(refused.value)
+
+
+class _NoArguments:
+    name = "no-arguments"
+
+    async def run(self, fn: Callable[[], Awaitable[T]], /) -> T:
+        return await fn()
+
+
+class _OptionalKeywords:
+    name = "optional-keywords"
+
+    async def run(
+        self, fn: Callable[[*Ts], Awaitable[T]], /, *args: *Ts, group: str = "a", **rest: object
+    ) -> T:
+        return await fn(*args)
+
+
+def _chooses_the_group() -> object:
+    grouped = _grouped()
+    return SimpleNamespace(name="chosen", run=partial(grouped.run, group="a"))
+
+
+def _wraps_a_grouped_run() -> object:
+    grouped = _grouped()
+
+    @functools.wraps(grouped.run)
+    async def run(fn: Callable[[], Awaitable[T]], /) -> T:
+        return await grouped.run(fn, group="a")
+
+    return SimpleNamespace(name="wrapped", run=run)
+
+
+def _unreadable_signature() -> object:
+    return SimpleNamespace(name="unreadable", run=min)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_NoArguments, _OptionalKeywords, _chooses_the_group, _wraps_a_grouped_run],
+)
+async def test_a_callers_own_controller_is_accepted_and_runs_the_batch(
+    kind: Kind, build: Callable[[], object]
+) -> None:
+    clock = ManualClock()
+    batch = Batch()
+    acc = make(kind, batch, clock=clock, size=1, controller=build())
+
+    (task,) = await start(acc, "a")
+
+    assert task.result() == "A"
+
+
+async def test_a_run_whose_signature_cannot_be_read_is_accepted(kind: Kind) -> None:
+    make(kind, Batch(), clock=ManualClock(), controller=_unreadable_signature())

@@ -6,12 +6,13 @@ constructors). `_conclude` and `_correlate` decide what each caller receives.
 """
 
 from ._public import AsyncAccumulator, WeightedAsyncAccumulator
-from ._values import AccumulatorSnapshot, AffectedItem, Compensation
+from ._values import AccumulatorSnapshot, AffectedItem, Compensation, Totals
 
 __all__ = [
     "AccumulatorSnapshot",
     "AffectedItem",
     "AsyncAccumulator",
     "Compensation",
+    "Totals",
     "WeightedAsyncAccumulator",
 ]

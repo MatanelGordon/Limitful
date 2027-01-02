@@ -68,6 +68,27 @@ def _require_async(value: object, name: str) -> None:
         raise TypeError(f"{name} must be an async function, got {_task_name(value)}")
 
 
+def _require_borrowable(controller: object) -> None:
+    """Refuse a controller whose `run` a batch cannot call as `run(fn)`."""
+    kind = type(controller).__name__
+    run = getattr(controller, "run", None)
+    if not callable(run):
+        raise TypeError(f"controller must have a run method, got {kind}")
+    try:
+        # Not followed: a caller's `functools.wraps` wrapper may supply what it wraps needs.
+        signature = inspect.signature(run, follow_wrapped=False)
+    except (TypeError, ValueError):
+        return  # nothing to read, so nothing to refuse
+    try:
+        signature.bind(run)  # any one argument stands for `fn`
+    except TypeError as error:
+        raise TypeError(
+            f"controller {kind}.run cannot be called as run(fn), which is how a batch is run "
+            f"({error}): pass a RateController or ThroughputController, or a controller of "
+            "your own whose run(fn) chooses the rest"
+        ) from None
+
+
 def _task_name(batch: object) -> str:
     while isinstance(batch, partial):
         batch = batch.func
@@ -99,8 +120,8 @@ def build_settings(
         _require_plain(key, "key")
     if compensate is not None:
         _require_async(compensate, "compensate")
-    if controller is not None and not callable(getattr(controller, "run", None)):
-        raise TypeError(f"controller must have a run method, got {type(controller).__name__}")
+    if controller is not None:
+        _require_borrowable(controller)
     if mismatch not in ("fail-batch", "fail-missing"):
         raise ValueError(f"mismatch must be 'fail-batch' or 'fail-missing', got {mismatch!r}")
     if key is not None and mismatch != "fail-batch":
