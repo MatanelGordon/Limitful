@@ -295,27 +295,22 @@ impl Start {
         E: Send + Sync + 'static,
     {
         let job = Arc::clone(&publisher.seat.job);
-        let submit = |deadline| {
-            self.admission.clone().admit(Request {
-                options: JobOptions {
-                    id: Some(job.id.clone()),
-                    deadline,
-                    cancellation: Some(job.cancellation.clone()),
-                    ..JobOptions::new()
-                },
-                task_name: self.name.clone(),
-                dedupe: None,
-                callers: Some(Arc::clone(&job.callers)),
-            })
-        };
-        let mut admitted = submit(deadline);
-        if let Err(Error::DeadlineUnreachable) = admitted {
+        let admitted = self.admission.clone().admit(Request {
+            options: JobOptions {
+                id: Some(job.id.clone()),
+                deadline,
+                cancellation: Some(job.cancellation.clone()),
+                ..JobOptions::new()
+            },
+            task_name: self.name.clone(),
+            dedupe: None,
+            callers: Some(Arc::clone(&job.callers)),
+        });
+        // The engine refuses the first caller's deadline alone if others have
+        // joined, and the whole job if not.
+        let refused = matches!(admitted, Err(Error::DeadlineUnreachable));
+        if refused || job.callers.first_turned_away() {
             *first = None;
-            if !publisher.seat.is_taken() {
-                return;
-            }
-            // Others joined meanwhile: their job must not depend on this deadline.
-            admitted = submit(None);
         }
         match admitted {
             Err(refusal) => publisher.publish(Ending::Outcome(Err(refusal.widen()))),
@@ -443,12 +438,6 @@ impl<T, E> Seat<T, E> {
         if last {
             self.job.cancellation.cancel();
         }
-    }
-
-    /// Whether the job still has callers.
-    fn is_taken(&self) -> bool {
-        let jobs = self.jobs.lock();
-        jobs.get(&self.key).is_some_and(|job| self.is(job))
     }
 
     /// Takes the job off the map, so that the next call starts a new one.

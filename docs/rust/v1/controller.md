@@ -383,7 +383,9 @@ impl SettingsService {
   leaves, the job is cancelled. A start that comes after a caller's deadline
   is a timeout for that caller, even when the job runs for the others. A job
   that has already started meets every joining caller's deadline, even one
-  that is already past.
+  that is already past. The shared job's id is the first caller's: when that
+  caller is refused for its deadline while others have joined, no
+  `JobRejected` is emitted, because the job goes on under that id.
 - **A token that has already fired** gives `Cancelled { stage: PreAdmission }`
   and one `JobFinished` event under the caller's id, as for a plain call. The
   caller never attaches.

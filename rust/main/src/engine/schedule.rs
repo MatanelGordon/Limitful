@@ -38,7 +38,7 @@ impl Engine {
         // Time may have passed since the last commit: earlier jobs go first.
         self.advance(state, effects);
 
-        let start_by = options
+        let mut start_by = options
             .deadline
             .and_then(|deadline| deadline.resolve(state.now));
         if let (Some(callers), Some(start_by)) = (&callers, start_by) {
@@ -52,14 +52,19 @@ impl Engine {
                 self.pump(state, effects);
             }
         }
-        let accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
+        let mut accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
+        // The first caller's deadline is its own: others who joined its shared
+        // job do not depend on it, and nothing is announced as refused for it.
+        if matches!(accepted, Err(Error::DeadlineUnreachable))
+            && callers.as_ref().is_some_and(|it| it.turn_first_away())
+        {
+            start_by = None;
+            accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
+        }
         let (cost, timed) = match accepted {
             Ok(accepted) => accepted,
             Err(refusal) => {
-                // An unreachable deadline only sends the first caller of a
-                // shared job away: the job is then submitted once more.
-                let over = !matches!(refusal, Error::DeadlineUnreachable);
-                if let Some(callers) = callers.as_ref().filter(|_| over) {
+                if let Some(callers) = &callers {
                     callers.end();
                 }
                 return Err(self.reject(state, job_id, task_name, refusal));

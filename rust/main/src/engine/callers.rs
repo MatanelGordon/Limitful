@@ -29,6 +29,8 @@ struct Inner {
     patient: usize,
     /// The engine took the job out. Nobody joins it any more.
     over: bool,
+    /// The first caller's deadline was refused while others had joined.
+    first_turned_away: bool,
 }
 
 struct Caller {
@@ -139,6 +141,27 @@ impl Callers {
         } else {
             Wanted::ByNobody
         }
+    }
+
+    /// The first caller's deadline cannot be met. With others attached, that
+    /// caller alone leaves and this returns true: the job is then taken in
+    /// without its deadline. With nobody else, the job is over as it is
+    /// refused, decided at once so that nobody joins in between.
+    pub(super) fn turn_first_away(&self) -> bool {
+        let mut inner = self.lock();
+        if inner.attached.iter().all(|(number, _)| *number == 0) {
+            inner.over = true;
+            return false;
+        }
+        // It attached with a deadline, so it was never among the patient ones.
+        inner.attached.retain(|(number, _)| *number != 0);
+        inner.first_turned_away = true;
+        true
+    }
+
+    /// Whether the first caller was turned away for its deadline.
+    pub(crate) fn first_turned_away(&self) -> bool {
+        self.lock().first_turned_away
     }
 
     /// The engine took the job out, or refused it. Call it before that is
