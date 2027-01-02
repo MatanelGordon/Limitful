@@ -7,7 +7,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak},
+    sync::{
+        Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -42,6 +45,8 @@ pub(super) struct Owner<K> {
     me: Weak<Self>,
     pub(super) config: Config<K>,
     closed: Completion<()>,
+    /// Set when pending work is being cancelled: every child reads it.
+    cancelling: Arc<AtomicBool>,
     registry: RwLock<Registry<K>>,
 }
 
@@ -119,6 +124,7 @@ impl<K: DynamicKey> Owner<K> {
             me: me.clone(),
             config,
             closed,
+            cancelling: Arc::default(),
             registry: RwLock::new(Registry {
                 phase: ControllerState::Created,
                 groups: HashMap::new(),
@@ -246,6 +252,7 @@ impl<K: DynamicKey> Owner<K> {
                     owner.child_closed();
                 }
             }),
+            cancelling: Arc::clone(&self.cancelling),
         };
         let mut settings = blueprint
             .queue
@@ -343,12 +350,22 @@ impl<K: DynamicKey> Owner<K> {
                 }
                 _ => return,
             };
-            registry.enter(&self.config, target, now);
             let engines: Vec<_> = registry
                 .groups
                 .values()
                 .map(|group| Arc::clone(&group.engine))
                 .collect();
+            if target == ControllerState::Cancelling {
+                // The children are told one after the other, and a slot that one
+                // gives back must not start a job in the next. So all of them stop
+                // starting first, and a start that was under way is over, and
+                // announced, before the shutdown is.
+                self.cancelling.store(true, Ordering::SeqCst);
+                for engine in &engines {
+                    engine.settle();
+                }
+            }
+            registry.enter(&self.config, target, now);
             if first {
                 registry.closing = engines.len();
             }

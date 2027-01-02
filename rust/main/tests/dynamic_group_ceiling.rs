@@ -1,0 +1,485 @@
+//! DGC: the global ceiling when many groups, several threads and a shutdown press on it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::{
+    convert::Infallible,
+    future::Future,
+    hint::black_box,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use common::{Log, Meter, PATIENCE, forever, hold_in, ok, record, threads, within, within_on};
+use futures::{FutureExt, future::join_all, poll};
+use limitful::{
+    BoxFuture, CancellationToken, Clock, ControllerEvent, ControllerState, DynamicBuilder,
+    DynamicGroupController, Error, GroupPolicy, JobOptions, ManualClock, Set, Shutdown, Start,
+    ThroughputStrategy, TokioClock,
+};
+use tokio::time::Instant;
+
+const TTL: Duration = Duration::from_secs(60);
+const SECOND: Duration = Duration::from_secs(1);
+
+type Key = &'static str;
+type Job = Pin<Box<dyn Future<Output = Result<(), Error<Infallible>>> + Send>>;
+
+/// One slot and ten queue places for every key.
+fn tenants<K: limitful::DynamicKey>(max_active_groups: usize) -> DynamicBuilder<K, Set, Set> {
+    DynamicGroupController::builder(|_: &K| GroupPolicy::rate(1).max_queued(10))
+        .idle_time_to_live(TTL)
+        .max_active_groups(max_active_groups)
+}
+
+/// A clock that notes how deep the stack is whenever the engine reads it.
+#[derive(Clone)]
+struct Depth {
+    now: Instant,
+    /// The lowest and the highest address of a local variable seen so far.
+    seen: Arc<(AtomicUsize, AtomicUsize)>,
+}
+
+impl Depth {
+    fn new() -> Self {
+        let seen = Arc::new((AtomicUsize::new(usize::MAX), AtomicUsize::new(0)));
+        Self {
+            now: Instant::now(),
+            seen,
+        }
+    }
+
+    fn reset(&self) {
+        self.seen.0.store(usize::MAX, Ordering::SeqCst);
+        self.seen.1.store(0, Ordering::SeqCst);
+    }
+
+    /// How far apart the deepest and the shallowest reading were, in bytes.
+    fn spread(&self) -> usize {
+        let (low, high) = (&self.seen.0, &self.seen.1);
+        high.load(Ordering::SeqCst)
+            .saturating_sub(low.load(Ordering::SeqCst))
+    }
+}
+
+impl Clock for Depth {
+    fn now(&self) -> Instant {
+        let here = 0_u8;
+        let at = std::ptr::from_ref(black_box(&here)).addr();
+        self.seen.0.fetch_min(at, Ordering::SeqCst);
+        self.seen.1.fetch_max(at, Ordering::SeqCst);
+        self.now
+    }
+
+    fn sleep_until(&self, _: Instant) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+// DGC-018, D-186: when one token cancels the waiting work of ten thousand
+// groups, the ceiling passes from group to group in a loop: the stack does not
+// grow with the number of groups
+#[test]
+fn a_mass_cancellation_does_not_nest_by_the_number_of_groups() {
+    const GROUPS: u32 = 10_000;
+    // Room enough for the nesting this test is about, so that it fails an
+    // assertion instead of ending the process.
+    let roomy = thread::Builder::new().stack_size(512 << 20);
+    let spread = within_on(roomy, PATIENCE, || {
+        let depth = Depth::new();
+        let tenants = tenants::<u32>(GROUPS as usize)
+            .global_concurrency(1)
+            .clock(depth.clone())
+            .build()
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let mut jobs: Vec<Job> = (0..GROUPS)
+            .map(|key| {
+                let options = JobOptions::new().cancellation(shutdown.clone());
+                Box::pin(tenants.run_with(key, options, forever())) as Job
+            })
+            .collect();
+        // One runs, and every other group waits for the ceiling.
+        for job in &mut jobs {
+            assert!(job.now_or_never().is_none());
+        }
+        shutdown.cancel();
+        depth.reset();
+        for job in &mut jobs {
+            let ended = job.now_or_never();
+            assert!(matches!(ended, Some(Err(Error::Cancelled { .. }))));
+        }
+        depth.spread()
+    });
+    assert!(spread < 64 << 10, "the stack moved by {spread} bytes");
+}
+
+/// The jobs that started after the controller said it was cancelling.
+fn started_while_cancelling(events: &[ControllerEvent]) -> Vec<String> {
+    let cancelling = |event: &ControllerEvent| matches!(event, ControllerEvent::ControllerStateChanged { to, .. } if *to == ControllerState::Cancelling);
+    events
+        .iter()
+        .skip_while(|event| !cancelling(event))
+        .filter_map(|event| match event {
+            ControllerEvent::JobStarted { job_id, .. } => Some(job_id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Cancels the pending work of six groups behind a ceiling of one. The running
+/// work is dropped as soon as the first queued job is cancelled, which frees the
+/// only slot while most groups have not been told yet.
+fn started_after_cancel_pending(grace: Option<Duration>, drain_first: bool) -> Vec<String> {
+    let tenants = DynamicGroupController::builder(move |_: &u32| {
+        let policy = GroupPolicy::rate(1).max_queued(10);
+        match grace {
+            Some(grace) => policy.graceful_shutdown_period(grace),
+            None => policy,
+        }
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(10)
+    .global_concurrency(1)
+    .clock(ManualClock::new())
+    .build()
+    .unwrap();
+    let events = record(&tenants);
+    let runtime = threads(1);
+    let _inside = runtime.enter();
+    let mut running: Job = Box::pin(tenants.run(0, forever()));
+    assert!((&mut running).now_or_never().is_none());
+    let mut queued: Vec<Job> = (0..6)
+        .map(|key| {
+            let options = JobOptions::new().id(format!("queued-{key}"));
+            Box::pin(tenants.run_with(key, options, forever())) as Job
+        })
+        .collect();
+    for job in &mut queued {
+        assert!(job.now_or_never().is_none());
+    }
+    let running = Mutex::new(Some(running));
+    tenants
+        .subscribe(move |event| {
+            if matches!(event, ControllerEvent::JobFinished { .. }) {
+                let gone = running.lock().unwrap().take();
+                drop(gone);
+            }
+        })
+        .detach();
+    if drain_first {
+        tenants.close(Shutdown::Drain);
+    }
+    tenants.close(Shutdown::CancelPending);
+    for job in &mut queued {
+        let ended = job.now_or_never();
+        assert!(matches!(ended, Some(Err(Error::Cancelled { .. }))));
+    }
+    started_while_cancelling(&events.all())
+}
+
+// DGC-023, D-248: no queued job starts once cancel-pending began, though a
+// global slot frees while the groups are told one after the other
+#[test]
+fn no_queued_job_starts_after_cancel_pending() {
+    let started = within(PATIENCE, || started_after_cancel_pending(None, false));
+    assert!(started.is_empty(), "started during shutdown: {started:?}");
+}
+
+// DGC-023, D-248: the same while running work still has its grace period
+#[test]
+fn no_queued_job_starts_after_cancel_pending_with_a_grace_period() {
+    let hour = Some(SECOND * 3600);
+    let started = within(PATIENCE, move || started_after_cancel_pending(hour, false));
+    assert!(started.is_empty(), "started during shutdown: {started:?}");
+}
+
+// DGC-023, LC-010: the same when a drain is escalated
+#[test]
+fn no_queued_job_starts_after_a_drain_is_escalated() {
+    let started = within(PATIENCE, || started_after_cancel_pending(None, true));
+    assert!(started.is_empty(), "started during shutdown: {started:?}");
+}
+
+fn count(events: &Log<ControllerEvent>, wanted: fn(&ControllerEvent) -> bool) -> usize {
+    events.all().iter().filter(|event| wanted(event)).count()
+}
+
+// DGC-023, D-248: on four threads, with jobs of two hundred groups waiting for
+// four global slots, no job starts once cancel-pending was announced, every
+// job ends and the controller closes
+#[test]
+fn cancel_pending_stops_the_jobs_that_wait_for_the_ceiling() {
+    const GROUPS: u32 = 200;
+    let late = within(PATIENCE, || {
+        threads(4).block_on(async {
+            let mut late = Vec::new();
+            for round in 0..20 {
+                let tenants = tenants::<u32>(GROUPS as usize)
+                    .global_concurrency(4)
+                    .build()
+                    .unwrap();
+                let events = record(&tenants);
+                let jobs: Vec<_> = (0..GROUPS)
+                    .map(|key| tenants.group(key).spawn(forever()))
+                    .collect();
+                let submitted = |events: &Log<ControllerEvent>| {
+                    count(events, |event| {
+                        matches!(event, ControllerEvent::JobStarted { .. })
+                    }) + count(events, |event| {
+                        matches!(event, ControllerEvent::JobQueued { .. })
+                    })
+                };
+                while submitted(&events) < GROUPS as usize {
+                    tokio::task::yield_now().await;
+                }
+                tenants.close(Shutdown::CancelPending);
+                for job in jobs {
+                    assert!(matches!(job.await, Err(Error::Cancelled { .. })));
+                }
+                tenants.closed().await;
+                let started = started_while_cancelling(&events.all());
+                if !started.is_empty() {
+                    late.push((round, started.len()));
+                }
+            }
+            late
+        })
+    });
+    assert!(late.is_empty(), "(round, jobs started late): {late:?}");
+}
+
+/// Runs a hook once, at the next reading after it was armed.
+#[derive(Clone, Default)]
+struct Hooked(Arc<Mutex<Option<Hook>>>);
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+impl Clock for Hooked {
+    fn now(&self) -> Instant {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        TokioClock.now()
+    }
+
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        TokioClock.sleep_until(until)
+    }
+}
+
+/// One slot for all groups together, and group "a" reads `clock`.
+fn one_slot_and_a_clock_for_a(clock: &Hooked) -> DynamicGroupController<Key> {
+    let for_a = clock.clone();
+    DynamicGroupController::builder(move |key: &Key| -> GroupPolicy {
+        let policy = GroupPolicy::rate(1).max_queued(5);
+        if *key == "a" {
+            policy.clock(for_a.clone()).into()
+        } else {
+            policy.into()
+        }
+    })
+    .idle_time_to_live(TTL)
+    .max_active_groups(4)
+    .global_concurrency(1)
+    .build()
+    .unwrap()
+}
+
+// D-186 (GRC-007): a job submitted at the very moment the ceiling passes a
+// freed slot on does not overtake the job that waited for it. The hook stands
+// for another thread that submits just then.
+#[tokio::test]
+async fn a_newcomer_never_overtakes_a_job_that_waits_for_the_ceiling() {
+    let clock = Hooked::default();
+    let tenants = one_slot_and_a_clock_for_a(&clock);
+    let held = hold_in(&tenants.group("x")).await;
+    let order = Log::default();
+    let submit = |key: Key| {
+        let (tenants, order) = (tenants.clone(), order.clone());
+        move || {
+            tenants.group(key).spawn(async move {
+                order.push(key);
+                ok().await
+            })
+        }
+    };
+    let oldest = submit("a")();
+    let newcomer = submit("b");
+    let second = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&second);
+    *clock.0.lock().unwrap() = Some(Box::new(move || {
+        *slot.lock().unwrap() = Some(newcomer());
+    }));
+    held.finish(()).await;
+    oldest.await.unwrap();
+    let second = second.lock().unwrap().take().expect("the hook ran");
+    second.await.unwrap();
+    assert_eq!(order.all(), ["a", "b"]);
+}
+
+// DGC-018: a clock that panics while the ceiling passes a slot on does not
+// stop the ceiling: the next change passes the slot on again
+#[test]
+fn a_panicking_clock_does_not_stop_the_ceiling() {
+    let clock = Hooked::default();
+    let tenants = one_slot_and_a_clock_for_a(&clock);
+    let waiting = |key: Key| {
+        let mut job: Job = Box::pin(tenants.run(key, ok()));
+        assert!((&mut job).now_or_never().is_none());
+        job
+    };
+    let mut running: Job = Box::pin(tenants.run("x", forever()));
+    assert!((&mut running).now_or_never().is_none());
+    let (_oldest, younger) = (waiting("a"), waiting("y"));
+
+    *clock.0.lock().unwrap() = Some(Box::new(|| panic!("the clock fails on purpose")));
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| drop(running)));
+    assert!(unwound.is_err(), "the panic reaches the caller");
+    assert_eq!(tenants.group("a").snapshot().in_flight, 0);
+    drop(younger);
+    assert_eq!(tenants.group("a").snapshot().in_flight, 1);
+}
+
+// DGC-018, D-186: a job that is turned away by the ceiling at the moment another
+// thread gives a slot back is started all the same. The two threads race on
+// purpose, many times: the slot must never be missed between them.
+#[test]
+fn a_slot_freed_while_a_job_is_turned_away_is_not_lost() {
+    within(PATIENCE, || {
+        let runtime = threads(1);
+        let _inside = runtime.enter();
+        for _ in 0..300 {
+            let tenants = DynamicGroupController::builder(|key: &Key| -> GroupPolicy {
+                if *key == "x" {
+                    return GroupPolicy::rate(1).max_queued(1).into();
+                }
+                let one_token = ThroughputStrategy::token_bucket(10, Start::Tokens(1));
+                GroupPolicy::throughput(1, SECOND * 3600, one_token)
+                    .max_queued(5)
+                    .into()
+            })
+            .idle_time_to_live(TTL)
+            .max_active_groups(2)
+            .global_concurrency(1)
+            .clock(ManualClock::new())
+            .build()
+            .unwrap();
+            let mut running: Job = Box::pin(tenants.run("x", forever()));
+            assert!((&mut running).now_or_never().is_none());
+            // The head costs more than there is; the job behind it could start at
+            // once, if the only global slot were free.
+            let costly = JobOptions::new().cost(10);
+            let mut costly: Job = Box::pin(tenants.run_with("t", costly, ok()));
+            assert!((&mut costly).now_or_never().is_none());
+            let cheap = tenants.group("t").spawn(ok());
+            while tenants.group("t").snapshot().queued < 2 {
+                thread::yield_now();
+            }
+            let together = Arc::new(Barrier::new(2));
+            let leaving = {
+                let together = Arc::clone(&together);
+                thread::Builder::new().name("gap".into()).spawn(move || {
+                    together.wait();
+                    drop(costly); // `cheap` is the head now, and is turned away
+                })
+            };
+            together.wait();
+            drop(running); // the only global slot is free from here on
+            leaving.unwrap().join().unwrap();
+            runtime.block_on(cheap).unwrap();
+        }
+    });
+}
+
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+// DGC-018, with DGC-020: on four threads, with work that succeeds, fails,
+// panics, is dropped and is cancelled in rate and throughput groups, the
+// observed peak never passes the ceiling, and every slot comes back
+#[test]
+fn the_global_ceiling_holds_and_empties_under_pressure() {
+    const CEILING: usize = 3;
+    within(PATIENCE, || {
+        threads(4).block_on(async {
+            let tenants = DynamicGroupController::builder(|key: &u64| -> GroupPolicy {
+                if key % 2 == 0 {
+                    GroupPolicy::rate(2).max_queued(1000).into()
+                } else {
+                    let strategy = ThroughputStrategy::SlidingWindow;
+                    GroupPolicy::throughput(1_000_000, SECOND, strategy)
+                        .max_queued(1000)
+                        .into()
+                }
+            })
+            .idle_time_to_live(TTL)
+            .max_active_groups(16)
+            .global_concurrency(CEILING)
+            .clock(ManualClock::new())
+            .build()
+            .unwrap();
+            let meter = Meter::default();
+            let tasks = (0..32_u64).map(|task| {
+                let (tenants, meter) = (tenants.clone(), meter.clone());
+                tokio::spawn(async move {
+                    let mut seed = task + 7;
+                    for _ in 0..300 {
+                        let (key, fate) = (random(&mut seed) % 16, random(&mut seed) % 8);
+                        let token = CancellationToken::new();
+                        let options = JobOptions::new()
+                            .cancellation(token.clone())
+                            .priority(i32::try_from(random(&mut seed) % 3).unwrap());
+                        let work = meter.measure(async move {
+                            tokio::task::yield_now().await;
+                            match fate {
+                                0 => panic!("this work panics on purpose"),
+                                1 => Err("this work fails on purpose"),
+                                2 => std::future::pending().await,
+                                _ => Ok(()),
+                            }
+                        });
+                        let run = tenants.run_with(key, options, work);
+                        let mut run = Box::pin(AssertUnwindSafe(run).catch_unwind());
+                        if fate == 2 || fate == 3 || fate == 4 {
+                            let _ = poll!(run.as_mut());
+                            tokio::task::yield_now().await;
+                            if fate == 3 {
+                                continue; // dropped where it is
+                            }
+                            token.cancel();
+                        }
+                        let _ = run.await;
+                    }
+                })
+            });
+            for task in join_all(tasks).await {
+                task.unwrap();
+            }
+            assert!(meter.peak() <= CEILING, "peak {}", meter.peak());
+            assert_eq!(meter.current(), 0);
+            // Every slot came back: as many jobs as the ceiling allows run at once.
+            let mut held = Vec::new();
+            for key in [1, 3, 5] {
+                held.push(hold_in(&tenants.group(key)).await);
+            }
+            let blocked = tenants.group(7).spawn(ok());
+            for job in held {
+                job.finish(()).await;
+            }
+            blocked.await.unwrap();
+        });
+    });
+}

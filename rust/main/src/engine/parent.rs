@@ -1,11 +1,17 @@
 //! What an engine does as the child of a dynamic group controller.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::time::Instant;
 
 use super::{Admitted, Engine, Request, State};
-use crate::{Clock, ControllerState, error::Refusal};
+use crate::{Clock, ControllerState, Error, JobId, error::Refusal};
 
 /// The dynamic controller that owns a child engine.
 pub(crate) struct Parent {
@@ -13,6 +19,9 @@ pub(crate) struct Parent {
     pub(crate) clock: Option<Arc<dyn Clock>>,
     /// Called once the child has closed in a shutdown, with no lock held.
     pub(crate) closed: Box<dyn Fn() + Send + Sync>,
+    /// Set when the parent begins to cancel pending work. From then on no child
+    /// starts or accepts a job, whether or not it has been told to close yet.
+    pub(crate) cancelling: Arc<AtomicBool>,
 }
 
 /// What a child did with a submission.
@@ -36,12 +45,35 @@ impl Engine {
         }
     }
 
+    /// Whether the parent is cancelling its pending work: nothing starts here
+    /// any more.
+    pub(super) fn starts_are_over(&self) -> bool {
+        let parent = self.settings.parent.as_ref();
+        parent.is_some_and(|parent| parent.cancelling.load(Ordering::SeqCst))
+    }
+
+    /// Waits until a change that another thread is making has ended. A change
+    /// that begins later sees everything set before this call.
+    pub(crate) fn settle(&self) {
+        drop(self.lock());
+    }
+
     /// Accepts the job or refuses it, unless the engine was retired: then the
     /// request comes back, for the child that replaces this one.
     pub(crate) fn admit_live(self: &Arc<Self>, request: Request) -> Entry {
         let outcome = self.commit(|engine, state, effects| {
             if state.retired {
                 return Err(request);
+            }
+            if engine.starts_are_over() {
+                // The parent is closing, and this child has not been told yet.
+                let job_id = request.options.id.unwrap_or_else(JobId::generate);
+                return Ok(Err(engine.reject(
+                    state,
+                    job_id,
+                    request.task_name,
+                    Error::Closed,
+                )));
             }
             Ok(engine.admit(state, effects, request))
         });
@@ -113,20 +145,15 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
+    const ONE_SLOT: Gate = Gate::Slots {
+        limit: 1,
+        effective: 1,
+    };
+
     fn child(clock: &ManualClock) -> Arc<Engine> {
         let settings = QueueOptions::new(1).settings("owner".into(), Some("acme".into()));
-        let gate = Gate::Slots {
-            limit: 1,
-            effective: 1,
-        };
-        Engine::new(
-            settings,
-            gate,
-            Arc::new(clock.clone()),
-            Hub::new(None),
-            None,
-            None,
-        )
+        let clock = Arc::new(clock.clone());
+        Engine::new(settings, ONE_SLOT, clock, Hub::new(None), None, None)
     }
 
     fn submit(engine: &Arc<Engine>) -> Entry {
@@ -197,17 +224,59 @@ mod tests {
         settings.parent = Some(Parent {
             clock: Some(Arc::new(parents.clone())),
             closed: Box::new(|| {}),
+            cancelling: Arc::default(),
         });
-        let gate = Gate::Slots {
-            limit: 1,
-            effective: 1,
-        };
-        let engine = Engine::new(settings, gate, Arc::new(own), Hub::new(None), None, None);
+        let engine = Engine::new(
+            settings,
+            ONE_SLOT,
+            Arc::new(own),
+            Hub::new(None),
+            None,
+            None,
+        );
         let Entry::Decided(Ok(job)) = submit(&engine) else {
             panic!("the job starts")
         };
         drop(job);
         let emptied = parents.now();
         assert_eq!(engine.idle_since(emptied + SECOND), Some(emptied));
+    }
+
+    // DGC-023, D-248: once the parent cancels its pending work, a child that has
+    // not been told to close yet starts nothing and accepts nothing
+    #[test]
+    fn a_child_of_a_cancelling_parent_starts_and_accepts_nothing() {
+        let clock = ManualClock::new();
+        let cancelling = Arc::new(AtomicBool::new(false));
+        let mut settings = QueueOptions::new(1).settings("owner".into(), Some("acme".into()));
+        settings.parent = Some(Parent {
+            clock: None,
+            closed: Box::new(|| {}),
+            cancelling: Arc::clone(&cancelling),
+        });
+        let engine = Engine::new(
+            settings,
+            ONE_SLOT,
+            Arc::new(clock),
+            Hub::new(None),
+            None,
+            None,
+        );
+        let Entry::Decided(Ok(running)) = submit(&engine) else {
+            panic!("the first job starts")
+        };
+        let Entry::Decided(Ok(queued)) = submit(&engine) else {
+            panic!("the second job is queued")
+        };
+
+        cancelling.store(true, Ordering::SeqCst);
+        drop(running);
+        assert!(queued.watch().is_some_and(|job| !job.starts_now()));
+        let Entry::Decided(Err(refusal)) = submit(&engine) else {
+            panic!("nothing is accepted any more")
+        };
+        assert_eq!(refusal, Error::Closed);
+        let reading = engine.read();
+        assert_eq!((reading.in_flight, reading.queued), (0, 1));
     }
 }
