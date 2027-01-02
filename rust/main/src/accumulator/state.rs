@@ -160,6 +160,8 @@ pub(super) struct State<I, T, E> {
     pub(super) window_floor: Option<Instant>,
     /// Items up to this number have been given such a window.
     pub(super) fresh_upto: u64,
+    /// Callers have yet to be told of a fresh window.
+    pub(super) rearm: bool,
     pub(super) last_enqueued: Option<u64>,
     /// Compensation calls that have not returned.
     pub(super) compensations: usize,
@@ -204,6 +206,7 @@ where
             backlog_upto: None,
             window_floor: None,
             fresh_upto: 0,
+            rearm: false,
             last_enqueued: None,
             compensations: 0,
             closer: Some(closer),

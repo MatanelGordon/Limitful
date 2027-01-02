@@ -210,6 +210,8 @@ where
         if let Some((claim, _)) = self.form(limits, effects) {
             // The slot stays with the batch.
             self.admitting = None;
+            // The controller serves again: its next busy moment is a new one.
+            self.fresh_upto = 0;
             Some(claim)
         } else {
             self.release(task);
@@ -358,22 +360,17 @@ where
             self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
         }
         self.backlog_upto = None;
-        self.give_fresh_window(limits, oldest, effects);
+        self.give_fresh_window(limits, oldest);
     }
 
     /// After a batch that was refused, or whose admission panicked, what is
     /// still queued or waiting gets one interval before it is asked for again.
     /// Without it, callers that have used their window would be due as they
     /// enter the queue, and one busy moment would fail them all. A batch whose
-    /// `oldest` item has had that interval gives no second one, so a controller
-    /// that goes on refusing does not hold the waiting room for ever, and each
-    /// item is given it at most once.
-    fn give_fresh_window(
-        &mut self,
-        limits: &Limits,
-        oldest: Option<u64>,
-        effects: &mut Effects<I>,
-    ) {
+    /// `oldest` item has had that interval gives no second one unless a batch
+    /// has been formed since, so a controller that goes on refusing does not
+    /// hold the waiting room for ever.
+    fn give_fresh_window(&mut self, limits: &Limits, oldest: Option<u64>) {
         if oldest.is_none_or(|oldest| oldest <= self.fresh_upto) {
             return;
         }
@@ -383,7 +380,19 @@ where
         };
         self.fresh_upto = last;
         self.window_floor = self.now.checked_add(limits.interval);
-        // Their callers may have seen their own window already.
+        self.rearm = true;
+    }
+
+    /// Tells every queued and waiting caller its next moment again after a
+    /// fresh window was given: theirs may be over, and they may have seen it.
+    /// Put off until nothing else drives the queue, so that a run of refused
+    /// full batches costs one pass and not one for each.
+    pub(super) fn rearm_callers(&mut self, limits: &Limits, effects: &mut Effects<I>) {
+        let driven = self.admitting.is_some() || self.slots_held >= limits.max_concurrent;
+        if !self.rearm || driven {
+            return;
+        }
+        self.rearm = false;
         for entry in self.waiting.values() {
             let due = self.waiting_due(entry);
             effects.wakers.extend(entry.slot.schedule(due));
@@ -424,7 +433,7 @@ where
         }
         self.backlog_upto = None;
         self.release(task);
-        self.give_fresh_window(limits, oldest, effects);
+        self.give_fresh_window(limits, oldest);
     }
 
     /// Fails the queued items up to number `upto` with `refusal`: their batch
