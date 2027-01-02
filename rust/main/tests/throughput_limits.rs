@@ -478,8 +478,8 @@ async fn a_job_that_waits_for_an_adjustment_allows_updates() {
     queued.await.unwrap();
 }
 
-// TC-018 is blocked; Rust's documented choice: a smaller quota clamps the balance
-// and evicts no queued job
+// TC-018 is blocked; Rust's documented choice: a smaller quota clamps the balance,
+// stops no job that has started and evicts no queued job
 #[tokio::test(start_paused = true)]
 async fn a_smaller_quota_evicts_no_queued_job() {
     let refill = |capacity, credits| Quota::Refill {
@@ -490,7 +490,7 @@ async fn a_smaller_quota_evicts_no_queued_job() {
     };
     let pace = per_second(100, FIXED).quota(refill(10, 1)).build().unwrap();
     let zero = Instant::now();
-    pace.run_with(cost(8), ok()).await.unwrap();
+    let running = pace.spawn_with(cost(8), pending::<Result<(), Infallible>>());
     let queued = pace.spawn_with(cost(3), ok());
     let smaller = ThroughputUpdate::new(100, SECOND, FIXED).quota(refill(4, 3));
     pace.update(smaller).await.unwrap();
@@ -498,7 +498,10 @@ async fn a_smaller_quota_evicts_no_queued_job() {
     assert_eq!((now.quota_balance, now.queued), (Some(2), 1));
     queued.await.unwrap();
     assert_eq!(zero.elapsed(), SECOND);
-    assert_eq!(pace.snapshot().quota_balance, Some(1));
+    let now = pace.snapshot();
+    assert_eq!(now.quota_balance, Some(1));
+    assert_eq!(now.in_flight, 1, "the job that cost 8 still runs");
+    assert!(running.now_or_never().is_none());
 }
 
 // TC-018 is blocked; Rust's documented choice: the refusal names the option that
