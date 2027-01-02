@@ -172,7 +172,7 @@ per-item signals affect only that item's caller and never cancel the shared batc
 | `maxBatchSize` | `Undecided` | Must be bounded. Surfaced during consolidation |
 | Accumulation interval | `Undecided` | Must exist so partial batches flush ([D-047](../decisions.md#d-047-the-accumulation-window-starts-when-the-first-item-arrives-after-idle)) |
 | Batching workers | `Undecided` | Candidate: 1, so ordering is simple by default. Surfaced during consolidation |
-| `maxQueued` | `Undecided` | The queue is always bounded ([INV-3](../architecture.md#invariants)) |
+| `maxQueued` | `1024` | The queue is always bounded ([INV-3](../architecture.md#invariants), [D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | Overflow policy | `Reject` | ([D-030](../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
 | Pre-admission timeout | Not configured | Optional stage |
 | Queue-wait timeout | Not configured | Optional stage |
@@ -344,4 +344,4 @@ Shared queue behavior is `QA-xxx`; batching-worker behavior is also covered by
 | The exact C# surface for batch outcomes | Not decided |
 | Ownership of the first-item accumulation window when several batching workers are idle | Not decided ([D-047](../decisions.md#d-047-the-accumulation-window-starts-when-the-first-item-arrives-after-idle)) |
 | Latency semantics of polling implementations | Not decided ([D-048](../decisions.md#d-048-prefer-event-driven-waiting-poll-at-the-batching-interval)) |
-| Default `maxBatchSize`, accumulation interval, batching-worker count, and `maxQueued` | Not decided. Surfaced during consolidation |
+| Default `maxBatchSize`, accumulation interval, and batching-worker count | Not decided. Surfaced during consolidation. `maxQueued` is decided: `1024` ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |

@@ -1,0 +1,15 @@
+[package]
+name = "limitful-redis"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["redis-rs"]
+redis-rs = ["dep:redis"]
+fred = ["dep:fred"]
+
+[dependencies]
+limitful.workspace = true
+redis = { workspace = true, optional = true }
+fred = { version = "10.1", optional = true }

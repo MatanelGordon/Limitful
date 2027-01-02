@@ -62,6 +62,7 @@ callbacks):
 | On worker increment | A worker is added | New count |
 | On worker amount change | The worker count changes for any reason | Previous and new count, desired count |
 | On item complete | A submitted item reaches a terminal outcome | Item identity, outcome |
+| On call coalesced | A call attaches to a queued or running job instead of submitting one ([D-244](../decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls)) | The shared job's identity |
 | On sample | The sampling interval elapses | Queued-item counts and metrics at that instant |
 | On error | A task, batch, or worker fails | The error, the affected item or batch |
 | On batch exceeded | An item does not fit the current batch | Batch size or weight, the carried-over item |
@@ -83,7 +84,14 @@ Rules:
   ([retry-decorator.md](../utilities/retry-decorator.md#two-retry-api-styles)).
 - **Every announced non-execution is observable**: timeout, cancellation, and
   shutdown cancellation surface both to the caller and through events
-  ([INV-2](../architecture.md#invariants)).
+  ([INV-2](../architecture.md#invariants)). A synchronous observer sees every
+  one; a queued subscription may drop them under load, as the next rule allows.
+- **A queued subscription may drop, and counts what it drops.** A binding may
+  deliver events through a finite buffer. When it is full, a new event is dropped
+  rather than waited for, so telemetry never slows admitted work, and the
+  subscription reports how many it dropped. Synchronous observers never drop, and
+  an event that is the only record of an outcome never travels only through a
+  lossy path ([D-242](../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)).
 
 ## Metrics snapshots
 
@@ -163,6 +171,6 @@ Case IDs `OB-xxx` in [testing.md § Observability](../testing.md#observability-o
 | Item | Status |
 | --- | --- |
 | The exact event payload shape per event | Not decided. Surfaced during consolidation |
-| Whether event delivery is synchronous or queued, and whether ordering is guaranteed | Not decided. Surfaced during consolidation |
+| Whether event delivery is synchronous or queued, and whether ordering is guaranteed | Partly decided: a binding may queue, with counted drops and a lossless synchronous form ([D-242](../decisions.md#d-242-a-queued-event-subscription-may-drop-telemetry-and-counts-what-it-drops)). Ordering and which bindings queue are not decided |
 | Whether `on sample` shares the `ParallelWorkers` sampling interval or has its own | Not decided. Surfaced during consolidation |
 | The OTel package's metric and span naming conventions | Not decided. Surfaced during consolidation |

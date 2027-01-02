@@ -1,0 +1,9 @@
+[package]
+name = "limitful-opentelemetry"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+limitful.workspace = true
+opentelemetry.workspace = true

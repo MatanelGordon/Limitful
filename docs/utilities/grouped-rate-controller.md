@@ -164,7 +164,7 @@ requires a separately specified reservation allocator and remains deferred.
 | Reserved shares | None | Deferred; limits are maximums, not guarantees ([D-132](../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)) |
 | Job priority | Neutral FIFO | Uses the shared bounded-priority contract when enabled |
 | Overflow policy | `Reject` | Inherited from the queue primitive ([D-030](../decisions.md#d-030-a-full-queue-rejects-immediately-by-default)) |
-| Max queued per group | `Undecided` | Inherits the undecided default bound ([rate-controller.md § Open items](./rate-controller.md#open-items)) |
+| Max queued per group | `1024` | The portable default bound, per group ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | Queue scope | `Undecided` | Whether each group has its own queue or one shared queue is partitioned — see [open items](#open-items) |
 
 ## Advanced options

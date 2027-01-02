@@ -621,9 +621,9 @@ Created -> Running -> Draining | Cancelling -> Disposed
 - Concurrent shutdown calls are idempotent and observe one terminal result.
 
 A manual-only empty quota can make drain wait forever unless the caller adjusts
-quota, queued deadlines expire, or shutdown escalates to cancel pending. Whether
-the lifecycle offers an explicit drain deadline or drain-to-cancel escalation is
-an open question.
+quota, queued deadlines expire, or shutdown escalates to cancel pending
+([D-241](../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)). Whether the lifecycle offers an explicit drain deadline is an open
+question.
 
 Callers already awaiting insertion when shutdown begins should complete with
 cancellation and never enter the queue. This is proposed here but must align with
@@ -838,7 +838,7 @@ shared queue or other canonical documents.
 | Priority | Neutral; FIFO among accepted equal-priority jobs | Predictable simple ordering |
 | Caller-supplied ID | Optional | Internal correlation ID is generated |
 | Stage timeouts | Not configured | Opt-in and stage-specific |
-| `maxQueued` | `1024` draft candidate | Finite, safe-by-default queue; must align with the shared queue decision |
+| `maxQueued` | `1024` | Finite, safe-by-default queue ([D-240](../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) |
 | Overflow | Reject immediately | Bounded memory; wait is advanced |
 | Dispatch batch cap | `256` draft candidate | Amortize wake-ups without monopolizing an event loop |
 | Clock / scheduler | System monotonic clock and event-driven scheduler | Portable production behavior; injectable |
@@ -970,8 +970,8 @@ failover, and partition recovery.
 22. Does Limitful need a shared launch-gate protocol for exact combined
     `RateController` and `ThroughputController` enforcement?
 23. What reservation and rollback protocol makes multi-controller chaining safe?
-24. Does drain have a deadline or an explicit drain-to-cancel escalation when
-    quota cannot replenish?
+24. Does drain have a deadline when quota cannot replenish? (Drain-to-cancel
+    escalation is decided: [D-241](../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse).)
 25. Are callers awaiting insertion always cancelled when shutdown begins?
 
 ### Distributed behavior

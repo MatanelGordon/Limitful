@@ -118,6 +118,7 @@ deterministic tests, and the test strategy depends on them
 | Waiting-caller capacity | value | bound callers outside a full queue | configurable in wait mode |
 | Throughput strategy | enum/strategy value | fixed window, sliding window, or token bucket | caller selects; no default chosen |
 | Queued-job deduplication | hash/key function | reject duplicate queued work | off |
+| Call coalescing | key function | attach identical calls to one queued or running job | off |
 | Group predicates | `item -> bool` per group | routing into static groups | none; groups are explicit |
 | Job priority | advanced option | bounded priority selection with starvation protection | neutral FIFO |
 | Weight function | `item -> weight` | weight-budgeted batching | required for the weighted accumulator only |
