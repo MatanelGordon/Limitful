@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	limitful "github.com/MatanelGordon/Limitful/go"
@@ -39,6 +40,8 @@ type accurateBudget struct {
 	sweepAt      int
 	sweepRulesAt int
 	awaited      bool // a claim was denied since the last signal
+
+	touching atomic.Bool // a round of keepRules is on its way
 }
 
 // start is a granted claim that still matters.

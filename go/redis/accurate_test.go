@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alicebob/miniredis/v2/server"
+
 	limitful "github.com/MatanelGordon/Limitful/go"
 	lfredis "github.com/MatanelGordon/Limitful/go/redis"
 )
@@ -415,4 +417,49 @@ func TestConfigurationsOfOneEpoch(t *testing.T) {
 			})
 		})
 	}
+}
+
+// SP-015, D-198: however many groups there are, their number does not delay the
+// renewal of what runs, and once there are many, idle ones cost nothing.
+func TestManyGroupsDoNotOutlastTheLease(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		const groups, roundTrip = 2000, 25 * time.Millisecond // together more than a lease
+		a, b := r.accurate(), r.accurate()
+		scopeA, scopeB := a.Scope("payments"), b.Scope("payments")
+		defer scopeA.Notify(func() {})() // a controller is connected
+		grouped := func(name string) limitful.SynchronizationClaim {
+			claim := slot(1)
+			claim.Group = name
+			return claim
+		}
+		if decide(t, scopeA, grouped("busy")).Granted == nil {
+			t.Fatal("denied")
+		}
+		for i := range groups {
+			release(t, scopeA, *decide(t, scopeA, grouped(fmt.Sprint("user-", i))).Granted)
+		}
+		touched := func(command string) bool {
+			return strings.HasPrefix(command, "EVALSHA") && strings.Contains(command, " touch ")
+		}
+		r.Server().SetPreHook(func(peer *server.Peer, command string, args ...string) bool {
+			if command == "EVALSHA" && strings.Contains(strings.Join(args, " "), " touch ") {
+				time.Sleep(roundTrip)
+			}
+			return r.observe(peer, command, args...)
+		})
+		for second := range 200 {
+			pass(time.Second)
+			if decide(t, scopeB, grouped("busy")).Granted != nil {
+				t.Fatalf("after %ds a second job of the group runs, limit 1", second+1)
+			}
+		}
+		r.Server().SetPreHook(r.observe)
+		pass(10 * time.Minute)
+		r.heard()
+		pass(time.Minute)
+		// The second instance knows only one group, which it goes on refreshing.
+		if n := len(slices.DeleteFunc(r.heard(), func(c string) bool { return !touched(c) })); n > 6 {
+			t.Errorf("%d calls in a minute for groups that are long idle", n)
+		}
+	})
 }

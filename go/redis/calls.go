@@ -67,13 +67,35 @@ func (b *accurateBudget) reconcile() error {
 	if err := b.count(); err != nil {
 		return err
 	}
-	for _, claim := range b.rulesInUse() {
-		if _, err := b.call(claim, "touch"); err != nil {
-			return err
-		}
-	}
+	b.keepRules()
 	// What ended while it was being extended or counted.
 	return b.sendRemovals(nil)
+}
+
+// keepRules tells Redis which configurations are still in use. That takes a
+// call for each group, so it runs beside the heartbeat, which has leases to
+// renew on time however many groups there are.
+func (b *accurateBudget) keepRules() {
+	claims := b.rulesInUse()
+	if len(claims) == 0 || !b.touching.CompareAndSwap(false, true) {
+		return // or the last round is still on its way
+	}
+	if !b.provider.begin() {
+		b.touching.Store(false)
+		return
+	}
+	go func() {
+		defer b.provider.end()
+		defer b.touching.Store(false)
+		for _, claim := range claims {
+			if b.provider.isClosed() {
+				return
+			}
+			if _, err := b.call(claim, "touch"); err != nil {
+				return // the next heartbeat finds out for itself
+			}
+		}
+	}()
 }
 
 // extend renews the lease of every slot that this instance holds.
@@ -221,12 +243,19 @@ func (b *accurateBudget) clear() error {
 	return b.sendRemovals(nil)
 }
 
-// rulesInUse returns the configurations that heartbeats keep in force.
+// rulesInUse returns the configurations that heartbeats keep in force. Once
+// there are many groups, those that have not claimed for a lease are dropped.
 func (b *accurateBudget) rulesInUse() []limitful.SynchronizationClaim {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := b.provider.healthcheck.clock.Now()
+	many := len(b.rules) > sweepRulesAt
 	claims := make([]limitful.SynchronizationClaim, 0, len(b.rules))
-	for _, r := range b.rules {
+	for group, r := range b.rules {
+		if many && now.Sub(r.usedAt) > b.provider.healthcheck.staleAfter {
+			delete(b.rules, group)
+			continue
+		}
 		claims = append(claims, r.claim)
 	}
 	return claims
