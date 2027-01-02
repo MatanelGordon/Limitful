@@ -120,7 +120,7 @@ func previews() (*limitful.GroupedRateController[bool], error) {
 | `WithGlobalConcurrency` | `int` | absent | Optional hard ceiling, no reserved shares. A group limit above it can never be used in full: `New` accepts that, and `Warnings() []ConfigWarning` names the group |
 | `WithDefaultGroup` | `string` | absent | Name of an existing fallback group |
 | `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every group, counted from the first [`Close`](controller.md#shutdown) |
-| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Shared time and joint claims |
+| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Time source; [limits shared by all instances](synchronization-provider.md#how-it-behaves) |
 | `WithObserver` | `func(Event)` | none | Synchronous, lossless [raw events](observability.md) for this owner |
 
 ## Errors and outcomes

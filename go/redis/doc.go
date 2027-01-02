@@ -9,8 +9,9 @@
 //     instances and sends Redis nothing but heartbeats. The sum can exceed the
 //     limit briefly when instances come or go.
 //
-// [limitful.RateController] takes a scope; the other controllers refuse one so
-// far.
+// [limitful.RateController], [limitful.ThroughputController],
+// [limitful.GroupedRateController] and [limitful.DynamicGroupController] take a
+// scope. Workers and accumulators refuse one.
 //
 // Losing Redis never stops a job. Every instance then goes on with its own
 // part of each limit: the limit divided by the last known number of instances.

@@ -41,7 +41,8 @@ the scope `payments` in the domain `checkout` now run at most 8 payments togethe
   come or go.
 - Losing Redis stops nothing. Each process goes on with its part of the limit and
   reports `Degraded`, later `Reconciling` and `Recovered`.
-- Only `RateController` takes a scope so far. The other controllers refuse one.
+- The rate, throughput and grouping controllers take a scope. Workers and accumulators
+  refuse one.
 - Close the controllers first, then the synchronizer, the healthcheck, and your client
   last. The module never closes the client.
 

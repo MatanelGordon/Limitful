@@ -32,6 +32,22 @@ meanwhile. Queues, priorities and timeouts stay local to each instance. The
 advisory reads change too: `CanStartNow` knows only this instance's side, and
 `EstimatedStartAt` reports nothing, because another instance may take the slot.
 
+A [`ThroughputController`](throughput-controller.md) leaves the rate to the
+scope, which counts the windows on its own clock. Only a deadline that has
+passed is refused ahead of time, and `CreditsLeft` counts the starts of this
+instance alone. If the scope fails altogether, for example because its provider
+was closed first, the controller goes on with the whole rate for itself and
+reports `Failed` events.
+
+A [grouped](grouped-rate-controller.md) or
+[dynamic group](dynamic-group-controller.md) controller uses one scope for all
+its groups. Each group claims under its name, together with
+`WithGlobalConcurrency`, so both hold over all instances. The name of a dynamic
+group is its key as `fmt.Sprint` writes it: every instance must write a key the
+same way, which rules out pointers, and keys written alike share one limit.
+After a notification the controller looks at all its groups, so that costs more
+the more groups there are.
+
 The public `SynchronizationProvider` interface has these methods:
 
 | Method | Result | Use |
@@ -201,12 +217,18 @@ than slots exceed a limit together.
 | `WithClock` | `Clock` | system | Local scheduling only |
 
 A loose scope needs only `Membership` and `HealthAndDegradation`. An accurate
-one also needs what the utility uses, for a rate controller
-`AtomicConcurrencyClaim`, `Leases` and `IdempotentIdentities`.
+one also needs what the utility uses:
+
+| Utility | Also needs |
+| --- | --- |
+| `RateController` | `AtomicConcurrencyClaim`, `Leases`, `IdempotentIdentities` |
+| `ThroughputController`, `ThroughputGroup` | `AtomicThroughputReservation`, `AuthoritativeTime`, `IdempotentIdentities`, `ConfigurationEpoch` |
+| Grouped and dynamic group controllers | `AtomicGroupedClaim`, `Leases`, `IdempotentIdentities` |
 
 A claim carries a limit or a rate and nothing else, so these are refused with
 `ErrInvalidConfig` together with `WithSynchronization`: `WithQuota`,
-`WithMinimumStartSpacing`, `WithSmooth` and `WithAdaptive`. Workers and
+`WithMinimumStartSpacing`, `WithSmooth` and `WithAdaptive`. A grouping
+controller takes the scope itself, not its group policies. Workers and
 accumulators refuse `WithSynchronization` itself; give an accumulator a
 synchronized controller through [`WithController`](async-accumulator.md#composition).
 See the [requirement matrix](../../utilities/synchronization-provider.md#requirement-matrix).

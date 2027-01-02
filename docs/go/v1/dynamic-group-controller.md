@@ -144,7 +144,7 @@ func uploads(log *slog.Logger) (*limitful.DynamicGroupController[int, int], erro
 | `ThroughputGroup` | `limit int, per time.Duration, strategy ThroughputStrategy, maxQueued QueueBound, ...ThroughputOption` | required values, [common defaults](controller.md#common-options-and-defaults) | Configures a paced child. `ManualQuota` is invalid, because nothing could refill it |
 | `MaxQueued(n)` of a child | `QueueBound` | required | Per-key backlog. Leaving it out, passing a bare number or swapping it with the limit does not compile; a zero `QueueBound{}` is invalid. A `WithMaxQueued` among a child's options contradicts it and is invalid, as are `WithObserver` and `WithGracefulShutdownPeriod`, which belong to the owner. An invalid `group` makes `New` return `ErrInvalidConfig`; an invalid `configureGroup` result fails that key's first submission with `ErrGroupResolutionFailed` wrapping `ErrInvalidConfig`, so cover each policy branch with one submission in a test |
 | `WithGracefulShutdownPeriod` | `time.Duration` | none | One period for every child, counted from the owner's first [`Close`](controller.md#shutdown) |
-| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Child may override clock; per-key distributed scope layout [Undecided](../../utilities/dynamic-group-controller-draft.md#open-items) |
+| `WithClock`, `WithSynchronization` | `Clock`, `SynchronizationScope` | system, none | Child may override clock; one scope for all keys, [each under its own name](synchronization-provider.md#how-it-behaves) |
 | `WithObserver` | `func(Event)` | none | One observer for every child; events carry `Group` |
 
 Which of several idle keys goes first, and changing a live key's policy, are
