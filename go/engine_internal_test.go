@@ -61,7 +61,7 @@ func engineFor(t testing.TB, g gate, options ...RateOption) *engine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newEngine(new(domain), g, c, newEventHub("test", c.clock, c.observer), "")
+	return newEngine(newDomain(c), g, c, newEventHub("test", c.clock, c.observer), "")
 }
 
 // A gate that knows when the next job becomes eligible gets one wake-up for

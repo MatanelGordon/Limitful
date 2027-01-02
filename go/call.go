@@ -173,7 +173,7 @@ func submitTo(ctx context.Context, c Controller, s submission) error {
 	// Concrete types, because a user's type that embeds one of them also has
 	// its submit method, and going through that would bypass the user's own Do.
 	switch c := c.(type) {
-	case *RateController, *named:
+	case *RateController, *GroupGate, *named:
 		return c.(submitter).submit(ctx, s) //nolint:forcetypeassert // both have it
 	case JobController:
 		if s.key == (dedupKey{}) {

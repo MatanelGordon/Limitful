@@ -1,0 +1,101 @@
+package limitful
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+)
+
+// GroupGate submits jobs to the group of one input. [GroupedRateController.For]
+// and [DynamicGroupController.For] return it. It borrows its controller: it
+// holds no capacity, has nothing to close, and looks its group up again for
+// every job.
+type GroupGate struct {
+	route func(ctx context.Context, s submission) error
+}
+
+var _ JobController = (*GroupGate)(nil)
+
+// Do runs fn under the limits of the group, like [RateController.Do]. It also
+// returns an [*Error] of one of these categories when the input leads to no
+// group, and then never calls fn:
+//
+//   - [ErrUnmatchedGroup] or [ErrGroupMatcherFailed] from a
+//     [GroupedRateController].
+//   - [ErrGroupResolutionFailed] or [ErrGroupCapacityReached] from a
+//     [DynamicGroupController].
+func (g *GroupGate) Do(ctx context.Context, fn func(context.Context) error) error {
+	return g.submit(ctx, submission{fn: fn})
+}
+
+// DoWith is [GroupGate.Do] with options for this one job. It can also return an
+// [*Error] of category [ErrInvalidJobOptions], for a Cost that the group does
+// not accept, or [ErrDeadlineUnreachable], for a Deadline that cannot be met.
+func (g *GroupGate) DoWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error {
+	return g.submit(ctx, submission{options: job, fn: fn})
+}
+
+func (g *GroupGate) submit(ctx context.Context, s submission) error {
+	if err := s.check(ctx); err != nil {
+		return err
+	}
+	return g.route(ctx, s)
+}
+
+// groupOwner is what both grouping controllers are made of: the domain of all
+// their groups, one stream of events and one shutdown.
+type groupOwner struct {
+	*domain
+	hub     *eventHub
+	stopped atomic.Bool
+	done    chan struct{}
+}
+
+func newGroupOwner(prefix string, c *config) *groupOwner {
+	return &groupOwner{
+		domain: newDomain(c),
+		hub:    newEventHub(nextID(prefix), c.clock, c.observer),
+		done:   make(chan struct{}),
+	}
+}
+
+// refuse settles a job that has reached no group. Once the shutdown has begun,
+// that is the reason.
+func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
+	o.Lock()
+	closing := o.closing
+	if !closing {
+		o.obligations.Add(1)
+	}
+	o.Unlock()
+	if closing {
+		refusal = &Error{Kind: ErrClosed}
+	} else {
+		defer o.obligations.Done()
+	}
+	if errors.Is(refusal, ErrGroupCapacityReached) {
+		o.hub.emit(Event{Kind: GroupCapacityReached, Group: group})
+	}
+	refusal.JobID = s.options.ID
+	if refusal.JobID == "" {
+		refusal.JobID = nextID("job")
+	}
+	o.hub.emit(Event{
+		Kind: ItemComplete, JobID: refusal.JobID, TaskName: s.task, Group: group,
+		Stage: refusal.Stage, Err: refusal,
+	})
+	return refusal
+}
+
+// close shuts all groups down together and returns when that is over. It calls
+// last when nothing is left, before the end is announced.
+func (o *groupOwner) close(mode ShutdownMode, last func()) {
+	o.shut(mode)
+	if o.stopped.CompareAndSwap(false, true) {
+		o.wait()
+		last()
+		o.hub.close()
+		close(o.done)
+	}
+	<-o.done
+}
