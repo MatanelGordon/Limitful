@@ -199,12 +199,12 @@ class RetryEvent(LimitfulEvent):
 
 @dataclass(frozen=True, slots=True)
 class AttemptFailed(RetryEvent):
-    """One attempt failed; `next_delay` seconds pass before the next."""
+    """One attempt failed; `next_delay` seconds pass before the next, or `None` if none follows."""
 
     attempt: int
     error: Exception
     classified_as: OutcomeClass
-    next_delay: float
+    next_delay: float | None
 
 
 @dataclass(frozen=True, slots=True)

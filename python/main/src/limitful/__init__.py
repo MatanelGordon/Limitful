@@ -69,6 +69,13 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
+from ._retry import (
+    DeferredRetryQueue,
+    RetryContext,
+    RetryPolicy,
+    exponential_backoff,
+    retry,
+)
 from ._time import Clock
 
 try:
@@ -90,6 +97,7 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
+    "DeferredRetryQueue",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
@@ -123,9 +131,11 @@ __all__ = [
     "Reject",
     "RejectedError",
     "ResetQuota",
+    "RetryContext",
     "RetryEvent",
     "RetryExhaustedError",
     "RetryFinished",
+    "RetryPolicy",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
@@ -141,4 +151,6 @@ __all__ = [
     "WaitingRoomFullError",
     "capture",
     "current_job",
+    "exponential_backoff",
+    "retry",
 ]
