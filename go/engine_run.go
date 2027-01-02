@@ -53,6 +53,7 @@ func (e *engine) finish(j *job, err error) {
 	now := e.config.clock.Now()
 	ran := now.Sub(j.since)
 	e.running.remove(j)
+	e.load.InFlight--
 	e.gate.release(now, j.cost)
 	if j.state == jobAbandoned {
 		j.state, discarded = jobFinished, true
