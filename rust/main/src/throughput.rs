@@ -360,8 +360,10 @@ impl ThroughputController {
     /// keeps its credits. A change of strategy waits for the end of the fixed
     /// window, or else until every sliding limit still enforced has run out, and
     /// counts the starts the old strategy still remembers. A new sliding window
-    /// that reaches back further assumes the most the old rule allowed there.
-    /// Sending the same change again does not put that moment off.
+    /// that reaches back further assumes the most the old rule allowed there
+    /// while it was in force, a full window where a rule before it was, and
+    /// nothing before the controller was built. Sending the same change again
+    /// does not put that moment off.
     ///
     /// The generation counts accepted updates, so it goes up at once. The
     /// snapshot's `limit`, `per` and `strategy` are the rule in force, which is

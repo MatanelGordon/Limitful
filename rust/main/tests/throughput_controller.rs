@@ -506,6 +506,25 @@ async fn a_closing_controller_refuses_work() {
     assert_eq!(pace.snapshot().state, ControllerState::Closed);
 }
 
+// TC-019 with OB-004: a job that is refused because nothing may wait asks for no
+// wake-up, since nobody is left to be woken
+#[tokio::test]
+async fn a_refused_job_sets_no_timer() {
+    let clock = Counting(ManualClock::new(), Log::default());
+    let pace = per_second(1, FIXED)
+        .max_queued(0)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    pace.run(ok()).await.unwrap();
+    assert_eq!(pace.run(ok()).await, Err(Error::QueueFull));
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(clock.1.all().is_empty(), "{:?}", clock.1.all());
+    assert_eq!(pace.snapshot().next_eligible_in, None);
+}
+
 // JO-016, JO-018: estimates are computed, match the real start, and a deadline
 // that cannot be met is refused at once
 #[tokio::test(start_paused = true)]

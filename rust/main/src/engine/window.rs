@@ -52,6 +52,15 @@ impl Rule {
     }
 }
 
+/// How far back the rule in force accounts for the starts.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reign {
+    /// Since when the rule has decided every start.
+    pub(super) since: Instant,
+    /// Whether it is the first rule: nothing started before it.
+    pub(super) first: bool,
+}
+
 /// What a strategy remembers about past starts.
 #[derive(Debug, Clone)]
 pub(super) enum Window {
@@ -129,10 +138,19 @@ impl Window {
     }
 
     /// The window of a different strategy that takes over at `at`. It starts with
-    /// what this one remembers, so a switch is never a fresh allowance. A sliding
-    /// window whose period reaches back further than that counts the most that
-    /// the old rule can have let start there.
-    pub(super) fn hand_over(&self, old: Rule, new: Rule, at: Instant, now: Instant) -> Self {
+    /// what this one remembers, so a switch is never a fresh allowance.
+    ///
+    /// A sliding window may reach back further than that. There it counts the
+    /// most that the old rule can have let start while it was in force, and a
+    /// full window of its own for the time of any rule before: nobody remembers
+    /// what that one let start.
+    pub(super) fn hand_over(
+        &self,
+        (old, reign): (Rule, Reign),
+        new: Rule,
+        at: Instant,
+        now: Instant,
+    ) -> Self {
         let mut next = Self::open(new, at);
         // How far a new sliding period reaches back beyond `from`.
         let reach = if new.is_sliding() {
@@ -141,16 +159,34 @@ impl Window {
             Duration::ZERO
         };
         let unseen = |from: Instant| reach.saturating_sub(at.saturating_duration_since(from));
+        // The part of that in which the old rule decided the starts.
+        let ruled = |from: Instant| {
+            let reigned = from.saturating_duration_since(reign.since);
+            unseen(from).min(reigned)
+        };
+        let before_reign = unseen(reign.since);
         match &mut next {
             Self::Bucket(bucket) => bucket.level = 0,
-            // What started before it opens did so under another strategy.
-            Self::Sliding(log) => log.era = Some(at),
+            Self::Sliding(log) => {
+                // What started before it opens did so under another strategy.
+                log.era = Some(at);
+                // What it is not told here: the starts before its first period,
+                // or those of an earlier rule, which are only assumed below.
+                log.lost = match (before_reign.is_zero(), reign.first) {
+                    (true, _) => at.checked_sub(new.per),
+                    (false, true) => None,
+                    (false, false) => Some(reign.since),
+                };
+            }
             Self::Fixed { .. } => {}
+        }
+        if !reign.first && !before_reign.is_zero() {
+            next.carry(new, new.limit, reign.since);
         }
         match self {
             Self::Fixed { start, used } => {
-                // One full limit for every earlier window the period reaches.
-                let windows = unseen(*start).as_nanos().div_ceil(nanos_of(old.per));
+                // One full limit for every earlier window of the old rule.
+                let windows = ruled(*start).as_nanos().div_ceil(nanos_of(old.per));
                 let before = clamp(windows.saturating_mul(u128::from(old.limit)));
                 next.carry(new, before.min(new.limit), *start);
                 next.carry(new, *used, now);
@@ -161,17 +197,19 @@ impl Window {
                 }
             }
             Self::Bucket(bucket) => {
-                let missing = old.max_cost().saturating_sub(bucket.tokens(old));
-                // At most a full bucket, and what the rate added meanwhile.
-                let span = unseen(now).as_nanos();
-                let added = (span * u128::from(old.limit)).div_ceil(nanos_of(old.per));
-                let most = clamp(added).saturating_add(old.max_cost()).min(new.limit);
-                let assumed = if span == 0 {
-                    missing
-                } else {
-                    most.max(missing)
+                // What it held when the span began and what the rate added
+                // since: whatever of that is gone was spent.
+                let span = ruled(now);
+                let whole_life = reign.first && span == now.saturating_duration_since(reign.since);
+                let held = match old.strategy {
+                    ThroughputStrategy::TokenBucket { capacity, start } if whole_life => {
+                        start.tokens(capacity)
+                    }
+                    _ => old.max_cost(),
                 };
-                next.carry(new, assumed, now);
+                let added = (span.as_nanos() * u128::from(old.limit)).div_ceil(nanos_of(old.per));
+                let most = held.saturating_add(clamp(added));
+                next.carry(new, most.saturating_sub(bucket.tokens(old)), now);
             }
         }
         next

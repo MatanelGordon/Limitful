@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::{
     gate::Readiness,
-    window::{Rule, Window},
+    window::{Reign, Rule, Window},
 };
 use crate::throughput::{Pacing, Quota, QuotaChange, Setting};
 
@@ -186,6 +186,8 @@ pub(crate) struct Rate {
     /// Older sliding limits that still hold until the given moment.
     older: Vec<(Rule, Instant)>,
     next: Option<Next>,
+    /// How long `rule` has been in force.
+    reign: Reign,
 }
 
 /// A rule waiting for the old one's boundary.
@@ -206,6 +208,10 @@ impl Rate {
             window: Window::open(rule, now),
             older: Vec::new(),
             next: None,
+            reign: Reign {
+                since: now,
+                first: true,
+            },
         }
     }
 
@@ -216,6 +222,7 @@ impl Rate {
 
     fn roll(&mut self, now: Instant) {
         if let Some(next) = self.next.take_if(|next| next.at <= now) {
+            self.succeed(next.rule, next.at);
             self.rule = next.rule;
             self.window = next.window;
             // The switch waited for the last of them.
@@ -275,17 +282,19 @@ impl Rate {
         // A switch that is staged keeps its moment: the same update sent again and
         // again must not put it off for ever.
         let staged = self.next.take().map(|next| next.at);
-        let old = self.rule;
+        let (old, reign) = (self.rule, self.reign);
         match &mut self.window {
             Window::Sliding(log) if rule.is_sliding() => {
                 log.reach_back(old, rule, now);
                 if let Some(until) = now.checked_add(old.per) {
                     self.keep(old, until);
                 }
+                self.succeed(rule, now);
                 self.rule = rule;
             }
             Window::Bucket(bucket) if rule.capacity().is_some() => {
                 bucket.change(old, rule, now);
+                self.succeed(rule, now);
                 self.rule = rule;
             }
             window => {
@@ -303,7 +312,7 @@ impl Rate {
                 let at = lapses.fold(at, Instant::max);
                 let carries = rule.strategy != old.strategy;
                 let window = if carries {
-                    window.hand_over(old, rule, at, now)
+                    window.hand_over((old, reign), rule, at, now)
                 } else {
                     Window::open(rule, at)
                 };
@@ -314,6 +323,17 @@ impl Rate {
                     carries,
                 });
             }
+        }
+    }
+
+    /// Notes that `rule` takes over at `at`. The rule in force sent again is no
+    /// change: it goes on accounting for the starts as far back as it did.
+    fn succeed(&mut self, rule: Rule, at: Instant) {
+        if rule != self.rule {
+            self.reign = Reign {
+                since: at,
+                first: false,
+            };
         }
     }
 

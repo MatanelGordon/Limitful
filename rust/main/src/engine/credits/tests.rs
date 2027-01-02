@@ -38,9 +38,11 @@ fn rule(limit: u32, per: u32, strategy: ThroughputStrategy) -> Rule {
 struct Played {
     /// When each job started and what it cost.
     starts: Vec<(Duration, u32)>,
-    /// When the rule was changed.
+    /// The job before which the rule was changed, for the last time.
+    changed_before: usize,
+    /// When that was.
     changed_at: Duration,
-    /// When the new rule took the place of the old one.
+    /// When the last rule took the place of the one before it.
     landed_at: Duration,
 }
 
@@ -55,24 +57,26 @@ impl Played {
     fn around_the_change(&self) -> [Vec<(Duration, u32)>; 2] {
         let starts = self.starts.iter().copied().enumerate();
         let (new, old): (Vec<_>, Vec<_>) =
-            starts.partition(|&(job, (at, _))| job >= CHANGE && at >= self.landed_at);
+            starts.partition(|&(job, (at, _))| job >= self.changed_before && at >= self.landed_at);
         [old, new].map(|side| side.into_iter().map(|(_, start)| start).collect())
     }
 }
 
-/// The job before which `simulate` changes the rule.
+/// The job before which the tests with one change send it.
 const CHANGE: usize = 30;
 
-/// Starts 60 random jobs as early as allowed. Before job `CHANGE` the rule
-/// becomes `change`.
-fn simulate(dice: &mut Dice, first: Rule, change: Option<Rule>) -> Played {
+/// Starts 60 random jobs as early as allowed. Each change is a job and the rule
+/// that is sent before it.
+fn simulate(dice: &mut Dice, first: Rule, changes: &[(usize, Rule)]) -> Played {
     let zero = Instant::now();
     let mut now = zero;
     let (mut changed_at, mut landed_at) = (Duration::MAX, Duration::MAX);
+    let mut changed_before = usize::MAX;
     let mut credits = credits(first, now);
     let mut starts = Vec::new();
     for step in 0..60 {
-        if let Some(rule) = change.filter(|_| step == CHANGE) {
+        let change = changes.iter().find(|(before, _)| *before == step);
+        if let Some(&(_, rule)) = change {
             let (pacing, minimum, quota) = (None, None, None);
             credits.update(
                 &Change {
@@ -83,6 +87,7 @@ fn simulate(dice: &mut Dice, first: Rule, change: Option<Rule>) -> Played {
                 },
                 now,
             );
+            changed_before = step;
             changed_at = now - zero;
             landed_at = credits.rate.next.as_ref().map_or(now, |next| next.at) - zero;
         }
@@ -109,16 +114,18 @@ fn simulate(dice: &mut Dice, first: Rule, change: Option<Rule>) -> Played {
     }
     Played {
         starts,
+        changed_before,
         changed_at,
         landed_at,
     }
 }
 
-/// The most credits in the trailing period of a start made under the new rule,
-/// with the starts before the change counted too.
+/// The most credits in the trailing period of a start made under the last rule,
+/// with the starts before that rule counted too.
 fn fullest_trailing(played: &Played, per: Duration) -> u32 {
     let starts = played.starts.iter().enumerate();
-    let under_new = starts.filter(|&(job, &(at, _))| job >= CHANGE && at >= played.landed_at);
+    let last = played.changed_before;
+    let under_new = starts.filter(|&(job, &(at, _))| job >= last && at >= played.landed_at);
     let spent = under_new.map(|(_, &(at, _))| {
         let trailing = played.starts.iter().filter(|each| {
             let age = at.checked_sub(each.0);
@@ -195,7 +202,7 @@ fn no_strategy_exceeds_its_limit() {
     for seed in 1..600 {
         let mut dice = Dice(seed);
         let rule = any_rule(&mut dice);
-        let played = simulate(&mut dice, rule, None);
+        let played = simulate(&mut dice, rule, &[]);
         assert!(obeys(rule, &played.starts, Duration::ZERO), "seed {seed}");
     }
 }
@@ -210,7 +217,7 @@ fn a_changed_sliding_window_obeys_both_rules() {
         let sliding = ThroughputStrategy::SlidingWindow;
         let old = rule(1 + dice.roll(9), 1 + dice.roll(99), sliding);
         let new = rule(1 + dice.roll(9), 1 + dice.roll(99), sliding);
-        let played = simulate(&mut dice, old, Some(new));
+        let played = simulate(&mut dice, old, &[(CHANGE, new)]);
         let before = played.before(played.changed_at + old.per);
         assert!(obeys(old, &before, Duration::ZERO), "seed {seed}");
         let spent = fullest_trailing(&played, new.per);
@@ -226,7 +233,7 @@ fn every_strategy_change_keeps_both_limits() {
     for seed in 1..600 {
         let mut dice = Dice(seed);
         let (old, new) = (any_rule(&mut dice), any_rule(&mut dice));
-        let played = simulate(&mut dice, old, Some(new));
+        let played = simulate(&mut dice, old, &[(CHANGE, new)]);
         let [before, after] = played.around_the_change();
         assert!(obeys(old, &before, Duration::ZERO), "seed {seed}: old");
         assert!(obeys(new, &after, played.landed_at), "seed {seed}: new");
@@ -235,6 +242,42 @@ fn every_strategy_change_keeps_both_limits() {
         assert!(
             !new.is_sliding() || spent <= new.limit,
             "seed {seed}: {spent}"
+        );
+    }
+}
+
+/// A random strategy with a rate between the bounds given.
+fn rule_within(dice: &mut Dice, limit: (u32, u32), per: (u32, u32)) -> Rule {
+    let strategy = any_rule(dice).strategy;
+    let between = |dice: &mut Dice, (low, high): (u32, u32)| low + dice.roll(high - low + 1);
+    rule(between(dice, limit), between(dice, per), strategy)
+}
+
+// TC-017 is blocked; Rust's documented staging: however the rules changed before
+// it, a sliding window in force holds no more than its limit in any period, with
+// the starts made under every earlier rule counted too
+#[test]
+fn a_sliding_window_counts_the_starts_of_every_earlier_rule() {
+    let sliding = ThroughputStrategy::SlidingWindow;
+    for seed in 1..1600 {
+        let mut dice = Dice(seed);
+        let [first, second, mut last] = if seed % 2 == 0 {
+            [(); 3].map(|()| any_rule(&mut dice))
+        } else {
+            // A fast rule, then a slow one that hides it, then a long window.
+            let fast = rule_within(&mut dice, (5, 9), (1, 10));
+            let slow = rule_within(&mut dice, (1, 2), (20, 99));
+            [fast, slow, rule_within(&mut dice, (5, 9), (50, 99))]
+        };
+        last.strategy = sliding;
+        // The second change follows the first closely, while the first rule's
+        // starts are still recent.
+        let soon = 21 + dice.roll(5) as usize;
+        let played = simulate(&mut dice, first, &[(20, second), (soon, last)]);
+        let spent = fullest_trailing(&played, last.per);
+        assert!(
+            spent <= last.limit,
+            "seed {seed}: {spent} after {first:?} and {second:?}"
         );
     }
 }

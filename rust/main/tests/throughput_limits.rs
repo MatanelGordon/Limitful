@@ -171,6 +171,69 @@ async fn a_late_timer_keeps_smooth_starts_apart() {
     drop(jobs);
 }
 
+// TC-010 is blocked; Rust's documented choice, for the strategies and the spacing
+// that the two tests above leave out: time that passed unnoticed allows no more
+// than the moment of the wake-up holds, and the next start still waits its turn
+#[tokio::test]
+async fn a_late_timer_never_adds_a_burst() {
+    let bucket = ThroughputStrategy::token_bucket(3, Start::Empty);
+    let spaced = per_second(100, FIXED).minimum_start_spacing(MS * 250);
+    // (limits, starts at 0 s, starts once 10.3 s went unnoticed, the wait for more, how many)
+    for (limits, at_once, late, wait, then) in [
+        (per_second(2, SLIDING), 2, 2, SECOND, 2),
+        (per_second(2, bucket), 0, 3, MS * 500, 1),
+        (spaced, 1, 1, MS * 250, 1),
+    ] {
+        let clock = StepClock::new();
+        let zero = clock.now();
+        let pace = limits.clock(clock.clone()).build().unwrap();
+        let began = Log::default();
+        let mut jobs: Vec<_> = (0..9).map(|_| timed(&pace, &clock, &began, zero)).collect();
+        settle().await;
+        assert_eq!(began.all(), vec![Duration::ZERO; at_once]);
+        let gap = SECOND * 10 + MS * 300;
+        clock.jump(gap);
+        settle().await;
+        assert_eq!(
+            began.all().len(),
+            at_once,
+            "nothing starts before a wake-up"
+        );
+        // Any commit notices the time: each new job stands for the late timer.
+        jobs.push(timed(&pace, &clock, &began, zero));
+        settle().await;
+        assert_eq!(began.all()[at_once..], vec![gap; late]);
+        clock.jump(wait.saturating_sub(MS));
+        jobs.push(timed(&pace, &clock, &began, zero));
+        settle().await;
+        assert_eq!(began.all().len(), at_once + late, "too early for the next");
+        clock.jump(MS);
+        jobs.push(timed(&pace, &clock, &began, zero));
+        settle().await;
+        assert_eq!(began.all()[at_once + late..], vec![gap + wait; then]);
+        drop(jobs);
+    }
+}
+
+// TC-009 is blocked; Rust's documented choice: a smooth gap ends when the clock's
+// timer fires, and tokio's fires on whole milliseconds. So 600 a second runs at
+// 500, and nothing runs faster than 1,000 a second
+#[tokio::test(start_paused = true)]
+async fn smooth_pacing_is_rounded_up_to_the_timer() {
+    for (limit, jobs, took) in [(600, 601, MS * 1200), (10_000, 1_000, MS * 999)] {
+        let pace = per_second(limit, FIXED)
+            .pacing(Pacing::Smooth)
+            .build()
+            .unwrap();
+        let zero = Instant::now();
+        let all: Vec<_> = (0..jobs).map(|_| pace.spawn(ok())).collect();
+        for job in all {
+            job.await.unwrap();
+        }
+        assert_eq!(zero.elapsed(), took, "{jobs} jobs at {limit} a second");
+    }
+}
+
 // TC-017 is blocked; Rust's documented staging: a strategy switch lands at the old
 // strategy's boundary, also when the same update is sent again before it
 #[tokio::test]
@@ -192,9 +255,14 @@ async fn a_repeated_strategy_switch_still_lands() {
         clock.jump(SECOND * 30);
     }
     assert_eq!(rule(), (1, bucket));
-    // The new bucket began empty at 60 s and holds one credit a minute later.
+    // The new bucket began empty at 60 s and holds one credit a minute later,
+    // also when the same update keeps coming.
     assert_eq!(start_now(&pace, 5), 0);
-    clock.jump(SECOND * 60);
+    for _ in 0..2 {
+        let update = ThroughputUpdate::new(1, SECOND * 60, bucket);
+        pace.update(update).await.unwrap();
+        clock.jump(SECOND * 30);
+    }
     assert_eq!(start_now(&pace, 5), 1);
 }
 

@@ -1,0 +1,172 @@
+//! TC: a `ThroughputController` whose strategy changes to a sliding window with
+//! a longer period, and what that window counts of the starts made before it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{LateClock as StepClock, MS, ok};
+use futures::FutureExt;
+use limitful::{
+    JobOptions, Start, ThroughputBuilder, ThroughputController, ThroughputStrategy,
+    ThroughputUpdate,
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+const FIXED: ThroughputStrategy = ThroughputStrategy::FixedWindow;
+const SLIDING: ThroughputStrategy = ThroughputStrategy::SlidingWindow;
+
+fn per_second(limit: u32, strategy: ThroughputStrategy) -> ThroughputBuilder {
+    ThroughputController::builder(limit, SECOND, strategy)
+}
+
+/// Starts as many jobs as the limit allows right now, up to `most`.
+fn start_now(pace: &ThroughputController, most: usize) -> usize {
+    let started = |_: &usize| {
+        pace.can_start_now(&JobOptions::new())
+            && matches!(pace.run(ok()).now_or_never(), Some(Ok(())))
+    };
+    (0..most).take_while(started).count()
+}
+
+async fn update(pace: &ThroughputController, limit: u32, per: Duration, to: ThroughputStrategy) {
+    pace.update(ThroughputUpdate::new(limit, per, to))
+        .await
+        .unwrap();
+}
+
+// TC-017 is blocked; Rust's documented staging: a sliding window that takes over
+// from a fixed window which itself replaced a looser rule cannot tell what that
+// rule let start, so it counts a full window there
+#[tokio::test]
+async fn a_switch_counts_what_an_earlier_fixed_rule_let_start() {
+    let clock = StepClock::new();
+    let pace = per_second(10, FIXED).clock(clock.clone()).build().unwrap();
+    for _ in 0..3 {
+        assert_eq!(start_now(&pace, 20), 10); // at 0 s, 1 s and 2 s
+        clock.jump(SECOND);
+    }
+    update(&pace, 1, SECOND, FIXED).await; // at 3 s: in force from 4 s
+    clock.jump(SECOND);
+    assert_eq!(start_now(&pace, 20), 1);
+    clock.jump(MS * 500);
+    update(&pace, 15, SECOND * 10, SLIDING).await; // at 4.5 s: in force from 5 s
+    clock.jump(MS * 500);
+    assert_eq!(start_now(&pace, 20), 0, "31 starts are 5 s old at most");
+    clock.jump(MS * 8999);
+    assert_eq!(start_now(&pace, 20), 0);
+    clock.jump(MS);
+    // 10 s after the one-a-second rule took over; its own start is 9.5 s old.
+    assert_eq!(start_now(&pace, 20), 14);
+    clock.jump(MS * 500);
+    assert_eq!(start_now(&pace, 20), 1);
+}
+
+// TC-017 is blocked; Rust's documented staging: the same for a token bucket whose
+// rate was lowered before the switch
+#[tokio::test]
+async fn a_switch_counts_what_an_earlier_bucket_let_start() {
+    let clock = StepClock::new();
+    let bucket = |capacity| ThroughputStrategy::token_bucket(capacity, Start::Full);
+    let pace = per_second(50, bucket(50))
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    for seconds in 0..3 {
+        assert_eq!(start_now(&pace, 90), 50, "at {seconds} s");
+        clock.jump(SECOND);
+    }
+    update(&pace, 1, SECOND, bucket(1)).await; // at 3 s, at once: the bucket keeps 1
+    assert_eq!(start_now(&pace, 20), 1);
+    clock.jump(MS * 500);
+    update(&pace, 15, SECOND * 10, SLIDING).await; // at 3.5 s: in force from 4.5 s
+    clock.jump(SECOND);
+    assert_eq!(start_now(&pace, 20), 0, "151 starts are 4.5 s old at most");
+    clock.jump(MS * 8499);
+    assert_eq!(start_now(&pace, 20), 0);
+    clock.jump(MS);
+    // 10 s after the slower bucket took over. Its one start and the credit it
+    // may have added since are counted at the update, 9.5 s ago.
+    assert_eq!(start_now(&pace, 20), 13);
+    clock.jump(MS * 500);
+    assert_eq!(start_now(&pace, 20), 2);
+}
+
+// TC-017 is blocked; Rust's documented staging: a sliding window that took over
+// a moment ago and is given a longer period at once has forgotten nothing yet,
+// but it never saw what started before its first period
+#[tokio::test]
+async fn a_longer_period_right_after_a_switch_assumes_a_full_window() {
+    let clock = StepClock::new();
+    let pace = per_second(10, FIXED).clock(clock.clone()).build().unwrap();
+    for _ in 0..3 {
+        assert_eq!(start_now(&pace, 20), 10); // at 0 s, 1 s and 2 s
+        clock.jump(SECOND);
+    }
+    clock.jump(MS * 500);
+    update(&pace, 10, SECOND, SLIDING).await; // at 3.5 s: in force from 4 s
+    clock.jump(MS * 500);
+    update(&pace, 15, SECOND * 10, SLIDING).await; // at 4 s
+    assert_eq!(start_now(&pace, 20), 0, "30 starts are 4 s old at most");
+    clock.jump(MS * 8999);
+    assert_eq!(start_now(&pace, 20), 0);
+    clock.jump(MS);
+    // 10 s after the first period of the sliding window began, at 3 s.
+    assert_eq!(start_now(&pace, 20), 15);
+}
+
+// TC-017 is blocked; Rust's documented staging: nothing started before the
+// controller was built, so a sliding window that takes over soon afterwards holds
+// only the real starts against its longer period
+#[tokio::test]
+async fn a_switch_assumes_nothing_before_the_controller_was_built() {
+    let minute = SECOND * 60;
+    let clock = StepClock::new();
+    let pace = ThroughputController::builder(100, minute, FIXED)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    assert_eq!(start_now(&pace, 5), 5);
+    clock.jump(SECOND * 5);
+    update(&pace, 50, minute * 60, SLIDING).await; // in force from 60 s
+    clock.jump(SECOND * 55);
+    assert_eq!(start_now(&pace, 200), 45, "5 starts so far");
+    clock.jump(minute * 59 + SECOND * 5);
+    assert_eq!(start_now(&pace, 200), 5, "they are counted at the update");
+
+    let clock = StepClock::new();
+    let bucket = ThroughputStrategy::token_bucket(5, Start::Full);
+    let pace = per_second(5, bucket).clock(clock.clone()).build().unwrap();
+    assert_eq!(start_now(&pace, 20), 5);
+    clock.jump(MS * 500);
+    update(&pace, 50, SECOND * 10, SLIDING).await; // in force from 1.5 s
+    clock.jump(SECOND);
+    // It began with 5 and half a second added 3 at most: 2 are left, so 6 are gone.
+    assert_eq!(start_now(&pace, 200), 44);
+
+    // A bucket that began empty has let nothing start that it did not add.
+    let clock = StepClock::new();
+    let empty = ThroughputStrategy::token_bucket(40, Start::Empty);
+    let pace = per_second(5, empty).clock(clock.clone()).build().unwrap();
+    clock.jump(MS * 500);
+    update(&pace, 50, SECOND * 10, SLIDING).await; // in force from 1.5 s
+    clock.jump(SECOND);
+    assert_eq!(start_now(&pace, 200), 49, "3 added at most, 2 still there");
+}
+
+// TC-017 is blocked; Rust's documented staging: sending the rule in force again
+// changes nothing, so a later switch still knows how long that rule has held
+#[tokio::test]
+async fn the_same_rule_sent_again_hides_nothing() {
+    let clock = StepClock::new();
+    let pace = per_second(10, FIXED).clock(clock.clone()).build().unwrap();
+    assert_eq!(start_now(&pace, 3), 3);
+    clock.jump(MS * 500);
+    update(&pace, 10, SECOND, FIXED).await;
+    clock.jump(SECOND);
+    update(&pace, 50, SECOND * 10, SLIDING).await; // at 1.5 s: in force from 2 s
+    clock.jump(MS * 500);
+    // One earlier window, counted as full: 10 of the 50.
+    assert_eq!(start_now(&pace, 200), 40);
+}
