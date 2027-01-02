@@ -1,5 +1,5 @@
 import process from "node:process";
-import { inspect } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import type { ClockTimer, CloseOptions } from "limitful";
 import type {
   Closable,
@@ -18,22 +18,43 @@ type Settings = Required<{
     CloseOnSignalsOptions[Name]
   >;
 }> &
-  Readonly<{ work: readonly Closable[]; providers: readonly Closable[] }>;
+  Readonly<{
+    /** Groups close one after the other, and the members of a group together. */
+    work: readonly (readonly Closable[])[];
+    providers: readonly (readonly Closable[])[];
+  }>;
+
+/**
+ * One Ctrl+C can arrive twice: the terminal sends SIGINT to npm and to the
+ * process, and npm then passes its own on.
+ */
+const SAME_PRESS = 500;
 
 /**
  * Drains, cancels what is left, closes the providers, cleans up and ends the
- * process. Signals can only make it go on to cancelling sooner.
+ * process. Signals can only make it go on to the next of these sooner.
  */
 export function createShutdown(settings: Settings): Shutdown {
   const { cleanup, clock, forceExitAfter, gracePeriod, providers, work } =
     settings;
   const report = createReporter(settings.onError);
   let state: "idle" | "draining" | "ending" = "idle";
-  let interrupts = 0;
+  let firstSignal: Signal | undefined;
+  let hasEnded = false;
+  let presses = 0;
+  let pressedAt = -Infinity;
   let graceTimer: ClockTimer | undefined;
   let isCancelled = false;
   let stopDraining!: () => void;
   const drainStopped = new Promise<void>((resolve) => (stopDraining = resolve));
+
+  /** False for a SIGINT that belongs to the press before it. */
+  const isPress = (): boolean => {
+    if (clock.now() - pressedAt < SAME_PRESS) return false;
+    pressedAt = clock.now();
+    presses++;
+    return true;
+  };
 
   const cancel = (): void => {
     if (state !== "draining") return;
@@ -41,26 +62,28 @@ export function createShutdown(settings: Settings): Shutdown {
     stopDraining();
   };
 
-  const open = new Set<Closable>();
-  const failed = new Set<Closable>();
+  const failures: Readonly<{ resource: Closable; cause: unknown }>[] = [];
   const fail = (resource: Closable, cause: unknown): void => {
-    // A drain and the cancel after it fail with the same error.
-    if (failed.has(resource)) return;
-    failed.add(resource);
+    // A drain and the cancel after it usually fail with the same error.
+    const isKnown = failures.some(
+      (it) => it.resource === resource && isDeepStrictEqual(it.cause, cause),
+    );
+    if (isKnown) return;
+    failures.push({ resource, cause });
     report({ type: "close-failed", resource, cause });
   };
   const close = async (
     resource: Closable,
     mode: NonNullable<CloseOptions["mode"]>,
   ): Promise<void> => {
-    open.add(resource);
     try {
-      const result = await resource.close({ mode });
-      if (!result.ok) fail(resource, result.error);
+      // Something that is not from Limitful may resolve without a result.
+      const result: Readonly<{ ok?: boolean; error?: unknown }> | undefined =
+        await resource.close({ mode });
+      if (result?.ok === false) fail(resource, result.error);
     } catch (cause) {
       fail(resource, cause);
     }
-    open.delete(resource);
   };
 
   /** Resolves with false if `done` takes longer than `limit`. */
@@ -78,11 +101,13 @@ export function createShutdown(settings: Settings): Shutdown {
     resources: readonly Closable[],
   ): Promise<void> => {
     const mode = isCancelled ? "cancel-pending" : "drain";
-    const closed = Promise.all(resources.map((it) => close(it, mode)));
-    if (await isDoneWithin(limit, closed)) return;
-    for (const resource of resources) {
-      if (open.has(resource)) report({ type: "close-timed-out", resource });
-    }
+    const open = new Set(resources);
+    const closed = resources.map(async (resource) => {
+      await close(resource, mode);
+      open.delete(resource);
+    });
+    if (await isDoneWithin(limit, Promise.all(closed))) return;
+    for (const resource of open) report({ type: "close-timed-out", resource });
   };
 
   const clean = async (): Promise<void> => {
@@ -93,10 +118,17 @@ export function createShutdown(settings: Settings): Shutdown {
     }
   };
 
+  const end = (signal: Signal): void => {
+    if (hasEnded) return;
+    hasEnded = true;
+    endProcess(signal, (cause) => report({ type: "cleanup-failed", cause }));
+  };
+
   const run = async (signal: Signal): Promise<void> => {
-    for (const resource of work) {
+    for (const group of work) {
       if (isCancelled) break;
-      await Promise.race([close(resource, "drain"), drainStopped]);
+      const drained = Promise.all(group.map((it) => close(it, "drain")));
+      await Promise.race([drained, drainStopped]);
     }
     state = "ending";
     graceTimer?.cancel();
@@ -104,30 +136,37 @@ export function createShutdown(settings: Settings): Shutdown {
     // No step may use up the time of the steps after it.
     const half = (): number => (endBy - clock.now()) / 2;
 
-    if (isCancelled) await closeWithin(half(), work);
-    for (const provider of providers) await closeWithin(half(), [provider]);
+    if (isCancelled) await closeWithin(half(), work.flat());
+    for (const group of providers) await closeWithin(half(), group);
     if (!(await isDoneWithin(endBy - clock.now(), clean()))) {
       report({ type: "cleanup-timed-out" });
     }
-    endProcess(signal, (cause) => report({ type: "cleanup-failed", cause }));
+    end(signal);
   };
 
   return {
-    hasBegun: () => state !== "idle",
+    hasBegun: () => firstSignal !== undefined,
     receive: (signal) => {
-      const isFirst = state === "idle";
-      if (isFirst) state = "draining";
+      if (signal === "SIGINT" && !isPress()) return;
+      if (firstSignal === undefined) {
+        firstSignal = signal;
+        state = "draining";
+        // Node would end with status 0 when no timer, socket or file is left that
+        // could still finish the drain.
+        process.once("beforeExit", cancel);
+        void run(signal);
+      } else if (signal === "SIGINT" && (isCancelled || state === "ending")) {
+        end(firstSignal);
+      }
       if (state !== "draining") return;
       if (signal === "SIGTERM") {
-        graceTimer ??= clock.setTimer(cancel, gracePeriod);
-      } else if (++interrupts === 2) {
+        // In the background, so that it does not hold back `beforeExit`.
+        graceTimer ??= clock.setTimer(cancel, gracePeriod, {
+          background: true,
+        });
+      } else if (presses === 2) {
         cancel();
       }
-      if (!isFirst) return;
-      // Node would end with status 0 when no timer, socket or file is left that
-      // could still finish the drain.
-      process.once("beforeExit", cancel);
-      void run(signal);
     },
   };
 }
