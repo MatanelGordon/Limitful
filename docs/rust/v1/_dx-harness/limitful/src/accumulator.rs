@@ -184,6 +184,7 @@ pub enum AccumulatorEvent {
     },
     CompensationFailed {
         batch_id: String,
+        job_ids: Vec<JobId>,
         error: String,
     },
     Sample {
@@ -192,6 +193,7 @@ pub enum AccumulatorEvent {
 }
 pub struct AccumulatorSnapshot {
     pub queued: usize,
+    pub queued_weight: Option<u64>,
     pub current_batch_size: usize,
     pub current_batch_weight: Option<u32>,
     pub in_flight_batches: usize,

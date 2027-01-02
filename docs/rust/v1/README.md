@@ -241,22 +241,18 @@ pub async fn run_payments(
             charge.call_with(order.clone(), attempt.job_options())
         })
         .await;
-    match outcome.as_ref().map_err(ended_by) {
+    match &outcome {
         Ok(receipt) => println!("charged: {}", receipt.id),
-        Err(Error::Task(GatewayError::Declined)) => println!("card declined"),
-        // The charge started and its answer never arrived: it may have succeeded.
-        Err(
-            Error::TimedOut {
-                stage: TimeoutStage::Execution,
-            }
-            | Error::Cancelled {
-                stage: CancelStage::Executing,
-            },
-        ) => {
+        // A retried call is a rejection only if no attempt started.
+        Err(error) if error.is_rejection() => eprintln!("not sent to the gateway: {error}"),
+        // A charge started and its answer never arrived: it may have succeeded.
+        Err(error) if may_have_charged(error) => {
             reconcile.push(order.idempotency_key.clone()); // look it up by key; never charge again blindly
         }
-        Err(error) if error.is_rejection() => eprintln!("not sent to the gateway: {error}"),
-        Err(error) => eprintln!("charge failed: {error}"),
+        Err(error) => match ended_by(error) {
+            Error::Task(GatewayError::Declined) => println!("card declined"),
+            other => eprintln!("charge failed: {other}"),
+        },
     }
 
     limit.close(Shutdown::Drain);
@@ -264,8 +260,22 @@ pub async fn run_payments(
     Ok(())
 }
 
-/// The failure that ended a retried call. A declined one that follows earlier failures is the
-/// last of `RetryExhausted`; a terminal one, such as a cancellation, always arrives as itself.
+/// True when some attempt started and its answer never arrived. The failures of a retried call
+/// arrive together in `RetryExhausted`, and a cancellation after a charge ran is `Executing`.
+fn may_have_charged<E>(error: &Error<E>) -> bool {
+    match error {
+        Error::TimedOut {
+            stage: TimeoutStage::Execution,
+        }
+        | Error::Cancelled {
+            stage: CancelStage::Executing,
+        } => true,
+        Error::RetryExhausted { errors } => errors.iter().any(may_have_charged),
+        _ => false,
+    }
+}
+
+/// The failure that ended a retried call: alone, or the last of `RetryExhausted`.
 fn ended_by<E>(error: &Error<E>) -> &Error<E> {
     match error {
         Error::RetryExhausted { errors } => errors.last().unwrap_or(error),

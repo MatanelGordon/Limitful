@@ -13,7 +13,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
     Error, JobOutcome,
-    engine::{Admission, Admitted, Request, Step},
+    engine::{Admission, Admitted, Request, Step, Watch},
     error::Refusal,
 };
 
@@ -64,6 +64,14 @@ impl<F> Run<F> {
             work: Some(work),
             stage: Stage::Admitted(admitted),
             cancelled: Some(Box::pin(token.cancelled_owned())),
+        }
+    }
+
+    /// A look at the job from outside, once it is accepted.
+    pub(crate) fn watch(&self) -> Option<Watch> {
+        match &self.stage {
+            Stage::Admitted(admitted) => admitted.watch(),
+            Stage::New(_) | Stage::Done => None,
         }
     }
 
