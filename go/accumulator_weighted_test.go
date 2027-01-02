@@ -190,3 +190,28 @@ func TestWeightAndSizeBounds(t *testing.T) {
 		d.wantBatches(t, []int{1, 2, 1}, []int{1, 9}, []int{1})
 	})
 }
+
+// The reported weight stops at the largest int, and comes back down exactly.
+func TestQueuedWeightDoesNotOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		c := newRate(t, 1)
+		defer c.Close(limitful.Drain)
+		other := hold(t.Context(), c)
+		a := newWeightedBy(t, itself, limitful.OverMaxRunAlone, d.batch, 10, time.Minute, hooks{}, limitful.WithController(c))
+		defer a.Close(limitful.Drain)
+		enqueue(t, a, math.MaxInt, math.MaxInt, math.MaxInt, 2) // the controller holds the first one back
+		want := []int{math.MaxInt, math.MaxInt, math.MaxInt, 2, 0}
+		if got := a.Snapshot().QueuedWeight; got != want[0] {
+			t.Errorf("%d queued, want %d", got, want[0])
+		}
+		other.finish(nil)
+		for i := range 4 {
+			call := d.call(t, i)
+			if got := a.Snapshot().QueuedWeight; got != want[i+1] {
+				t.Errorf("batch %d: %d queued, want %d", i, got, want[i+1])
+			}
+			call.answer(make(outcomes, 1), nil)
+		}
+	})
+}

@@ -3,6 +3,7 @@ package limitful_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -451,7 +452,6 @@ func TestAccumulatorConfiguration(t *testing.T) {
 		_, err := limitful.NewWeightedAsyncAccumulator(batch, limit, weight, interval, overMax, options...)
 		return err
 	}
-	var scope struct{ limitful.SynchronizationScope }
 	for name, err := range map[string]error{
 		"batch":                   plain(nil, 1, 1, hooks{}),
 		"maxBatchSize":            plain(tenfold, 0, 1, hooks{}),
@@ -460,7 +460,6 @@ func TestAccumulatorConfiguration(t *testing.T) {
 		"WithMaxWaiting":          plain(tenfold, 1, 1, hooks{}, limitful.WithMaxWaiting(3)),
 		"WithOverflow":            plain(tenfold, 1, 1, hooks{}, limitful.WithOverflow(limitful.Wait)),
 		"WithPreAdmissionTimeout": plain(tenfold, 1, 1, hooks{}, limitful.WithPreAdmissionTimeout(1)),
-		"WithSynchronization":     plain(tenfold, 1, 1, hooks{}, limitful.WithSynchronization(scope)),
 		"WithMaxQueued":           weighted(tenfold, 1, one, 1, limitful.OverMaxReject, limitful.WithMaxQueued(0)),
 		"maxBatchWeight":          weighted(tenfold, 0, one, 1, limitful.OverMaxReject),
 		"weight":                  weighted(tenfold, 1, nil, 1, limitful.OverMaxReject),
@@ -471,4 +470,71 @@ func TestAccumulatorConfiguration(t *testing.T) {
 		}
 	}
 	wantNil(t, plain(tenfold, 1, 1, hooks{InputKey: parity}, limitful.WithLenient(false)))
+}
+
+// Passing WithSynchronization to an accumulator does not compile, because items
+// cannot move between instances. The options that go with it elsewhere do.
+func TestAccumulatorsTakeNoSynchronization(t *testing.T) {
+	coordinated, observed := reflect.TypeFor[limitful.CoordinatedOption](), reflect.TypeFor[limitful.ObservedOption]()
+	for _, accepted := range []reflect.Type{reflect.TypeFor[limitful.AccumulatorOption](), reflect.TypeFor[limitful.WeightedOption]()} {
+		if coordinated.Implements(accepted) {
+			t.Errorf("a CoordinatedOption is an %v", accepted.Name())
+		}
+		if !observed.Implements(accepted) {
+			t.Errorf("an ObservedOption is no %v", accepted.Name())
+		}
+	}
+}
+
+// lostRaceClock hands its timers to the test and cannot stop them, like a
+// timer whose function already runs when Stop is called.
+type lostRaceClock struct{ timers []func() }
+
+func (c *lostRaceClock) Now() time.Time { return time.Now() }
+func (c *lostRaceClock) AfterFunc(_ time.Duration, fn func()) func() bool {
+	c.timers = append(c.timers, fn)
+	return func() bool { return false }
+}
+
+// The timer of a window that a full batch has ended does not end the next
+// window.
+func TestLateWindowTimerLeavesTheNextWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var d desk
+		clock := &lostRaceClock{}
+		a := newPlain(t, d.batch, 2, time.Minute, hooks{}, limitful.WithClock(clock))
+		defer a.Close(limitful.Drain)
+		enqueue(t, a, 1, 2)
+		d.call(t, 0).succeed()
+		next := enqueue(t, a, 3)
+		clock.timers[0]() // the first window's timer, too late
+		d.wantBatches(t, []int{1, 2})
+		wantOpen(t, next...)
+		clock.timers[1]()
+		d.call(t, 1).succeed()
+		wantValues(t, next, 30)
+	})
+}
+
+// A compensation may flush: its own batch has given its outcomes already.
+func TestFlushFromACompensation(t *testing.T) {
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		var a accumulator
+		flushed := make(chan error, 1)
+		undo := func(ctx context.Context, _ limitful.Compensation[int, int]) error {
+			flushed <- a.Flush(ctx)
+			return nil
+		}
+		a = build(t, d.batch, 2, time.Minute, hooks{Compensate: undo}, limitful.WithItemExecutionTimeout(time.Second))
+		enqueue(t, a, 1, 2, 3)
+		pass(time.Second)
+		d.call(t, 0).succeed()
+		if len(flushed) != 0 {
+			t.Error("the flush did not wait for the next batch")
+		}
+		d.call(t, 1).succeed()
+		wantNil(t, <-flushed)
+		a.Close(limitful.Drain)
+	})
 }
