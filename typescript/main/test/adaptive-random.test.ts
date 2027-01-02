@@ -115,9 +115,17 @@ async function simulate(
   const { events } = recordEvents(controller);
   const starts: Start[] = [];
   const submitted: number[] = [];
-  const run = controller.wrap(({ cost }: { cost: number }) => {
-    const { effectiveLimit: effective } = controller.snapshot();
-    starts.push({ at: clock.now(), cost, effective });
+  // Events come in the order of the decisions. The task itself runs a moment
+  // after its start, when the limit may have changed again.
+  let effective = NOMINAL;
+  controller.subscribe((event) => {
+    if (event.type === "capacity-changed") effective = event.effectiveCapacity;
+    if (event.type !== "credits-spent") return;
+    starts.push({ at: event.occurredAt, cost: event.cost, effective });
+  });
+  let ran = 0;
+  const run = controller.wrap((_: { cost: number }) => {
+    ran++;
   });
   const hasCosts = random(3) === 0;
   const submit = (jobs: number): void => {
@@ -157,6 +165,7 @@ async function simulate(
   );
   expect(controller.snapshot().queued).toBe(0);
   expect(starts).toHaveLength(submitted.length);
+  expect(ran).toBe(submitted.length);
   const isPlain = !hasCosts && !smooth;
   return { changes, cooldown, isPlain, overclockFor, per, starts, submitted };
 }

@@ -210,6 +210,8 @@ it("checks the policy of a group against its period", () => {
   const adaptive = createDefaultOverclockPolicy({ nominal: 1 });
   const codesPer = (per: Duration) =>
     setup({
+      // As long as the longest period, or that gives a warning of its own.
+      idleTimeToLive: minutes(1),
       configureGroup: [
         {
           key: "a",
