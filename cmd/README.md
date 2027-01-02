@@ -15,7 +15,7 @@ npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 - [Install](#install)
 - [Commands](#commands)
 - [Shell-neutral by design](#shell-neutral-by-design)
-- [The `.limitful` file](#the-limitful-file)
+- [The `limitful.toml` file](#the-limitfultoml-file)
 - [Environment injection](#environment-injection)
 - [Several machines, one limit](#several-machines-one-limit)
 - [Precedence](#precedence)
@@ -157,17 +157,18 @@ limitful each -j 4 -- npm test {} ::: pkg-a pkg-b
 block; this is the one documented quirk, and `limitful` also accepts `@@` as a
 synonym for `{}` so no quoting is ever required.)
 
-## The `.limitful` file
+## The `limitful.toml` file
 
-A TOML file named `.limitful`. It is found by walking up from the current
-directory to the filesystem root; then `~/.limitful` is used as a fallback.
+A TOML file named `limitful.toml`. It is found by walking up from the current
+directory to the filesystem root; then the per-user file is used as a fallback:
+`~/.config/limitful/limitful.toml` (Windows: `%APPDATA%\limitful\limitful.toml`).
 Only the nearest project file is read, plus the home file underneath it.
 
 Top-level keys are the defaults. `[profiles.<name>]` tables override them.
 Select a profile with `--profile <name>` or `LIMITFUL_PROFILE`.
 
 ```toml
-# .limitful
+# limitful.toml
 concurrency = 4
 timeout     = "5m"
 
@@ -227,7 +228,7 @@ Rules:
 - `command` is an **array**, not a string, so it carries no shell quoting.
   On the command line, `--` always wins over `command`.
 - Durations are a number plus `ms`, `s`, `m`, or `h`.
-- Relative paths resolve from the directory containing the `.limitful` file.
+- Relative paths resolve from the directory containing the `limitful.toml` file.
 - The file is read-only configuration. It never executes anything by itself.
 
 ### Inspecting what will run
@@ -242,7 +243,7 @@ is impossible to debug without it.
 
 ## Environment injection
 
-Any **string value** in `.limitful` may reference environment variables. This
+Any **string value** in `limitful.toml` may reference environment variables. This
 keeps secrets (Redis URLs, tokens) out of the committed file.
 
 | Syntax | Result |
@@ -289,7 +290,7 @@ Without a `sync` table, limits apply to this process only. Add one and
 `key`**, so several PCs never run more than `N` commands in total.
 
 ```toml
-# .limitful (committed; the secret stays in the environment)
+# limitful.toml (committed; the secret stays in the environment)
 concurrency = 6                        # total across all machines
 
 [sync]
@@ -303,7 +304,7 @@ sync.key = "team/lan-jobs"             # a separate pool per profile
 ```
 
 ```sh
-# on PC 1, PC 2, PC 3 (same .limitful, each has its own LIMITFUL_REDIS_URL)
+# on PC 1, PC 2, PC 3 (same limitful.toml, each has its own LIMITFUL_REDIS_URL)
 limitful each --profile lan --from tasks.txt -- ./run-task {}
 ```
 
@@ -341,8 +342,8 @@ Highest wins:
 1. Command-line flags
 2. Environment (`LIMITFUL_CONCURRENCY`, `LIMITFUL_PROFILE`, … one per top-level key, upper-cased; `sync` keys use `LIMITFUL_SYNC_URL`, `LIMITFUL_SYNC_KEY`, `LIMITFUL_SYNC_MODE`)
 3. The selected profile (after resolving `extends`)
-4. Top-level keys in the project `.limitful`
-5. Top-level keys in `~/.limitful`
+4. Top-level keys in the project `limitful.toml`
+5. Top-level keys in the per-user `limitful.toml`
 6. Built-in defaults above
 
 ## Exit codes
@@ -366,7 +367,7 @@ already-running ones finish.
 ```text
  CLI (TypeScript)                       Engine (Rust → WebAssembly)
  ───────────────                        ───────────────────────────
- parse flags + .limitful  ──────────►   RateController, ThroughputController,
+ parse flags + limitful.toml ──────────►   RateController, ThroughputController,
  resolve profile                        AsyncAccumulator, retry/backoff
  spawn processes   ◄──── "start job 7" ─  decides WHEN each job may start
  watch files       ────► "job 7 done" ──►  and WHICH inputs form a batch
@@ -417,7 +418,7 @@ Anything here can be added later without breaking the v1 surface.
 | 1 | npm name: `@limitful/cmd` with binary `limitful`, or binary `lmf`? | `limitful` |
 | 2 | Is `:::` for inline inputs worth keeping, or should inputs only come from stdin and `--from`? | Keep; it is the easiest thing to type |
 | 3 | Should `batch` also accept `--watch` without a long-lived process (`--once` for "files changed since last run")? | Not in v1 |
-| 4 | `.limitful` merge: should `~/.limitful` profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
+| 4 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
 | 5 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
 | 6 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
 | 7 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
