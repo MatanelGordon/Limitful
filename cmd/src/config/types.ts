@@ -9,6 +9,8 @@ export interface RetryPolicy {
   readonly id?: string;
   /** Total runs, first run included. */
   readonly attempts: number;
+  /** True when the entry did not set `attempts`, so `attempts` is only the built-in `1`. */
+  readonly attemptsImplicit?: boolean;
   readonly delayMs?: number;
   readonly backoff: 'fixed' | 'exponential';
   readonly maxDelayMs?: number;
@@ -70,9 +72,33 @@ export interface ResolvedConfig {
   readonly env: Readonly<Record<string, string>>;
   /** Named values for `{param}` placeholders, already merged in precedence order. */
   readonly params: Readonly<Record<string, string>>;
+  /**
+   * The `LIMITFUL_PARAM_<NAME>` values that are already part of `params`. They rank above a
+   * group's `params`, so `paramsForGroup` re-applies them after the group's values.
+   */
+  readonly envParams?: Readonly<Record<string, string>>;
+  /** Absolute paths of the `env-file`s that were loaded, in order. */
+  readonly envFiles?: readonly string[];
   readonly machine: string;
   readonly rateController: RateControllerConfig;
   readonly asyncAccumulator: AsyncAccumulatorConfig;
   readonly retries: readonly RetryPolicy[];
   readonly syncs: readonly SyncConfig[];
 }
+
+/** Where a resolved value came from. */
+export type ValueSource =
+  | { readonly kind: 'file'; readonly file: string; readonly line?: number }
+  | { readonly kind: 'env'; readonly variable: string }
+  | { readonly kind: 'env-file'; readonly file: string; readonly line?: number }
+  | { readonly kind: 'flag' }
+  | { readonly kind: 'default' };
+
+export interface SourceInfo {
+  readonly source: ValueSource;
+  /** The text as written when it contained `${...}`, so `config` never prints the resolved value. */
+  readonly reference?: string;
+}
+
+/** Dotted key path (`rate-controller.concurrency`, `retry.patient.attempts`) to its source. */
+export type ConfigSources = Readonly<Record<string, SourceInfo>>;
