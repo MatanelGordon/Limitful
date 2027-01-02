@@ -46,5 +46,5 @@ The pool owns threads, worker failure, and CPU scheduling. Limitful optionally
 bounds admission into it. This boundary is honest about which component creates
 parallel execution.
 
-No `@limitful/node` worker abstraction should ship until there is a concrete
-cross-pool contract that adds value beyond established worker-pool libraries.
+No worker abstraction should ship, in `@limitful/node` or elsewhere, until there is
+a concrete cross-pool contract that adds value beyond established worker-pool libraries.

@@ -15,21 +15,27 @@ import { createRateController, seconds } from "limitful";
 
 const controller = createRateController({ concurrency: 8 });
 
+// Fits the 30 seconds that Kubernetes gives a process to stop.
 closeOnSignals([controller], {
-  gracePeriod: seconds(20),
+  gracePeriod: seconds(15),
   onError: (error) => console.error(error),
 });
 ```
 
-| Signal                      | What happens                                                     |
-| --------------------------- | ---------------------------------------------------------------- |
-| SIGTERM, a deploy or a stop | Work finishes. After `gracePeriod`, what is left is cancelled    |
-| SIGINT, Ctrl+C              | Work finishes, however long it takes. A second Ctrl+C cancels it |
-| Any other, such as SIGABRT  | Nothing. Node does what it always does                           |
+| Signal                      | What happens                                                  |
+| --------------------------- | ------------------------------------------------------------- |
+| SIGTERM, a deploy or a stop | Work finishes. After `gracePeriod`, what is left is cancelled |
+| SIGINT, Ctrl+C              | Work finishes, however long it takes                          |
+| A second Ctrl+C             | Work is cancelled                                             |
+| A third Ctrl+C              | The process ends at once, without `cleanup`                   |
+| Any other, such as SIGABRT  | Nothing. Node does what it always does                        |
 
-The process ends after that, also if a task ignores its abort signal or something
-fails to close. Its exit status is the usual one for the signal: 143 for SIGTERM
-and 130 for SIGINT.
+When the work has finished or is cancelled, `cleanup` runs and the process ends,
+also if a task ignores its abort signal or something fails to close. Its exit
+status is the usual one for the signal: 143 for SIGTERM and 130 for SIGINT.
+
+From then on, one Ctrl+C is enough to end the process at once. Presses within half
+a second count as one, because `npm` can pass the same Ctrl+C on twice.
 
 ## With a server and a database
 
@@ -37,7 +43,7 @@ Close your own things in `cleanup`. It runs when all work has ended, and the
 process waits for it.
 
 ```ts
-closeOnSignals([emails, controller, redisLimits], {
+closeOnSignals([emails, [emailLimit, paymentLimit], redisLimits, redisHealth], {
   gracePeriod: seconds(15),
   onError: (error) => log.error(error),
   cleanup: async () => {
@@ -50,38 +56,80 @@ closeOnSignals([emails, controller, redisLimits], {
 
 - **Call it once, with everything.** The process ends after one call is done, so
   a second call throws.
-- **List first what uses the others.** They close one after the other, in your
-  order: an accumulator or retry queue, then its controller, then the
-  synchronization provider. A provider before a controller throws. So each can
-  finish its work through the next.
+- **List first what uses the others**, so that each can finish its work through
+  the next. They close one after the other, in this order:
+  1. Accumulators and retry queues
+  2. The controllers they use
+  3. Synchronization providers
+  4. The Redis healthcheck, always last
+- **Put controllers that do not need each other in an inner list**, as above.
+  They close at the same time. In a plain list, the second one takes new calls
+  until the first one has closed, and has less time left to finish its own.
+- **Not every mistake in the order is noticed.** A provider before something that
+  uses it throws, and so does one in the same inner list. But if a controller comes
+  before its accumulator, the last batches fail with `controller-closed`. And a
+  healthcheck that closes too early leaves the providers without it.
 - **While a controller closes, it refuses new calls** with `controller-closed`. A
   server can answer those requests with status 503. `server.close` in `cleanup`
   waits until the last answers are sent.
 
 ## Options
 
-| Option           | Default  | Meaning                                                                             |
-| ---------------- | -------- | ----------------------------------------------------------------------------------- |
-| `gracePeriod`    | required | How long SIGTERM lets work finish                                                   |
-| `onError`        | required | Receives each error of the shutdown: see `ShutdownError`                            |
-| `cleanup`        | none     | Your own cleaning up, awaited before the process ends                               |
-| `forceExitAfter` | 10 s     | The longest time from the end of the drain, or from cancelling, to the process exit |
-| `clock`          | system   | The time source, for tests                                                          |
+| Option           | Default  | Meaning                                                  |
+| ---------------- | -------- | -------------------------------------------------------- |
+| `gracePeriod`    | required | How long SIGTERM lets work finish                        |
+| `onError`        | required | Receives each error of the shutdown: see `ShutdownError` |
+| `cleanup`        | none     | Your own cleaning up, awaited before the process ends    |
+| `forceExitAfter` | 10 s     | The longest time for everything after the drain          |
+| `clock`          | system   | The time source, for tests                               |
+
+`forceExitAfter` does not count from the signal. It counts from the moment all
+work has finished or is cancelled. Cancelled work gets at most half of it, so that
+`cleanup` has time left.
 
 After SIGTERM the process ends within `gracePeriod` + `forceExitAfter`. Keep the
-sum below what your platform allows before it kills the process: 30 seconds in
-Kubernetes, 10 in Docker. Cancelled work gets at most half of `forceExitAfter`,
-so that `cleanup` has time left.
+sum below the time your platform gives a process to stop:
 
-A controller with its own `gracefulShutdownPeriod` also cancels running work when
-that ends, after SIGINT too.
+| Platform   | Gives | `gracePeriod` | `forceExitAfter` |
+| ---------- | ----- | ------------- | ---------------- |
+| Kubernetes | 30 s  | `seconds(15)` | 10 s, as it is   |
+| Docker     | 10 s  | `seconds(5)`  | `seconds(3)`     |
+
+After Ctrl+C there is no such limit until you press it again.
+
+### Leave out `gracefulShutdownPeriod`
+
+Do not set `gracefulShutdownPeriod` on a controller you pass here. The two sound
+alike, but that one belongs to the controller and knows nothing of signals:
+
+|                 | `gracePeriod`, here   | `gracefulShutdownPeriod`, on a controller    |
+| --------------- | --------------------- | -------------------------------------------- |
+| Counts from     | SIGTERM               | The moment that controller starts to close   |
+| When it is over | All work is cancelled | Running tasks of that controller are aborted |
+| After Ctrl+C    | Not used              | Counts too                                   |
+
+A shorter one on the controller stops tasks before your `gracePeriod` is over. A
+longer one delays the abort signal, and the process can end before your tasks get
+it.
 
 ## Good to know
+
+- **Start `node` directly in a container.** `npm start` or a shell as the first
+  process can keep the signal to itself. Your work is then killed without a drain:
+
+  ```dockerfile
+  CMD ["node", "app.js"]
+  ```
+
+  In an entry script, end with `exec node app.js`.
 
 - `closeOnSignals` returns a function that removes the handlers. Once a signal
   has arrived, it does nothing.
 - Your own listeners for the same signals still run. One that calls
   `process.exit()` ends the process before the work is done.
-- Call it in the main thread. Node gives no signals to worker threads.
+- Call it in the main thread. Node gives no signals to worker threads, so there it
+  throws.
+- A lot of output to a slow pipe can be cut off when the process ends, as with any
+  `process.exit()`. If you need the last lines, wait for your logger in `cleanup`.
 - **Windows** delivers Ctrl+C, and the process then ends with status 130. It has
   no SIGTERM: whoever stops the process ends it at once, and nothing can run.

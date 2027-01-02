@@ -548,7 +548,7 @@ Every queue-owning utility must pass this suite against its own surface.
 | LC-009 | Durable persistence across process exit | [D-072](./decisions.md#d-072-job-persistence-across-restarts-is-out-of-scope) | Not applicable — out of scope by decision |
 | LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation, and stops running jobs as cancel-pending does | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
-| LC-012 | TypeScript, `@limitful/node`: SIGTERM drains with a grace period; SIGINT drains, and a second one is cancel-pending; the process then ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
+| LC-012 | TypeScript, `@limitful/node`: SIGTERM drains with a grace period; SIGINT drains, and a second press is cancel-pending; signals within 500 ms are one press; the process then ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-013 | Core installs no process signal handler and has no check for its runtime | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 
 ### SynchronizationProvider (SP)
