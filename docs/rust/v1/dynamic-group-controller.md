@@ -94,8 +94,8 @@ an opaque account id first, and limit on that id.
 - `configure_group` may use the groups that exist, and is never asked again
   from inside itself: there, a submission or shared call for a key that has no
   group fails with `InvalidGroupConfiguration`, and `can_start_now` and
-  `estimated_start_at` answer `false` and `None`. Do not make it wait for
-  another thread that uses the controller for the same key (a thread it starts
+  `estimated_start_at` answer `false` and `None`. That holds for the groups of
+  any dynamic controller used there. Do not make it wait for another thread that uses the controller for the same key (a thread it starts
   and joins, say): that thread waits for the group, and neither ever returns.
 - The two constructors return different builder types (`RateGroup`,
   `ThroughputGroup`). A closure whose arms return both needs a common type:

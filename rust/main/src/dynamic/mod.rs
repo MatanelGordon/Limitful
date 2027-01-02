@@ -155,9 +155,10 @@ impl<K: DynamicKey> DynamicGroupController<K> {
     /// [`Error::InvalidGroupConfiguration`](crate::Error::InvalidGroupConfiguration),
     /// and [`can_start_now`](DynamicGroup::can_start_now) and
     /// [`estimated_start_at`](DynamicGroup::estimated_start_at) answer `false`
-    /// and `None`. Do not make it wait for another thread that uses the
-    /// controller for the same key (a thread it starts and joins, say): that
-    /// thread waits for the group, and neither ever returns.
+    /// and `None`. That holds for the groups of any dynamic controller used
+    /// there. Do not make it wait for another thread that uses the controller
+    /// for the same key (a thread it starts and joins, say): that thread waits
+    /// for the group, and neither ever returns.
     ///
     /// Only a key with a usable policy can make an idle group leave: at the
     /// group limit, a key that is refused, or for which `configure_group`
