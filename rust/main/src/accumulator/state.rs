@@ -156,6 +156,10 @@ pub(super) struct State<I, T, E> {
     pub(super) flush_upto: Option<u64>,
     /// Items up to this number were queued while every batching slot was busy.
     pub(super) backlog_upto: Option<u64>,
+    /// No window ends before this moment: a batch was refused.
+    pub(super) window_floor: Option<Instant>,
+    /// Items up to this number have been given such a window.
+    pub(super) fresh_upto: u64,
     pub(super) last_enqueued: Option<u64>,
     /// Compensation calls that have not returned.
     pub(super) compensations: usize,
@@ -198,6 +202,8 @@ where
             tasks_started: 0,
             flush_upto: None,
             backlog_upto: None,
+            window_floor: None,
+            fresh_upto: 0,
             last_enqueued: None,
             compensations: 0,
             closer: Some(closer),
@@ -311,15 +317,14 @@ where
     /// timeout, and the end of the window of the batch it would join. The
     /// window counts from the batch's first item, and every caller of the
     /// batch watches it, so that it ends on time when any of them is polled.
-    fn wake_at(&self, seq: u64) -> Option<Instant> {
+    pub(super) fn wake_at(&self, seq: u64) -> Option<Instant> {
         let entry = self.queue.get(&seq)?;
         let ahead = |at: &Instant| *at > self.now;
         let joined = self.open.last().is_some_and(|last| seq <= last);
+        let window_of = |entry: &Entry<I, T, E>| self.window_of(entry).filter(ahead);
         let head = self.queue.first_key_value().map(|(_, head)| head);
-        let shared = head
-            .filter(|_| joined)
-            .and_then(|head| head.window_at.filter(ahead));
-        let window = shared.or(entry.window_at.filter(ahead));
+        let shared = head.filter(|_| joined).and_then(window_of);
+        let window = shared.or_else(|| window_of(entry));
         earliest(entry.expiry, window)
     }
 
@@ -373,12 +378,17 @@ where
         !self.waiting.is_empty() && self.queue.len() < limits.max_queued
     }
 
+    /// When an item's window ends.
+    fn window_of(&self, entry: &Entry<I, T, E>) -> Option<Instant> {
+        entry.window_at.max(self.window_floor)
+    }
+
     /// The next moment a caller that waits for room has to look by itself: its
     /// own timeout, and the end of its own window. Everything ahead of it was
     /// handed over earlier, so at that end the batch at the head of the queue
     /// is due too: no caller depends on the ones ahead of it being polled.
-    fn waiting_due(&self, entry: &Entry<I, T, E>) -> Option<Instant> {
-        let window = entry.window_at.filter(|at| *at > self.now);
+    pub(super) fn waiting_due(&self, entry: &Entry<I, T, E>) -> Option<Instant> {
+        let window = self.window_of(entry).filter(|at| *at > self.now);
         earliest(entry.expiry, window)
     }
 
