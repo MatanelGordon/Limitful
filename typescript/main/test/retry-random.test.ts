@@ -14,6 +14,7 @@ import {
 } from "../src/index.js";
 import { countedSignal } from "./support/counted-signal.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
+import { seedList } from "./support/hardening-seeds.js";
 
 type Call = Readonly<{ id: number; group: "a" | "b" }>;
 
@@ -136,7 +137,7 @@ function randomTasks(clock: VirtualClock, random: (below: number) => number) {
   return { outlived: () => outlived, peak, run, running };
 }
 
-const seeds = Array.from({ length: 16 }, (_, index) => index + 1);
+const seeds = seedList(16);
 
 describe.each(Object.entries(KINDS))(
   "random retried traffic in a %s controller",

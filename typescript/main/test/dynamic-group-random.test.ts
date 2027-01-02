@@ -10,6 +10,7 @@ import {
 } from "../src/index.js";
 import { manualPolicy } from "./support/adaptive.js";
 import { settle, VirtualClock } from "./support/virtual-clock.js";
+import { seedList, seedTimeout } from "./support/hardening-seeds.js";
 
 type Input = Readonly<{ id: number; tenant: string; share: string }>;
 type Random = (below: number) => number;
@@ -356,11 +357,11 @@ describe("random traffic with calls from user code", () => {
   ])(
     "keeps limits, order and every job with %s",
     async (_, variant) => {
-      for (let seed = 1; seed <= SEEDS; seed++) {
+      for (const seed of seedList(SEEDS)) {
         const { problems } = await play(seed * 7, variant);
         expect(problems.slice(0, 5), `seed ${seed}`).toEqual([]);
       }
     },
-    30_000,
+    seedTimeout(SEEDS),
   );
 });

@@ -13,6 +13,7 @@ import {
 } from "../src/index.js";
 import { recordEvents } from "./support/tasks.js";
 import { VirtualClock } from "./support/virtual-clock.js";
+import { seedList } from "./support/hardening-seeds.js";
 
 /** A whole number from 0 up to `below`, the same every time for one seed. */
 const randomFrom = (seed: number) => {
@@ -281,7 +282,7 @@ function expectTimeBox(history: History, isOnTime: boolean): void {
 
 describe.each(KINDS)("random loads on a $name", (kind) => {
   const cases = Object.entries(PERIODS).flatMap(([length, per]) =>
-    Array.from({ length: 6 }, (_, seed) => ({ length, per, seed: seed + 1 })),
+    seedList(6).map((seed) => ({ length, per, seed })),
   );
 
   let recoveries = 0;
