@@ -228,9 +228,7 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 		deadline: s.options.Deadline,
 		done:     make(chan struct{}),
 	}
-	if s.track != nil {
-		s.track.Store(j)
-	}
+	s.track.set(j)
 	if goesFirst(ctx) {
 		j.band = frontBand
 	}

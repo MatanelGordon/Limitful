@@ -38,8 +38,30 @@ type submission struct {
 	fn      func(context.Context) error
 	task    string
 	key     dedupKey
-	// track, if not nil, receives the job before it is admitted.
-	track *atomic.Pointer[job]
+	// track, if not nil, hears what becomes of the submission.
+	track *jobTrack
+}
+
+// jobTrack follows a submission from outside. It holds the job once that has
+// reached an engine. Until then the submission is on its way, or has been
+// refused without an engine. Nil follows nothing.
+type jobTrack struct {
+	atomic.Pointer[job]
+	settled atomic.Bool
+}
+
+// set is called before the engine admits or refuses the job.
+func (t *jobTrack) set(j *job) {
+	if t != nil {
+		t.Store(j)
+	}
+}
+
+// refused is called before anybody hears of a refusal without an engine.
+func (t *jobTrack) refused() {
+	if t != nil {
+		t.settled.Store(true)
+	}
 }
 
 // job is one submission on its way through an engine.

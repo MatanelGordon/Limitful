@@ -222,3 +222,28 @@ func TestObserverOfAnIdleSampledGroupStrandsNobody(t *testing.T) {
 		c.Close(limitful.Drain)
 	})
 }
+
+// Close waits for an eviction that a sampler's timer announces, so an observer
+// hears nothing after Close.
+func TestCloseWaitsForTheEvictionOfASampledGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow := make(chan struct{})
+		var samples atomic.Int64
+		c := newTenants(t, countSamples(&samples), time.Minute, 1, limitful.WithObserver(func(e limitful.Event) {
+			if e.Kind == limitful.GroupEvicted {
+				<-slow
+			}
+		}))
+		wantNil(t, c.For("a").Do(t.Context(), nothing))
+		elapse(time.Hour)
+		go c.Close(limitful.Drain)
+		synctest.Wait()
+		select {
+		case <-c.Done():
+			t.Error("closed while an observer still hears about an eviction")
+		default:
+		}
+		close(slow)
+		<-c.Done()
+	})
+}

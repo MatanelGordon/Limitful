@@ -93,6 +93,7 @@ func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
 	} else {
 		defer o.obligations.Done()
 	}
+	s.track.refused()
 	if errors.Is(refusal, ErrGroupCapacityReached) {
 		o.hub.emit(Event{Kind: GroupCapacityReached, Group: group})
 	}

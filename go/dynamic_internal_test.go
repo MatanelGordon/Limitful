@@ -172,6 +172,27 @@ func TestExpiryFoundByAnotherGroup(t *testing.T) {
 	}
 }
 
+// A timer of a sampler that fires after all, when the controller has closed,
+// evicts nothing.
+func TestLateTickAfterClose(t *testing.T) {
+	clock := &stoppedClock{now: time.Unix(0, 0)}
+	sample := func(context.Context, WorkerSnapshot) (int, error) { return 1, nil }
+	c, err := NewDynamicGroupController(strconv.Itoa, ConcurrencyGroup(1, MaxQueued(1), WithSample(sample)), time.Second, 1, WithClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.For(1).Do(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	g := c.groups.groups["1"]
+	c.Close(Drain)
+	clock.now = clock.now.Add(time.Hour)
+	g.engine.sampler.tick()
+	if n := c.Snapshot().EvictedGroups; n != 0 {
+		t.Errorf("%d groups evicted after Close", n)
+	}
+}
+
 // A policy may serve many groups of many controllers. They read one copy of it
 // and the clock of their own controller.
 func TestPolicyIsNotCopied(t *testing.T) {

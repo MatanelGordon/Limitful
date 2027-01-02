@@ -129,7 +129,11 @@ func TestIdleGroupIsFoundAmongSpentOnes(t *testing.T) {
 			t.Fatal(err)
 		}
 		for key := range spent {
-			wantNil(t, c.For("#"+strconv.Itoa(key)).Do(t.Context(), nothing))
+			gate := c.For("#" + strconv.Itoa(key))
+			wantNil(t, gate.Do(t.Context(), nothing))
+			// A refused job is use, which must not bring the end of the stay forward.
+			err := gate.DoWith(t.Context(), limitful.JobOptions{Cost: new(2)}, mustNotRun(t))
+			wantRefusal(t, err, limitful.ErrInvalidJobOptions, "")
 		}
 		elapse(time.Second)
 		wantNil(t, c.For("idle").Do(t.Context(), nothing))
