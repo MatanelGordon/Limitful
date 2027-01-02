@@ -165,16 +165,31 @@ sends nothing for it. To tell the server as well, call
 The optional `go/grpc` module packages the three interceptor shapes below.
 Its `UnaryServerInterceptor`, `UnaryClientInterceptor` and
 `StreamServerInterceptor` accept `limitful.Controller` and return the
-corresponding `grpc` function types. Register them at construction:
+corresponding `grpc` function types. Register them at construction.
+
+The module takes no logger, because Limitful never logs on your behalf. A
+handler panic reaches the controller's `WithObserver` as a `*PanicError` with
+its stack, and the client sees only `codes.Internal`. So log it there:
 
 ```go
 package examples
 
 import (
+	"errors"
+	"log/slog"
+
 	"github.com/MatanelGordon/Limitful/go"
 	lfgrpc "github.com/MatanelGordon/Limitful/go/grpc"
 	"google.golang.org/grpc"
 )
+
+func gate(log *slog.Logger) (*limitful.RateController, error) {
+	return limitful.NewRateController(64, limitful.WithMaxQueued(256), limitful.WithObserver(func(e limitful.Event) {
+		if p, ok := errors.AsType[*limitful.PanicError](e.Err); ok {
+			log.Error("handler panic", "value", p.Value, "stack", string(p.Stack))
+		}
+	}))
+}
 
 func rpc(c limitful.Controller) (*grpc.Server, grpc.DialOption) {
 	s := grpc.NewServer(
@@ -197,8 +212,8 @@ the following local versions instead.
   the interceptor returns.
 - **Client stream.** Creating one does **not** cover later sends and receives.
   Wrap the entire client conversation in `Do` instead of a dial hook.
-- **Errors.** The handler's own status passes through. A panic is logged with its
-  stack here and reaches the peer only as a fixed `Internal` text.
+- **Errors.** The handler's own status passes through. A panic reaches the peer
+  only as a fixed `Internal` text, and the observer above with its stack.
 
 <!-- dx: uses joined -->
 ```go
@@ -207,7 +222,6 @@ package examples
 import (
 	"context"
 	"errors"
-	"log/slog"
 
 	"github.com/MatanelGordon/Limitful/go"
 	"google.golang.org/grpc"
@@ -215,9 +229,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func rpcError(log *slog.Logger, err error) error {
-	if p, ok := errors.AsType[*limitful.PanicError](err); ok {
-		log.Error("rpc panic", "value", p.Value, "stack", string(p.Stack))
+func rpcError(err error) error {
+	if _, ok := errors.AsType[*limitful.PanicError](err); ok {
 		return status.Error(codes.Internal, "internal error")
 	}
 	switch e := err.(type) {
@@ -238,18 +251,18 @@ func rpcError(log *slog.Logger, err error) error {
 	return err
 }
 
-func server(c limitful.Controller, log *slog.Logger) grpc.UnaryServerInterceptor {
+func server(c limitful.Controller) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		reply, err := limitful.Call(ctx, c, func(work context.Context) (any, error) {
 			return next(work, req)
 		})
-		return reply, rpcError(log, err)
+		return reply, rpcError(err)
 	}
 }
 
-func client(c limitful.Controller, log *slog.Logger) grpc.UnaryClientInterceptor {
+func client(c limitful.Controller) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		return rpcError(log, joined(ctx, c, func(work context.Context) error {
+		return rpcError(joined(ctx, c, func(work context.Context) error {
 			return invoke(work, method, req, reply, cc, opts...)
 		}))
 	}
@@ -264,9 +277,9 @@ func (s stream) Context() context.Context {
 	return s.work
 }
 
-func streamServer(c limitful.Controller, log *slog.Logger) grpc.StreamServerInterceptor {
+func streamServer(c limitful.Controller) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
-		return rpcError(log, joined(ss.Context(), c, func(work context.Context) error {
+		return rpcError(joined(ss.Context(), c, func(work context.Context) error {
 			return next(srv, stream{ss, work})
 		}))
 	}
