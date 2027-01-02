@@ -88,8 +88,11 @@ func dial(s service, server []grpc.ServerOption, client ...grpc.DialOption) (pb.
 	}
 	srv := grpc.NewServer(server...)
 	pb.RegisterTestServiceServer(srv, s)
-	served := make(chan error, 1)
-	go func() { served <- srv.Serve(listener) }()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = srv.Serve(listener)
+	}()
 	return pb.NewTestServiceClient(conn), func() {
 		_ = conn.Close()
 		srv.Stop()

@@ -49,14 +49,14 @@ func toStatus(err error) error {
 // codeOf goes by the category. The cause may come from the handler, so it
 // counts only where Limitful itself sets it, in a cancellation.
 func codeOf(e *limitful.Error) (codes.Code, string) {
-	switch e.Kind {
-	case limitful.ErrQueueFull, limitful.ErrWaitingRoomFull:
+	switch {
+	case errors.Is(e.Kind, limitful.ErrQueueFull), errors.Is(e.Kind, limitful.ErrWaitingRoomFull):
 		return codes.ResourceExhausted, "busy"
-	case limitful.ErrClosed:
+	case errors.Is(e.Kind, limitful.ErrClosed):
 		return codes.Unavailable, "closing"
-	case limitful.ErrTimedOut, limitful.ErrDeadlineUnreachable:
+	case errors.Is(e.Kind, limitful.ErrTimedOut), errors.Is(e.Kind, limitful.ErrDeadlineUnreachable):
 		return codes.DeadlineExceeded, "expired"
-	case limitful.ErrCancelled:
+	case errors.Is(e.Kind, limitful.ErrCancelled):
 		switch {
 		case errors.Is(e.Cause, limitful.ErrClosed):
 			return codes.Unavailable, "closing"
