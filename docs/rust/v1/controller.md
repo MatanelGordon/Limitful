@@ -389,6 +389,12 @@ impl SettingsService {
   caller never attaches.
 - **`priority` and `cost` are rejected** with `Error::InvalidJobOptions`: one
   job cannot have two of either.
+- **Work must not call its own key.** The inner call joins the job that is
+  waiting for it, so neither ever ends, however many slots are free, unless an
+  `execution_timeout` stops the job.
+- **Callers per job are not bounded.** `max_queued` and
+  `Overflow::Wait { max_waiting }` count jobs, not the callers attached to one,
+  and no snapshot counts them. Bound them where requests enter.
 - **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper
   that has no `share_job_by`, so the mix does not compile. Deduplication refuses
   a duplicate; coalescing answers it.
