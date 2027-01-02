@@ -459,7 +459,7 @@ yourself, as `stop` does, after you have closed everything else, such as your se
 The grace period belongs to the controller, so here it also applies to `SIGINT`. Keep
 it shorter than the time your platform waits before it kills the process.
 
-The package `@limitful/node` will do the same for you. It is not available yet.
+The package [`@limitful/node`](../../../typescript/node/README.md) does this for you.
 
 ## Options every controller takes
 
