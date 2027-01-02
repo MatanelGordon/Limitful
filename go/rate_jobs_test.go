@@ -123,6 +123,18 @@ func TestUrgentWorkCannotStarveTheRest(t *testing.T) {
 	}
 }
 
+// JO-011: the eighth start looks at every band, not only at the lowest one.
+func TestEighthStartGoesToTheOldestOfAnyBand(t *testing.T) {
+	priorities := []int{0, -5}
+	for range 8 {
+		priorities = append(priorities, 5)
+	}
+	got := startOrder(t, priorities)
+	if got[7] != "0/0" || got[9] != "-5/1" {
+		t.Errorf("starts 8 and 10 were %s and %s in %v", got[7], got[9], got)
+	}
+}
+
 // JO-009: an urgent job waits for a slot like any other.
 // JO-012: an urgent job can be cancelled for good.
 func TestPriorityBypassesNothing(t *testing.T) {

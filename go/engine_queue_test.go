@@ -3,6 +3,7 @@ package limitful_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -258,6 +259,11 @@ func TestCallerLeavesRunningWork(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		stubborn := hold(ctx, c)
 		cancel()
+		synctest.Wait()
+		if len(stubborn.outcome) == 0 {
+			t.Error("Do still waits for the function")
+			stubborn.finish(nil)
+		}
 		wantRefusal(t, <-stubborn.outcome, limitful.ErrCancelled, limitful.Executing)
 		if stubborn.work.Err() == nil {
 			t.Error("the work context is alive")
@@ -283,6 +289,31 @@ func TestCallerLeavesRunningWork(t *testing.T) {
 			t.Errorf("%v after %v", err, time.Since(start))
 		}
 		late.finish(nil)
+	})
+}
+
+// A job that would fit now still waits behind an older one that does not.
+func TestNewcomerDoesNotOvertakeABlockedJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 5, time.Second, limitful.FixedWindow())
+		var order []string
+		spend := func(name string, cost int) <-chan error {
+			done := submitWith(t.Context(), c, limitful.JobOptions{Cost: &cost}, func(context.Context) error {
+				order = append(order, name)
+				return nil
+			})
+			synctest.Wait()
+			return done
+		}
+		spend("first", 3)
+		large := spend("large", 4)
+		small := spend("small", 1) // two credits are left, but large comes first
+		if !slices.Equal(order, []string{"first"}) || c.Snapshot().Queued != 2 {
+			t.Errorf("started %v with %d queued", order, c.Snapshot().Queued)
+		}
+		wantNil(t, <-large)
+		wantNil(t, <-small)
+		c.Close(limitful.Drain)
 	})
 }
 
