@@ -123,6 +123,13 @@ it.
 
 ## Good to know
 
+- **A retry that is waiting is not work.** `withRetry(controller.wrap(f))` holds
+  a call outside every controller while it waits for the next attempt. The drain
+  does not wait for it, so the process can end before it is tried again, and then
+  its promise never settles. A retry that is still tried finds the controller
+  closed and fails with `controller-closed`. For work that has to finish its
+  retries, use a deferred retry queue (`createDeferredRetryQueue`) and list it
+  before its controller.
 - **Start `node` directly in a container.** `npm start` or a shell as the first
   process can keep the signal to itself. Your work is then killed without a drain:
 
