@@ -330,7 +330,10 @@ export interface Controller<
 
   /** Whether a call would start immediately. Reserves nothing. */
   canStartNow(...call: Admission): boolean;
-  /** When a call would start, if that can be computed. Reserves nothing. */
+  /**
+   * When a call would start, if that can be computed. Reserves nothing. It does
+   * not look at `queueWaitTimeout`, which may end the wait of the call first.
+   */
   estimateStart(...call: Admission): StartEstimate;
   /** An immutable view of the current state. */
   snapshot(): Snapshot;
