@@ -3,7 +3,7 @@
 import copy
 from dataclasses import dataclass
 
-from ._base import At, Journal, Plan, Ticket, TimeGate, ceil_div, nanoseconds
+from ._base import At, Journal, Plan, Ticket, TimeGate, ceil_div, nanoseconds, period_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +23,7 @@ class PacingGate(TimeGate):
     def __init__(self, *, spacing: float | None, smooth: tuple[int, float] | None) -> None:
         super().__init__()
         self._spacing = 0 if spacing is None else nanoseconds(spacing, "minimum_start_spacing")
-        self._smooth = None if smooth is None else (smooth[0], nanoseconds(smooth[1], "per"))
+        self._smooth = None if smooth is None else (smooth[0], period_ns(smooth[1], "per"))
         self._debt = _Debt()
         self._journal: Journal[_Debt] = Journal()
 
@@ -69,5 +69,5 @@ class PacingGate(TimeGate):
     def retune(self, limit: int, per: float) -> None:
         """Pace later starts at a new rate."""
         if self._smooth is not None:
-            self._smooth = (limit, nanoseconds(per, "per"))
+            self._smooth = (limit, period_ns(per, "per"))
             self._stretch()

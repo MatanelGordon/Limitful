@@ -11,9 +11,12 @@ from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Generic, NamedTuple, Protocol, TypeVar
 
-from ._protocol import Blocked, Request
+from .._scheduler import TIME_SLACK, Blocked, Request
 
 NS = 1_000_000_000
+TOLERANCE_NS = round(TIME_SLACK * NS)  # the engine's, in the units used here
+# Far beyond the time tolerance on any clock: a period near it would limit nothing.
+MIN_PERIOD = 1e-6
 T = TypeVar("T")
 
 
@@ -26,7 +29,7 @@ class At(NamedTuple):
     @classmethod
     def of(cls, stamp: int) -> "At":
         """The instant `stamp`, with its tolerance: 1 ns, or one float step of the clock."""
-        return cls(stamp, stamp + max(1, math.ceil(math.ulp(stamp / NS) * NS)))
+        return cls(stamp, stamp + max(TOLERANCE_NS, math.ceil(math.ulp(stamp / NS) * NS)))
 
 
 def stamp(now: float) -> int:
@@ -52,6 +55,13 @@ def nanoseconds(value: float, name: str) -> int:
     if ns < 1:
         raise ValueError(f"{name} must be at least one nanosecond, got {value!r}")
     return ns
+
+
+def period_ns(value: float, name: str) -> int:
+    """A validated period in nanoseconds, refused if it is within the time tolerance."""
+    if value < MIN_PERIOD:
+        raise ValueError(f"{name} must be at least {MIN_PERIOD:g} s, got {value!r}")
+    return nanoseconds(value, name)
 
 
 def ceil_div(value: int, divisor: int) -> int:
@@ -191,10 +201,19 @@ class TimeGate(ABC):
         """When `request` could start if `ahead` all start first, as soon as allowed."""
         plan = self.plan()
         start = present = At.of(stamp(now))
-        for job in (*ahead, request):
+        for job in ahead:
             settled = settle(plan, job.cost, start)
+            if job.start_by is not None:
+                leaves = At.of(stamp(job.start_by))
+                if settled is None or settled.reached >= leaves.stamp:
+                    # It holds the head of the queue until then, and spends nothing.
+                    start = max(start, leaves)
+                    continue
             if settled is None:
                 return None
             start = settled
             plan.spend(job.cost, start)
-        return now if start == present else seconds(start.stamp)
+        settled = settle(plan, request.cost, start)
+        if settled is None:
+            return None
+        return now if settled == present else seconds(settled.stamp)

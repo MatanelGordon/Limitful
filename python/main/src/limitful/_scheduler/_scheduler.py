@@ -29,7 +29,7 @@ from .._options import ParsedJobOptions, Reject, Wait
 from .._snapshots import JobTotals
 from ._announce import Announcer
 from ._dispatcher import Dispatcher, first_refusal
-from ._gates import Gate, Request
+from ._gates import Gate, Request, with_slack
 from ._jobs import CancelReason, Execution, Job, JobState
 from ._ready import ReadyQueue
 from ._settings import QueueSettings
@@ -46,6 +46,7 @@ class Query:
 
     cost: int = 1
     priority: int = 0
+    start_by: float | None = None  # it is not queued, so it never leaves
 
 
 class Scheduler:
@@ -196,8 +197,9 @@ class Scheduler:
             done=asyncio.get_running_loop().create_future(),
             on_dequeue=on_dequeue,
         )
-        if job.deadline_at is not None and any(
-            bound is not None and bound > job.deadline_at for bound in self._bounds(job, now)
+        latest = None if job.deadline_at is None else with_slack(job.deadline_at)
+        if latest is not None and any(
+            bound is not None and bound > latest for bound in self._bounds(job, now)
         ):
             self.refuse(
                 task_name,
@@ -415,7 +417,8 @@ class Scheduler:
         """One timer for whichever comes first: the stage's limit or the deadline."""
         when = limit
         if job.deadline_at is not None and (when is None or job.deadline_at < when):
-            when, stage = job.deadline_at, "queue-wait"
+            # A slack later, so a gate that wakes at the deadline itself goes first.
+            when, stage = with_slack(job.deadline_at), "queue-wait"
         if when is not None:
             job.timer = self._dispatcher.timers.call_at(when, partial(self._expire, job, stage))
 
@@ -429,7 +432,7 @@ class Scheduler:
         if limit is not None and now >= limit:
             return stage
         # A deadline is the latest acceptable start, so exactly then is still fine.
-        if job.deadline_at is not None and now > job.deadline_at:
+        if job.deadline_at is not None and now > with_slack(job.deadline_at):
             return "queue-wait"
         return None
 

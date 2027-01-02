@@ -97,6 +97,41 @@ def test_sliding_window_waits_for_as_many_old_starts_as_the_cost_needs() -> None
     assert gate.available(10.0) == 2
 
 
+def test_old_starts_keep_the_longer_period_after_it_was_shortened() -> None:
+    gate = SlidingWindowGate(2, 3600.0)
+    commit(gate, 0.0)
+    gate.update(10.0, limit=2, per=1.0)
+    commit(gate, 10.0)
+
+    assert start(gate, 10.5) == Blocked(11.0)
+    assert start(gate, 11.0) is None
+    # The old start still owes its old period.
+    assert start(gate, 12.0) is None
+    assert start(gate, 12.5) == Blocked(13.0)
+
+
+def test_live_period_changes_match_an_independent_model() -> None:
+    """Old starts keep the longer period, new ones get the current one."""
+    for seed in range(300):
+        rng = random.Random(seed)
+        limit, per = rng.randint(2, 10), rng.choice([0.5, 1.0, 5.0])
+        gate = SlidingWindowGate(limit, per)
+        now = 0.0
+        model: list[tuple[float, float, int]] = []  # start, expiry, cost
+        for _ in range(120):
+            now += rng.choice([0.0, 0.0, per / 7, per / 3, per])
+            if rng.random() < 0.1:
+                limit, per = rng.randint(2, 10), rng.choice([0.5, 1.0, 5.0])
+                gate.update(now, limit=limit, per=per)
+                model = [(a, max(e, a + per), c) for a, e, c in model if e > now + 1e-9]
+            cost = rng.randint(1, limit)
+            used = sum(c for _, expiry, c in model if expiry > now + 1e-9)
+            granted = start(gate, now, cost) is None
+            assert granted == (used + cost <= limit), (seed, now)
+            if granted:
+                model.append((now, now + per, cost))
+
+
 @pytest.mark.parametrize("gate_class", [FixedWindowGate, SlidingWindowGate])
 def test_a_cost_over_the_limit_never_gets_a_time(
     gate_class: type[FixedWindowGate] | type[SlidingWindowGate],
@@ -200,20 +235,23 @@ def test_earliest_start_is_unknown_behind_a_job_that_can_never_start() -> None:
     assert gate.earliest_start(Job(1), [Job(3)], 0.0) is None
 
 
-def test_no_aligned_window_ever_holds_more_than_the_limit() -> None:
-    for seed in range(30):
+def test_fixed_windows_grant_exactly_what_counting_per_window_allows() -> None:
+    """Periods and steps are exact binary fractions, so the oracle needs no tolerance."""
+    for seed in range(100):
         rng = random.Random(seed)
-        limit, per = rng.randint(1, 20), rng.choice([0.1, 0.3, 1.0, 7.0])
+        limit, per = rng.randint(1, 20), rng.choice([0.25, 1.0, 8.0])
         gate = FixedWindowGate(limit, per, now=0.0)
-        spent: dict[int, int] = {}
+        spent: dict[int, int] = {}  # window number to credits started in it
         now = 0.0
         for _ in range(200):
-            now += rng.choice([0.0, per / 7, per / 2, per, 2 * per])
+            now += rng.choice([0.0, per / 8, per / 2, per - per / 8, per, 2 * per])
             cost = rng.randint(1, limit)
-            if start(gate, now, cost) is None:
-                window = (round(now * 1e9) + 1) // round(per * 1e9)
+            window = math.floor(now / per)
+            fits = spent.get(window, 0) + cost <= limit
+            blocked = start(gate, now, cost)
+            assert blocked == (None if fits else Blocked((window + 1) * per)), (seed, now)
+            if fits:
                 spent[window] = spent.get(window, 0) + cost
-        assert max(spent.values()) <= limit, seed
 
 
 def test_no_moving_window_ever_holds_more_than_the_limit() -> None:

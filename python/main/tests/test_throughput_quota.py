@@ -39,7 +39,7 @@ def test_adjust_refuses_a_delta_that_is_not_an_int(delta: object) -> None:
     assert gate.snapshot(0.0).balance == 2
 
 
-# TC-012: refill adds its amount at each elapsed interval and stops at capacity.
+# TC-012 (gate only): refill adds its amount at each elapsed interval and stops at capacity.
 def test_refill_adds_per_elapsed_interval_and_never_passes_capacity() -> None:
     gate = QuotaGate(RefillQuota(capacity=10, initial_credits=1, credits=3, every=2.0), now=1.0)
 
@@ -59,7 +59,7 @@ def test_refill_wakes_at_the_boundary_that_brings_enough() -> None:
     assert gate.snapshot(6.0).balance == 2
 
 
-# TC-013: reset replaces the balance at its boundary and discards what was left.
+# TC-013 (gate only): reset replaces the balance at its boundary and discards what was left.
 def test_reset_replaces_the_balance_at_each_boundary() -> None:
     gate = QuotaGate(ResetQuota(capacity=10, credits=4, every=timedelta(seconds=60)), now=0.0)
 
@@ -82,7 +82,7 @@ def test_reset_blocks_until_the_boundary() -> None:
 def test_a_cost_above_what_a_reset_brings_waits_for_an_adjustment() -> None:
     gate = QuotaGate(ResetQuota(capacity=10, credits=4, every=60.0), now=0.0)
 
-    assert gate.max_cost == 10
+    assert gate.max_cost == 4  # refused at submission: a reset never brings more
     assert gate.check(Job(5), 0.0) == Blocked(None)
     assert gate.earliest_start(Job(5), [], 0.0) is None
     gate.adjust(1, now=0.0)
@@ -132,6 +132,28 @@ def test_cancel_after_an_adjustment_returns_nothing() -> None:
     gate.cancel(job)
 
     assert gate.snapshot(0.0).balance == 0
+
+
+@pytest.mark.parametrize("delta", [0, 1, -3])
+def test_an_unclamped_adjustment_keeps_a_cancelled_reservation_refundable(delta: int) -> None:
+    gate = QuotaGate(ManualQuota(capacity=100, initial_credits=20), now=0.0)
+    job = commit(gate, 0.0, cost=10)
+    gate.adjust(delta, now=0.0)
+
+    gate.cancel(job)
+
+    assert gate.snapshot(0.0).balance == 20 + delta
+
+
+def test_a_refund_never_exceeds_what_never_spending_would_have_left() -> None:
+    gate = QuotaGate(ManualQuota(capacity=10, initial_credits=10), now=0.0)
+    first = commit(gate, 0.0, cost=5)
+    gate.adjust(5, now=0.0)  # without the first spend this would have hit the capacity
+    commit(gate, 0.0, cost=4)
+
+    gate.cancel(first)
+
+    assert gate.snapshot(0.0).balance == 6
 
 
 @pytest.mark.parametrize(

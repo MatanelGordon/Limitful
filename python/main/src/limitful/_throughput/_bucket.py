@@ -10,7 +10,7 @@ from ._base import (
     Ticket,
     TimeGate,
     ceil_div,
-    nanoseconds,
+    period_ns,
     reached,
     seconds,
     stamp,
@@ -37,7 +37,7 @@ class TokenBucketGate(TimeGate):
     ) -> None:
         super().__init__()
         self._limit = limit
-        self._per = nanoseconds(per, "per")
+        self._per = period_ns(per, "per")
         self._capacity = capacity
         # The level counts units of 1/per token, so a nanosecond refills `limit`
         # units and no division is ever needed. It may dip one nanosecond below
@@ -103,7 +103,7 @@ class TokenBucketGate(TimeGate):
 
     def update(self, now: float, *, limit: int, per: float, capacity: int | None = None) -> None:
         """Refill at the old rate up to now, then change. No token is created."""
-        period = nanoseconds(per, "per")
+        period = period_ns(per, "per")
         level = self._level(stamp(now))
         units = level.units * period // self._per
         self._limit = limit

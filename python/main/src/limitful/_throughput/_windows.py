@@ -4,7 +4,7 @@ import copy
 from collections import deque
 from dataclasses import dataclass
 
-from ._base import At, Plan, Ticket, TimeGate, nanoseconds, reached, seconds, stamp
+from ._base import At, Plan, Ticket, TimeGate, period_ns, reached, seconds, stamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,9 +21,7 @@ class _WindowTicket:
     cost: int
 
     def undo(self) -> None:
-        # Once another window is current, this spend has already been replaced.
-        if self.gate.window_start == self.start:
-            self.gate.used -= self.cost
+        self.gate.give_back(self.start, self.cost)
 
     def seal(self) -> None:
         pass
@@ -35,12 +33,15 @@ class FixedWindowGate(TimeGate):
     def __init__(self, limit: int, per: float, *, now: float) -> None:
         super().__init__()
         self._limit = limit
-        self._per = nanoseconds(per, "per")
+        self._per = period_ns(per, "per")
         self._anchor = stamp(now)
         self._staged: _Staged | None = None
         # The window of the last spend; `used` belongs to it and to no other.
         self.window_start = self._anchor
+        self.window_end = self._anchor + self._per
         self.used = 0
+        # Start, end and use of the window spent from before that one.
+        self._previous = (self._anchor, self._anchor, 0)
 
     @property
     def limit(self) -> int:
@@ -51,6 +52,10 @@ class FixedWindowGate(TimeGate):
     def per(self) -> float:
         """The configured window length in seconds, a staged change included."""
         return seconds(self._staged.per if self._staged else self._per)
+
+    def limit_in_force(self, now: float) -> int:
+        """The limit of the window running at `now`, before any staged change."""
+        return self._window(reached(now))[2]
 
     @property
     def max_cost(self) -> int:
@@ -86,11 +91,34 @@ class FixedWindowGate(TimeGate):
 
     def spend(self, cost: int, at: At) -> Ticket:
         """Charge the window that holds this instant."""
-        start, _, _ = self._window(at.reached)
+        start, length, _ = self._window(at.reached)
         self._settle_staged(at.reached)
+        if start != self.window_start:
+            self._previous = (self.window_start, self.window_end, self.used)
         self.used = self._used_in(start) + cost
-        self.window_start = start
+        self.window_start, self.window_end = start, start + length
         return _WindowTicket(self, start, cost)
+
+    def give_back(self, start: int, cost: int) -> None:
+        """Take back a spend, unless its window has been forgotten."""
+        if start == self.window_start:
+            self.used -= cost
+        elif start == self._previous[0]:
+            before, end, used = self._previous
+            self._previous = (before, end, used - cost)
+
+    def ended(self, now: int, period: int) -> list[tuple[int, int]]:
+        """When each window that ended less than `period` ago ended, and what it held.
+
+        Oldest first. Older windows are not remembered.
+        """
+        windows = (self._previous, (self.window_start, self.window_end, self.used))
+        return [(end, used) for _, end, used in windows if used and now - period < end <= now]
+
+    def held(self, now: float) -> int:
+        """Credits spent from the window that is running at `now`."""
+        start, _, _ = self._window(reached(now))
+        return self._used_in(start)
 
     def plan(self) -> Plan:
         """A copy of the counters."""
@@ -98,12 +126,12 @@ class FixedWindowGate(TimeGate):
 
     def available(self, now: float) -> int:
         """Credits left in the window that is running at `now`."""
-        start, _, limit = self._window(reached(now))
-        return max(0, limit - self._used_in(start))
+        _, _, limit = self._window(reached(now))
+        return max(0, limit - self.held(now))
 
     def update(self, now: float, *, limit: int, per: float) -> None:
         """Take effect at the end of the running window; that window is not rewritten."""
-        period = nanoseconds(per, "per")
+        period = period_ns(per, "per")
         present = reached(now)
         self._settle_staged(present)
         start, length, _ = self._window(present)
@@ -115,6 +143,10 @@ class _Start:
     at: int
     expires: int
     cost: int
+
+
+def _expiry(start: _Start) -> int:
+    return start.expires
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,12 +171,12 @@ class SlidingWindowGate(TimeGate):
     def __init__(self, limit: int, per: float) -> None:
         super().__init__()
         self._limit = limit
-        self._per = nanoseconds(per, "per")
-        # Oldest first, and `expires` never decreases along it.
+        self._per = period_ns(per, "per")
+        # In the order the starts leave the window, which after `per` was
+        # shortened is not the order they were made.
         self._log: deque[_Start] = deque()
         self._used = 0
-        # Every start expiring by this instant has left the log.
-        self._pruned_to: int | None = None
+        self._newest = 0  # the latest start time logged
 
     @property
     def limit(self) -> int:
@@ -176,28 +208,27 @@ class SlidingWindowGate(TimeGate):
     def _prune(self, now: int) -> None:
         while self._log and self._log[0].expires <= now:
             self._used -= self._log.popleft().cost
-        self._pruned_to = now if self._pruned_to is None else max(self._pruned_to, now)
 
     def spend(self, cost: int, at: At) -> Ticket:
         """Log the start and drop what has left the window."""
         self._prune(at.reached)
-        expires = at.stamp + self._per
-        if self._log:
-            # After `per` was shortened, a new start cannot leave before an older one.
-            expires = max(expires, self._log[-1].expires)
-        entry = _Start(at.stamp, expires, cost)
-        self._log.append(entry)
+        # A clock that stepped back must not make this start leave early.
+        self._newest = start = max(at.stamp, self._newest) if self._log else at.stamp
+        entry = _Start(start, start + self._per, cost)
+        position = len(self._log)
+        while position and self._log[position - 1].expires > entry.expires:
+            position -= 1
+        self._log.insert(position, entry)
         self._used += cost
         return _StartTicket(self, entry)
 
     def forget(self, entry: _Start) -> None:
-        """Take back a start that is still in the log."""
-        if self._pruned_to is not None and entry.expires <= self._pruned_to:
+        """Take back a start, if it is still in the log."""
+        try:
+            self._log.remove(entry)
+        except ValueError:
             return
         self._used -= entry.cost
-        entry.cost = 0
-        if self._log[-1] is entry:
-            self._log.pop()
 
     def plan(self) -> Plan:
         """A copy of the log; spending never changes the shared entries."""
@@ -220,14 +251,19 @@ class SlidingWindowGate(TimeGate):
 
         A start never leaves earlier than it would have before the change.
         """
-        period = nanoseconds(per, "per")
+        period = period_ns(per, "per")
         self._prune(reached(now))
         self._limit = limit
         self._per = period
         for entry in self._log:
             entry.expires = max(entry.expires, entry.at + period)
+        self._log = deque(sorted(self._log, key=_expiry))
 
     def charge(self, now: float, cost: int) -> None:
         """Count `cost` as spent now, for a gate that replaces another strategy."""
         if cost:
-            self.spend(cost, At.of(stamp(now)))
+            self.charge_at(stamp(now), cost)
+
+    def charge_at(self, when: int, cost: int) -> None:
+        """Count `cost` as spent at `when`, which may be in the past."""
+        self.spend(cost, At.of(when))
