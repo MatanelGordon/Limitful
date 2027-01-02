@@ -244,6 +244,12 @@ the application:
    number of processes than before the outage counts from the next heartbeat on, and
    for a loose synchronizer from its next sample.
 
+`close()` reports the starts of an outage that still count, whether or not the
+recovery has run. It does so for a few scopes at a time, so closing takes longer the
+more scopes have such starts. A Redis that keeps failing or does not answer is given
+up on, and `close()` then returns `synchronization-close-failed`: those starts are
+not counted, so other processes may exceed the limit until they no longer matter.
+
 Claims wait for a recovery, but no longer than `backendTimeout`. After that, the local
 share decides. A claim can therefore take twice that time: once for the recovery and
 once for its own call. Loose claims do not wait for a recovery.

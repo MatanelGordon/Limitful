@@ -142,10 +142,35 @@ export function createRedisSynchronization(
       for (const scope of all) scope.healthChanged();
       void forEachFew(all, (scope) => scope.catchUp());
     },
-    close: async () => {
-      await settleAll(scopes.all().map((scope) => scope.close()));
-    },
+    close: () => closeScopes(scopes.all()),
   });
+}
+
+/** After this many scopes could not count their starts, no further one tries. */
+const GIVE_UP_AFTER = 32;
+
+/** Counts what Redis has not heard of, then gives back every claim. */
+async function closeScopes(all: readonly AccurateScope[]): Promise<void> {
+  // At once, also for those whose turn to count comes later.
+  for (const scope of all) scope.shut();
+  let failures = 0;
+  const count = (scope: AccurateScope) =>
+    scope.countAtClose().catch((cause: unknown) => {
+      failures++;
+      throw cause;
+    });
+  try {
+    // A few at a time, like a recovery, so that no call is late only because
+    // of the others. A Redis that keeps failing is given up, so this ends.
+    await forEachFew(
+      all.filter((scope) => scope.hasUncounted),
+      count,
+      () => failures >= GIVE_UP_AFTER,
+    );
+  } finally {
+    // All at once, so that giving back takes no longer with more scopes.
+    await settleAll(all.map((scope) => scope.close()));
+  }
 }
 
 /** Waits for all of them, and then rejects if one did. */
