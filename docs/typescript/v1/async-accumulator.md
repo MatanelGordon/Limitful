@@ -205,8 +205,12 @@ const databaseLimit = createRateController({
 The exception holds the error of the batch in `error`, and what your function threw in
 `cause`.
 
-`withRetry` around the batch function repeats the whole batch if the function
-throws.
+`withRetry` around the batch function, as above, repeats the whole batch if the
+function throws. All attempts are one job of the controller. That job keeps its slot
+while it waits between two attempts, and a start-rate limit sees only the first one.
+
+Put the retry there and not into a `controller` of your own. A batch runs once per
+job, so a controller that repeats the job only gets the same failure again.
 
 ## Timeouts and cancellation
 
@@ -222,7 +226,16 @@ One caller can never stop a batch that others wait for. A batch keeps its slot
 until the function has really ended.
 
 When the signal of a batch aborts, its `reason` is a `LimitfulException`. The `error`
-in it says why.
+in it is a `BatchStoppedError`: `{ type: "batch-stopped", batchId, by }`.
+
+| `by` | What stopped the batch |
+| --- | --- |
+| `batch-timeout` | `batchExecutionTimeout` passed |
+| `shutdown` | The accumulator closed |
+| `controller` | The controller answered before the batch had ended |
+
+If the controller aborts the batch itself, for example because of its own
+`executionTimeout`, you get the controller's error instead, such as `timed-out`.
 
 ### Clean up after abandoned items
 

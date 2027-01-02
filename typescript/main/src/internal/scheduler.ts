@@ -89,7 +89,9 @@ export class Scheduler {
   readonly #closingListeners = new Set<() => void>();
   readonly #signals = new SharedSignals<Job>((jobs, reason) =>
     this.#effects.change(() => {
-      for (const job of jobs) this.#cancel(job, "caller", reason);
+      for (const job of jobs) {
+        if (!job.settled) this.#cancel(job, "caller", reason);
+      }
       this.#scheduleDrain();
     }),
   );
