@@ -7,7 +7,6 @@ from .._time import Clock
 from ._adapter import RedisAdapter, RedisValue
 from ._scripts import Script
 
-
 # Loop turns a reply gets after the timer: a blocked loop fires the timer while
 # the reply is already in the socket.
 _GRACE_TURNS = 20

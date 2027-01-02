@@ -5,6 +5,7 @@ Each instance has its own link to one server, so any of them can lose Redis alon
 
 import asyncio
 from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 import pytest_asyncio

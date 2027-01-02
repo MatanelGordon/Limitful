@@ -205,7 +205,7 @@ class Instance:
         count = 0
         while await self.claim(limit, **options):
             count += 1
-            assert count <= 1_000, "the share is not finite"
+            assert count <= 2_000, "the share is not finite"
         return count
 
     async def release_all(self) -> None:

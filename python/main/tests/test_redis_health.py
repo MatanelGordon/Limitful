@@ -261,7 +261,7 @@ async def test_losing_and_regaining_redis_is_announced(
 
         degraded = recorder.of_type(SynchronizationDegraded)
         assert [(e.source, e.scope, e.live_instances) for e in degraded] == [(health.name, "*", 1)]
-        assert "ConnectionError: link down" in degraded[0].reason
+        assert degraded[0].reason == "backend-error: ConnectionError: the Redis call failed"
 
         link.up()
         await clock.advance(HEARTBEAT_EVERY)

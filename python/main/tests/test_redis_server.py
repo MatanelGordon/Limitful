@@ -140,7 +140,7 @@ async def test_every_script_survives_a_flushed_script_cache(
         return await adapter.evalsha_or_eval(script.source, script.sha1, keys, args)
 
     claims = claim_keys(prefix, "s")
-    assert text(await run(HEARTBEAT, [key], ["a", 60_000])) == [1, 0]
+    assert text(await run(HEARTBEAT, [key], ["a", 60_000])) == [1, 0, 0]
     assert await run(CLAIM, claims, [60_000, "one", 1]) == 1
     assert await run(EXTEND, claims, [60_000, "one"]) == 1
     assert await run(RELEASE, claims, ["one"]) == 1

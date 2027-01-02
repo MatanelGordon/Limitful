@@ -19,6 +19,8 @@ from typing import Any, Literal, TypeVar, overload
 
 from .._errors import ControllerClosedError
 from .._events import SynchronizationDegraded, SynchronizationRecovered
+from .._options import require_int
+from .._resource import CloseMode
 from .._synchronization import (
     GROUPED_CAPABILITIES,
     RATE_CAPABILITIES,
@@ -29,8 +31,6 @@ from .._synchronization import (
     ScopeStatus,
     SynchronizationClaim,
 )
-from .._options import require_int
-from .._resource import CloseMode
 from .._time import Clock, duration_seconds
 from ._adapter import RedisAdapter
 from ._backend import Backend, is_request_error, reason_for
