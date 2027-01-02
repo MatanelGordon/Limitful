@@ -15,7 +15,8 @@ type ThroughputController struct {
 	engine     *engine
 	credits    *credits // the engine's gate, guarded by its lock
 	limit      int
-	adaptation *adaptation // nil without WithAdaptive
+	adaptation *adaptation   // nil without WithAdaptive
+	shared     *coordination // nil without WithSynchronization
 	hub        *eventHub
 	closing    atomic.Bool
 	done       chan struct{}
@@ -29,7 +30,9 @@ type ThroughputSnapshot struct {
 	// CapacitySnapshot describes the rate in force, in credits per period.
 	CapacitySnapshot
 	// CreditsLeft is the highest cost that the strategy and the quota cover now.
-	// A job may still have to wait for its distance to the last start.
+	// A job may still have to wait for its distance to the last start. With
+	// [WithSynchronization] it counts only the starts of this controller, like the
+	// Current of a [CreditsSpent] event, so there may be less.
 	CreditsLeft int
 	// QuotaBalance is the balance of [WithQuota], or zero without a quota.
 	QuotaBalance int
@@ -41,11 +44,20 @@ type ThroughputSnapshot struct {
 // intervals are counted from now. Nothing runs in the background before the
 // first submission.
 //
+// With [WithSynchronization], all controllers on the same scope start at most
+// limit credits of work per period together, and the scope's clock counts the
+// windows. Every start waits for the scope's answer, and meanwhile its job
+// counts as queued. While the scope is degraded, the controller goes on with its
+// own part of the rate. If the scope fails altogether, for example because its
+// provider was closed first, the controller goes on with the whole rate for
+// itself and reports a [Failed] event for each answer that it does not get.
+//
 // The error matches [ErrInvalidConfig] when limit or per is not positive, the
-// strategy is missing, an option has an invalid value, or options contradict
-// each other. It refuses [WithSynchronization]: the rate is this controller's
-// own, and every instance of a program has its own. A setup that works but makes
-// no sense is reported by [ThroughputController.Warnings].
+// strategy is missing, an option has an invalid value, options contradict each
+// other, or the scope lacks a capability that the rate needs. A claim on a scope
+// carries nothing but the rate, so [WithAdaptive], [WithQuota], [WithSmooth] and
+// [WithMinimumStartSpacing] contradict [WithSynchronization]. A setup that works
+// but makes no sense is reported by [ThroughputController.Warnings].
 //
 // [WithAdaptive] may lower the rate below limit. A job that costs more than a
 // lowered rate allows then starts when its window is empty, so that it never
@@ -55,11 +67,8 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(c.checkOverflow(), c.checkShared(), c.checkAdaptive()); err != nil {
+	if err := errors.Join(c.checkOverflow(), c.checkShared(), c.checkAdaptive(), c.checkCoordination("ThroughputController", throughputNeeds)); err != nil {
 		return nil, err
-	}
-	if c.has("WithSynchronization") {
-		return nil, invalid("WithSynchronization", "cannot be used here: a ThroughputController does not share its rate")
 	}
 	now := c.clock.Now()
 	gate, err := newThroughputGate(limit, per, strategy, c, now)
@@ -81,6 +90,9 @@ func NewThroughputController(limit int, per time.Duration, strategy ThroughputSt
 		}
 		controller.adaptation, controller.engine.adaptation = a, a
 		gate.resize(now, a.effective())
+	}
+	if c.scope != nil {
+		controller.shared = controller.engine.coordinate(c.scope, SynchronizationClaim{Limit: limit, Per: per, Strategy: strategy})
 	}
 	return controller, nil
 }
@@ -135,8 +147,9 @@ func (c *ThroughputController) Do(ctx context.Context, fn func(context.Context) 
 // that is not positive or that could never be available at once, or
 // [ErrDeadlineUnreachable], for a Deadline that the rate provably cannot meet.
 // That proof leaves out the queue and the quota, because queued jobs may be
-// cancelled and credits added. A Deadline that passes while the job waits is an
-// [ErrTimedOut].
+// cancelled and credits added. With [WithSynchronization] nothing is proved
+// beyond a Deadline that has passed. A Deadline that passes while the job waits
+// is an [ErrTimedOut].
 func (c *ThroughputController) DoWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error {
 	return c.submit(ctx, submission{options: job, fn: fn})
 }
@@ -144,6 +157,9 @@ func (c *ThroughputController) DoWith(ctx context.Context, job JobOptions, fn fu
 func (c *ThroughputController) submit(ctx context.Context, s submission) error {
 	if c.adaptation != nil {
 		c.adaptation.begin()
+	}
+	if c.shared != nil {
+		c.shared.begin()
 	}
 	return c.engine.do(ctx, s)
 }
@@ -283,9 +299,13 @@ func (c *ThroughputController) finish() {
 		return
 	}
 	defer func() {
+		// Deferred, because the scope is caller code too.
+		defer close(c.done)
+		defer c.hub.close()
 		c.engine.wait()
-		c.hub.close()
-		close(c.done)
+		if c.shared != nil {
+			c.shared.end()
+		}
 	}()
 	if c.adaptation != nil {
 		c.adaptation.stop()

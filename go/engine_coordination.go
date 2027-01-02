@@ -150,6 +150,7 @@ type claimDesk struct {
 	// with many free slots would ask once for each of them whenever a single
 	// shared one becomes free.
 	asking, most int
+	cost         int // of those claims together
 	denied       denial
 	heard        uint64 // notifications so far
 }
@@ -163,7 +164,9 @@ type denial struct {
 
 // check says whether a claim for a job of this cost may be sent.
 func (d *claimDesk) check(now time.Time, cost int) eligibility {
-	if d.asking >= d.most {
+	// More credits than can be available at once are never granted at once.
+	tooMuch := d.template.Per > 0 && d.cost+cost > d.template.maxCost()
+	if d.asking >= d.most || d.asking > 0 && tooMuch {
 		return eligibility{}
 	}
 	if d.denied.cost > 0 && cost >= d.denied.cost && (d.denied.until.IsZero() || now.Before(d.denied.until)) {

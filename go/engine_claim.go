@@ -21,11 +21,16 @@ func (e *engine) check(now time.Time, cost int) eligibility {
 	if e.desk == nil {
 		return e.gate.check(now, cost)
 	}
-	if answer := e.desk.check(now, cost); !answer.ready {
+	if answer := e.desk.check(now, cost); !answer.ready || e.sharesRate() {
 		return answer
 	}
 	return e.gate.check(now, cost)
 }
+
+// sharesRate reports whether the scope meters a rate for e. The gate counts the
+// credits too, but other instances spend from the same rate and its windows
+// begin at other times. So the gate decides only when the scope has failed.
+func (e *engine) sharesRate() bool { return e.desk != nil && e.credits != nil }
 
 // hasRoom reports whether the queue takes in a job of this cost. With a scope
 // every job has to go through the queue, so that one the scope is asked about at
@@ -37,7 +42,7 @@ func (e *engine) hasRoom(now time.Time, cost int) bool {
 }
 
 // ask asks the scope about j, which next has just returned. The job keeps its
-// room and its place in the queue, and already holds its slot of the gate.
+// room and its place in the queue, and already holds its slot if the gate has any.
 func (e *engine) ask(j *job, now time.Time, fx *effects) {
 	e.queue.setAside(j)
 	e.queue.countStart()
@@ -45,7 +50,10 @@ func (e *engine) ask(j *job, now time.Time, fx *effects) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(j.ctx))
 	j.permit = &permit{ctx: ctx, cancel: cancel, heard: e.desk.heard}
 	e.desk.asking++
-	e.gate.take(now, j.cost)
+	e.desk.cost += j.cost
+	if !e.sharesRate() {
+		e.gate.take(now, j.cost)
+	}
 	e.obligations.Add(1)
 	fx.asked.add(j)
 }
@@ -73,6 +81,7 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	e.Lock()
 	now := e.clock.Now()
 	e.desk.asking--
+	e.desk.cost -= j.cost
 	// A late timer must not let an expired job start.
 	if j.state == jobClaiming && !j.expires.IsZero() && now.After(j.expires) {
 		e.withdraw(j)
@@ -89,15 +98,20 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	case err != nil:
 		// The engine's own limit is all that is left.
 		alone = true
-		if e.gate.check(now, j.cost).ready {
+		if own := e.gate.check(now, j.cost); own.ready {
 			e.withdraw(j)
 			e.start(j, now, &fx)
 		} else {
 			e.putBack(j)
+			if !own.at.IsZero() {
+				e.desk.deny(j, own.at.Sub(now), now)
+			}
 		}
 	case decision.Granted != nil:
 		e.desk.granted()
-		j.permit.grant = decision.Granted
+		if e.desk.template.holdsSlot() {
+			j.permit.grant = decision.Granted
+		}
 		e.withdraw(j)
 		e.start(j, now, &fx)
 	default:

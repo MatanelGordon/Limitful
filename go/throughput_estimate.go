@@ -8,8 +8,13 @@ const maxForecast = 512
 
 // CanStartNow reports whether a job with these options would start at once. It
 // reserves nothing: the answer may be stale when it arrives, and two callers
-// may both hear yes.
+// may both hear yes. With [WithSynchronization] it knows only this controller's
+// side, and the scope may still deny the job.
 func (c *ThroughputController) CanStartNow(job JobOptions) bool {
+	if c.shared != nil {
+		_, ok := c.engine.canStart(job)
+		return ok
+	}
 	_, ok := c.forecast(job, true)
 	return ok
 }
@@ -23,13 +28,17 @@ func (c *ThroughputController) CanStartNow(job JobOptions) bool {
 //
 // It reports false when that time is unknown: a [ManualQuota] is used up, the
 // queue is full, more than 512 jobs are ahead, the Cost is invalid, or the
-// controller is closing.
+// controller is closing. It always reports false with [WithSynchronization],
+// because others spend from the same rate.
 //
 // A call plays through the start of every job ahead, and the controller neither
 // takes in nor starts a job meanwhile. Behind hundreds of jobs that takes about
 // 0.1 ms, many times as long as a submission, so do not ask for every request
 // that is rejected under load.
 func (c *ThroughputController) EstimatedStartAt(job JobOptions) (StartEstimate, bool) {
+	if c.shared != nil {
+		return StartEstimate{}, false
+	}
 	at, ok := c.forecast(job, false)
 	if !ok {
 		return StartEstimate{}, false

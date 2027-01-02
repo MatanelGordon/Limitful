@@ -16,7 +16,7 @@ type meter interface {
 	// fits returns when a job of this cost fits if nothing else starts. Any
 	// time that is not after now means that it fits now.
 	fits(now time.Time, cost int) time.Time
-	// spend counts a job that fits.
+	// spend counts a job that fits, or that a scope has allowed.
 	spend(now time.Time, cost int)
 	// left returns the highest cost that fits now.
 	left(now time.Time) int
@@ -219,9 +219,11 @@ func (b *tokenBucket) fits(now time.Time, cost int) time.Time {
 	return now.Add(divideUp(cost-b.tokens, b.per, b.part, b.limit))
 }
 
+// A start that a scope has allowed may cost more than this bucket holds. It is
+// never in debt, or an outage would stop the work.
 func (b *tokenBucket) spend(now time.Time, cost int) {
 	b.refill(now)
-	b.tokens -= cost
+	b.tokens = max(b.tokens-cost, 0)
 }
 
 func (b *tokenBucket) left(now time.Time) int {
