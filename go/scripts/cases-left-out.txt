@@ -1,0 +1,2 @@
+# Ready cases of docs/testing.md that the Go binding does not test, one per
+# line: the ID, a space, and the reason. case-ids.sh reads this file.

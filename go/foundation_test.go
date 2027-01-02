@@ -192,12 +192,25 @@ func TestEveryInvalidOptionIsReportedAtOnce(t *testing.T) {
 	}
 }
 
+// received returns the next buffered event, or false if the stream is closed. It
+// fails the test instead of waiting for an event that does not come.
+func received(t *testing.T, sub *Subscription) (e Event, open bool) {
+	t.Helper()
+	select {
+	case e, open = <-sub.Events:
+		return e, open
+	default:
+		t.Fatal("the stream is open and empty")
+		return Event{}, false
+	}
+}
+
 func TestSubscriptionDropsWhenFullAndCounts(t *testing.T) {
 	hub := newEventHub("rate-1", systemClock{}, nil)
 	sub := hub.subscribe(1)
 	hub.emit(Event{Kind: Sample, Size: 1})
 	hub.emit(Event{Kind: Sample, Size: 2})
-	if e := <-sub.Events; e.Size != 1 || e.ControllerID != "rate-1" || e.OccurredAt.IsZero() {
+	if e, _ := received(t, sub); e.Size != 1 || e.ControllerID != "rate-1" || e.OccurredAt.IsZero() {
 		t.Errorf("unexpected event %+v", e)
 	}
 	if n := sub.Dropped(); n != 1 {
@@ -206,7 +219,7 @@ func TestSubscriptionDropsWhenFullAndCounts(t *testing.T) {
 	sub.Stop()
 	sub.Stop()
 	hub.emit(Event{Kind: Sample})
-	if _, open := <-sub.Events; open {
+	if _, open := received(t, sub); open {
 		t.Error("events after Stop")
 	}
 }
@@ -217,7 +230,7 @@ func TestClosedHubHandsOutClosedStreams(t *testing.T) {
 	hub.close()
 	hub.close()
 	for _, sub := range []*Subscription{before, hub.subscribe(4)} {
-		if _, open := <-sub.Events; open {
+		if _, open := received(t, sub); open {
 			t.Error("stream is open after close")
 		}
 		sub.Stop()
@@ -228,10 +241,10 @@ func TestObserverPanicIsContainedAndReported(t *testing.T) {
 	hub := newEventHub("rate-1", systemClock{}, func(Event) { panic("boom") })
 	sub := hub.subscribe(4)
 	hub.emit(Event{Kind: ItemComplete})
-	if e := <-sub.Events; e.Kind != ItemComplete {
+	if e, _ := received(t, sub); e.Kind != ItemComplete {
 		t.Errorf("first event is %v", e.Kind)
 	}
-	e := <-sub.Events
+	e, _ := received(t, sub)
 	failure, ok := errors.AsType[*PanicError](e.Err)
 	if e.Kind != Failed || !ok || failure.Value != "boom" || len(failure.Stack) == 0 {
 		t.Errorf("unexpected report %+v", e)

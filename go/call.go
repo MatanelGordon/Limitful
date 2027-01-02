@@ -40,6 +40,9 @@ func CallWith[T any](ctx context.Context, c JobController, job JobOptions, fn fu
 // job would wait for its own inner job.
 func Wrap[I, O any](c Controller, fn func(context.Context, I) (O, error), options ...WrapOption[I]) func(context.Context, I) (O, error) {
 	w := newWrapper(c, fn == nil, options)
+	if w.problem == nil && w.shareBy != nil {
+		return share(w, fn)
+	}
 	return func(ctx context.Context, input I) (O, error) {
 		var r result[O]
 		return r.of(w.do(ctx, input, r.keep(func(work context.Context) (O, error) { return fn(work, input) })))
@@ -49,6 +52,9 @@ func Wrap[I, O any](c Controller, fn func(context.Context, I) (O, error), option
 // WrapDo is [Wrap] for a function that returns only an error.
 func WrapDo[I any](c Controller, fn func(context.Context, I) error, options ...WrapOption[I]) func(context.Context, I) error {
 	w := newWrapper(c, fn == nil, options)
+	if w.problem == nil && w.shareBy != nil {
+		return shareDo(w, fn)
+	}
 	return func(ctx context.Context, input I) error {
 		return w.do(ctx, input, func(work context.Context) error { return fn(work, input) })
 	}
@@ -131,9 +137,10 @@ var lastWrapper atomic.Uint64
 // wrapper is what Wrap and WrapDo bind once.
 type wrapper[I any] struct {
 	controller Controller
-	number     uint64 // the wrapper's own namespace of keys
-	key        func(I) string
-	problem    error // returned by every call
+	number     uint64         // the wrapper's own namespace of keys
+	key        func(I) string // of WithDeduplicateBy, or nil
+	shareBy    func(I) string // of WithShareJobBy, or nil
+	problem    error          // returned by every call
 }
 
 func newWrapper[I any](c Controller, noFunction bool, options []WrapOption[I]) *wrapper[I] {
@@ -144,6 +151,9 @@ func newWrapper[I any](c Controller, noFunction bool, options []WrapOption[I]) *
 			continue
 		}
 		o.wrapOption(w)
+	}
+	if w.key != nil && w.shareBy != nil {
+		w.problem = invalid("WithShareJobBy", "cannot be combined with WithDeduplicateBy")
 	}
 	return w
 }
@@ -166,19 +176,37 @@ func (w *wrapper[I]) do(ctx context.Context, input I, fn func(context.Context) e
 // [JobController] does.
 type submitter interface {
 	submit(ctx context.Context, s submission) error
+	// emit publishes an event as one of the controller's own. Never call it
+	// while holding a lock.
+	emit(e Event)
+}
+
+// ownController returns c as a controller of this package, or reports false. A
+// [Named] view counts as the controller it is a view of.
+func ownController(c Controller) (submitter, bool) {
+	// Concrete types, because a user's type that embeds one of them also has
+	// its methods, and going through those would bypass the user's own Do.
+	switch c := c.(type) {
+	case *RateController:
+		return c, true
+	case *ThroughputController:
+		return c, true
+	case *GroupGate:
+		return c, true
+	case *named:
+		_, own := ownController(c.controller)
+		return c, own
+	}
+	return nil, false
 }
 
 // submitTo submits to c with everything s carries, or fails.
 func submitTo(ctx context.Context, c Controller, s submission) error {
-	// Concrete types, because a user's type that embeds one of them also has
-	// its submit method, and going through that would bypass the user's own Do.
-	switch c := c.(type) {
-	case *RateController, *named:
-		return c.(submitter).submit(ctx, s) //nolint:forcetypeassert // both have it
-	case JobController:
-		if s.key == (dedupKey{}) {
-			return c.DoWith(ctx, s.options, s.fn)
-		}
+	if own, ok := ownController(c); ok {
+		return own.submit(ctx, s)
+	}
+	if c, ok := c.(JobController); ok && s.key == (dedupKey{}) {
+		return c.DoWith(ctx, s.options, s.fn)
 	}
 	return invalid("WithDeduplicateBy", "needs a Limitful controller, and %T is not one", c)
 }
@@ -211,4 +239,13 @@ func (n *named) submit(ctx context.Context, s submission) error {
 		s.task = n.name
 	}
 	return submitTo(ctx, n.controller, s)
+}
+
+func (n *named) emit(e Event) {
+	if e.TaskName == "" {
+		e.TaskName = n.name
+	}
+	if own, ok := ownController(n.controller); ok {
+		own.emit(e)
+	}
 }

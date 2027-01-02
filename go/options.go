@@ -55,13 +55,15 @@ func WithGracefulShutdownPeriod(d time.Duration) ShutdownOption {
 }
 
 // WithClock replaces the system clock for reading time and scheduling wake-ups.
+// [NewProbe] refuses it beside [WithScheduler]: give it to [NewProbeFactory].
 func WithClock(clock Clock) TimedOption {
 	return option{"WithClock", notNil(clock), func(c *config) { c.clock = clock }}
 }
 
 // WithObserver calls observe synchronously for every event, outside every
 // lock. Calls may be concurrent and a slow observer delays the work it
-// observes. A panic in it is contained.
+// observes. A panic in it is contained and reported to the subscriptions as a
+// [Failed] event. Without a subscription nobody hears of it.
 func WithObserver(observe func(Event)) ObservedOption {
 	return option{"WithObserver", notNil(observe), func(c *config) { c.observer = observe }}
 }
@@ -69,6 +71,10 @@ func WithObserver(observe func(Event)) ObservedOption {
 // WithSynchronization shares the limit with every instance that uses the same
 // scope. Construction fails when the scope lacks a capability the utility
 // needs.
+//
+// A claim carries a limit or a rate and nothing else, so a throughput
+// controller refuses it together with [WithQuota], [WithMinimumStartSpacing]
+// and [WithSmooth]: each instance would enforce those on its own.
 func WithSynchronization(scope SynchronizationScope) CoordinatedOption {
 	return option{"WithSynchronization", notNil(scope), func(c *config) { c.scope = scope }}
 }
@@ -91,13 +97,21 @@ func WithSafety(safety func() (safe, fresh bool)) AdaptiveOption {
 	return option{"WithSafety", notNil(safety), func(c *config) { c.safety = safety }}
 }
 
-// WorkerSampler returns the number of workers wanted now. The result is
-// clamped to the configured bounds. An error, a panic or a timeout keeps the
-// current number.
+// WorkerSampler returns the number of workers wanted now.
+//
+// A number outside the configured bounds counts as the nearest bound, so zero
+// asks for the minimum. Events and snapshots report the number after that. A
+// negative number is invalid ([ErrContractViolation]). An invalid number, an
+// error, a panic or a timeout keeps the current number and is announced by a
+// [Failed] event.
+//
+// The function must return when ctx ends, which happens at the timeout and at
+// shutdown. Until it returns, no other sample is taken and a shutdown waits.
 type WorkerSampler func(ctx context.Context, now WorkerSnapshot) (int, error)
 
 // WithSample lets sample adjust the number of workers at each sampling
-// interval.
+// interval. Closing the owner waits for a running sample, without a limit if
+// it ignores its context. See [WorkerSampler] for what it may return.
 func WithSample(sample WorkerSampler) SamplingOption {
 	return option{"WithSample", notNil(sample), func(c *config) { c.sample = sample }}
 }
@@ -258,7 +272,11 @@ func WithOnAttempt(fn func(Attempt)) RetryPolicyOption {
 	return option{"WithOnAttempt", notNil(fn), func(c *config) { c.onAttempt = fn }}
 }
 
-// WithRetryPriority sets how readily a retry is admitted before new work.
+// WithRetryPriority sets how readily a retry goes ahead of the jobs queued in
+// the controller that the retried function calls. Every eighth start still goes
+// to the oldest queued job. The first attempt, and retries or jobs that the
+// function starts itself, have their own priority. Without a controller it has
+// no effect.
 func WithRetryPriority(priority RetryPriority) RetryPolicyOption {
 	return option{"WithRetryPriority", priority.problem(), func(c *config) { c.retryPriority = priority }}
 }
@@ -269,7 +287,7 @@ func WithRandom(random func() float64) RetryPolicyOption {
 }
 
 // WithFreshFor sets how long a reading counts as fresh. The default is
-// slightly longer than the refresh interval.
+// three times the refresh interval.
 func WithFreshFor(d time.Duration) ProbeOption {
 	return option{"WithFreshFor", positiveDuration(d), func(c *config) { c.freshFor = d }}
 }
@@ -291,7 +309,8 @@ func WithScheduler(scheduler ProbeScheduler) ProbeOption {
 }
 
 // WithMaxConcurrentRefreshes bounds the refreshes running at once across a
-// factory's probes. Without it every due probe refreshes immediately.
+// factory's probes. Without it every due probe refreshes immediately. A read
+// that ignores its context keeps its place after its timeout, until it returns.
 func WithMaxConcurrentRefreshes(n int) ProbeFactoryOption {
 	return option{"WithMaxConcurrentRefreshes", positive(n), func(c *config) { c.maxRefreshes = n }}
 }

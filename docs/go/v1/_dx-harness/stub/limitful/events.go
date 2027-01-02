@@ -6,8 +6,9 @@ import "time"
 type EventKind int
 
 const (
-	ItemComplete EventKind = iota
+	ItemComplete EventKind = iota + 1
 	Failed
+	CallCoalesced
 	CreditsSpent
 	EligibilityDelayed
 	QuotaAdjusted
@@ -47,6 +48,7 @@ type Event struct {
 	BatchID      string
 	Reason       string
 	Size         int
+	Attempts     int
 	Weight       int
 	Previous     int
 	Current      int

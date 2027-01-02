@@ -19,36 +19,39 @@ var (
 	RetryPriorityNone = RetryPriority{p: 0}
 )
 
-func RetryPriorityProbabilistic(p float64) RetryPriority { panic("unimplemented") }
+func RetryPriorityProbabilistic(chance float64) RetryPriority { panic("unimplemented") }
 
-// Backoff returns the wait before the next attempt. Attempts and a backoff
-// are positional on Retry, RetryDo and NewDeferredRetryQueue (GO-004).
+// Backoff returns the wait before the next attempt (WithBackoff). A fixed wait
+// is WithDelay (D-249).
 type Backoff func(Attempt) time.Duration
 
-// FixedBackoff waits d before every retry.
-func FixedBackoff(d time.Duration) Backoff { panic("unimplemented") }
-
+// ExponentialBackoff doubles base up to maximum; zero or less means no limit.
 func ExponentialBackoff(base, maximum time.Duration) Backoff {
 	panic("unimplemented")
 }
 
 // Retry repeats fn outside any gate (retry-decorator.md).
-func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), attempts int, backoff Backoff, options ...RetryOption) (T, error) {
+func Retry[T any](ctx context.Context, fn func(context.Context) (T, error), options ...RetryOption) (T, error) {
 	panic("unimplemented")
 }
 
-func RetryDo(ctx context.Context, fn func(context.Context) error, attempts int, backoff Backoff, options ...RetryOption) error {
+func RetryDo(ctx context.Context, fn func(context.Context) error, options ...RetryOption) error {
 	panic("unimplemented")
 }
 
 // DeferredRetryQueue owns delayed in-memory retries.
 type DeferredRetryQueue struct{}
 
-func NewDeferredRetryQueue(terminal func(Event), attempts int, backoff Backoff, options ...DeferredRetryOption) (*DeferredRetryQueue, error) {
+func NewDeferredRetryQueue(terminal func(Event), options ...DeferredRetryOption) (*DeferredRetryQueue, error) {
 	panic("unimplemented")
 }
 
 func (q *DeferredRetryQueue) Submit(ctx context.Context, fn func(context.Context) error) error {
+	panic("unimplemented")
+}
+
+// SubmitWith accepts only JobOptions.ID.
+func (q *DeferredRetryQueue) SubmitWith(ctx context.Context, job JobOptions, fn func(context.Context) error) error {
 	panic("unimplemented")
 }
 func (q *DeferredRetryQueue) Close(mode ShutdownMode)            { panic("unimplemented") }
@@ -83,10 +86,30 @@ type CapacityProposal struct {
 	Reason string
 }
 
-// AdaptiveCapacityPolicy is a pure function.
-type AdaptiveCapacityPolicy func(Observation) CapacityProposal
+// ConfigWarning describes a setup that runs but probably does not do what its
+// author wanted. Read it from Warnings (D-266).
+type ConfigWarning struct {
+	Setting string
+	Message string
+}
 
-func DefaultOverclockPolicy() AdaptiveCapacityPolicy { panic("unimplemented") }
+func (w ConfigWarning) String() string { panic("unimplemented") }
+
+// AdaptiveCapacityPolicy proposes a limit below the controller's ceiling.
+type AdaptiveCapacityPolicy interface {
+	Propose(Observation) CapacityProposal
+	Check(ceiling int) []ConfigWarning
+}
+
+// AdaptiveCapacityFunc adapts a function that has nothing to warn about.
+type AdaptiveCapacityFunc func(Observation) CapacityProposal
+
+func (f AdaptiveCapacityFunc) Propose(o Observation) CapacityProposal { panic("unimplemented") }
+func (f AdaptiveCapacityFunc) Check(ceiling int) []ConfigWarning      { panic("unimplemented") }
+
+// DefaultOverclockPolicy runs at nominal and rises to the controller's ceiling
+// under sustained demand.
+func DefaultOverclockPolicy(nominal int) AdaptiveCapacityPolicy { panic("unimplemented") }
 
 // ProbeSnapshot is the atomic probe view (probe.md § Observability).
 type ProbeSnapshot[T any] struct {
@@ -99,6 +122,13 @@ type ProbeSnapshot[T any] struct {
 	Generation       uint64
 }
 
+// ProbeSample is one successful reading in a probe's history.
+type ProbeSample[T any] struct {
+	Value      T
+	SampledAt  time.Time
+	Generation uint64
+}
+
 // Probe caches the last successful reading.
 type Probe[T any] struct{}
 
@@ -109,6 +139,7 @@ func NewProbe[T any](read func(context.Context) (T, error), every time.Duration,
 func (p *Probe[T]) Current() (T, bool)                 { panic("unimplemented") }
 func (p *Probe[T]) Changed() <-chan struct{}           { panic("unimplemented") }
 func (p *Probe[T]) Snapshot() ProbeSnapshot[T]         { panic("unimplemented") }
+func (p *Probe[T]) History() []ProbeSample[T]          { panic("unimplemented") }
 func (p *Probe[T]) Close()                             { panic("unimplemented") }
 func (p *Probe[T]) Done() <-chan struct{}              { panic("unimplemented") }
 func (p *Probe[T]) Subscribe(buffer int) *Subscription { panic("unimplemented") }

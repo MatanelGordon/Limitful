@@ -235,13 +235,18 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 			limitful.WithSampleInterval(time.Second),
 		}, "WithSampleInterval"},
 		{"delta without sampler", 1, []limitful.RateOption{limitful.WithMaxScalingDelta(2)}, "WithMaxScalingDelta"},
-		{"adaptive", 1, []limitful.RateOption{limitful.WithAdaptive(policy)}, "WithAdaptive: is not supported yet"},
-		{"classify", 1, []limitful.RateOption{
+		{"classify without a policy", 1, []limitful.RateOption{
 			limitful.WithClassify(func(error) limitful.OutcomeClass { return limitful.Ignore }),
-		}, "WithClassify: is not supported yet"},
-		{"safety", 1, []limitful.RateOption{
+		}, "WithClassify: needs WithAdaptive"},
+		{"safety without a policy", 1, []limitful.RateOption{
 			limitful.WithSafety(func() (bool, bool) { return true, true }),
-		}, "WithSafety: is not supported yet"},
+		}, "WithSafety: needs WithAdaptive"},
+		{"nominal of zero", 1, []limitful.RateOption{
+			limitful.WithAdaptive(limitful.DefaultOverclockPolicy(0)),
+		}, "DefaultOverclockPolicy: nominal must be positive, got 0"},
+		{"policy on a shared limit", 1, []limitful.RateOption{
+			limitful.WithAdaptive(policy), limitful.WithSynchronization(unusedScope{}),
+		}, "WithAdaptive: cannot be combined with WithSynchronization"},
 		{"synchronization", 1, []limitful.RateOption{
 			limitful.WithSynchronization(unusedScope{}),
 		}, "WithSynchronization: is not supported yet"},
@@ -260,14 +265,7 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 		limitful.WithPreAdmissionTimeout(time.Second)).Close(limitful.Drain)
 }
 
-type unusedScope struct{}
-
-func (unusedScope) Name() string                        { return "unused" }
-func (unusedScope) Capabilities() limitful.Capabilities { return limitful.Capabilities{} }
-func (unusedScope) Claim(context.Context, limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
-	return limitful.ClaimDecision{}, nil
-}
-func (unusedScope) Release(context.Context, limitful.GrantedClaim) error { return nil }
+type unusedScope struct{ limitful.SynchronizationScope }
 
 // A missing function or context is an error, not a panic.
 func TestMissingArgumentsAreRefused(t *testing.T) {
