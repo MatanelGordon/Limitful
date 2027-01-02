@@ -66,7 +66,10 @@ const (
 	Queued Stage = "queued"
 	// Execution is the stage of an execution timeout.
 	Execution Stage = "execution"
-	// Executing is the stage of a cancellation after the work started.
+	// Executing is the stage of a cancellation after the work started. The
+	// function may still be running, or be about to be called with a context
+	// that has already ended. It is always called exactly once, so the caller
+	// may wait for it.
 	Executing Stage = "executing"
 )
 
