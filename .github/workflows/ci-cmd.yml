@@ -1,0 +1,94 @@
+name: Cmd CI
+
+on:
+  pull_request:
+    paths:
+      - cmd/**
+      - docs/typescript/**
+      - typescript/main/**
+      - typescript/redis/**
+      - typescript/.oxlintrc.json
+      - .github/workflows/ci-cmd.yml
+  push:
+    branches:
+      - master
+    paths:
+      - cmd/**
+      - docs/typescript/**
+      - typescript/main/**
+      - typescript/redis/**
+      - typescript/.oxlintrc.json
+      - .github/workflows/ci-cmd.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cmd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TURBO_TELEMETRY_DISABLED: 1
+
+jobs:
+  checks:
+    name: Checks (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # For the tests that talk to Redis, which are skipped without
+      # LIMITFUL_REDIS_URL. Nothing else needs it.
+      redis:
+        image: redis:7.4-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LIMITFUL_REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install the npm version used for publishing
+        run: npm install --global npm@12.2.0 # zizmor: ignore[adhoc-packages] same pinned CLI as publish.yml
+
+      # cmd/ links to the built library packages (file:../typescript/...).
+      - name: Install the library workspace
+        run: npm --prefix typescript ci
+
+      - name: Build the library packages
+        run: npm --prefix typescript run build
+
+      - name: Install dependencies
+        run: npm --prefix cmd ci
+
+      - name: Lint
+        run: npm --prefix cmd run lint
+
+      - name: Check formatting
+        run: npm --prefix cmd run format:check
+
+      - name: Typecheck
+        run: npm --prefix cmd run typecheck
+
+      # The built bin is exercised by test/e2e, so build before testing.
+      - name: Build
+        run: npm --prefix cmd run build
+
+      - name: Test with coverage
+        run: npm --prefix cmd run test:coverage
+
+      - name: Check the package contents
+        run: npm --prefix cmd pack --dry-run
