@@ -4,6 +4,8 @@ import asyncio
 from typing import Any
 
 import pytest
+from _coordination_helpers import FakeScope
+from _core_helpers import Bench
 
 from limitful import (
     ControllerClosedError,
@@ -18,9 +20,6 @@ from limitful import (
     adaptive_policy,
 )
 from limitful.testing import EventRecorder, ManualClock, settle
-
-from _coordination_helpers import FakeScope
-from _core_helpers import Bench
 
 
 async def _spawn(controller: RateController, bench: Bench, *names: str) -> list[asyncio.Task[str]]:
