@@ -6,8 +6,8 @@ Limitful exposes raw data and never interprets it for you
 - **Events**: `subscribe(listener)` calls your function with a frozen dataclass
   for every state change ([PY-016](./decisions.md#py-016-how-are-events-delivered)).
 - **Snapshots**: `snapshot()` returns a frozen point-in-time value.
-- **Spans and metrics**: the optional `limitful[otel]` extra, and a
-  `limitful[prometheus]` collector.
+- **Metrics**: a `limitful[prometheus]` collector. An OpenTelemetry extra is
+  decided and not built.
 
 The core has no observability dependency and **never logs**. Logging,
 structlog, OpenTelemetry, and Prometheus are listeners or snapshot readers you
@@ -223,6 +223,9 @@ asyncio.run(main())
 ```
 
 ## OpenTelemetry
+
+> **Not built in v1.** There is no `limitful.otel` module and no `limitful[otel]`
+> extra. This section is the decided surface; its example does not run.
 
 `limitful.otel.instrument(target, ...)` (install `limitful[otel]`, which
 depends on `opentelemetry-api` only) records metrics from events and snapshots

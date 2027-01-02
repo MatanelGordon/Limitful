@@ -9,8 +9,9 @@ that received them.
 
 `RateController`, `ThroughputController`, and `GroupedRateController` take
 `synchronization=` directly. A `DynamicGroupController` has no owner-level
-scope: each group's scope is set on its `GroupConfig`, because each child needs
-the capabilities of its own policy
+scope: each group's scope belongs on its `GroupConfig`, because each child
+needs the capabilities of its own policy. **That is not built yet**: a
+`GroupConfig` with `synchronization=` raises `ValueError`
 ([per-tenant scopes](#per-tenant-scopes-without-leaking-tenant-ids)).
 
 `SynchronizationProvider` and `SynchronizationScope` are `typing.Protocol`s;
@@ -66,7 +67,7 @@ asyncio.run(main())
   a loose scope only, holds `limit` divided by the live instances with no per-job
   call, and refuses `quota`, `minimum_start_spacing` and `TokenBucket` with it
   (they cannot be divided); an accurate scope raises `ValueError`.
-  `GroupedRateController` and `GroupConfig` do not take a scope yet.
+  `GroupConfig` does not take a scope yet.
 - Exit order matters. In the quick start the controller exits first (its jobs
   still have the HTTP client), then the client, then the provider; the Redis
   client the application created closes last, in `finally`.
@@ -172,6 +173,9 @@ once. `is_ready() -> bool` and `async ready()` are for a count that is not known
 yet: nothing starts until `ready()` returns, and the scope bounds that wait.
 
 ### Per-tenant scopes without leaking tenant ids
+
+> **Not built yet.** `GroupConfig` refuses `synchronization=` with `ValueError`,
+> so the example below shows the decided surface and does not run.
 
 Scope names end up in Redis keys and telemetry. Derive an opaque, stable segment
 from the raw identifier.

@@ -13,7 +13,7 @@ everything else is a short, complete recipe you copy and own
 | Starlette (any ASGI app) | Pure ASGI load-shedding middleware | [Starlette and ASGI](#starlette-and-asgi) |
 | redis-py asyncio | `limitful[redis]` | [redis-py](#redis-py) |
 | logging, structlog | Event listeners | [observability.md](./observability.md#log-with-the-standard-library) |
-| OpenTelemetry | `limitful[otel]` | [observability.md](./observability.md#opentelemetry) |
+| OpenTelemetry (not built in v1) | `limitful[otel]` | [observability.md](./observability.md#opentelemetry) |
 | prometheus_client | `limitful[prometheus]` | [observability.md](./observability.md#prometheus) |
 | stamina, tenacity | Decorate a wrapped function | [stamina and tenacity](#stamina-and-tenacity) |
 | Flask, Django, Celery, scripts | `limitful.sync.LoopThread` | [sync.md](./sync.md) |

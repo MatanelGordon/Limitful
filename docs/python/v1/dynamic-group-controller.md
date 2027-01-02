@@ -337,7 +337,7 @@ to scan the keywords to learn what `limit` means
 | `quota` | Not accepted | Optional `RefillQuota` or `ResetQuota`. `ManualQuota` raises `ValueError`: a dynamic group has no `adjust_quota` to top it up, so its jobs would queue for ever and `aclose` would not finish |
 | `overflow`, `pre_admission_timeout`, `queue_wait_timeout`, `execution_timeout` | As on `RateController` | As on `ThroughputController` |
 | `adaptive`, `classify` | Optional; `classify` feeds this child's adaptive samples | Same |
-| `synchronization` | This group's scope; needs the rate capabilities | This group's scope; needs the throughput capabilities |
+| `synchronization` | **Not built**: raises `ValueError`. Decided: this group's scope, with the rate capabilities | **Not built**: raises `ValueError`. Decided: this group's scope, with the throughput capabilities |
 | `clock` | Overrides the owner's `clock` for this child only | Same |
 
 - **Adaptation is per group.** With `adaptive=`, each live group has its own

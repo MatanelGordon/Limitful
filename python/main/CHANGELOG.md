@@ -18,5 +18,5 @@ Nothing has been released yet. The first version will contain:
   `ThroughputController` (loose scopes only). `DynamicGroupController` refuses it.
 - A Prometheus collector in `limitful[prometheus]`.
 
-Not included: `ParallelWorkers`, an OpenTelemetry extra, adaptive limits on
+Not included: per-group synchronization on `DynamicGroupController`, `ParallelWorkers`, an OpenTelemetry extra, adaptive limits on
 `GroupedRateController`, and `map` on group controllers.
