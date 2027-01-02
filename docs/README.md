@@ -4,9 +4,9 @@ Limitful is a load-leveling toolkit: a bounded job queue, a concurrency-based ra
 controller, parallel workers, batching accumulators, and a retry decorator —
 reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 
-> **Project status: early implementation.** C# has local rate control.
-> The other four language workspaces are development scaffolds. The documentation
-> defines the portability contract. See
+> **Project status: early implementation.** C# has local rate control. TypeScript has
+> every utility except `ParallelWorkers` and the Redis provider. Rust, Go, and Python
+> are development scaffolds. The documentation defines the portability contract. See
 > [implementation status](./testing.md#implementation-status) for coverage.
 
 ## Documentation map
@@ -49,7 +49,7 @@ reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 | Language | Document | Contents |
 | --- | --- | --- |
 | C# | [csharp/v1/README.md](./csharp/v1/README.md) | Shared C# conventions, and the intended C# surface per utility |
-| TypeScript | [typescript/v1/README.md](./typescript/v1/README.md) | Shared TypeScript conventions, the controller abstraction, and the intended rate, throughput, static-group, and dynamic-group surfaces |
+| TypeScript | [typescript/v1/README.md](./typescript/v1/README.md) | The guide to the TypeScript package: controllers, retry, accumulators, probes, adaptive capacity, and synchronization. Its examples are checked against the package |
 
 ## Reading paths
 

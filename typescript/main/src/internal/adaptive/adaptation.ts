@@ -1,5 +1,4 @@
 import type {
-  AdaptiveCapacityPolicy,
   AdaptiveDecision,
   AdaptiveEvent,
   AdaptiveOutcome,
@@ -10,12 +9,9 @@ import type {
   SafetySignal,
 } from "../../adaptive-capacity.js";
 import type { Clock, ClockTimer } from "../../clock.js";
-import type { ConfigurationWarning } from "../../controller.js";
 import type { Duration } from "../../duration.js";
-import type { ThroughputRule } from "../../throughput-rule.js";
 import type { Gate } from "../gate.js";
 import type { Scheduler } from "../scheduler.js";
-import { requireFunction } from "../validate.js";
 import {
   type CapacityState,
   expiryOf,
@@ -28,19 +24,15 @@ import {
 } from "./governor.js";
 import { OutcomeTally } from "./outcome-tally.js";
 import {
+  type CheckedPolicy,
   type PolicySettings,
   readDecision,
   readSafety,
-  readSettings,
 } from "./settings.js";
 
 /** The limit of a controller that a policy may move. */
 export type AdaptiveLimit = Readonly<{
-  policy: AdaptiveCapacityPolicy;
-  /** The number the user gave the controller. */
-  ceiling: number;
-  /** Left out if time plays no part in the limit. */
-  rule?: Pick<ThroughputRule, "per" | "strategy">;
+  policy: CheckedPolicy;
   /** `nominal` is safe at any time, so a return to it takes effect at once. */
   setCapacity: (capacity: number, now: number, nominal: number) => void;
   /** Work arrived after a time without samples. */
@@ -63,7 +55,6 @@ type Cause = Readonly<{ error?: unknown; proposed?: number | undefined }>;
  * outside the scheduler's state changes.
  */
 export class Adaptation {
-  readonly warnings: readonly ConfigurationWarning[];
   readonly #limit: AdaptiveLimit;
   readonly #settings: PolicySettings;
   readonly #clock: Clock;
@@ -81,21 +72,29 @@ export class Adaptation {
   #isBlind = false;
 
   constructor(limit: AdaptiveLimit, clock: Clock) {
-    const { ceiling, policy } = limit;
-    requireFunction("adaptive", policy);
+    const { ceiling, decide, settings } = limit.policy;
     this.#limit = limit;
     this.#clock = clock;
-    this.#settings = readSettings(policy.settings ?? {});
+    this.#settings = settings;
     this.#rules = rulesFor(this.#settings, ceiling);
     this.#capacity = initialCapacity(this.#rules);
-    this.#policyState = policy.initialState ?? {};
-    const { per, strategy } = limit.rule ?? {};
-    this.warnings = policy.check?.({ ceiling, per, strategy }) ?? [];
+    this.#policyState = decide.initialState ?? {};
     limit.setCapacity(this.effective, clock.now(), this.#rules.nominal);
   }
 
   get effective(): number {
     return this.#capacity.effective;
+  }
+
+  /**
+   * When a new adaptation would allow nothing that this one does not, as far as
+   * is known. A capacity that is not nominal is looked at again after the next
+   * sample, which is the only way it can change while there is no work.
+   */
+  freshAt(now: number): number {
+    return this.effective === this.#rules.nominal
+      ? this.#capacity.coolingUntil
+      : Math.max(this.#nextTickAt, now + 1);
   }
 
   /** Called once, when the scheduler exists. */
@@ -217,14 +216,14 @@ export class Adaptation {
     return this.#sampledAt + this.#settings.every;
   }
 
+  get #nextTickAt(): number {
+    return Math.min(this.#nextSampleAt, expiryOf(this.#capacity, this.#rules));
+  }
+
   #arm(now: number): void {
-    const at = Math.min(
-      this.#nextSampleAt,
-      expiryOf(this.#capacity, this.#rules),
-    );
     this.#timer = this.#clock.setTimer(
       () => this.#tick(),
-      Math.max(0, Math.ceil(at - now)),
+      Math.max(0, Math.ceil(this.#nextTickAt - now)),
       // Adaptation alone must not keep a process running.
       { background: true },
     );
@@ -278,7 +277,9 @@ export class Adaptation {
     this.#sampledAt = now;
     let decision: AdaptiveDecision | undefined;
     try {
-      decision = readDecision(this.#limit.policy(this.#policyState, sample));
+      decision = readDecision(
+        this.#limit.policy.decide(this.#policyState, sample),
+      );
     } catch (error) {
       this.#returnToNominal("policy-threw", { error }, true);
       return;

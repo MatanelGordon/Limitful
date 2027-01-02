@@ -1,6 +1,8 @@
 import type { Duration } from "../duration.js";
+import { type LimitfulError, libraryError } from "../errors.js";
 import { BANDS, type Job } from "./job.js";
 import { JobList } from "./job-list.js";
+import type { RoomSource } from "./mapper.js";
 
 /** One bounded queue and its rules. Grouped controllers have one lane per group. */
 export type LaneOptions = Readonly<{
@@ -19,8 +21,15 @@ export class Lane {
   readonly index: number;
   readonly waiting = new JobList();
   readonly keys = new Set<string>();
-  /** Callbacks that want to submit as soon as the queue has room. */
-  readonly roomListeners = new Set<() => void>();
+  /** Lets gradual submitters follow the room in this queue. */
+  readonly room: RoomSource = {
+    hasRoom: () => this.hasRoom && this.waiting.length === 0,
+    onRoom: (listener) => {
+      this.#roomListeners.add(listener);
+      return () => this.#roomListeners.delete(listener);
+    },
+  };
+  readonly #roomListeners = new Set<() => void>();
   /** When a synchronization scope may be asked again for a job of `#deniedCost` or more. */
   #askAgainAt = -Infinity;
   #deniedCost = 0;
@@ -38,6 +47,23 @@ export class Lane {
 
   get hasRoom(): boolean {
     return this.queued < this.options.maxQueued;
+  }
+
+  /** Tells gradual submitters about room, until they have taken it. */
+  offerRoom(): void {
+    for (const listener of this.#roomListeners) {
+      if (!this.hasRoom) break;
+      this.#roomListeners.delete(listener);
+      listener();
+    }
+  }
+
+  /** The error of a job whose key is queued already. */
+  refuseDuplicate({ id, request }: Job): LimitfulError | undefined {
+    const { key } = request;
+    return key !== undefined && this.keys.has(key.unique)
+      ? libraryError({ type: "already-queued", jobId: id, key: key.display })
+      : undefined;
   }
 
   /** When a synchronization scope lets this lane ask for a job of this cost. */

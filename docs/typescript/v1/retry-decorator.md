@@ -77,6 +77,9 @@ Decisions of **Limitful** are not retried:
 - a wait or an execution that took too long, because the work may have happened
 - the `retry-exhausted` of a nested retry
 
+The same holds if such an error comes from another controller or retry inside the
+task.
+
 Give `classify` to decide yourself:
 
 ```ts
@@ -132,13 +135,20 @@ retry, also when they come from another controller inside the task.
 | Error | When |
 | --- | --- |
 | The failure itself | The first attempt failed and may not be retried |
-| `retry-exhausted` | Otherwise. `errors` holds the error of every attempt |
+| `retry-exhausted` | No attempts are left, or a later failure may not be retried. `errors` holds the error of every attempt |
 | `cancelled` | The signal aborted, also during a wait. The `stage` is `executing` if an attempt ran before that wait |
+| `controller-closed`, `invalid-call-options` | Any attempt ended with it |
 | `deadline-unreachable`, `timed-out` | No attempt could start before the `startDeadline` |
-| `retry-policy-threw` | `classify`, `backoff`, `random` or the clock threw or returned something unusable |
+| `retry-policy-threw` | `classify`, `backoff`, `random` or the clock threw or returned something unusable. `errors` holds the errors so far |
 
 The `reason` of `retry-exhausted` is `no-attempts-left`, or `not-retryable` if a
 later failure was not worth repeating.
+
+Some errors always end the retry: a cancellation, a closed controller and invalid
+call options. You get them as they are, also after other attempts have failed. They
+have no `errors` list. If such an error happened inside the task, you get the
+`task-threw` or `task-failed` that holds it. Use `onEvent` to see the earlier
+failures.
 
 ## Options
 
@@ -164,14 +174,21 @@ A retried function takes the [call options](./controller.md#call-options) of the
 function it wraps. Without a controller there is no queue, so only `id` and
 `signal` are accepted.
 
-A `startDeadline` counts until the first attempt starts. Later attempts do not
-have to meet it. If every attempt so far was refused and the next one would come
-after the deadline, the call ends at once with `deadline-unreachable`.
+A `startDeadline` counts until the task starts for the first time. Later attempts do
+not have to meet it. Until then, all refused attempts and the waits between them
+count:
+
+- If the deadline passes while an attempt is in the queue, the call ends with
+  `timed-out`. It is not retried, whatever `classify` says.
+- If the next attempt would come after the deadline, the call ends at once with
+  `deadline-unreachable`.
 
 `map` works as it does for [any wrapped function](./controller.md#call-a-function-for-many-items).
 Without a controller, nothing limits it and all items start at once.
 
-## Deferred retries are a resource
+<a id="deferred-retries-are-a-resource"></a>
+
+## Retry in the background
 
 `createDeferredRetryQueue` runs jobs in the background. Use it when the caller
 does not wait for the result.

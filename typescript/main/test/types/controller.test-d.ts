@@ -9,6 +9,7 @@ import {
   createDeferredRetryQueue,
   createDynamicGroupController,
   createGroupedRateController,
+  createInMemorySynchronization,
   createRateController,
   createThroughputController,
   type GroupCapacityError,
@@ -218,6 +219,32 @@ createDynamicGroupController({
   ...limits,
   // @ts-expect-error DGC-033: a rate group has no throughput options.
   configureGroup: () => ({ limit: 1, maxQueued: 1, smooth: true }),
+});
+
+// DGC-032: either kind of group takes a scope or a policy.
+const connected = createDynamicGroupController({
+  ...byKey,
+  ...limits,
+  configureGroup: (key) =>
+    key === "shared"
+      ? {
+          limit: 1,
+          maxQueued: 1,
+          synchronization: createInMemorySynchronization().scope(key),
+        }
+      : {
+          limit: 9,
+          per: minutes(1),
+          strategy: { type: "fixed-window" },
+          maxQueued: 1,
+          adaptive: createDefaultOverclockPolicy({ nominal: 1 }),
+        },
+});
+connected.subscribe((event) => {
+  if (event.type === "capacity-changed") {
+    expectType<Equal<typeof event.effectiveCapacity, number>>();
+    expectType<Equal<typeof event.group, string | undefined>>();
+  }
 });
 
 // Retrying adds its own errors and keeps the input and the call options.

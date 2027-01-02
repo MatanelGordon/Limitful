@@ -229,20 +229,21 @@ describe("deduplicateBy", () => {
       deduplicateBy: (it) => String(it.id % 10),
     });
     for (const id of [1, 2, 3]) void run(item(id));
-    const first = run(item(4));
-    const second = run(item(14), { id: "late" });
+    const equal = [run(item(4)), run(item(14))];
     task.succeed(1);
     await settle();
     expect(controller.snapshot().waitingForQueue).toBe(1);
     task.succeed(2);
     await settle();
-    expect(await second).toMatchObject({
-      error: { type: "already-queued", jobId: "late", key: "4" },
-    });
     task.succeed(3);
     await settle();
-    task.succeed(4);
-    expect((await first).ok).toBe(true);
+    task.succeedAll();
+    // QA-006: which of the two gets the room is not promised.
+    const results = await Promise.all(equal);
+    expect(results.filter((it) => it.ok)).toHaveLength(1);
+    expect(results.find((it) => !it.ok)).toMatchObject({
+      error: { type: "already-queued", key: "4" },
+    });
   });
 
   it.each([

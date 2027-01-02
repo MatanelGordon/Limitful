@@ -31,7 +31,6 @@ import {
   type JobRequest,
 } from "./job.js";
 import { Lane, type LaneOptions } from "./lane.js";
-import type { RoomSource } from "./mapper.js";
 import { cancelled, threw, timedOut, waitingStageOf } from "./outcomes.js";
 import {
   type CallIdentity,
@@ -67,6 +66,8 @@ export type SchedulerOptions = Readonly<{
   onOutcome?: ((outcome: JobOutcome) => void) | undefined;
   /** Called during a state change, for every job that has to wait. */
   onQueued?: (() => void) | undefined;
+  /** Called during a state change, each time the last work has ended. */
+  onIdle?: (() => void) | undefined;
 }>;
 
 /**
@@ -101,6 +102,8 @@ export class Scheduler {
   #drainScheduled = false;
   /** Something ended since queued jobs were last looked at. */
   #isStale = false;
+  /** A job was let in since `onIdle` was last called. */
+  #hasWorked = false;
   /** Set while other work on the event loop goes first, before more jobs start. */
   #pause: ClockTimer | undefined;
   #wakeUp: TimeEntry | undefined;
@@ -136,16 +139,18 @@ export class Scheduler {
     return this.#options.clock.now();
   }
 
-  /** Lets gradual submitters follow the room in one queue. */
-  roomIn(laneIndex: number): RoomSource {
-    const lane = this.#lane(laneIndex);
-    return {
-      hasRoom: () => lane.hasRoom && lane.waiting.length === 0,
-      onRoom: (listener) => {
-        lane.roomListeners.add(listener);
-        return () => lane.roomListeners.delete(listener);
-      },
-    };
+  /** Nothing is queued, waiting or running, and no scope owes an answer. */
+  get isIdle(): boolean {
+    return (
+      this.#running.size === 0 &&
+      !this.#claims?.isBusy &&
+      this.lanes.every((it) => it.queued === 0 && it.waiting.length === 0)
+    );
+  }
+
+  /** When the local share of a scope is as good as a new one. */
+  shareFreshAt(now: number): number {
+    return this.#claims?.freshAt(now) ?? -Infinity;
   }
 
   /** Calls `listener` once, when closing begins. Returns an unsubscribe function. */
@@ -206,6 +211,7 @@ export class Scheduler {
       this.#settle(job, { ok: false, error: refusal });
       return;
     }
+    this.#hasWorked = true;
     this.#signals.add(job.request.signal, job);
     if (this.#claims === undefined && this.#canStart(lane, job.cost)) {
       this.#reporter.countAccepted();
@@ -344,18 +350,15 @@ export class Scheduler {
   }
 
   #refusal(job: Job, lane: Lane): LimitfulError | undefined {
-    const { request } = job;
-    const jobId = job.id;
+    const { id: jobId, request } = job;
     if (!this.accepting) {
       return libraryError({ type: "controller-closed", jobId });
     }
     if (request.signal?.aborted) {
       return cancelled(jobId, "pre-admission", "caller");
     }
-    if (request.key !== undefined && lane.keys.has(request.key.unique)) {
-      const { display: key } = request.key;
-      return libraryError({ type: "already-queued", jobId, key });
-    }
+    const duplicate = lane.refuseDuplicate(job);
+    if (duplicate !== undefined) return duplicate;
     if (this.isDeadlineUnreachable(lane.index, request)) {
       return libraryError({ type: "deadline-unreachable", jobId });
     }
@@ -424,6 +427,9 @@ export class Scheduler {
       this.#pumping = false;
     }
     this.#wakeAt(wakeAt);
+    if (!this.isIdle) return;
+    if (this.#hasWorked) this.#options.onIdle?.();
+    this.#hasWorked = false;
     this.#finishClosing();
   }
 
@@ -637,23 +643,11 @@ export class Scheduler {
         lane.waiting.remove(job);
         this.timers.remove(job.timer);
         job.timer = undefined;
-        const key = job.request.key;
-        if (key !== undefined && lane.keys.has(key.unique)) {
-          const error = libraryError({
-            type: "already-queued",
-            jobId: job.id,
-            key: key.display,
-          });
-          this.#settle(job, { ok: false, error });
-        } else {
-          this.#enqueue(job, lane);
-        }
+        const error = lane.refuseDuplicate(job);
+        if (error === undefined) this.#enqueue(job, lane);
+        else this.#settle(job, { ok: false, error });
       }
-      for (const listener of lane.roomListeners) {
-        if (!lane.hasRoom) break;
-        lane.roomListeners.delete(listener);
-        listener();
-      }
+      lane.offerRoom();
     }
   }
 
@@ -744,14 +738,7 @@ export class Scheduler {
   }
 
   #finishClosing(): void {
-    if (
-      (this.#state !== "draining" && this.#state !== "cancelling") ||
-      this.#running.size > 0 ||
-      this.#claims?.isBusy ||
-      this.lanes.some((lane) => lane.queued > 0)
-    ) {
-      return;
-    }
+    if (this.#state !== "draining" && this.#state !== "cancelling") return;
     this.#claims?.disconnect();
     this.timers.clear();
     this.#pause?.cancel();

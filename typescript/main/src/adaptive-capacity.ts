@@ -146,8 +146,8 @@ export type AdaptiveSettings = Readonly<{
   enterAfter?: Duration | undefined;
   /**
    * The longest time above the normal capacity. Defaults to 1 minute. A limit per
-   * window needs more than its `per`, because a raise adds nothing to the
-   * window that is running.
+   * window needs more than its `per`, because going above normal adds nothing
+   * to the window that is running.
    */
   overclockFor?: Duration | undefined;
   /** The shortest time between two overclocks. Defaults to 1 minute. */
