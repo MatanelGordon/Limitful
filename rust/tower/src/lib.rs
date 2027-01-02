@@ -54,7 +54,9 @@
 //! inner service's error arrives unchanged in
 //! [`Error::Task`], and every other variant is the
 //! controller's own outcome, such as a full queue, a stage timeout or a shutdown.
-//! An inner service that cannot fail gives `Error<Infallible>`.
+//! An inner service that cannot fail gives `Error<Infallible>`. Where a tower
+//! layer outside this one needs a boxed error, see
+//! [Order of layers](#order-of-layers).
 //!
 //! # Cancellation
 //!
@@ -68,10 +70,33 @@
 //! A tower `timeout` outside this layer also counts the time spent queued; inside
 //! it counts execution only. The controller's own `queue_wait_timeout` and
 //! `execution_timeout` report which stage expired.
+//!
+//! tower's `timeout`, `buffer` and `load_shed` box the error of the service they
+//! wrap, and accept that service only if its error converts into a
+//! [`BoxError`](tower::BoxError):
+//!
+//! - **Inside** this layer they need nothing. They make the inner error a
+//!   `BoxError`, so the service's error is `limitful::Error<BoxError>`. A `Buffer`
+//!   inside is also how a service that is not `Clone` gets behind the layer.
+//! - **Outside** this layer they need nothing either while the inner error is an
+//!   error type of yours, or `Infallible`: `limitful::Error<E>` is then a
+//!   [`std::error::Error`].
+//! - **On both sides**, the error in between is `limitful::Error<BoxError>`, which
+//!   is not a `std::error::Error`. Add `.map_err(ControllerError::from)` directly
+//!   outside this layer; [`ControllerError`] shows the stack and how to read the
+//!   controller's outcome back.
+//!
+//! An outer `load_shed` has nothing to shed, because this layer is always ready:
+//! the controller's bounded queue does that work and fails with
+//! [`Error::QueueFull`].
 
 #![forbid(unsafe_code)]
 
+mod error;
+
 use std::task::{Context, Poll};
+
+pub use error::ControllerError;
 
 use limitful::{Controller, Error, Run};
 use tower::{Layer, Service, util::Oneshot};

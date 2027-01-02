@@ -22,7 +22,10 @@ The first release: Limitful for Rust, v1.
   a throughput policy, idle groups expire, the number of live groups is
   capped, and a global ceiling can span all groups.
 - `AsyncAccumulator`: many callers submit one item each, and one batch call
-  serves them. `weigh_by` closes batches by weight instead of by count.
+  serves them. `weigh_by` closes batches by weight instead of by count. It
+  has `flush`, three ways to match results to inputs (`Correlation`), an
+  optional controller for the batch calls, and a `compensate` function for
+  results whose callers had left.
 - `Retry`: repeats an operation outside a controller, so that no slot is held
   during a wait. It takes a fixed delay, a backoff function or a schedule, and
   a `classify` function that decides which failures to repeat.

@@ -65,6 +65,25 @@ pub struct Affected<I, T, E> {
 
 /// The items of one batch whose work may need to be undone. Callers that
 /// received their result are not in it.
+///
+/// The function given to
+/// [`AccumulatorBuilder::compensate`](crate::AccumulatorBuilder::compensate)
+/// receives it, once for each affected batch.
+///
+/// ```
+/// use limitful::accumulator::{Compensation, CompensationError, ItemOutcome};
+///
+/// /// Refunds the charges whose callers never saw their receipt.
+/// async fn refund(undo: Compensation<u64, String, std::io::Error>) -> Result<(), CompensationError> {
+///     for item in undo.affected {
+///         if let ItemOutcome::Completed(Ok(receipt)) = item.outcome {
+///             println!("{}: refunding order {} ({receipt})", undo.batch_id, item.input);
+///         }
+///     }
+///     Ok(())
+/// }
+/// # let _ = refund;
+/// ```
 #[derive(Debug)]
 pub struct Compensation<I, T, E> {
     /// The batch.
