@@ -2,6 +2,9 @@ import type { ThroughputRule } from "../../throughput-rule.js";
 import { QuotaLedger } from "./quota-ledger.js";
 import { createStrategyMeter, type StrategyMeter } from "./strategy-meter.js";
 
+/** The share of a limit from which it can be what holds work back. */
+const MOST = 0.8;
+
 /** What a meter hands over when its rule is replaced. */
 type Carried = Readonly<{
   strategy: StrategyMeter;
@@ -79,10 +82,16 @@ export class ThroughputMeter {
     }
   }
 
-  /** Whether a job of this cost waits for the limit, and not for the quota or minimum spacing. */
-  isLimiting(cost: number, now: number): boolean {
+  /**
+   * Whether a job of this cost waits for the limit, and not for the quota or
+   * minimum spacing. `used` is what was spent during the last period: pacing
+   * and small buckets also spread out short bursts, far below the limit.
+   */
+  isLimiting(cost: number, used: number, now: number): boolean {
     const at = Math.max(this.#strategy.eligibleAt(cost, now), this.#pacedUntil);
-    return at > now && at >= this.eligibleAt(cost, now);
+    if (at <= now || at < this.eligibleAt(cost, now)) return false;
+    const counted = Math.max(used, this.#strategy.usage(now).used);
+    return counted + cost >= this.#limit * MOST;
   }
 
   /** The start at `spentAt` happened, so its credits are never taken back. */
@@ -118,9 +127,10 @@ export class ThroughputMeter {
     );
   }
 
-  setLimit(limit: number, now: number): void {
+  /** What a raise adds above `freeUpTo` is held back, so that it causes no burst. */
+  setLimit(limit: number, now: number, freeUpTo?: number): void {
     this.#limit = limit;
-    this.#strategy.setLimit(limit, now);
+    this.#strategy.setLimit(limit, now, freeUpTo);
   }
 
   /**

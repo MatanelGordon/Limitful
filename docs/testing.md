@@ -689,6 +689,7 @@ Divergence in a shared case is a contract bug, not a per-controller detail
 | JO-036 | Each attachment emits exactly one `CallCoalesced` event carrying the shared job's id | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
 | JO-037 | A coalesced call that sets `priority`, `deadline`, `cost`, or `id` is rejected at submission as `InvalidJobOptions`; a cancellation signal is accepted | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | Ready |
 | JO-038 | How an attached caller's `priority`, `deadline`, and `cost` apply to a shared job | [D-244](./decisions.md#d-244-optional-call-coalescing-shares-one-job-among-concurrent-identical-calls) | **Blocked** — not decided |
+| JO-039 | Where the runtime carries a context along asynchronous steps (`AsyncLocalStorage` in Node.js), a task runs in the context of its own call, however it got its turn: after a wait for a slot, credits, queue room or a scope, as an item of `map`, or on a retry. A shared job runs in that of the call that started it | — | Ready |
 
 ### Shared error contract (ER)
 

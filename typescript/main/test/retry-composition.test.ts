@@ -163,29 +163,88 @@ describe("errors that end every retry", () => {
         how === "wrapResult"
           ? outer.wrapResult(load)
           : outer.wrap((input: Item) => load(input).orThrow());
-      const call = withRetry(run, { classify: always, clock })(item(1));
+      const events: unknown[] = [];
+      const call = withRetry(run, {
+        classify: always,
+        clock,
+        onEvent: (event) => events.push(event),
+      })(item(1));
       await clock.advance(1_000);
-      expect(await call).toMatchObject({
-        error: { type: how === "wrapResult" ? "task-failed" : "task-threw" },
-      });
+      const error = {
+        type: how === "wrapResult" ? "task-failed" : "task-threw",
+      };
+      expect(await call).toMatchObject({ error });
       expect(outer.snapshot().totals.started).toBe(1);
+      // RD-012: the task ran and failed, so this is announced.
+      expect(events).toMatchObject([
+        { attempt: 1, error, nextDelay: undefined },
+      ]);
     },
   );
 
-  it("does not retry an inner cancellation", async () => {
+  // D-250: an inner controller that closes is not the task's own doing
+  it("does not retry after an inner shutdown", async () => {
     const clock = new VirtualClock(0);
     const inner = createRateController({ concurrency: 1, clock });
     const outer = createRateController({ concurrency: 1, clock });
-    const load = inner.wrap((_: Item) => 1);
-    const run = outer.wrapResult((input: Item) =>
-      load(input, { signal: AbortSignal.abort() }),
-    );
+    const task = new ManualTask();
+    const run = outer.wrapResult(inner.wrap(task.run));
     const call = withRetry(run, { classify: always, clock })(item(1));
+    await settle();
+    void inner.close({ mode: "cancel-pending" });
     await clock.advance(1_000);
     expect(await call).toMatchObject({
-      error: { type: "task-failed", cause: { type: "cancelled" } },
+      error: {
+        type: "task-failed",
+        cause: { type: "cancelled", reason: "shutdown" },
+      },
     });
-    expect(outer.snapshot().totals.started).toBe(1);
+    expect(task.started).toEqual([1]);
+  });
+
+  // D-250: a dependency's own timeout is an ordinary failure while the caller is live
+  it.each(["in a controller", "through a result", "through orThrow"])(
+    "retries a cancellation that the task caused itself, %s",
+    async (how) => {
+      const clock = new VirtualClock(0);
+      const inner = createRateController({ concurrency: 1, clock });
+      const outer = createRateController({ concurrency: 1, clock });
+      const load = inner.wrap(({ id }: Item) => id);
+      let attempts = 0;
+      const once = (input: Item) =>
+        load(input, ++attempts < 3 ? { signal: AbortSignal.abort() } : {});
+      const options = { clock };
+      const run =
+        how === "in a controller"
+          ? withRetry(outer.wrapResult(once), options)
+          : how === "through a result"
+            ? withRetry(once, options)
+            : withRetry((input: Item) => once(input).orThrow(), options);
+      const call = run(item(1), { signal: new AbortController().signal });
+      await clock.advance(1_000);
+      expect(await call.orThrow()).toBe(1);
+      expect(attempts).toBe(3);
+    },
+  );
+
+  it("does not retry it once the call is cancelled too", async () => {
+    const clock = new VirtualClock(0);
+    const inner = createRateController({ concurrency: 1, clock });
+    const abort = new AbortController();
+    let attempts = 0;
+    const call = withRetry(
+      async (input: Item) => {
+        attempts++;
+        abort.abort();
+        return inner.wrap((_: Item) => 1)(input, { signal: abort.signal });
+      },
+      { classify: always, clock },
+    )(item(1), { signal: abort.signal });
+    await clock.advance(1_000);
+    expect(await call).toMatchObject({
+      error: { type: "cancelled", reason: "caller" },
+    });
+    expect(attempts).toBe(1);
   });
 
   it("retries a domain error that only looks like one of them", async () => {
@@ -236,6 +295,29 @@ describe("cancellation", () => {
     expect(await call).toMatchObject({
       error: { type: "cancelled", stage: "pre-admission" },
     });
+  });
+
+  // RD-007: a refusal that the task itself met does not mean that it never ran
+  it("says that the task ran if it returned a refusal", async () => {
+    const { clock, run } = full();
+    for (const call of [
+      withRetry((input: Item) => run(input), { clock, classify: always }),
+      withRetry(
+        withRetry((input: Item) => run(input), {
+          clock,
+          classify: () => ({ type: "ignore" }),
+        }),
+        { clock, classify: always },
+      ),
+    ]) {
+      const abort = new AbortController();
+      const result = call(item(3), { signal: abort.signal });
+      await settle();
+      abort.abort();
+      expect(await result).toMatchObject({
+        error: { type: "cancelled", stage: "executing" },
+      });
+    }
   });
 
   // RD-006

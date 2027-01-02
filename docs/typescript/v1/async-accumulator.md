@@ -161,6 +161,10 @@ before a slot is free may still join the same batch.
 Never await `flush()` or `close()` inside the batch function. They wait for it to
 end, so neither would.
 
+A batch holds items of several callers, so the batch function runs in no particular
+[request context](./controller.md#request-context). Put what it needs into each item,
+for example `{ row, requestId }`.
+
 ## Limit or retry the batches
 
 ```ts

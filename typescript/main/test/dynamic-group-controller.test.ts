@@ -34,7 +34,7 @@ describe("groups on demand", () => {
   });
 
   // DGC-003: the first call is still being routed when the second one arrives
-  it("creates one child when a listener calls back during creation", () => {
+  it("creates one child when a listener calls back during creation", async () => {
     const { configured, controller, run, task } = setup();
     let called = false;
     controller.subscribe((event) => {
@@ -45,6 +45,7 @@ describe("groups on demand", () => {
     void run(call(1));
     expect(configured).toEqual(["a"]);
     expect(controller.snapshot()).toMatchObject({ inFlight: 1, queued: 1 });
+    await settle();
     expect(task.started).toHaveLength(1);
   });
 

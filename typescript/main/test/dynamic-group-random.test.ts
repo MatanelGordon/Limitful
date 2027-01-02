@@ -106,6 +106,7 @@ async function play(seed: number, variant: Variant) {
   const keyOf = new Map<string, string>();
   let pending = 0;
   let started = 0;
+  let announced = 0;
   let isClosing = false;
   const runningIn = (key: string): number =>
     Array.from(running.values()).filter((it) => it.key === key).length;
@@ -178,6 +179,7 @@ async function play(seed: number, variant: Variant) {
     if (event.type === "job-started" || event.type === "job-finished") {
       queued.delete(event.jobId);
     }
+    if (event.type === "job-started") announced++;
     if (event.type === "group-created") {
       if (live.has(event.group)) problems.push(`"${group}" created twice`);
       live.add(event.group);
@@ -285,8 +287,10 @@ async function play(seed: number, variant: Variant) {
     inFlight: 0,
     queued: 0,
     waitingForQueue: 0,
-    totals: { started },
+    totals: { started: announced },
   });
+  // A call that is cancelled between the two never runs.
+  expect(started).toBeLessThanOrEqual(announced);
 
   for (const [key, times] of startsOf) {
     const { limit, per, strategy } = groups.get(

@@ -136,23 +136,19 @@ describe("the order of events", () => {
       setTimer: (callback, delay) => own.setTimer(callback, delay),
     };
     const { controller } = setup({
-      groupBy: ({ tenant }) => (tenant === "nobody" ? (5 as never) : tenant),
       configureGroup: (key) =>
         key === "broken" ? { ...rate(), clock: broken } : rate(),
     });
     const started: string[] = [];
     const run = controller.wrap(({ tenant }: Request): void => {
       started.push(tenant);
-      isBroken = tenant === "broken";
-      if (isBroken) throw new Error("boom");
+      if (tenant !== "broken") return;
+      // This one is still to start when the clock throws.
+      void run(call(2, "b"));
+      isBroken = true;
+      throw new Error("boom");
     });
-    controller.subscribe((event) => {
-      if (event.type !== "job-rejected") return;
-      // Both tasks run once all listeners are done.
-      void run(call(2, "broken"));
-      void run(call(3, "b"));
-    });
-    expect(() => void run(call(1, "nobody"))).toThrow("no time");
+    expect(() => void run(call(1, "broken"))).toThrow("no time");
     await settle();
     expect(started).toEqual(["broken", "b"]);
   });

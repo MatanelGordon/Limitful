@@ -7,7 +7,12 @@ import {
   succeed,
 } from "../../result.js";
 import type { RetryPriority } from "../../retry.js";
-import { type Controlled, controlledInfo } from "../controlled.js";
+import {
+  type Controlled,
+  controlledInfo,
+  type RunningListener,
+} from "../controlled.js";
+import { unfinishedWork } from "../unfinished-work.js";
 
 export type AttemptResult = LimitfulResult<unknown, object>;
 
@@ -22,6 +27,7 @@ export type Starter = Readonly<{
   start: (
     input: object,
     call: CallOptions & Readonly<{ id: string }>,
+    onRunning?: RunningListener,
   ) => Promise<AttemptResult>;
 }>;
 
@@ -29,21 +35,25 @@ type AnyFunction = (input: never, second: never) => unknown;
 
 export function createStarter(task: AnyFunction): Starter {
   const controlled = controlledInfo(task);
-  const call = task as (input: object, second: unknown) => unknown;
   if (controlled !== undefined) {
     return {
       controlled,
-      start: (input, options) => call(input, options) as Promise<AttemptResult>,
+      start: (input, options, onRunning) =>
+        controlled.start(input, options, onRunning),
     };
   }
+  const call = task as (input: object, context: TaskContext) => unknown;
   return {
     controlled,
-    start: async (input, { id, signal }) => {
+    start: async (input, { id, signal }, onRunning) => {
+      onRunning?.(true);
       try {
         const value = await call(input, createContext(id, signal));
+        await unfinishedWork(value);
         // A function that calls a controller itself already returns a result.
         return isLimitfulResult(value) ? value : succeed(value);
       } catch (cause) {
+        await unfinishedWork(cause);
         return fail(libraryError({ type: "task-threw", jobId: id, cause }));
       }
     },

@@ -9,10 +9,23 @@ const MARKS = 16;
  */
 export class SpendRate {
   #marks: Mark[] = [];
+  /** Spending from before this time says little about the demand now. */
+  #settlesFrom = -Infinity;
 
   /** Forgets everything before `now`. `total` is what was spent until then. */
   restart(total: number, now: number): void {
     this.#marks = [{ at: now, total }];
+    this.#settlesFrom = now;
+  }
+
+  /** From now on more can be spent, so what was spent until now was less than wanted. */
+  raised(now: number): void {
+    this.#settlesFrom = now;
+  }
+
+  /** Whether the last period began before the restart or raise. */
+  isSettling(per: number, now: number): boolean {
+    return now - this.#settlesFrom < per;
   }
 
   /** Credits spent in the period before `now`. */

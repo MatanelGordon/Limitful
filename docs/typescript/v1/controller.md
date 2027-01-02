@@ -396,6 +396,17 @@ Use the signal in your task, or the work goes on unseen. Either way the task
 keeps its slot until it has really ended. Otherwise more work than the limit
 could be running.
 
+## Request context
+
+A task runs in the async context of its own call, also if it had to wait. So a
+request id in an [`AsyncLocalStorage`](https://nodejs.org/api/async_context.html),
+or the trace of a library such as OpenTelemetry, stays with the right request.
+There is nothing to configure.
+
+- Every item of `map` runs in the context of the `map` call.
+- A job shared with `shareJobBy` runs in the context of the call that started it.
+- Event listeners run in the context of whatever caused the event. Use `jobId` there.
+
 ## Lifecycle
 
 ```ts

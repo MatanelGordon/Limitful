@@ -10,6 +10,7 @@ import type {
 } from "../controller.js";
 import { libraryError, type TaskFailed } from "../errors.js";
 import { deferResult, fail, type LimitfulPromise, succeed } from "../result.js";
+import { CallContext } from "./call-context.js";
 import {
   invalidCallOptions,
   isSignal,
@@ -17,7 +18,7 @@ import {
   readCallOptions,
   refuseSingleCallOptions,
 } from "./call-options.js";
-import { markControlled } from "./controlled.js";
+import { markControlled, type RunningListener } from "./controlled.js";
 import { Coalescer } from "./coalescer.js";
 import type { CallError, JobOutcome } from "./job.js";
 import { type RoomSource, submitGradually } from "./mapper.js";
@@ -65,9 +66,13 @@ type Call = Readonly<{
   input: object;
   id: string;
   options: CallOptions;
+  context: CallContext;
   settle: Settle;
   route?: Route | Refusal | undefined;
+  /** Called once the call occupies no queue position. */
   onLeftQueue?: () => void;
+  /** Called when the task starts. */
+  onStart?: (() => void) | undefined;
 }>;
 
 /** Controls a task whose return value is the value. */
@@ -143,17 +148,22 @@ function control<
       lane,
       name,
       run: (context: TaskContext) => task(input as Readonly<Input>, context),
+      enter: call.context.enter,
       interpret,
     };
     const settle: Settle = (outcome) => {
       call.onLeftQueue?.();
       call.settle(outcome);
     };
+    const onStart = (): void => {
+      call.onLeftQueue?.();
+      call.onStart?.();
+    };
     if (keyOf === undefined || key === undefined) {
       const request = {
         ...base,
         ...metadata(call.options),
-        onStart: call.onLeftQueue,
+        onStart,
         onSettle: settle,
       };
       return scheduler.submit(scheduler.createJob(request));
@@ -165,7 +175,7 @@ function control<
         ...base,
         ...metadata(call.options),
         key: { unique: `${keyOf.scope}:${key.value}`, display: key.value },
-        onStart: call.onLeftQueue,
+        onStart,
         onSettle: settle,
       };
       return scheduler.submit(scheduler.createJob(request));
@@ -194,24 +204,35 @@ function control<
       scheduler,
       request: (hooks) => ({ ...base, ...hooks }),
       onLeftQueue: call.onLeftQueue,
+      onStart: call.onStart,
       settle,
     });
+  };
+
+  const start = (
+    input: object,
+    callOptions: CallOptions | undefined,
+    onRunning?: RunningListener,
+  ): LimitfulPromise<Value, Failure> => {
+    const { promise, settle } = pending<Value, Failure>();
+    const call = readCallOptions(callOptions);
+    const context = new CallContext();
+    submit({
+      input,
+      id: jobIdOf(call, host.createJobId),
+      options: call,
+      context,
+      settle,
+      onStart: onRunning && (() => onRunning(true)),
+    });
+    context.leave();
+    return promise;
   };
 
   const controlled = (
     input: Readonly<Input>,
     callOptions?: Options,
-  ): LimitfulPromise<Value, Failure> => {
-    const { promise, settle } = pending<Value, Failure>();
-    const call = readCallOptions(callOptions);
-    submit({
-      input,
-      id: jobIdOf(call, host.createJobId),
-      options: call,
-      settle,
-    });
-    return promise;
-  };
+  ): LimitfulPromise<Value, Failure> => start(input, callOptions);
 
   const mapWithIds = (
     inputs: readonly object[],
@@ -222,6 +243,7 @@ function control<
       input,
       id: ids[index] as string,
       route: undefined as Route | Refusal | undefined,
+      context: new CallContext(),
       ...pending<Value, Failure>(),
     }));
     if (!host.accepting()) {
@@ -249,6 +271,7 @@ function control<
       // Each item reports an unusable signal itself.
       isSignal(shared.signal) ? shared.signal : undefined,
     );
+    for (const { context } of entries) context.leave();
     return entries.map((entry) => entry.promise);
   };
 
@@ -265,6 +288,7 @@ function control<
 
   return markControlled(Object.freeze(Object.assign(controlled, { map })), {
     hasQueue: true,
+    start,
     mapWithIds,
     acceptsPriority: keyOf?.mode !== "share",
   });
