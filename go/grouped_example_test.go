@@ -103,3 +103,23 @@ func ExampleNewDynamicGroupControllerFunc() {
 	// gold false
 	// bronze true
 }
+
+func ExampleThroughputGroup() {
+	// Every API key may start 100 requests a minute. All keys together run 50 at
+	// most, because a rate alone does not bound the running requests.
+	keys, err := limitful.NewDynamicGroupController(
+		func(apiKey string) string { return apiKey },
+		limitful.ThroughputGroup(100, time.Minute, limitful.SlidingWindow(), limitful.MaxQueued(20)),
+		10*time.Minute, 1000,
+		limitful.WithGlobalConcurrency(50),
+	)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer keys.Close(limitful.Drain)
+
+	err = keys.For("key-1").Do(context.Background(), func(context.Context) error { return nil })
+	fmt.Println(err, keys.Snapshot().ThroughputGroups)
+	// Output: <nil> 1
+}

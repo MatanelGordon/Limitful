@@ -11,6 +11,8 @@ import (
 // quota must all agree to a start. Whoever uses it provides the lock.
 type credits struct {
 	meter   meter
+	limit   int // in force now
+	ceiling int // the highest limit there will ever be
 	most    int // the highest cost that can ever start
 	smooth  pace
 	spacing time.Duration
@@ -39,7 +41,10 @@ func newThroughputGate(limit int, per time.Duration, strategy ThroughputStrategy
 	case strategy.kind == TokenBucketKind && strategy.capacity <= 0:
 		return nil, invalid("strategy", "TokenBucket capacity must be positive, got %d", strategy.capacity)
 	}
-	g := &credits{meter: strategy.meter(limit, per, now), spacing: c.minimumStartSpacing, seen: now}
+	g := &credits{
+		meter: strategy.meter(limit, per, now), limit: limit, ceiling: limit,
+		spacing: c.minimumStartSpacing, seen: now,
+	}
 	g.most = g.meter.most()
 	if c.smooth {
 		g.smooth = pace{limit: limit, per: per}
@@ -84,8 +89,17 @@ func (g *credits) price(requested *int) (int, error) {
 	return *requested, nil
 }
 
+// resize changes the limit from now on, to at most the one that the gate was
+// made with. It neither adds nor takes back credits.
+func (g *credits) resize(now time.Time, limit int) {
+	now = g.steady(now)
+	g.meter.resize(now, limit)
+	g.smooth.resize(now, limit)
+	g.limit = limit
+}
+
 func (g *credits) check(now time.Time, cost int) eligibility {
-	at := g.earliest(now, cost)
+	at := g.soonest(now, cost)
 	if g.quota != nil {
 		covered, known := g.quota.fits(g.seen, cost)
 		if !known {
@@ -100,11 +114,32 @@ func (g *credits) check(now time.Time, cost int) eligibility {
 }
 
 // earliest returns a time before which no job of this cost can start, whatever
-// happens to other jobs. The quota does not count, because its owner may add
-// to it at any time.
+// happens to other jobs. A lowered limit does not count, because it may rise at
+// any time, nor does the quota, because its owner may add to it.
 func (g *credits) earliest(now time.Time, cost int) time.Time {
+	if g.limit < g.ceiling {
+		g = g.clone()
+		g.resize(now, g.ceiling)
+	}
+	return g.soonest(now, cost)
+}
+
+// soonest returns when a job of this cost can start at the limit in force, if
+// nothing else starts and the quota covers it.
+func (g *credits) soonest(now time.Time, cost int) time.Time {
 	at := later(g.meter.fits(g.steady(now), cost), later(g.smooth.next, g.spaced))
 	return at.Add(-g.behind)
+}
+
+// inUse returns how much of the limit is in use, as a number of credits. It is
+// all of it if the rate holds back the job at the front of the queue, which
+// costs front. Without one, front is zero.
+func (g *credits) inUse(now time.Time, front int) int {
+	now = g.steady(now)
+	if front > 0 && later(g.meter.fits(now, front), g.smooth.next).After(now) {
+		return g.limit
+	}
+	return g.meter.use(now)
 }
 
 func (g *credits) take(now time.Time, cost int) {
@@ -136,7 +171,7 @@ func (g *credits) left(now time.Time) int {
 // as a new one. It reports false if that never happens by itself, because a
 // manual quota was used.
 func (g *credits) restoredAt(now time.Time) (time.Time, bool) {
-	at := g.earliest(now, g.meter.most())
+	at := g.soonest(now, g.meter.most())
 	if g.quota == nil {
 		return at, true
 	}
@@ -184,4 +219,19 @@ func (p *pace) start(now time.Time, cost int) {
 	}
 	wait, rounded := divideUp(cost, p.per, early, p.limit)
 	p.next, p.rounded = now.Add(wait), rounded
+}
+
+// resize changes the limit. The credits that are still to be earned for the
+// last start stay the same and are earned at the new rate.
+func (p *pace) resize(now time.Time, limit int) {
+	if p.limit == 0 {
+		return
+	}
+	if wait := p.next.Sub(now); wait > 0 {
+		wait, p.rounded = divideUp(p.limit, wait, p.rounded, limit)
+		p.next = now.Add(wait)
+	} else {
+		p.rounded = 0
+	}
+	p.limit = limit
 }

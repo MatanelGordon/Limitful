@@ -40,8 +40,14 @@ func classify(err error) result {
 	case nil:
 		return result{outcome: "succeeded", ran: true}
 	case *limitful.TaskError:
-		if _, panicked := e.Err.(*limitful.PanicError); panicked { //nolint:errorlint // as above
+		switch cause := e.Err.(type) { //nolint:errorlint // as above
+		case *limitful.PanicError:
 			return result{outcome: "panicked", ran: true}
+		case *limitful.Error:
+			// An accumulator's batch that its controller never started fails like
+			// this too, and the event does not tell them apart. No running time is
+			// better than one that was spent in a queue.
+			return result{outcome: "failed", ran: !neverStarted(cause)}
 		}
 		return result{outcome: "failed", ran: true}
 	case *limitful.Error:
@@ -52,11 +58,28 @@ func classify(err error) result {
 		case errors.Is(e.Kind, limitful.ErrTimedOut):
 			return result{outcome: "timed_out", ran: ran}
 		}
-		for _, refusal := range refusals {
-			if errors.Is(e.Kind, refusal.kind) {
-				return result{outcome: "rejected", reason: refusal.reason}
-			}
+		if reason := reasonOf(e); reason != "" {
+			return result{outcome: "rejected", reason: reason}
 		}
 	}
 	return result{outcome: "failed"}
+}
+
+// neverStarted reports whether e ended its job before the work started.
+func neverStarted(e *limitful.Error) bool {
+	switch e.Stage {
+	case limitful.PreAdmission, limitful.QueueWait, limitful.Queued:
+		return true
+	}
+	return reasonOf(e) != ""
+}
+
+// reasonOf returns why e refused its job, or nothing if it did not.
+func reasonOf(e *limitful.Error) string {
+	for _, refusal := range refusals {
+		if errors.Is(e.Kind, refusal.kind) {
+			return refusal.reason
+		}
+	}
+	return ""
 }

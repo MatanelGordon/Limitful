@@ -26,11 +26,6 @@ func (e *engine) run(j *job) {
 			e.adaptation.finished(j.since, outcome)
 		}()
 	}
-	if e.credits != nil && !e.hub.silent() {
-		e.hub.emit(Event{
-			Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
-		})
-	}
 	if timeout := e.config.executionTimeout; timeout > 0 {
 		stop := e.config.clock.AfterFunc(timeout, func() { cancel(ErrTimedOut) })
 		defer stop()
@@ -85,28 +80,36 @@ func (e *engine) finish(j *job, err error) {
 	}
 }
 
-// deliver announces the outcome of a settled job and then releases its caller.
-func (j *job) deliver() {
-	var stage Stage
+// sign puts the job's ID on its refusal, if it has one.
+func (j *job) sign() {
 	if refusal, ok := j.err.(*Error); ok { //nolint:errorlint // only the engine's own error, never a cause
 		refusal.JobID = j.id()
-		stage = refusal.Stage
 	}
-	if !j.engine.hub.silent() {
-		j.engine.hub.emit(Event{
-			Kind: ItemComplete, JobID: j.id(), TaskName: j.task, Group: j.engine.group,
-			Duration: j.spent, Stage: stage, Err: j.err,
-		})
-	}
-	close(j.done)
 }
 
-// silent reports whether nobody listens, so that no event has to be built.
-func (h *eventHub) silent() bool {
-	if h.observer != nil {
-		return false
+// announce reports the outcome of a settled job. Its caller is released only
+// afterwards.
+func (j *job) announce() {
+	e := j.engine
+	if e.hub.silent() {
+		return
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.subs) == 0
+	var stage Stage
+	if refusal, ok := j.err.(*Error); ok { //nolint:errorlint // only the engine's own error, never a cause
+		stage = refusal.Stage
+	}
+	e.hub.emit(Event{
+		Kind: ItemComplete, JobID: j.id(), TaskName: j.task, Group: e.group, Duration: j.spent, Stage: stage, Err: j.err,
+	})
+}
+
+// announceSpent reports what the start of j took from a [creditGate].
+func (j *job) announceSpent() {
+	e := j.engine
+	if e.credits == nil || e.hub.silent() {
+		return
+	}
+	e.hub.emit(Event{
+		Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
+	})
 }

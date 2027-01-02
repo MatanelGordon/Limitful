@@ -122,6 +122,43 @@ func TestDeduplicationRejectsQueuedDuplicates(t *testing.T) {
 	})
 }
 
+// JO-005: a key is free again as soon as its job starts or leaves the queue.
+func TestDeduplicationKeyIsReleased(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRate(t, 1)
+		defer c.Close(limitful.Drain)
+		release := make(chan struct{})
+		refresh := limitful.WrapDo(c, func(context.Context, string) error { <-release; return nil },
+			limitful.WithDeduplicateBy(func(page string) string { return page }))
+		start := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() { done <- refresh(ctx, "a") }()
+			synctest.Wait()
+			return done
+		}
+		first := start(t.Context())
+		second := start(t.Context()) // queued
+		release <- struct{}{}        // the first one returns and the second one starts
+		wantNil(t, <-first)
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		third := start(ctx)
+		if len(third) != 0 {
+			t.Fatalf("a started job kept its key: %v", <-third)
+		}
+		cancel()
+		wantRefusal(t, <-third, limitful.ErrCancelled, limitful.Queued)
+		fourth := start(t.Context())
+		if len(fourth) != 0 {
+			t.Fatalf("a cancelled job kept its key: %v", <-fourth)
+		}
+		release <- struct{}{}
+		wantNil(t, <-second)
+		release <- struct{}{}
+		wantNil(t, <-fourth)
+	})
+}
+
 // JO-029: every wrapper has its own keys.
 func TestDeduplicationIsPerWrapper(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

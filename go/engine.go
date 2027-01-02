@@ -3,6 +3,7 @@ package limitful
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -153,21 +154,25 @@ type effects struct {
 	settled jobBatch // outcomes to deliver
 }
 
-// apply starts the functions first: observers of the settled jobs are caller
-// code and may be slow.
+// apply starts the functions first: observers are caller code and may be slow.
+// They may even end this goroutine through runtime.Goexit, as t.FailNow does,
+// so the callers are released in a deferred call.
 func (fx *effects) apply() {
 	fx.started.each(func(j *job) { go j.engine.run(j) })
 	fx.asked.each(func(j *job) { go j.engine.await(j) })
 	fx.stopped.each((*job).stop)
+	fx.settled.each((*job).sign)
+	defer fx.settled.each(func(j *job) {
+		close(j.done)
+		j.engine.obligations.Done()
+	})
+	fx.started.each((*job).announceSpent)
 	fx.delayed.each(func(j *job) {
 		j.engine.hub.emit(Event{
 			Kind: EligibilityDelayed, JobID: j.id(), TaskName: j.task, Group: j.engine.group, Duration: j.delay,
 		})
 	})
-	fx.settled.each(func(j *job) {
-		j.deliver()
-		j.engine.obligations.Done()
-	})
+	fx.settled.each((*job).announce)
 }
 
 // check refuses a call that is a mistake in the caller's program.
@@ -231,7 +236,9 @@ func (e *engine) submit(ctx context.Context, s submission) *job {
 	}
 	fx, open := e.admit(j, refusal)
 	if !open {
-		j.deliver()
+		j.sign()
+		defer close(j.done)
+		j.announce()
 		return j
 	}
 	fx.apply()
@@ -477,11 +484,5 @@ func causeOf(ctx context.Context) error {
 	if cause == nil || errors.Is(err, cause) {
 		return err
 	}
-	return &contextError{err: err, cause: cause}
+	return fmt.Errorf("%w: %w", err, cause)
 }
-
-// contextError is the end of a context that was given its own cause.
-type contextError struct{ err, cause error }
-
-func (e *contextError) Error() string   { return e.err.Error() + ": " + e.cause.Error() }
-func (e *contextError) Unwrap() []error { return []error{e.err, e.cause} }

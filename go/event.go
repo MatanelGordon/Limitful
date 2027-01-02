@@ -19,7 +19,7 @@ const (
 	// or WorkerID where one applies.
 	Failed
 	// CallCoalesced reports a call that joined another call's job: JobID is the
-	// shared job.
+	// shared job. It can arrive after that job's ItemComplete.
 	CallCoalesced
 	// CreditsSpent reports credits taken by a start: JobID, Size and Current.
 	CreditsSpent
@@ -263,6 +263,16 @@ func (h *eventHub) close() {
 	for _, s := range subs {
 		s.close()
 	}
+}
+
+// silent reports whether nobody listens, so that no event has to be built.
+func (h *eventHub) silent() bool {
+	if h.observer != nil {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.subs) == 0
 }
 
 // protect runs fn and turns a panic into a [*PanicError].

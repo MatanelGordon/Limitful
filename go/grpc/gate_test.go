@@ -260,3 +260,61 @@ func TestAClientConversationInsideTheGateLeavesNothingBehind(t *testing.T) {
 		})
 	}
 }
+
+// A handler that ignores its context delays the answer but never outlives it,
+// so it may use the request until the end. The race detector checks that.
+func TestTheAnswerWaitsForAHandlerThatIgnoresItsContext(t *testing.T) {
+	endings := map[string]struct {
+		options []limitful.RateOption
+		end     func(c *limitful.RateController, cancel context.CancelFunc)
+		want    codes.Code
+	}{
+		"cancelled": {nil, func(_ *limitful.RateController, cancel context.CancelFunc) { cancel() }, codes.Canceled},
+		"execution timeout": {[]limitful.RateOption{limitful.WithExecutionTimeout(time.Second)},
+			func(*limitful.RateController, context.CancelFunc) { time.Sleep(time.Minute) }, codes.DeadlineExceeded},
+		"shutdown": {nil,
+			func(c *limitful.RateController, _ context.CancelFunc) { go c.Close(limitful.CancelPending) }, codes.Unavailable},
+		"end of the graceful period": {[]limitful.RateOption{limitful.WithGracefulShutdownPeriod(time.Second)},
+			func(c *limitful.RateController, _ context.CancelFunc) {
+				go c.Close(limitful.Drain)
+				time.Sleep(time.Minute)
+			}, codes.Unavailable},
+	}
+	for name, ending := range endings {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := oneSlot(t, ending.options...)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				body := []byte("in")
+				release, returned := make(chan struct{}), make(chan error, 1)
+				go func() {
+					reply, err := lfgrpc.UnaryServerInterceptor(c)(ctx, body, &grpc.UnaryServerInfo{},
+						func(_ context.Context, req any) (any, error) {
+							<-release
+							copy(req.([]byte), "ou")
+							return "late", errors.New("late failure")
+						})
+					if reply != nil {
+						t.Errorf("a late reply got out: %v", reply)
+					}
+					returned <- err
+				}()
+				synctest.Wait()
+				ending.end(c, cancel)
+				synctest.Wait()
+				if len(returned) != 0 {
+					t.Error("returned while the handler was running")
+				}
+				close(release)
+				if err := <-returned; status.Code(err) != ending.want {
+					t.Errorf("got %v, want %v", err, ending.want)
+				}
+				if string(body) != "ou" {
+					t.Errorf("the handler did not finish: %q", body)
+				}
+				c.Close(limitful.Drain)
+			})
+		})
+	}
+}
