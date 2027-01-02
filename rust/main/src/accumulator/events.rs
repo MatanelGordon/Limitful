@@ -94,7 +94,9 @@ pub enum AccumulatorEvent {
         /// Items in the batch.
         size: usize,
     },
-    /// An accepted item reached its one terminal outcome.
+    /// An item reached its one terminal outcome without being rejected: an
+    /// accepted item, or one whose token had fired before it was handed over,
+    /// which ends as `Cancelled` at `PreAdmission` and was never accepted.
     ItemFinished {
         /// The item.
         job_id: JobId,
