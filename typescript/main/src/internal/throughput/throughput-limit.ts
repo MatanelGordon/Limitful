@@ -2,6 +2,7 @@ import type { ThroughputRule } from "../../throughput-rule.js";
 import type { AdaptiveLimit } from "../adaptive/adaptation.js";
 import type { Connection } from "../connection.js";
 import type { Gate } from "../gate.js";
+import type { GateTrial } from "../start-order.js";
 import type { Limit } from "../limit.js";
 import { ThroughputMeter } from "./meter.js";
 import { SpendRate, type Spent } from "./spend-rate.js";
@@ -28,6 +29,7 @@ export class ThroughputLimit implements Limit {
     this.#isShared = scope !== undefined;
     this.gate = new ThroughputGate(
       new ThroughputMeter(this.#localRule(rule), now),
+      policy !== undefined,
     );
     this.claims = scope && {
       scope,
@@ -108,9 +110,12 @@ class ThroughputGate implements Gate {
   meter: ThroughputMeter;
   spentCredits = 0;
   #startedJobs = 0;
+  /** Whether a policy may move the limit of the meter. */
+  readonly #isAdaptive: boolean;
 
-  constructor(meter: ThroughputMeter) {
+  constructor(meter: ThroughputMeter, isAdaptive: boolean) {
     this.meter = meter;
+    this.#isAdaptive = isAdaptive;
   }
 
   eligibleAt(_lane: number, cost: number, now: number): number {
@@ -142,13 +147,17 @@ class ThroughputGate implements Gate {
 
   release(): void {}
 
-  trial(now: number, atCeiling = false): ThroughputMeter {
+  trial(now: number, atCeiling = false): GateTrial {
     const copy = this.meter.clone(now);
+    if (!atCeiling || !this.#isAdaptive) return copy;
     const { limit } = copy.rule;
-    if (atCeiling && copy.limit < limit) {
-      // The best that may happen, so that a refused deadline is certain.
-      copy.setLimit(limit, now, limit);
-    }
-    return copy;
+    // The best that may happen, so that a refused deadline is certain.
+    if (copy.limit < limit) copy.setLimit(limit, now, limit);
+    return {
+      // The policy may lower the limit until a job ahead has expired.
+      isLowerBound: true,
+      eligibleAt: (cost, at) => copy.eligibleAt(cost, at),
+      spend: (cost, at) => copy.spend(cost, at),
+    };
   }
 }
