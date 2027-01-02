@@ -293,3 +293,21 @@ async fn without_an_sdk_an_observation_holds_no_controller() {
     drop(limit);
     assert!(alive.upgrade().is_none());
 }
+
+// The limit that the docs of `ControllerMetrics` state: sets made separately with
+// equal attributes are not one set. The SDK keeps one value for each gauge and
+// attributes, so one of the two controllers is exported, not their sum
+#[tokio::test]
+async fn separately_made_sets_with_equal_attributes_are_not_summed() {
+    let sdk = sdk();
+    let (cards, transfers) = (
+        RateController::builder(8).build().unwrap(),
+        RateController::builder(4).build().unwrap(),
+    );
+    let _cards = payments(&sdk).observe_rate(&cards);
+    let _transfers = payments(&sdk).observe_rate(&transfers);
+
+    let exported = &sdk.collect()["limitful.effective_concurrency"];
+    let one_of_them = [8, 4].map(|one| gauge([(attrs([("component", "payments")]), one)]));
+    assert!(one_of_them.contains(exported), "{exported:?}");
+}
