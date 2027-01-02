@@ -552,8 +552,8 @@ these pages additionally use:
 | Redis commands; `limitful-redis` (v1.1) | `redis = { version = "1", features = ["tokio-comp", "connection-manager"] }` |
 | deadpool | `deadpool-redis = "0.23"` |
 | tonic | `tonic = "0.14"` |
-| Controller events as `tracing` events | `limitful-telemetry = { version = "1", features = ["tracing"] }`, `tracing = "0.1"` ([observability](./observability.md#tracing)) |
-| `metrics` counters, histograms, gauges | `limitful-telemetry = { version = "1", features = ["metrics"] }`, `metrics = "0.25"` plus your exporter ([observability](./observability.md#metrics)) |
+| Controller events as `tracing` events | `limitful-telemetry = { version = "0.1", features = ["tracing"] }`, `tracing = "0.1"` ([observability](./observability.md#tracing)) |
+| `metrics` counters, histograms, gauges | `limitful-telemetry = { version = "0.1", features = ["metrics"] }`, `metrics = "0.25"` plus your exporter ([observability](./observability.md#metrics)) |
 | OpenTelemetry instruments | `limitful-opentelemetry`, `opentelemetry = "0.33"` plus your SDK ([observability](./observability.md#opentelemetry)) |
 
 `redis` 1.x, `deadpool-redis` 0.23, and `tonic` 0.14 need Rust 1.88 or newer;

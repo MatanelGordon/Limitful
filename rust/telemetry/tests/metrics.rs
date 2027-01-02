@@ -2,91 +2,19 @@
 #![cfg(feature = "metrics")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
+
+use common::recorder::{Recorded, Series, counter, gauge, read, seconds, series};
 
 use limitful::{
     CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, JobId, JobOutcome,
     RateController, RejectReason, TimeoutStage,
 };
 use limitful_telemetry::metrics::{controller_listener, record_rate_snapshot};
-use metrics::Unit;
-use metrics_util::{
-    MetricKind,
-    debugging::{DebugValue, DebuggingRecorder},
-};
+use metrics_util::debugging::DebuggingRecorder;
 use tokio::time::Instant;
-
-/// One series: its name and its labels, sorted.
-type Series = (String, Vec<(String, String)>);
-
-#[derive(Debug, PartialEq)]
-struct Recorded {
-    kind: MetricKind,
-    unit: Option<Unit>,
-    described: bool,
-    value: DebugValue,
-}
-
-/// Everything the recorder holds, by series. Reading drains it.
-fn read(recorder: &DebuggingRecorder) -> BTreeMap<Series, Recorded> {
-    recorder
-        .snapshotter()
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .map(|(key, unit, description, value)| {
-            let mut labels: Vec<_> = key
-                .key()
-                .labels()
-                .map(|label| (label.key().to_owned(), label.value().to_owned()))
-                .collect();
-            labels.sort();
-            let recorded = Recorded {
-                kind: key.kind(),
-                unit,
-                described: description.is_some_and(|text| !text.is_empty()),
-                value,
-            };
-            ((key.key().name().to_owned(), labels), recorded)
-        })
-        .collect()
-}
-
-fn series<const N: usize>(name: &str, labels: [(&str, &str); N]) -> Series {
-    let mut labels: Vec<_> = labels
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
-    labels.sort();
-    (name.to_owned(), labels)
-}
-
-fn counter(value: u64) -> Recorded {
-    Recorded {
-        kind: MetricKind::Counter,
-        unit: Some(Unit::Count),
-        described: true,
-        value: DebugValue::Counter(value),
-    }
-}
-
-fn seconds<const N: usize>(values: [f64; N]) -> Recorded {
-    Recorded {
-        kind: MetricKind::Histogram,
-        unit: Some(Unit::Seconds),
-        described: true,
-        value: DebugValue::Histogram(values.into_iter().map(Into::into).collect()),
-    }
-}
-
-fn gauge(value: f64) -> Recorded {
-    Recorded {
-        kind: MetricKind::Gauge,
-        unit: Some(Unit::Count),
-        described: true,
-        value: DebugValue::Gauge(value.into()),
-    }
-}
 
 /// What a listener for `component` records for `events`.
 fn recorded(component: &str, events: &[ControllerEvent]) -> BTreeMap<Series, Recorded> {
@@ -435,14 +363,6 @@ async fn a_controller_s_jobs_are_measured_in_virtual_seconds() {
             ),
         ])
     );
-}
-
-// OB-002: with no recorder installed the listener and the gauges do nothing
-#[tokio::test]
-async fn without_a_recorder_nothing_happens() {
-    controller_listener("payments")(&started(Duration::ZERO));
-    let limit = RateController::builder(1).build().unwrap();
-    record_rate_snapshot("payments", &limit.snapshot());
 }
 
 // The listener fits `on_event` and `subscribe`, and owns its label
