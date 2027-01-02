@@ -9,7 +9,8 @@ import { limitClaims } from "./synchronization/claim-window.js";
 export type Limit = Readonly<{
   gate: Gate;
   /** Asks a synchronization scope before every start. */
-  claims?: Omit<ClaimSource, "clock" | "claimantId"> | undefined;
+  claims?:
+    Omit<ClaimSource, "clock" | "claimantId" | "lastInstances"> | undefined;
   /** Lets a policy move the limit. Undefined when the user gave none. */
   adaptive?: AdaptiveLimit | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
@@ -38,6 +39,8 @@ export function enforce(
     Readonly<{
       /** Who the scope sees. Left out if no other scheduler has the same `controllerId`. */
       claimantId?: string;
+      /** How many processes are known to share the limit, if the scope cannot tell. */
+      lastInstances?: number | undefined;
       /** Puts a limit that is shared with other schedulers in front of this one. */
       behind?: ((gate: Gate) => Gate) | undefined;
     }>,
@@ -45,6 +48,7 @@ export function enforce(
   const {
     behind = (gate) => gate,
     claimantId = options.controllerId,
+    lastInstances,
     ...rest
   } = options;
   const { adaptive, claims, dispatchBatch } = limit;
@@ -57,7 +61,7 @@ export function enforce(
         ? (adaptation?.watch(limit.gate) ?? limit.gate)
         : limitClaims(limit.gate, options.lanes.length),
     ),
-    claims: claims && { ...claims, clock, claimantId },
+    claims: claims && { ...claims, clock, claimantId, lastInstances },
     // A task that ran was routed to its group, so its error is never about routing.
     onOutcome:
       adaptation &&

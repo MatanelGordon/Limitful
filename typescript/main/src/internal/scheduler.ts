@@ -178,6 +178,11 @@ export class Scheduler {
     return this.#claims?.freshAt(now) ?? -Infinity;
   }
 
+  /** How many processes share the limit, as far as the scope has ever told. */
+  get lastInstances(): number | undefined {
+    return this.#claims?.lastInstances;
+  }
+
   /** Calls `listener` once, when closing begins. Returns an unsubscribe function. */
   onClosing(listener: () => void): () => void {
     const listeners = (this.#closingListeners ??= new Set());

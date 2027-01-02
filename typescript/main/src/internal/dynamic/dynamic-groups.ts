@@ -22,6 +22,7 @@ import { createCounter, createId } from "../identity.js";
 import type { CallError } from "../job.js";
 import type { Owner } from "../options.js";
 import { type CallIdentity, type EventBody, Reporter } from "../reporter.js";
+import { RecentMap } from "../synchronization/recent-map.js";
 import { TimeQueue } from "../time-queue.js";
 import type { Destination, Refusal, Route } from "../wrap.js";
 import { GlobalLimit } from "./global-limit.js";
@@ -67,6 +68,8 @@ export class DynamicGroups {
   readonly #open = new Set<Group>();
   /** The open ones that have a synchronization scope. */
   readonly #synchronized = new Set<Group>();
+  /** Of evicted groups with a scope, for when they come back while it is lost. */
+  readonly #lastInstances: RecentMap<number>;
   readonly #globalLimit: GlobalLimit | undefined;
   /** One entry per active group. Its time may be too early, never too late. */
   readonly #expiries: TimeQueue;
@@ -98,6 +101,7 @@ export class DynamicGroups {
       this.#effects,
       this.#counts,
     );
+    this.#lastInstances = new RecentMap(options.maxActiveGroups);
     this.#globalLimit =
       options.globalConcurrency === undefined
         ? undefined
@@ -308,6 +312,7 @@ export class DynamicGroups {
         shared: { effects: this.#effects, counts: this.#counts },
         globalLimit: this.#globalLimit,
         claimantId: `${this.id}/${this.#nextGroupNumber()}`,
+        lastInstances: this.#lastInstances.get(key),
       });
     } finally {
       this.#resolving.delete(key);
@@ -359,6 +364,12 @@ export class DynamicGroups {
 
   #evict(group: Group): void {
     const { idleForMs } = group;
+    const { lastInstances } = group.scheduler;
+    if (lastInstances !== undefined) {
+      // First deleted, so that it counts as the latest one.
+      this.#lastInstances.delete(group.key);
+      this.#lastInstances.set(group.key, lastInstances);
+    }
     this.#effects.change(() => {
       this.#removeActive(group);
       this.#evicted++;

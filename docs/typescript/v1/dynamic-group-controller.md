@@ -219,6 +219,9 @@ const controller = createDynamicGroupController({
 });
 ```
 
+If a group is removed and comes back while the backend is lost, it takes the share
+it had: the controller remembers the last known number of processes.
+
 Do not put secrets, such as raw API keys, in scope names.
 
 ## Snapshot and events

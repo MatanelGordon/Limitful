@@ -474,6 +474,84 @@ describe("eviction of a group with a scope", () => {
   });
 });
 
+const down = () => Promise.reject(new Error("down"));
+const startAll = async (
+  { run }: Pick<ReturnType<typeof setupShared>, "run">,
+  tenant: string,
+) => {
+  for (let id = 0; id < 8; id++) void run(call(id, tenant));
+  await settle();
+};
+
+describe("a group that comes back during an outage", () => {
+  // SP-018, D-199
+  it.each([undefined, Number.NaN, 0])(
+    "takes the share of the last known instances, not of %s",
+    async (unknown) => {
+      const base = setupShared(() => rate(8));
+      const { clock, controller, finishAll, ofType, run, scopeOf, task } = base;
+      const scope = scopeOf("a");
+      scope.instances = 4;
+      void run(call(1));
+      await finishAll();
+      scope.instances = unknown;
+      scope.onClaim = down;
+      await clock.advance(TTL);
+      expect(evictions(ofType)).toBe(1);
+      for (let round = 1; round <= 2; round++) {
+        await startAll(base, "a");
+        expect(task.running).toBe(2);
+        expect(controller.snapshot().synchronization).toMatchObject({
+          instances: 4,
+        });
+        for (let turn = 0; turn < 4; turn++) await finishAll();
+        // The second time, only the first group had heard the count.
+        await clock.advance(TTL);
+        expect(evictions(ofType)).toBe(round + 1);
+      }
+    },
+  );
+
+  it("believes the scope again as soon as that knows better", async () => {
+    const base = setupShared(() => rate(8));
+    const { clock, finishAll, run, scopeOf, task } = base;
+    const scope = scopeOf("a");
+    scope.instances = 4;
+    void run(call(1));
+    await finishAll();
+    await clock.advance(TTL);
+    scope.instances = 2;
+    scope.onClaim = down;
+    await startAll(base, "a");
+    expect(task.running).toBe(4);
+  });
+
+  it("remembers as many groups as may exist", async () => {
+    const base = setupShared(() => rate(8), { maxActiveGroups: 2 });
+    const { clock, finishAll, run, scopeOf, task } = base;
+    // "b" was used again after "a", so "a" is the one that is forgotten.
+    for (const tenant of ["b", "a", "b", "c"]) {
+      const scope = scopeOf(tenant);
+      scope.instances = 4;
+      void run(call(1, tenant));
+      await finishAll();
+      await clock.advance(TTL);
+    }
+    for (const [tenant, share] of [
+      ["b", 2],
+      ["a", 8],
+    ] as const) {
+      const scope = scopeOf(tenant);
+      scope.instances = undefined;
+      scope.onClaim = down;
+      await startAll(base, tenant);
+      expect(task.running, tenant).toBe(share);
+      for (let turn = 0; turn < 4; turn++) await finishAll();
+      await clock.advance(TTL);
+    }
+  });
+});
+
 describe("a global limit over groups with a scope", () => {
   // DGC-018, SP-027
   it("gives the slot of a denied claim to another group", async () => {

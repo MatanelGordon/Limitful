@@ -28,6 +28,8 @@ export type GroupOptions = Readonly<{
   globalLimit: GlobalLimit | undefined;
   /** Unlike `controllerId`, no two groups have the same one, also not for one key. */
   claimantId: string;
+  /** What an earlier group for this key knew about its scope. */
+  lastInstances: number | undefined;
 }>;
 
 /** One live key: a scheduler of its own, and since when it has had nothing to do. */
@@ -65,6 +67,7 @@ export class Group {
       gracefulShutdownPeriod:
         policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
       claimantId: options.claimantId,
+      lastInstances: options.lastInstances,
       behind: (gate) => (this.#member = globalLimit?.join(gate)) ?? gate,
       onIdle: () => this.touch(),
     });
