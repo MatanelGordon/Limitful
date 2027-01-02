@@ -7,12 +7,24 @@ the counters balance, close returns, and no task or timer is left.
 
 import asyncio
 import itertools
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
 import pytest
-from _harden_faults_helpers import Gauge, StepClock, drive, finish, loop_is_idle, outcome_of
+from _harden_faults_helpers import (
+    Gauge,
+    StepClock,
+    by_name,
+    cancel_plan,
+    drive,
+    finish,
+    loop_is_idle,
+    outcome_of,
+    require_balanced,
+    require_cancelled,
+    spawn,
+)
 
 from limitful import (
     AsyncAccumulator,
@@ -37,52 +49,6 @@ from limitful import (
     retry,
 )
 from limitful.testing import EventRecorder
-
-Check = Callable[[list["asyncio.Task[Any]"], set[int]], None]
-
-
-def spawn(work: Coroutine[Any, Any, Any], name: str) -> "asyncio.Task[Any]":
-    # The coroutine itself is the task: one cancelled before its first step is closed cleanly.
-    return asyncio.create_task(work, name=name)
-
-
-def by_name(name: object, turns: int = 2, cleanup: int = 1) -> str:
-    """The sharing key of `Gauge.job`, whose signature it has to have."""
-    return str(name)
-
-
-def cancel_plan(
-    tasks: Sequence["asyncio.Task[Any]"], plan: dict[int, int], cancelled: set[int]
-) -> dict[int, Callable[[], None]]:
-    """`plan` maps a task's index to the turn it is cancelled in."""
-    actions: dict[int, list[int]] = {}
-    for victim, turn in plan.items():
-        actions.setdefault(turn, []).append(victim)
-
-    def make(victims: list[int]) -> Callable[[], None]:
-        def act() -> None:
-            for victim in victims:
-                if tasks[victim].cancel():
-                    cancelled.add(victim)
-
-        return act
-
-    return {turn: make(victims) for turn, victims in actions.items()}
-
-
-def require_cancelled(tasks: list["asyncio.Task[Any]"], cancelled: set[int]) -> None:
-    for index, task in enumerate(tasks):
-        if index in cancelled:
-            assert task.cancelled(), f"caller {index} swallowed its cancellation: {task}"
-        else:
-            assert not task.cancelled(), f"caller {index} was cancelled for another"
-
-
-def require_balanced(totals: Any) -> None:
-    # A caller that left the waiting room is counted as ended and never as accepted.
-    ended = totals.succeeded + totals.failed + totals.cancelled + totals.timed_out
-    assert ended >= totals.accepted >= totals.started, f"accepted jobs without an outcome: {totals}"
-
 
 # -- RateController: running, queued and waiting outside a full queue -------
 
