@@ -105,6 +105,7 @@ class GroupTable(Generic[C]):
         max_active_groups: int,
         source: str,
         hub: EventHub,
+        sweep_limit: int | None = None,
     ) -> None:
         if not callable(configure_group):
             raise TypeError(
@@ -118,6 +119,9 @@ class GroupTable(Generic[C]):
         self._limit = require_int(max_active_groups, "max_active_groups", minimum=1)
         self._source = source
         self._hub = hub
+        # The most one sweep evicts, so that it cannot stall the loop; the rest
+        # stay due, and `next_expiry` says so.
+        self._sweep_limit = sys.maxsize if sweep_limit is None else sweep_limit
         # Every live group is in `_entries` and in exactly one of the next two.
         self._entries: dict[str, _Entry[C]] = {}
         # Idle and unheld, longest idle first: expiry never walks live groups,
@@ -309,7 +313,7 @@ class GroupTable(Generic[C]):
 
     def _sweep(self, now: float) -> list[str]:
         evicted: list[str] = []
-        while self._idle:
+        while self._idle and len(evicted) < self._sweep_limit:
             key, entry = next(iter(self._idle.items()))
             if not self._due(entry.idle_since + self._ttl, now):  # what `next_expiry` returns
                 break

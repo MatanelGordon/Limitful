@@ -157,7 +157,7 @@ async def test_a_failure_keeps_the_value_and_counts_the_streak(clock: ManualCloc
 
 # PB-005: a stale value is still returned, marked stale, never dropped.
 # PB-006: is_fresh changes exactly at the freshness boundary.
-async def test_freshness_ends_just_after_fresh_for(clock: ManualClock) -> None:
+async def test_freshness_ends_at_fresh_for(clock: ManualClock) -> None:
     reader = Reader()
 
     async with Probe(reader, every=5.0, fresh_for=12.0, clock=clock) as probe:
@@ -169,34 +169,31 @@ async def test_freshness_ends_just_after_fresh_for(clock: ManualClock) -> None:
 
         await clock.advance(0.001)
         current = probe.current()
-        assert current is not None and current.is_fresh
-        assert current.age == pytest.approx(12.0)
-
-        await clock.advance(0.001)
-        current = probe.current()
         assert current is not None and not current.is_fresh
         assert current.value == 1
-        assert current.age == pytest.approx(12.001)
+        assert current.age == pytest.approx(12.0)
 
         await clock.advance(1000.0)
         current = probe.current()
         assert current is not None and current.value == 1 and not current.is_fresh
 
 
-async def test_fresh_for_defaults_to_one_and_a_half_intervals(clock: ManualClock) -> None:
+# The default is three intervals, as D-264 sets it for TypeScript.
+async def test_fresh_for_defaults_to_three_intervals(clock: ManualClock) -> None:
     reader = Reader()
 
     async with Probe(reader, every=10.0, clock=clock) as probe:
         await settle()
         reader.failure = ConnectionError("down")
 
-        await clock.advance(15.0)
+        await clock.advance(29.999)
         current = probe.current()
         assert current is not None and current.is_fresh
 
         await clock.advance(0.001)
         current = probe.current()
         assert current is not None and not current.is_fresh
+        assert current.age == pytest.approx(30.0)
 
 
 # The example on the Probe page, kept as a tested one.

@@ -1,13 +1,20 @@
 """`RateController`: at most `concurrency` jobs at once, the rest in a bounded queue."""
 
 import functools
-from collections.abc import Awaitable, Callable
+import warnings
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TypeVar, TypeVarTuple, Unpack
+from typing import Any, Literal, TypeVar, TypeVarTuple, Unpack, overload
 
+from ._adaptive import AdaptiveCapacityPolicy
+from ._adaptive._driver import AdaptiveDriver, build_engine
+from ._errors import LimitfulWarning
+from ._events import OutcomeClass
 from ._options import (
     DEFAULT_MAX_QUEUED,
+    JobInfo,
     Overflow,
     ParsedJobOptions,
     RateJobOptions,
@@ -16,6 +23,8 @@ from ._options import (
     parse_job_options,
     require_int,
 )
+from ._outcomes import Err, Ok
+from ._resource import CloseMode
 from ._scheduler import (
     ConcurrencyGate,
     QueueController,
@@ -27,6 +36,7 @@ from ._snapshots import RateControllerSnapshot, SyncStatus
 from ._time import Clock
 
 T = TypeVar("T")
+I = TypeVar("I")  # noqa: E741  # the stub's name for the item type of `map`
 Ts = TypeVarTuple("Ts")
 
 _REJECT = Reject()  # frozen, so one instance serves every controller
@@ -43,12 +53,17 @@ class RateControllerOptions:
     queue_wait_timeout: float | timedelta | None
     execution_timeout: float | timedelta | None
     graceful_shutdown_period: float | timedelta | None
+    adaptive: AdaptiveCapacityPolicy[Any] | None
+    classify: Callable[[Exception], OutcomeClass] | None
     clock: Clock | None
     name: str | None
 
 
 class RateController(QueueController):
     """Run at most `concurrency` jobs at once and hold the rest in a bounded queue.
+
+    With `adaptive=`, the policy moves the limit that is enforced, never above
+    `concurrency`; `classify` tells it what each failure meant.
 
     Do not await `aclose` from inside one of its own jobs: without a grace period
     the drain would wait for that job, which is waiting for the drain.
@@ -64,10 +79,12 @@ class RateController(QueueController):
         queue_wait_timeout: float | timedelta | None = None,
         execution_timeout: float | timedelta | None = None,
         graceful_shutdown_period: float | timedelta | None = None,
+        adaptive: AdaptiveCapacityPolicy[Any] | None = None,
+        classify: Callable[[Exception], OutcomeClass] | None = None,
         clock: Clock | None = None,
         name: str | None = None,
     ) -> None:
-        self._concurrency = ConcurrencyGate(require_int(concurrency, "concurrency", minimum=1))
+        require_int(concurrency, "concurrency", minimum=1)
         settings = queue_settings(
             max_queued=max_queued,
             overflow=overflow,
@@ -75,6 +92,11 @@ class RateController(QueueController):
             queue_wait_timeout=queue_wait_timeout,
             execution_timeout=execution_timeout,
         )
+        engine = build_engine(adaptive, ceiling=concurrency, classify=classify)
+        if engine is not None:
+            for message in engine.check():
+                warnings.warn(message, LimitfulWarning, stacklevel=2)
+        self._concurrency = ConcurrencyGate(concurrency if engine is None else engine.effective)
         self._options = RateControllerOptions(
             concurrency=concurrency,
             max_queued=max_queued,
@@ -83,6 +105,8 @@ class RateController(QueueController):
             queue_wait_timeout=queue_wait_timeout,
             execution_timeout=execution_timeout,
             graceful_shutdown_period=graceful_shutdown_period,
+            adaptive=adaptive,
+            classify=classify,
             clock=clock,
             name=name,
         )
@@ -94,6 +118,27 @@ class RateController(QueueController):
             settings=settings,
             gates=(self._concurrency,),
         )
+        self._adaptive: AdaptiveDriver | None = None
+        if engine is not None:
+            gate, queue = self._concurrency, self._queue
+            self._adaptive = AdaptiveDriver(
+                engine,
+                dispatcher=self._dispatcher,
+                hub=self._hub,
+                source=self.name,
+                set_limit=self._set_limit,
+                utilization=lambda: gate.in_use / gate.limit,
+                queued=lambda: queue.queued,
+                busy=lambda: not queue.idle,
+            )
+            self._adaptive.follow(queue)
+
+    def _set_limit(self, limit: int) -> None:
+        self._concurrency.limit = limit
+
+    def _begin_close(self, mode: CloseMode) -> None:
+        with nullcontext() if self._adaptive is None else self._adaptive.closing():
+            super()._begin_close(mode)
 
     @property
     def options(self) -> RateControllerOptions:
@@ -115,6 +160,52 @@ class RateController(QueueController):
         self._bind_loop()
         parsed = self._parse(options, "run")
         return await self._submit(functools.partial(fn, *args), parsed, task_name_of(fn))
+
+    def slot(self, **options: Unpack[RateJobOptions]) -> AbstractAsyncContextManager[JobInfo]:
+        """Hold one slot for the `async with` block, which runs in the caller's own task."""
+        return self._slot(self._parse(options, "slot"))
+
+    @overload
+    def map(
+        self,
+        fn: Callable[[I], Awaitable[T]],
+        items: Iterable[I],
+        *,
+        max_pending: int | None = None,
+        capture: Literal[False] = False,
+    ) -> AbstractAsyncContextManager[AsyncIterator[T]]: ...
+
+    @overload
+    def map(
+        self,
+        fn: Callable[[I], Awaitable[T]],
+        items: Iterable[I],
+        *,
+        max_pending: int | None = None,
+        capture: Literal[True],
+    ) -> AbstractAsyncContextManager[AsyncIterator[Ok[T] | Err]]: ...
+
+    def map(
+        self,
+        fn: Callable[[I], Awaitable[T]],
+        items: Iterable[I],
+        *,
+        max_pending: int | None = None,
+        capture: bool = False,
+    ) -> AbstractAsyncContextManager[AsyncIterator[T | Ok[T] | Err]]:
+        """Run `fn` over `items`, lazily, and yield the results in input order.
+
+        `max_pending` bounds this call's own submissions and defaults to the
+        concurrency. Without `capture`, the first failure is raised and the rest
+        is cancelled, as on leaving the block early.
+        """
+        return self._map(
+            fn,
+            items,
+            max_pending=self._options.concurrency if max_pending is None else max_pending,
+            capture=capture,
+            ceiling=self._options.concurrency + self._options.max_queued,
+        )
 
     def can_start_now(self, **options: Unpack[RateJobOptions]) -> bool:
         """Whether a job submitted now would start at once. Reserves nothing."""

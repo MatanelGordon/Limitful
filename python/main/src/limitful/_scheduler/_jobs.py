@@ -92,6 +92,7 @@ class Job:
         "state",
         "task_name",
         "timer",
+        "turn",
         "value",
         "waiters",
     )
@@ -124,6 +125,8 @@ class Job:
         self.on_dequeue = on_dequeue
         self.state = JobState.SUBMITTED
         self.sequence = 0
+        # The turn its start spent (see `_ready`).
+        self.turn = 0
         self.queued_at = 0.0
         self.started_at = 0.0
         self.admit_by: float | None = None
@@ -136,6 +139,15 @@ class Job:
         self.error: BaseException | None = None
         self.from_job = False
         self.waiters = 0
+
+    @property
+    def start_by(self) -> float | None:
+        """When a queued job gives up its place: its queue-wait expiry or its deadline."""
+        if self.expires_at is None:
+            return self.deadline_at
+        if self.deadline_at is None:
+            return self.expires_at
+        return min(self.expires_at, self.deadline_at)
 
     def move(self, state: JobState) -> None:
         if state not in _TRANSITIONS[self.state]:

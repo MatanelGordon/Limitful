@@ -265,7 +265,7 @@ class TaskFailedError(LimitfulError):
         job_id: str | None = None,
     ) -> None:
         super().__init__(
-            message or f"the job failed: {describe(cause)}", source=source, job_id=job_id
+            message or f"the job failed: {describe(cause):.400}", source=source, job_id=job_id
         )
         self.cause = cause
         self.__cause__ = cause
