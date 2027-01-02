@@ -19,5 +19,5 @@ Verified `AsType`, `WithoutCancel`, `Seq2`, `RoundTripper`, `testing` and
 `testing/synctest` against Go 1.26.0 with `go doc`. As in
 [package examples](https://pkg.go.dev/testing#hdr-Examples), use `// Output:`
 only for deterministic output. The [review harness](_dx-harness/README.md)
-checks types, not runtime behavior. The binding keeps the root from
+compiles every example and runs the ones that are tests. The binding keeps the root from
 [ADR-0003, Use native package roots](../../../.adr/0003-native-language-package-roots.md).

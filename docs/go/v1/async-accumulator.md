@@ -225,10 +225,12 @@ An unexpected length, or a missing, unknown or surplus key, fails the **whole**
 batch by default. Lenient positional mode delivers a short prefix and fails the
 rest. Handle row failures separately from a malformed reply and queue pressure.
 
-When the controller from `WithController` refuses a batch, each item gets that
-refusal inside a `*TaskError`. So `errors.Is(err, limitful.ErrQueueFull)`
-matches a full gate as well as a full accumulator; the outer type tells which.
+When the controller from `WithController` refuses a batch or times it out, each
+item gets that `*Error` inside a `*TaskError`. So
+`errors.Is(err, limitful.ErrQueueFull)` matches a full gate as well as a full
+accumulator; the outer type tells which.
 
+<!-- dx: test batch_receipt -->
 ```go
 package examples
 
@@ -242,6 +244,9 @@ import (
 func receipt(err error) error {
 	switch e := err.(type) {
 	case *limitful.TaskError:
+		if refusal, ok := e.Err.(*limitful.Error); ok {
+			return fmt.Errorf("stopped by the batch's controller: %w", refusal)
+		}
 		return fmt.Errorf("row or statement failed: %w", e)
 	case *limitful.Error:
 		if errors.Is(e, limitful.ErrContractViolation) {
@@ -259,8 +264,11 @@ func receipt(err error) error {
 
 Before start, remove the item. After start, caller cancellation or its item
 timer settles **that caller immediately**, never the shared function. A batch
-timeout settles all pending callers, but holds capacity until physical return.
+timeout settles all pending callers, but the function keeps its batch slot until it
+returns, and its context stays alive. So bound the call itself, with
+`context.WithTimeout` inside the function: one that hangs stops all later batches.
 A batch never inherits one caller's context, because it works for all of them.
+Never call `Flush` or `Close` from the batch function: each waits for that batch.
 `Close(Drain)` flushes partial work; `Close(CancelPending)` also cancels running
 batches' contexts and tells their callers. Both follow the
 [shutdown table](controller.md#shutdown) and wait for compensation (D-187/188).

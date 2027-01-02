@@ -362,6 +362,69 @@ func TestRateCloseEndsAnOverclock(t *testing.T) {
 	})
 }
 
+// AC-024, AC-025: after a shutdown no timer is left, neither that of an
+// overclock nor one from a submission or an evaluation that came too late.
+func TestRateAdaptationLeavesNoTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		var blocked atomic.Bool
+		release := make(chan struct{})
+		c := newRate(t, 2, limitful.WithClock(clock), limitful.WithAdaptive(limitful.DefaultOverclockPolicy(1)),
+			limitful.WithSafety(func() (bool, bool) {
+				if blocked.Load() {
+					<-release
+				}
+				return true, true
+			}))
+		first, second := hold(t.Context(), c), make(chan struct{})
+		for range 2 {
+			submit(t.Context(), c, func(context.Context) error { <-second; return nil })
+		}
+		synctest.Wait()
+		clock.Advance(evaluation)
+		first.finish(nil) // the success that an overclock needs
+		synctest.Wait()
+		clock.Advance(sustained - evaluation)
+		if got := c.Snapshot(); got.Effective != 2 || clock.Pending() != 2 {
+			t.Errorf("with %d timers: %+v", clock.Pending(), got)
+		}
+		blocked.Store(true)
+		go clock.Advance(evaluation)
+		synctest.Wait()
+		close(second)
+		go c.Close(limitful.Drain)
+		synctest.Wait()
+		close(release)
+		<-c.Done()
+		synctest.Wait()
+		wantRefusal(t, c.Do(t.Context(), mustNotRun(t)), limitful.ErrClosed, "")
+		if got := clock.Pending(); got != 0 {
+			t.Errorf("%d timers are left", got)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) { // a controller at rest
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		c := newRate(t, 2, limitful.WithClock(clock), askFor(2))
+		c.Close(limitful.Drain)
+		wantRefusal(t, c.Do(t.Context(), mustNotRun(t)), limitful.ErrClosed, "")
+		if got := clock.Pending(); got != 0 {
+			t.Errorf("%d timers after a late submission", got)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) { // the timer armed between evaluations
+		clock := limitfultest.NewManualClock(time.Unix(0, 0))
+		c := newRate(t, 2, limitful.WithClock(clock), askFor(2))
+		wantNil(t, c.Do(t.Context(), nothing))
+		if got := clock.Pending(); got != 1 {
+			t.Errorf("%d timers while working, want 1", got)
+		}
+		c.Close(limitful.Drain)
+		if got := clock.Pending(); got != 0 {
+			t.Errorf("%d timers are left", got)
+		}
+	})
+}
+
 func TestRateWarnings(t *testing.T) {
 	c := newRate(t, 100, limitful.WithAdaptive(limitful.DefaultOverclockPolicy(120)))
 	defer c.Close(limitful.Drain)

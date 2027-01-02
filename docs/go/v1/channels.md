@@ -37,11 +37,13 @@ type MapResult[I, O any] struct {
   `MapResult` unless the loop stops early. When the context ends, the
   remaining inputs are still read and reported as `ErrCancelled`, so a partial
   run cannot look complete. Break out of the loop if the input has no end.
+  If the input itself panics, one last result with a zero `Input` reports it as
+  `ErrContractViolation`.
 - **Early exit cleans up.** Breaking out of the loop (or returning from it)
   cancels every outstanding call, queued or running. The `for` statement
   finishes once those calls have returned and the input sequence has stopped.
-  `Map` cannot interrupt a sequence that blocks, so let it watch a context
-  that you cancel before you leave the loop. A function that ignores its context
+  An input that can wait needs [one more step](#map-an-input-that-can-wait).
+  A function that ignores its context
   [can outlive its call](controller.md#who-stops-what); the controller's
   `Close` waits for it.
 - **Completion order.** Calls are not submitted strictly in input order
@@ -50,6 +52,9 @@ type MapResult[I, O any] struct {
   submissions; other callers share the gate. Keep `workers` at or below the
   controller's concurrency plus `WithMaxQueued` if this loop alone must never
   see `ErrQueueFull`.
+- **No nesting on one gate.** `fn` must not use the same controller again, for
+  a nested `Map` or any other call. Once the outer calls hold every slot, the
+  inner ones wait for them forever.
 
 Reprice a whole catalog export through the shared pricing gate, saving as
 results arrive and reporting every SKU that failed:
@@ -80,6 +85,67 @@ func Reprice(ctx context.Context, pricing limitful.Controller, skus iter.Seq[str
 	return errors.Join(failed...)
 }
 ```
+
+### Map an input that can wait
+
+`Map` reads the input on another goroutine and cannot interrupt it. So an input
+that may wait, such as a channel, has to return by itself when a context ends.
+Give that context to `Map` too, and **cancel it before you leave the loop**. A
+deferred cancel is too late: it runs after the loop has ended, and the loop is
+waiting for the input.
+
+```go
+package examples
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/MatanelGordon/Limitful/go"
+)
+
+func Example_firstLargeOrder() {
+	c, err := limitful.NewRateController(2)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer c.Close(limitful.Drain)
+
+	orders := make(chan int, 2) // never closed
+	orders <- 20
+	orders <- 150
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop() // for the other ways out of this function
+	incoming := func(yield func(int) bool) {
+		for {
+			select {
+			case order := <-orders:
+				if !yield(order) {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	isLarge := func(_ context.Context, order int) (bool, error) { return order > 100, nil }
+	for r := range limitful.Map(ctx, c, 2, incoming, isLarge) {
+		if r.Err != nil || r.Value {
+			fmt.Println("stopped at", r.Input, r.Err)
+			stop() // before leaving the loop
+			break
+		}
+	}
+	// Output: stopped at 150 <nil>
+}
+```
+
+A panic in the loop body skips that `stop()`, so the program hangs until the
+input returns. Recover inside the body if it can panic.
+
+### Write a variant
 
 How it works, in case you need a variant (ordered results, a different
 result type): one goroutine ranges over `inputs`. Before each read it takes

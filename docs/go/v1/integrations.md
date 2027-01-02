@@ -168,6 +168,10 @@ Its `UnaryServerInterceptor`, `UnaryClientInterceptor` and
 `StreamServerInterceptor` accept `limitful.Controller` and return the
 corresponding `grpc` function types. Register them at construction.
 
+**Give incoming and outgoing calls a controller each.** A handler that calls out
+through its own gate holds one slot and waits for another. Once handlers hold every
+slot, all of them wait for each other.
+
 The module takes no logger, because Limitful never logs on your behalf. A
 handler panic reaches the controller's `WithObserver` as a `*PanicError` with
 its stack, and the client sees only `codes.Internal`. So log it there:
@@ -193,20 +197,96 @@ func gate(log *slog.Logger) (*limitful.RateController, error) {
 	}))
 }
 
-func rpc(c limitful.Controller) (*grpc.Server, grpc.DialOption) {
+func rpc(incoming, outgoing limitful.Controller) (*grpc.Server, grpc.DialOption) {
 	s := grpc.NewServer(
-		grpc.UnaryInterceptor(lfgrpc.UnaryServerInterceptor(c)),
-		grpc.StreamInterceptor(lfgrpc.StreamServerInterceptor(c)))
-	return s, grpc.WithUnaryInterceptor(lfgrpc.UnaryClientInterceptor(c))
+		grpc.UnaryInterceptor(lfgrpc.UnaryServerInterceptor(incoming)),
+		grpc.StreamInterceptor(lfgrpc.StreamServerInterceptor(incoming)))
+	return s, grpc.WithUnaryInterceptor(lfgrpc.UnaryClientInterceptor(outgoing))
 }
 ```
 
-The application owns the server and connection. Don't nest client calls
-on the same saturated gate as the server. To customize the mapping, use
-the following local versions instead.
+The application owns the server and the connection. At shutdown stop the server
+first, then close the controller. The peer sees these codes, each with a fixed text:
 
-- **Unary server.** It may return before its handler: the reply travels through
-  `Call`, and the handler keeps its slot until it ends.
+| Outcome | Code |
+| --- | --- |
+| Full queue or waiting room, no room for another group | `ResourceExhausted` |
+| Shutdown, before or during the call | `Unavailable` |
+| A timeout, a deadline that passed or cannot be met | `DeadlineExceeded` |
+| Any other cancellation | `Canceled` |
+| A panic, a misconfigured or misbehaving controller | `Internal` |
+| Any other refusal | `Unknown` |
+
+The handler's own error passes through unchanged. That includes a refusal that the
+handler wraps, as in `fmt.Errorf("load user: %w", err)`: gRPC answers `Unknown` and
+sends the whole text. Return the refusal as it is to get a code from the table.
+
+### Streams whose client may stay silent
+
+`Recv` and `Send` watch the client's call, not the gate. A handler blocked in `Recv`
+notices neither the execution timeout nor `Close`, so each silent client holds a
+slot for as long as it stays connected. Receive on a goroutine of its own, and
+return when the stream's context ends. gRPC then ends that `Recv`.
+
+<!-- dx: test grpc_stream -->
+```go
+package examples
+
+import (
+	"context"
+	"errors"
+	"io"
+
+	"google.golang.org/grpc"
+)
+
+// chat answers each request until the client is done or the gate stops the job.
+func chat[Req, Res any](stream grpc.BidiStreamingServer[Req, Res], answer func(*Req) (*Res, error)) error {
+	ctx := stream.Context()
+	requests := make(chan *Req)
+	ended := make(chan error, 1)
+	go func() {
+		for {
+			req, err := stream.Recv()
+			if err != nil {
+				ended <- err
+				return
+			}
+			select {
+			case requests <- req:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case req := <-requests:
+			res, err := answer(req)
+			if err != nil {
+				return err
+			}
+			if err := stream.Send(res); err != nil {
+				return err
+			}
+		case err := <-ended:
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+}
+```
+
+### Write your own interceptors
+
+To change the mapping, start from these local versions.
+
+- **Unary server.** Wait for the handler, as gRPC does without an interceptor. Then
+  the reply can be an ordinary variable.
 - **Unary client.** It must wait, because `invoke` writes into the caller's
   `reply`.
 - **Server stream.** The handler's lifetime is the scope. Override its context,
@@ -214,8 +294,9 @@ the following local versions instead.
   the interceptor returns.
 - **Client stream.** Creating one does **not** cover later sends and receives.
   Wrap the entire client conversation in `Do` instead of a dial hook.
-- **Errors.** The handler's own status passes through. A panic reaches the peer
-  only as a fixed `Internal` text, and the observer above with its stack.
+- **Errors.** The handler's own error passes through. Everything that Limitful
+  decides gets a fixed text, so no internal detail reaches the peer. Decide by
+  `Kind`: the `Cause` may come from the handler.
 
 <!-- dx: uses joined, test grpc_local -->
 ```go
@@ -232,33 +313,45 @@ import (
 )
 
 func rpcError(err error) error {
-	if _, ok := errors.AsType[*limitful.PanicError](err); ok {
-		return status.Error(codes.Internal, "internal error")
-	}
 	switch e := err.(type) {
 	case *limitful.TaskError:
-		return e.Err
+		return rpcError(e.Err) // perhaps a refusal by a gate inside the handler
 	case *limitful.Error:
-		switch {
-		case errors.Is(e, limitful.ErrQueueFull), errors.Is(e, limitful.ErrWaitingRoomFull):
+		switch e.Kind {
+		case limitful.ErrQueueFull, limitful.ErrWaitingRoomFull, limitful.ErrGroupCapacityReached:
 			return status.Error(codes.ResourceExhausted, "busy")
-		case errors.Is(e, limitful.ErrClosed):
+		case limitful.ErrClosed:
 			return status.Error(codes.Unavailable, "closing")
-		case errors.Is(e, limitful.ErrTimedOut), errors.Is(e, limitful.ErrDeadlineUnreachable), errors.Is(e, context.DeadlineExceeded):
+		case limitful.ErrTimedOut, limitful.ErrDeadlineUnreachable:
 			return status.Error(codes.DeadlineExceeded, "expired")
-		case errors.Is(e, limitful.ErrCancelled):
+		case limitful.ErrCancelled:
+			switch {
+			case errors.Is(e.Cause, limitful.ErrClosed):
+				return status.Error(codes.Unavailable, "closing")
+			case errors.Is(e.Cause, context.DeadlineExceeded):
+				return status.Error(codes.DeadlineExceeded, "expired")
+			}
 			return status.Error(codes.Canceled, "cancelled")
 		}
+		return status.Error(codes.Internal, "internal error")
+	}
+	if _, ok := errors.AsType[*limitful.PanicError](err); ok {
+		return status.Error(codes.Internal, "internal error")
 	}
 	return err
 }
 
 func server(c limitful.Controller) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		reply, err := limitful.Call(ctx, c, func(work context.Context) (any, error) {
-			return next(work, req)
+		var reply any // joined waits, so nothing writes to it afterwards
+		err := joined(ctx, c, func(work context.Context) (err error) {
+			reply, err = next(work, req)
+			return err
 		})
-		return reply, rpcError(err)
+		if err != nil {
+			return nil, rpcError(err)
+		}
+		return reply, nil
 	}
 }
 
