@@ -300,10 +300,9 @@ The rules for a scope:
   controller whose process is gone must not count either. Without throughput claims, the
   method can be empty.
 - **A quota stays spent.** Rules with the same quota (`capacity`, `credits` and `every`)
-  share what is spent of it. A rule that joins has as much left as they have, also if
-  the rule it copied had another quota and less. When a rule goes but the scope stays,
-  the others go on with what it had left. Without another one, keep that until the
-  quota is whole again, for the next rule with it.
+  share what is spent of it. A rule that joins has no more left than any of them. When
+  a rule goes but the scope stays, the others go on with what it had left. Without
+  another one, keep that until the quota is whole again, for the next rule with it.
 - **Call `onChange` listeners** when a denied claim may succeed now, and when the
   health changes.
 

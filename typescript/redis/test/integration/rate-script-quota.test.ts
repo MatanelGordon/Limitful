@@ -188,56 +188,6 @@ describe.skipIf(REDIS_URL === undefined)(
       },
     );
 
-    // SP-015: a rule that joins with less than those of its quota costs them nothing
-    it.each(["the rule that joined", "the old rule"] as const)(
-      "keeps what is left after a copy of another quota, when %s leaves",
-      async (leaving) => {
-        const { drain, forget, take } = both();
-        const day = wide(reset);
-        const next = { ...day, limit: 200 };
-        const burst = wide({ type: "reset", capacity: 5, credits: 5, every });
-        await take("day", day);
-        expect(await drain("burst", burst)).toEqual(each(5));
-        await take("next", next);
-        const [gone, stays, rule] =
-          leaving === "the old rule"
-            ? (["day", "next", next] as const)
-            : (["next", "day", day] as const);
-        await forget(gone);
-        await forget("burst");
-        expect(await drain(stays, rule)).toEqual(each(4));
-      },
-    );
-
-    // SP-015: after a rule without a quota, a refill quota begins with its initial credits
-    it.each(["the rule that joined", "the old rule"] as const)(
-      "keeps what is saved up after a rule without the quota, when %s leaves",
-      async (leaving) => {
-        const { clock, drain, forget, take } = both();
-        const day = wide({
-          type: "refill",
-          capacity: 10,
-          initialCredits: 0,
-          credits: 10,
-          every: ms(40_000),
-        });
-        const next = { ...day, limit: 200 };
-        const few = { ...online, limit: 3 };
-        await take("day", day);
-        // Within the lease of 45 s, after which the rule of day would go.
-        clock.skip(40_000);
-        await take("few", few);
-        await take("next", next);
-        const [gone, stays, rule] =
-          leaving === "the old rule"
-            ? (["day", "next", next] as const)
-            : (["next", "day", day] as const);
-        await forget(gone);
-        await forget("few");
-        expect(await drain(stays, rule)).toEqual(each(8));
-      },
-    );
-
     // SP-015, SP-029: whoever joins, leaves or changes
     it("decides like the in-memory limit in any order", async () => {
       for (let seed = 1; seed <= 12; seed++) {

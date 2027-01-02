@@ -70,16 +70,6 @@ export class ThroughputMeter {
     return this.#quota;
   }
 
-  /**
-   * Goes on with what is left of the same quota where it is in use, also if that
-   * is more. If both are level, the own one stays, which may still take refunds.
-   */
-  shareQuota(inUse: QuotaLedger, now: number): void {
-    if (this.#quota?.isLevelWith(inUse, now) === false) {
-      this.#quota = inUse.clone();
-    }
-  }
-
   /** Takes over what is left of the same quota elsewhere, if that is less. */
   restoreQuota(left: QuotaLedger, now: number): void {
     if (this.#quota === undefined) return;
