@@ -18,14 +18,19 @@ class FakeChild:
         self.config = config
         self.work = 0
         self.closed = 0
+        self.idle_reads = 0
+        self.close_error: BaseException | None = None
 
     @property
     def idle(self) -> bool:
+        self.idle_reads += 1
         return self.work == 0
 
     def close(self) -> None:
-        assert self.idle, "a child with live work was closed"
+        assert self.work == 0, "a child with live work was closed"
         self.closed += 1
+        if self.close_error is not None:
+            raise self.close_error
 
 
 def one_slot(key: str) -> GroupConfig:
@@ -46,7 +51,7 @@ class Harness:
         self.built: list[FakeChild] = []
         self.hub = EventHub()
         self.recorder = EventRecorder()
-        self.hub.subscribe(self.recorder)
+        self.subscription = self.hub.subscribe(self.recorder)
 
         def configure(key: str) -> GroupConfig:
             self.configured.append(key)

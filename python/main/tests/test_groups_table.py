@@ -235,8 +235,7 @@ def test_a_child_that_cannot_be_built_is_a_resolution_error() -> None:
 # DGC-009 (table only), DGC-013 (table only): evicted at the TTL, and disposed.
 def test_a_group_is_evicted_exactly_when_it_has_been_idle_for_the_ttl() -> None:
     harness = Harness()
-    child = harness.start("t1", 0.0)
-    harness.finish("t1", 5.0)  # idle from here, not from the submission
+    child = harness.touch("t1", 5.0)
 
     assert harness.table.next_expiry() == 5.0 + TTL
     assert harness.table.expire(5.0 + TTL - 0.001) == []
@@ -247,6 +246,35 @@ def test_a_group_is_evicted_exactly_when_it_has_been_idle_for_the_ttl() -> None:
     assert harness.table.next_expiry() is None
     [evicted] = harness.recorder.of_type(GroupEvicted)
     assert evicted == GroupEvicted("tenants", 5.0 + TTL, "t1", 0, TTL)
+
+
+# Our choice while DGC-028 is undecided.
+def test_the_ttl_starts_when_the_child_became_idle_not_at_the_submission() -> None:
+    harness = Harness()
+    harness.start("t1", 0.0)
+    harness.finish("t1", 5.0)
+
+    assert harness.table.next_expiry() == 5.0 + TTL
+
+
+def test_a_group_is_kept_until_the_ttl_is_really_over() -> None:
+    harness = Harness()
+    child = harness.touch("t1", 0.0)
+
+    assert not harness.table.expire(TTL - 1e-6)
+    assert child.closed == 0
+
+
+def test_many_groups_with_one_expiry_all_go_together() -> None:
+    harness = Harness(max_active_groups=50)
+    keys = [str(number) for number in range(50)]
+    for key in keys:
+        harness.touch(key, 0.0)
+
+    assert harness.table.expire(TTL - 1e-6) == []
+    assert harness.table.next_expiry() == TTL
+    assert harness.table.expire(TTL) == keys
+    assert harness.table.next_expiry() is None
 
 
 # DGC-010 (table only), DGC-011 (table only): live work is never evicted.
@@ -302,6 +330,7 @@ def test_an_older_time_cannot_put_the_idle_order_out_of_step() -> None:
 
     assert harness.table.next_expiry() == 5.0 + TTL
     assert harness.table.expire(5.0 + TTL) == ["a", "b"]
+    assert [event.idle_for for event in harness.recorder.of_type(GroupEvicted)] == [TTL, TTL]
 
 
 def test_any_use_restarts_the_ttl_even_a_refused_one() -> None:
@@ -384,6 +413,24 @@ def test_a_listener_cannot_evict_the_child_that_is_about_to_be_used() -> None:
 
     assert order == ["created", "submit closed=0"]
     assert harness.table.get("t1") is child
+
+
+def test_a_listener_that_uses_the_new_group_cannot_get_it_evicted() -> None:
+    harness = Harness()
+    swept: list[list[str]] = []
+
+    def use_and_sweep(event: LimitfulEvent) -> None:
+        if isinstance(event, GroupCreated):
+            harness.touch(event.group, 0.0)
+            swept.append(harness.table.expire(1e9))
+
+    def into(child: FakeChild) -> int:
+        return child.closed
+
+    harness.hub.subscribe(use_and_sweep)
+
+    assert harness.table.submit("t1", 0.0, into) == 0
+    assert swept == [[]]
 
 
 def test_a_sweep_during_the_submission_skips_the_held_group() -> None:

@@ -4,9 +4,15 @@ The table holds no timers, tasks or locks. Every method is synchronous, so one
 call cannot be interleaved with another from a different task; the only code
 that can run in the middle of one is the caller's own (`configure_group`,
 listeners, the submission), and the table is consistent when it does.
+
+Events are collected as the state changes and handed to the hub as one batch,
+so every listener sees them in the order the changes happened. Dynamic keys are
+often credentials: no message the table writes contains one.
 """
 
+import asyncio
 import inspect
+import sys
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -27,6 +33,9 @@ from ._config import GroupConfig
 
 # The clocks and the timers count a deadline this close as reached.
 _NOISE = 1e-9
+# Unlisted groups looked at again per refusal or expiry, so that a missed
+# `observe` is found without ever walking all of them.
+_RECHECK = 8
 
 
 class GroupChild(Protocol):
@@ -38,12 +47,21 @@ class GroupChild(Protocol):
         ...
 
     def close(self) -> None:
-        """Release an idle child. Called once; it must not raise."""
+        """Release an idle child. Called once; what it raises is only reported."""
         ...
 
 
 C = TypeVar("C", bound=GroupChild)
 R = TypeVar("R")
+
+
+def _require_done(result: object) -> None:
+    """Refuse a submission that has not happened yet when the hold is dropped."""
+    if not inspect.isawaitable(result):
+        return
+    if inspect.iscoroutine(result):
+        result.close()  # it will never run, so do not leave a "never awaited" warning
+    raise TypeError("the submission callback must be synchronous and return nothing to await")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +82,7 @@ class _Entry(Generic[C]):
     child: C
     config: GroupConfig
     holds: int = 0  # submissions in progress; a held group is never evicted
-    idle_since: float = 0.0  # meaningful only while the key is in the idle order
+    idle_since: float = 0.0  # meaningful only while the key is listed as idle
 
 
 class GroupTable(Generic[C]):
@@ -92,13 +110,18 @@ class GroupTable(Generic[C]):
         self._limit = require_int(max_active_groups, "max_active_groups", minimum=1)
         self._source = source
         self._hub = hub
+        # Every live group is in `_entries` and in exactly one of the next two.
         self._entries: dict[str, _Entry[C]] = {}
-        # Only idle, unheld keys, longest idle first: expiry never scans live groups,
+        # Idle and unheld, longest idle first: expiry never walks live groups,
         # so a flood of new keys at the limit costs the same as one.
         self._idle: OrderedDict[str, _Entry[C]] = OrderedDict()
+        # The rest, in the order `_recheck` looks at them again.
+        self._unlisted: OrderedDict[str, _Entry[C]] = OrderedDict()
         self._latest_idle = float("-inf")
         self._creating: set[str] = set()
         self._closed = False
+        self._outbox: list[LimitfulEvent] = []
+        self._close_errors: list[Exception] = []
         self._throughput_groups = 0
         self._rate_limit_total = 0
         self._high_water_mark = 0
@@ -120,64 +143,117 @@ class GroupTable(Generic[C]):
     def submit(self, key: str, now: float, into: Callable[[C], R]) -> R:
         """Get or create the child of `key` and hand it to `into`, as one step.
 
-        The group cannot be evicted until `into` returns. Any use, a refused one
-        included, restarts the idle time.
+        The group cannot be evicted until `into` returns, which must be a plain
+        function. Any use, a refused one included, restarts the idle time.
         """
-        if self._closed:
-            raise ControllerClosedError(source=self._source)
-        events: list[LimitfulEvent] = []
+        self._require_open()
         try:
             entry = self._entries.get(key)
             if entry is None:
-                entry = self._create(key, now, events)
+                entry = self._create(key, now)
         except BaseException:
-            self._emit(events)
+            self._publish()
             raise
         entry.holds += 1
-        self._idle.pop(key, None)
+        self._unlist(key, entry)
         try:
-            self._emit(events)  # the hold keeps the child safe from listeners
-            return into(entry.child)
+            self._publish()  # the hold keeps the child safe from listeners
+            self._require_open()  # one of them may have closed the table
+            result = into(entry.child)
+            _require_done(result)
+            return result
         finally:
             entry.holds -= 1
             self._note_idle(key, entry, now)
 
     def observe(self, key: str, now: float) -> None:
-        """Look at `key` again; call it each time a job of the group ends."""
+        """Look at `key` again; call it once the group's child has really become idle.
+
+        Really idle means its capacity is released. A caller can be answered
+        long before that, so the end of the caller's wait is not the signal.
+        """
         entry = self._entries.get(key)
         if entry is not None:
             self._note_idle(key, entry, now)
 
     def _note_idle(self, key: str, entry: "_Entry[C]", now: float) -> None:
         if entry.holds or not entry.child.idle:
-            self._idle.pop(key, None)
+            self._unlist(key, entry)
         elif key not in self._idle:
+            del self._unlisted[key]
             # Clamped so the order of the idle list is always the order of expiry.
             self._latest_idle = entry.idle_since = max(now, self._latest_idle)
             self._idle[key] = entry
 
-    def _create(self, key: str, now: float, events: list[LimitfulEvent]) -> "_Entry[C]":
+    def _unlist(self, key: str, entry: "_Entry[C]") -> None:
+        if self._idle.pop(key, None) is not None:
+            self._unlisted[key] = entry
+
+    def _recheck(self, now: float) -> None:
+        for _ in range(min(_RECHECK, len(self._unlisted))):
+            key, entry = next(iter(self._unlisted.items()))
+            self._unlisted.move_to_end(key)
+            self._note_idle(key, entry, now)
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise ControllerClosedError(source=self._source)
+
+    def _full(self) -> bool:
+        return len(self._entries) + len(self._creating) >= self._limit
+
+    def _create(self, key: str, now: float) -> "_Entry[C]":
+        """Make and store the entry of a new key, or refuse it.
+
+        A group being configured counts against the limit before it is live, so
+        a refusal made meanwhile reports fewer `active_groups` than the limit.
+        """
         if key in self._creating:
-            raise RuntimeError(f"configure_group submitted to the group {key!r} it is configuring")
-        if len(self._entries) + len(self._creating) >= self._limit:
-            self._sweep(now, events)
-        if len(self._entries) + len(self._creating) >= self._limit:
+            raise RuntimeError("configure_group submitted to the group it is configuring")
+        if self._full():
+            self._sweep(now)
+        if self._full():
+            self._recheck(now)
             self._refusals += 1
-            events.append(GroupCapacityReached(self._source, now, key, len(self._entries)))
+            if self._hub.has_listeners:
+                self._outbox.append(
+                    GroupCapacityReached(self._source, now, key, len(self._entries))
+                )
             raise GroupCapacityReachedError(source=self._source)
         self._creating.add(key)
         try:
-            config = self._configured(key)
-            entry = _Entry(self._create_child(key, config), config)
-        except Exception as error:
-            raise GroupResolutionError(key, source=self._source) from error
+            entry = self._build(key)
         finally:
             self._creating.discard(key)
-        self._entries[key] = entry
+        self._entries[key] = self._unlisted[key] = entry
         self._count(entry.config, 1)
         self._high_water_mark = max(self._high_water_mark, len(self._entries))
-        events.append(GroupCreated(self._source, now, key, len(self._entries)))
+        if self._hub.has_listeners:
+            self._outbox.append(GroupCreated(self._source, now, key, len(self._entries)))
         return entry
+
+    def _build(self, key: str) -> "_Entry[C]":
+        # Both calls are the caller's code, which may close the table.
+        try:
+            config = self._configured(key)
+        except Exception as error:
+            raise self._unresolved(key) from error
+        self._require_open()
+        try:
+            child = self._create_child(key, config)
+        except Exception as error:
+            raise self._unresolved(key) from error
+        if self._closed:
+            self._close_child(child)
+            raise ControllerClosedError(source=self._source)
+        return _Entry(child, config)
+
+    def _unresolved(self, key: str) -> GroupResolutionError:
+        return GroupResolutionError(
+            key,
+            message="configure_group failed or its child could not be built",
+            source=self._source,
+        )
 
     def _configured(self, key: str) -> GroupConfig:
         # Untyped callers can return anything, so check what the annotation promises.
@@ -203,39 +279,71 @@ class GroupTable(Generic[C]):
         return next(iter(self._idle.values())).idle_since + self._ttl
 
     def expire(self, now: float) -> list[str]:
-        """Evict every group idle for the whole time to live; return their keys."""
+        """Evict every group idle for the whole time to live; return their keys.
+
+        A child that fails to close is still evicted; the failure goes to the
+        loop's exception handler.
+        """
         if self._closed:
             return []
-        events: list[LimitfulEvent] = []
-        evicted = self._sweep(now, events)
-        self._emit(events)
+        try:
+            evicted = self._sweep(now)
+            self._recheck(now)
+        finally:
+            self._publish()
         return evicted
 
-    def _sweep(self, now: float, events: list[LimitfulEvent]) -> list[str]:
+    def _sweep(self, now: float) -> list[str]:
         evicted: list[str] = []
         while self._idle:
             key, entry = next(iter(self._idle.items()))
-            if not self._due(entry.idle_since + self._ttl, now):
+            if not self._due(entry.idle_since + self._ttl, now):  # what `next_expiry` returns
                 break
-            del self._idle[key]
             if not entry.child.idle:
-                continue  # a missed `observe`; live work is never evicted
+                self._unlist(key, entry)  # it went busy unannounced; never evict live work
+                continue
+            del self._idle[key]
             del self._entries[key]
             self._count(entry.config, -1)
             self._evictions += 1
-            entry.child.close()
             evicted.append(key)
-            events.append(
-                GroupEvicted(self._source, now, key, len(self._entries), now - entry.idle_since)
-            )
+            # Recorded first: the eviction has happened whatever `close` does.
+            if self._hub.has_listeners:
+                idle_for = now - entry.idle_since
+                self._outbox.append(
+                    GroupEvicted(self._source, now, key, len(self._entries), idle_for)
+                )
+            self._close_child(entry.child)
         return evicted
+
+    def _close_child(self, child: C) -> None:
+        try:
+            child.close()
+        except Exception as error:
+            self._close_errors.append(error)  # nobody's submission failed; report it
 
     def _due(self, expiry: float, now: float) -> bool:
         return now + _NOISE >= expiry
 
-    def _emit(self, events: list[LimitfulEvent]) -> None:
-        while events:
-            self._hub.emit(events.pop(0))
+    def _publish(self) -> None:
+        """Send what has happened: the events first, then the failed closes."""
+        events, self._outbox = self._outbox, []
+        errors, self._close_errors = self._close_errors, []
+        if events:
+            self._hub.emit_all(events)
+        for error in errors:
+            self._report(error)
+
+    def _report(self, error: Exception) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            sys.excepthook(type(error), error, error.__traceback__)
+            return
+        # No key in the context: the default handler logs all of it.
+        loop.call_exception_handler(
+            {"message": f"closing a group of {self._source!r} failed", "exception": error}
+        )
 
     # -- reading ------------------------------------------------------------
 
@@ -285,12 +393,16 @@ class GroupTable(Generic[C]):
 
     def dispose(self) -> None:
         """Close every child and forget it. Only once all of them are idle."""
+        if self._creating:
+            raise RuntimeError("a group table cannot be disposed while a group is being configured")
         if any(entry.holds or not entry.child.idle for entry in self._entries.values()):
             raise RuntimeError("a group table with live work cannot be disposed")
         self.close()
         self._idle.clear()
+        self._unlisted.clear()
         while self._entries:
             key = next(iter(self._entries))
             entry = self._entries.pop(key)
             self._count(entry.config, -1)
-            entry.child.close()
+            self._close_child(entry.child)
+        self._publish()

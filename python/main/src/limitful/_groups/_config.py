@@ -28,8 +28,8 @@ from .._time import Clock, duration_seconds, optional_seconds
 _REJECT = Reject()  # frozen, so one instance serves every group
 
 # The adaptive policy and synchronization scope protocols are not written yet.
-# Their owners narrow these two aliases; until a controller reads the fields it
-# must refuse a value, never ignore it.
+# Nothing enforces either for a dynamic group, so `_build` refuses a value. The
+# tickets that wire them narrow these aliases and lift the refusal.
 AdaptivePolicy = object
 SyncScope = object
 
@@ -232,6 +232,9 @@ class GroupConfig:
 
     @classmethod
     def _build(cls, **values: object) -> Self:
+        for name in ("adaptive", "synchronization"):
+            if values[name] is not None:
+                raise ValueError(f"{name}= is not supported for dynamic groups yet")
         _check_queue_options(
             max_queued=values["max_queued"],
             overflow=values["overflow"],

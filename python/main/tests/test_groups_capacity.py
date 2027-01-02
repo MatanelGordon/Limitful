@@ -104,6 +104,56 @@ def test_evictions_are_announced_even_when_the_newcomer_then_fails() -> None:
     assert harness.table.snapshot(global_concurrency=None).active_groups == 0
 
 
+def test_a_nested_newcomer_sweeps_when_the_one_being_configured_fills_the_table() -> None:
+    def configure(key: str) -> GroupConfig:
+        if key == "outer":
+            # "old" is not yet old enough: the group being configured takes the other place.
+            assert not harness.table.can_admit("inner", TTL - 1.0)
+            assert harness.table.can_admit("inner", TTL)
+            harness.start("inner", TTL)
+        return one_slot(key)
+
+    harness = Harness(max_active_groups=2, configure_group=configure)
+    harness.touch("old", 0.0)
+    harness.start("outer", 0.0)
+
+    assert [key for key, _ in harness.table.children()] == ["inner", "outer"]
+    assert [event.group for event in harness.recorder.of_type(GroupEvicted)] == ["old"]
+
+
+def test_a_refusal_reports_the_live_groups_not_the_limit() -> None:
+    def configure(key: str) -> GroupConfig:
+        if key == "outer":
+            with pytest.raises(GroupCapacityReachedError):
+                harness.start("inner", 0.0)
+        return one_slot(key)
+
+    harness = Harness(max_active_groups=1, configure_group=configure)
+    harness.start("outer", 0.0)
+
+    [refused] = harness.recorder.of_type(GroupCapacityReached)
+    assert (refused.group, refused.active_groups) == ("inner", 0)
+
+
+class Abort(BaseException):
+    """Not an `Exception`, like a cancellation."""
+
+
+def test_evictions_are_announced_before_a_base_exception_leaves() -> None:
+    def configure(key: str) -> GroupConfig:
+        if key == "abort":
+            raise Abort
+        return one_slot(key)
+
+    harness = Harness(max_active_groups=1, configure_group=configure)
+    harness.touch("a", 0.0)
+
+    with pytest.raises(Abort):
+        harness.start("abort", TTL)
+
+    assert [event.group for event in harness.recorder.of_type(GroupEvicted)] == ["a"]
+
+
 # --- counters, exposure and events -------------------------------------------
 
 
@@ -158,11 +208,19 @@ def test_each_lifecycle_event_fires_once() -> None:
     ]
 
 
-def test_the_table_works_without_listeners() -> None:
-    harness = Harness(max_active_groups=1)
-    harness.hub._listeners.clear()  # nobody subscribed
+def test_no_event_is_built_when_nobody_listens(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse_to_build(*args: object) -> None:
+        raise AssertionError("an event was built with no listener")
 
-    harness.touch("a", 0.0)
+    for name in ("GroupCreated", "GroupEvicted", "GroupCapacityReached"):
+        monkeypatch.setattr(f"limitful._groups._table.{name}", refuse_to_build)
+    harness = Harness(max_active_groups=1)
+    harness.subscription()
+
+    harness.start("a", 0.0)
+    with pytest.raises(GroupCapacityReachedError):
+        harness.start("b", 0.0)
+    harness.finish("a", 0.0)
     harness.touch("b", TTL)
 
     assert harness.table.snapshot(global_concurrency=None).evictions == 1

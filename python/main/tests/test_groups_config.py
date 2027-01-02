@@ -147,15 +147,14 @@ def test_both_policies_hold_the_shared_child_options() -> None:
         return "ignore"
 
     clock = ManualClock()
-    adaptive, scope = object(), object()
     shared: dict[str, object] = {
         "overflow": UnboundedWait(),
         "pre_admission_timeout": 1.0,
         "queue_wait_timeout": 2.0,
         "execution_timeout": 3.0,
-        "adaptive": adaptive,
+        "adaptive": None,
         "classify": classify,
-        "synchronization": scope,
+        "synchronization": None,
         "clock": clock,
     }
 
@@ -163,10 +162,20 @@ def test_both_policies_hold_the_shared_child_options() -> None:
         assert config.overflow == UnboundedWait()
         assert config.pre_admission_timeout == 1.0
         assert (config.queue_wait_timeout, config.execution_timeout) == (2.0, 3.0)
-        assert config.adaptive is adaptive
+        assert config.adaptive is None
         assert config.classify is classify
-        assert config.synchronization is scope
+        assert config.synchronization is None
         assert config.clock is clock
+
+
+# Nothing enforces these yet, so a value must be refused rather than stored.
+@pytest.mark.parametrize("option", ["adaptive", "synchronization"])
+def test_an_option_nothing_enforces_yet_is_refused(option: str) -> None:
+    message = f"{option}= is not supported for dynamic groups yet"
+    with pytest.raises(ValueError, match=message):
+        rate(**{option: object()})
+    with pytest.raises(ValueError, match=message):
+        throughput(**{option: object()})
 
 
 # DGC-035: a child policy without a queue bound cannot be configured.

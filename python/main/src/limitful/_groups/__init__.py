@@ -18,22 +18,33 @@ Dynamic groups (`DynamicGroupController`):
 1. Build one `GroupTable` with `source=self.name` and `hub=self._hub`.
    `create_child(key, config)` builds the child and refuses, by raising, any
    option of `config` it cannot enforce. `child.idle` covers waiting, queued,
-   reserved and running work; `child.close()` releases an idle child.
+   reserved and running work, and work still unwinding; `child.close()` releases
+   an idle child.
 2. Resolve the key: `resolve_dynamic_key(group_by, args, kwargs, source=...)`
    for a wrapped call, `dynamic_key(group, source=...)` for `group=`.
 3. Submit: `job = table.submit(key, clock.now(), lambda child: child.put(...))`.
-   The lambda must be synchronous and leave the child busy before it returns,
-   so that nothing can evict it in between. Await the job outside the table.
-4. Each time a job of the group ends, however it ends:
-   `table.observe(key, clock.now())` (a done callback on the job does this).
-5. After `submit`, `observe` and `expire`, re-arm the one timer:
-   `at = table.next_expiry()`; `None` means no timer.
+   The lambda must be synchronous, leave the child busy before it returns, so
+   that nothing can evict it in between, and return nothing awaitable (the job,
+   not its future). Await the job outside the table.
+4. Call `table.observe(key, clock.now())` when the child has really become idle:
+   its capacity is released. Wire it to the scheduler's `on_idle` callback.
+   Never wire it to a job's `done` future: on an execution timeout or a shutdown
+   the caller is answered at once while the job is still unwinding (D-248), so
+   the child is still busy then and nothing would report its end.
+5. Re-arm the one timer from `at = table.next_expiry()` (`None` means no timer)
+   after every `submit`, also when it raises (in a `finally`: a refused
+   submission can create, evict or find an idle group), and after every
+   `observe` and `expire`.
 6. When it fires: `table.expire(clock.now())`.
+
+A group whose `observe` was missed is not kept for ever: each refusal at the
+limit and each `expire` looks again at a few unlisted groups, in rotation.
 
 The table emits `GroupCreated`, `GroupEvicted` and `GroupCapacityReached`. The
 controller emits `JobRejected` for `GroupCapacityReachedError`
 ("group-capacity-reached") and `GroupResolutionError`
-("group-resolution-failed").
+("group-resolution-failed"). A child that raises from `close` is reported to the
+loop's exception handler by the table.
 
 Shutdown: check the controller's own state before step 2. In `_begin_close`
 call `table.close()` and close the schedulers of `table.children()`; cancel the
