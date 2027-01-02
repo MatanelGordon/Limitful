@@ -38,6 +38,8 @@ type submission struct {
 	fn      func(context.Context) error
 	task    string
 	key     dedupKey
+	// track, if not nil, receives the job before it is admitted.
+	track *atomic.Pointer[job]
 }
 
 // job is one submission on its way through an engine.
