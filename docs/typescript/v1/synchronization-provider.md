@@ -95,6 +95,8 @@ higher than the limit.
 If the scope does not take a slot back, the controller repeats that until it does, and
 once more when it closes. Until then it counts as degraded, because other processes
 miss that slot.
+A group of a dynamic group controller that is idle is removed all the same, and its
+open slots are still given back. So an outage does not use up `maxActiveGroups`.
 
 Until the backend is back, the limit is not exact. When `health` is `healthy` again,
 work that started without the backend may still run. You can see the state:

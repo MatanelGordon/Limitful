@@ -11,7 +11,7 @@ import type {
 import type { Effects } from "../effects.js";
 import type { Job } from "../job.js";
 import type { EventBody } from "../reporter.js";
-import { ClaimReturns } from "./claim-returns.js";
+import { ClaimReturns, type OpenReturns } from "./claim-returns.js";
 import { LocalLimit } from "./local-limit.js";
 import { readDecision, readRelease, SHORTEST_DELAY } from "./read-answer.js";
 
@@ -23,6 +23,8 @@ export type ClaimSource = Readonly<{
   heldWhileRunning: boolean;
   /** The `controllerId` of every claim. No other scheduler may have the same one. */
   claimantId: string;
+  /** Shared by controllers that belong together. */
+  openReturns?: OpenReturns | undefined;
   describe: (
     identity: ClaimIdentity,
     job: Readonly<{ cost: number }>,
@@ -87,6 +89,7 @@ export class ClaimDesk {
   readonly #hooks: Hooks;
   readonly #local: LocalLimit;
   readonly #returns: ClaimReturns;
+  readonly #openReturns: OpenReturns;
   readonly #stopping = new AbortController();
   /** Aborts when nobody waits any longer for the releases under way. */
   #releasing = new AbortController();
@@ -121,8 +124,10 @@ export class ClaimDesk {
     this.#local = new LocalLimit(
       (limit) => limit / (this.#look().instances ?? 1),
     );
+    this.#openReturns = source.openReturns ?? { count: 0, isPatient: false };
     this.#returns = new ClaimReturns({
       clock,
+      tally: this.#openReturns,
       release: async (claim) => {
         const { signal } = this.#releasing;
         readRelease(await scope.release(claim, { signal }));
@@ -149,11 +154,9 @@ export class ClaimDesk {
     this.#hooks.onCapacity();
   }
 
-  /** True while the scope owes an answer, or has refused to take a claim back. */
-  get isBusy(): boolean {
-    return (
-      this.deciding.size > 0 || this.#unsent > 0 || !this.#returns.isSettled
-    );
+  /** True while the scope owes an answer to a claim, or a grant is about to be given back. */
+  get isDeciding(): boolean {
+    return this.deciding.size > 0 || this.#unsent > 0;
   }
 
   /** When a new local share would allow nothing that this one does not. */
@@ -217,11 +220,15 @@ export class ClaimDesk {
    */
   finish(): boolean {
     if (this.#isFinished) return true;
-    const isBusy = this.deciding.size > 0 || this.#unsent > 0;
-    if (!isBusy && this.#returns.finish()) {
+    const isPatient = this.#openReturns.isPatient;
+    if (
+      !this.isDeciding &&
+      (isPatient ? this.#returns.isSettled : this.#returns.finish())
+    ) {
       this.#giveUp();
       return true;
     }
+    if (isPatient) return false;
     this.#waitTimer ??= this.#source.clock.setTimer(() => {
       this.#giveUp();
       this.#hooks.onAnswer();
@@ -276,7 +283,7 @@ export class ClaimDesk {
 
   async #decide(request: SynchronizationClaim): Promise<Permission> {
     const { signal } = this.#stopping;
-    if (this.#returns.openCount >= MOST_FAILED_RELEASES) {
+    if (this.#openReturns.count >= MOST_FAILED_RELEASES) {
       return this.#decideLocally(request, undefined);
     }
     this.#asked.add(request);

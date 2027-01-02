@@ -370,25 +370,6 @@ describe("eviction of a group with a scope", () => {
     expect(ofType("group-evicted")).toMatchObject([{ idleForMs: TTL }]);
   });
 
-  it("waits until a release that failed has been repeated", async () => {
-    const { clock, controller, finishAll, ofType, run, scopeOf } =
-      setupShared();
-    const scope = scopeOf("a");
-    void run(call(1));
-    await settle();
-    scope.onRelease = () => Promise.reject(new Error("down"));
-    await finishAll();
-    await clock.advance(30 * TTL);
-    expect(evictions(ofType)).toBe(0);
-    expect(controller.snapshot().synchronization).toMatchObject({
-      health: "degraded",
-    });
-    scope.onRelease = undefined;
-    await clock.advance(30_000);
-    expect(evictions(ofType)).toBe(1);
-    expect(scope.held).toBe(0);
-  });
-
   // SP-015, DGC-011
   it("gives up its rule, and its successor gets no new budget", async () => {
     const { clock, controller, finishAll, run, scopeOf, task } = setupShared(
@@ -419,7 +400,7 @@ describe("eviction of a group with a scope", () => {
     expect(task.started).toEqual([1, 2, 3]);
   });
 
-  it("waits until every claim is released", async () => {
+  it("does not wait for the answer to a release", async () => {
     const { clock, controller, finishAll, ofType, run, scopeOf } =
       setupShared();
     const scope = scopeOf("a");
@@ -432,10 +413,12 @@ describe("eviction of a group with a scope", () => {
     await finishAll();
     await clock.advance(5 * TTL);
     expect(controller.snapshot().inFlight).toBe(0);
-    expect(evictions(ofType)).toBe(0);
+    expect(ofType("group-evicted")).toMatchObject([{ idleForMs: TTL }]);
+    expect(scope.listeners).toBe(1);
     released();
-    await clock.advance(TTL);
-    expect(evictions(ofType)).toBe(1);
+    await settle();
+    expect(scope.listeners).toBe(0);
+    expect(clock.pendingTimers).toBe(0);
   });
 
   // SP-019: a new child would start with a whole local share

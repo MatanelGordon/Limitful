@@ -143,9 +143,9 @@ export class Scheduler {
     return this.#options.clock.now();
   }
 
-  /** Nothing is queued, waiting or running, and no scope owes an answer. */
+  /** Nothing is queued, waiting or running, and no scope decides about a claim. */
   get isIdle(): boolean {
-    return !this.#hasJobs && !this.#claims?.isBusy;
+    return !this.#hasJobs && !this.#claims?.isDeciding;
   }
 
   get #hasJobs(): boolean {

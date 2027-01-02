@@ -3,13 +3,15 @@ import { Adaptation, type AdaptiveLimit } from "./adaptive/adaptation.js";
 import type { Gate } from "./gate.js";
 import { Scheduler, type SchedulerOptions } from "./scheduler.js";
 import type { ClaimSource } from "./synchronization/claim-desk.js";
+import type { OpenReturns } from "./synchronization/claim-returns.js";
 import { limitClaims } from "./synchronization/claim-window.js";
 
 /** One limit of any kind, and what enforces it together with its gate. */
 export type Limit = Readonly<{
   gate: Gate;
   /** Asks a synchronization scope before every start. */
-  claims?: Omit<ClaimSource, "clock" | "claimantId"> | undefined;
+  claims?:
+    Omit<ClaimSource, "clock" | "claimantId" | "openReturns"> | undefined;
   /** Lets a policy move the limit. Undefined when the user gave none. */
   adaptive?: AdaptiveLimit | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
@@ -38,6 +40,8 @@ export function enforce(
     Readonly<{
       /** Who the scope sees. Left out if no other scheduler has the same `controllerId`. */
       claimantId?: string;
+      /** Given to schedulers that one owner creates and removes. */
+      openReturns?: OpenReturns;
       /** Puts a limit that is shared with other schedulers in front of this one. */
       behind?: ((gate: Gate) => Gate) | undefined;
     }>,
@@ -45,6 +49,7 @@ export function enforce(
   const {
     behind = (gate) => gate,
     claimantId = options.controllerId,
+    openReturns,
     ...rest
   } = options;
   const { adaptive, claims, dispatchBatch } = limit;
@@ -57,7 +62,7 @@ export function enforce(
         ? (adaptation?.watch(limit.gate) ?? limit.gate)
         : limitClaims(limit.gate, options.lanes.length),
     ),
-    claims: claims && { ...claims, clock, claimantId },
+    claims: claims && { ...claims, clock, claimantId, openReturns },
     // A task that ran was routed to its group, so its error is never about routing.
     onOutcome:
       adaptation &&

@@ -7,8 +7,18 @@ const LONGEST_PAUSE = 10_000;
 /** So many releases are repeated at a time, so that a recovery does not flood the backend. */
 const REPEATED_AT_ONCE = 8;
 
+/** What controllers that belong together know about the claims they still have to give back. */
+export type OpenReturns = {
+  /** Releases that failed and have not been confirmed since. */
+  count: number;
+  /** Closing waits until every claim is given back, however long that takes. */
+  isPatient: boolean;
+};
+
 type Options = Readonly<{
   clock: Clock;
+  /** Counts the failed releases of everyone who uses it. */
+  tally: OpenReturns;
   /** Gives one claim back. Rejects if the scope did not confirm it. */
   release: (claim: GrantedClaim) => Promise<void>;
   onFailure: (error: unknown) => void;
@@ -59,6 +69,7 @@ export class ClaimReturns {
     this.#underWay--;
     if (!isConfirmed && !this.#isStopped) {
       this.#open.add(claim);
+      this.#options.tally.count++;
       if (this.#open.size === 1) this.#options.onHealth();
       this.#schedule();
     }
@@ -85,6 +96,7 @@ export class ClaimReturns {
 
   stop(): void {
     this.#isStopped = true;
+    this.#options.tally.count -= this.#open.size;
     this.#next?.timer.cancel();
     this.#next = undefined;
   }
@@ -133,6 +145,7 @@ export class ClaimReturns {
     this.#open.delete(claim);
     // At the end, so that one claim cannot keep the others from being tried.
     if (!isConfirmed) this.#open.add(claim);
+    else if (!this.#isStopped) this.#options.tally.count--;
     return isConfirmed;
   }
 

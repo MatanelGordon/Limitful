@@ -8,6 +8,7 @@ import { enforce } from "../limit.js";
 import type { RoomSource } from "../mapper.js";
 import type { Owner } from "../options.js";
 import type { Scheduler } from "../scheduler.js";
+import type { OpenReturns } from "../synchronization/claim-returns.js";
 import { ThroughputLimit } from "../throughput/throughput-limit.js";
 import type { TimeQueue } from "../time-queue.js";
 import type { Destination } from "../wrap.js";
@@ -27,6 +28,8 @@ export type GroupOptions = Readonly<{
   globalLimit: GlobalLimit | undefined;
   /** Unlike `controllerId`, no two groups have the same one, also not for one key. */
   claimantId: string;
+  /** What all groups still have to give back to their scopes. */
+  openReturns: OpenReturns;
 }>;
 
 /** One live key: a scheduler of its own, and since when it has had nothing to do. */
@@ -64,6 +67,7 @@ export class Group {
       gracefulShutdownPeriod:
         policy.gracefulShutdownPeriod ?? owner.gracefulShutdownPeriod,
       claimantId: options.claimantId,
+      openReturns: options.openReturns,
       behind: (gate) => (this.#member = globalLimit?.join(gate)) ?? gate,
       onIdle: () => this.touch(),
     });
