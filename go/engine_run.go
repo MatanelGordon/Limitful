@@ -19,6 +19,11 @@ func (e *engine) run(j *job) {
 	err := errGoexit
 	// Deferred, because runtime.Goexit skips everything else.
 	defer func() { e.finish(j, err) }()
+	if e.credits != nil {
+		e.hub.emit(Event{
+			Kind: CreditsSpent, JobID: j.id(), TaskName: j.task, Group: e.group, Size: j.cost, Current: j.left,
+		})
+	}
 	if timeout := e.config.executionTimeout; timeout > 0 {
 		stop := e.config.clock.AfterFunc(timeout, func() { cancel(ErrTimedOut) })
 		defer stop()
