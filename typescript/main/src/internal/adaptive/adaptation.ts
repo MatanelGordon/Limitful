@@ -88,11 +88,13 @@ export class Adaptation {
 
   /**
    * When a new adaptation would allow nothing that this one does not, as far as
-   * is known. A capacity that is not nominal is looked at again after the next
-   * sample, which is the only way it can change while there is no work.
+   * is known. Two things are looked at again after the next sample: a capacity
+   * that is not nominal, because only a sample changes it while there is no
+   * work, and throttling that the policy has not been told about.
    */
   freshAt(now: number): number {
-    return this.effective === this.#rules.nominal
+    const isAwaited = this.#isSampling && this.#tally.hasPressure;
+    return this.effective === this.#rules.nominal && !isAwaited
       ? this.#capacity.coolingUntil
       : Math.max(this.#nextTickAt, now + 1);
   }

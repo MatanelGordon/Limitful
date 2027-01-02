@@ -55,6 +55,11 @@ export class OutcomeTally {
     }
   }
 
+  /** Something asked for less load since the last sample. */
+  get hasPressure(): boolean {
+    return this.#counts.throttled > 0 || this.#counts.overloaded > 0;
+  }
+
   /** Returns the counts and starts again from zero. */
   take(): Pick<AdaptiveSample, "outcome" | "outcomes"> {
     const outcomes = Object.freeze(this.#counts);

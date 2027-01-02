@@ -114,8 +114,13 @@ by their first call.
   budget is as good as new, so a client cannot get a fresh one by waiting for the
   removal. With a `per` or a quota of a day, one call can keep its group for a day.
   Choose `maxActiveGroups` for that.
-- When `maxActiveGroups` exist, a call for a new key first removes groups that have
-  been idle long enough. If there are none, the call fails with
+- A group with an [adaptive policy](./adaptive-capacity-policy.md) also stays until
+  the policy has seen every `throttled` and `overloaded` outcome. That happens at the
+  next sample. It stays for as long as the policy keeps its limit below normal too,
+  and only the [`capacity-changed`](./observability.md) events show which groups those
+  are.
+- When `maxActiveGroups` exist, a call for a new key first removes a group that has
+  been idle long enough. If there is none, the call fails with
   `group-capacity-reached`.
 
 ## The limit across all groups
@@ -126,7 +131,9 @@ goes to the call that has waited longest, so no group starves. A full group does
 not hold up the others.
 
 It counts the tasks of this process, also if groups share their limits with other
-processes.
+processes. A call also holds a slot while its synchronization scope decides, so a slow
+scope can hold up other groups. After a denial, calls that already wait in other groups
+go first, unless their priority is lower.
 
 When a slot will be free is not known. A call that its own group cannot start before
 its `startDeadline` still fails at once with `deadline-unreachable`.
@@ -216,6 +223,9 @@ const controller = createDynamicGroupController({
 });
 ```
 
+If a group is removed and comes back while the backend is lost, it takes the share
+it had: the controller remembers the last known number of processes.
+
 Do not put secrets, such as raw API keys, in scope names.
 
 ## Snapshot and events
@@ -238,8 +248,8 @@ if (maxConcurrency.type === "computed") {
 ```
 
 `canStartNow()` and `estimateStart()` need the group. They never create one. For a
-group that does not exist, they tell whether there is room for it. This can remove
-groups that have been idle long enough, as a call would.
+group that does not exist, they tell whether there is room for it. This can remove a
+group that has been idle long enough, as a call would.
 
 The snapshot adds up all groups. It has the
 [common fields](./observability.md#snapshots) and:
@@ -257,6 +267,10 @@ The events are `group-created`, `group-evicted`, `group-capacity-reached` and th
 [common ones](./observability.md#controller-events), with the `group` they belong
 to. A refused call names its group too, if `groupBy` returned one. Do not use `group`
 as a metric label. It can have any number of values.
+
+A group whose scope is degraded when the group is created announces
+`synchronization-degraded` right after `group-created`. `group-evicted` also ends the
+health state of its group: no `synchronization-recovered` follows.
 
 [`close()`](./controller.md#lifecycle) closes all groups in the same way and
 resolves when all have ended.

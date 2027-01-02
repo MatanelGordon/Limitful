@@ -14,8 +14,9 @@ import {
 } from "../errors.js";
 import { deferResult, type LimitfulPromise, succeed } from "../result.js";
 import { readCloseMode, waitUnlessAborted } from "./closing.js";
+import { Counts } from "./counts.js";
 import { Effects } from "./effects.js";
-import type { EventHub } from "./event-hub.js";
+import type { EventSink } from "./event-hub.js";
 import type { Gate } from "./gate.js";
 import {
   bandOf,
@@ -23,6 +24,7 @@ import {
   Job,
   type JobOutcome,
   type JobRequest,
+  nextSequence,
 } from "./job.js";
 import { identityOf, JobRunner } from "./job-runner.js";
 import { Lane, type LaneOptions } from "./lane.js";
@@ -42,17 +44,14 @@ import {
 } from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
 
-// Shared by all schedulers, so that age can be compared between them.
-let lastSequence = 0;
-
 export type SchedulerOptions = Readonly<{
   controllerId: string;
   clock: Clock;
   gate: Gate;
   lanes: readonly LaneOptions[];
-  events: EventHub<Readonly<{ type: string }>>;
-  /** Given to schedulers whose events and tasks must keep one common order. */
-  effects?: Effects | undefined;
+  events: EventSink;
+  /** What the schedulers of one controller have in common: the order of events and tasks, and the sums. */
+  shared?: Readonly<{ effects: Effects; counts: Counts }> | undefined;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
   /** What each start and end is announced as, next to the common events. */
@@ -80,11 +79,12 @@ export class Scheduler {
   readonly timers: TimeQueue;
   readonly #options: SchedulerOptions;
   readonly #effects: Effects;
+  readonly #counts: Counts;
   readonly #order = new StartOrder();
   readonly #reporter: Reporter;
   readonly #runner: JobRunner;
   readonly #closed = deferResult<void, never>();
-  readonly #closingListeners = new Set<() => void>();
+  #closingListeners: Set<() => void> | undefined;
   readonly #signals = new SharedSignals<Job>((jobs, reason) =>
     this.#effects.change(() => {
       for (const job of jobs) {
@@ -108,14 +108,18 @@ export class Scheduler {
 
   constructor(options: SchedulerOptions) {
     this.#options = options;
-    this.#effects = options.effects ?? new Effects();
+    this.#effects = options.shared?.effects ?? new Effects();
+    this.#counts = options.shared?.counts ?? new Counts();
     this.#reporter = new Reporter(
       options.controllerId,
       () => options.clock.now(),
       options.events,
       this.#effects,
+      this.#counts,
     );
-    this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
+    this.lanes = options.lanes.map(
+      (lane, index) => new Lane(lane, index, this.#counts),
+    );
     this.timers = new TimeQueue(options.clock, () => this.wake());
     this.#runner = new JobRunner(options, {
       now: () => options.clock.now(),
@@ -143,8 +147,12 @@ export class Scheduler {
     return this.#state === "running";
   }
 
+  get isClosed(): boolean {
+    return this.#state === "closed";
+  }
+
   get inFlight(): number {
-    return this.#runner.running.size;
+    return this.#runner.running.length;
   }
 
   get now(): number {
@@ -158,7 +166,7 @@ export class Scheduler {
 
   get #hasJobs(): boolean {
     return (
-      this.#runner.running.size > 0 ||
+      this.#runner.running.length > 0 ||
       this.lanes.some((it) => it.queued > 0 || it.waiting.length > 0)
     );
   }
@@ -168,10 +176,21 @@ export class Scheduler {
     return this.#claims?.freshAt(now) ?? -Infinity;
   }
 
+  /** How many processes share the limit, as far as the scope has ever told. */
+  get lastInstances(): number | undefined {
+    return this.#claims?.lastInstances;
+  }
+
+  /** Announces that the scope was degraded from the start. */
+  announceStart(): void {
+    this.#claims?.announceStart();
+  }
+
   /** Calls `listener` once, when closing begins. Returns an unsubscribe function. */
   onClosing(listener: () => void): () => void {
-    this.#closingListeners.add(listener);
-    return () => this.#closingListeners.delete(listener);
+    const listeners = (this.#closingListeners ??= new Set());
+    listeners.add(listener);
+    return () => listeners.delete(listener);
   }
 
   /** Re-examines the queue after something outside the scheduler changed. */
@@ -209,7 +228,7 @@ export class Scheduler {
 
   /** Gives a call its place in line. It is not known to the queue until `submit`. */
   createJob(request: JobRequest): Job {
-    return new Job(request, ++lastSequence, this.now);
+    return new Job(request, nextSequence(), this.now);
   }
 
   submit(job: Job): void {
@@ -328,16 +347,12 @@ export class Scheduler {
         };
   }
 
+  /** With `shared`, the numbers are those of all schedulers together. */
   snapshot(): ControllerSnapshot {
-    let queued = 0;
-    let waitingForQueue = 0;
-    for (const lane of this.lanes) {
-      queued += lane.queued;
-      waitingForQueue += lane.waiting.length;
-    }
+    const { inFlight, queued, waiting: waitingForQueue } = this.#counts;
     return {
       state: this.#state,
-      inFlight: this.#runner.running.size,
+      inFlight,
       queued,
       waitingForQueue,
       totals: this.#reporter.totals(),
@@ -618,8 +633,8 @@ export class Scheduler {
     for (const lane of this.lanes) {
       for (const job of lane.waiting) this.#cancel(job, "shutdown");
     }
-    for (const listener of this.#closingListeners) listener();
-    this.#closingListeners.clear();
+    for (const listener of this.#closingListeners ?? []) listener();
+    this.#closingListeners?.clear();
     if (mode === "cancel-pending") this.#cancelQueued();
     const period = this.#options.gracefulShutdownPeriod;
     if (period !== undefined) {

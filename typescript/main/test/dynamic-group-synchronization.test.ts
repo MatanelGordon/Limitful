@@ -438,6 +438,32 @@ describe("eviction of a group with a scope", () => {
     expect(evictions(ofType)).toBe(1);
   });
 
+  // DGC-013: thousands of groups may go at once, and a scope is user code
+  it("asks no scope about its state to remove or close groups", async () => {
+    const { clock, controller, finishAll, ofType, run, scopeOf } =
+      setupShared();
+    let asked = 0;
+    const watch = (key: string): void => {
+      const scope = scopeOf(key);
+      const { snapshot } = scope;
+      scope.snapshot = () => {
+        asked++;
+        return snapshot();
+      };
+    };
+    for (const key of ["a", "b"]) {
+      watch(key);
+      void run(call(1, key));
+      await finishAll();
+      expect(asked).toBeGreaterThan(0);
+      asked = 0;
+      if (key === "a") await clock.advance(TTL);
+    }
+    expect(evictions(ofType)).toBe(1);
+    await controller.close().orThrow();
+    expect(asked).toBe(0);
+  });
+
   // SP-019: a new child would start with a whole local share
   it("waits until the local share is as good as new", async () => {
     const { clock, controller, finishAll, run, scopeOf, task } = setupShared(
@@ -471,6 +497,84 @@ describe("eviction of a group with a scope", () => {
     expect(controller.snapshot().activeGroups).toBe(1);
     await clock.advance(1);
     expect(controller.snapshot().activeGroups).toBe(0);
+  });
+});
+
+const down = () => Promise.reject(new Error("down"));
+const startAll = async (
+  { run }: Pick<ReturnType<typeof setupShared>, "run">,
+  tenant: string,
+) => {
+  for (let id = 0; id < 8; id++) void run(call(id, tenant));
+  await settle();
+};
+
+describe("a group that comes back during an outage", () => {
+  // SP-018, D-199
+  it.each([undefined, Number.NaN, 0])(
+    "takes the share of the last known instances, not of %s",
+    async (unknown) => {
+      const base = setupShared(() => rate(8));
+      const { clock, controller, finishAll, ofType, run, scopeOf, task } = base;
+      const scope = scopeOf("a");
+      scope.instances = 4;
+      void run(call(1));
+      await finishAll();
+      scope.instances = unknown;
+      scope.onClaim = down;
+      await clock.advance(TTL);
+      expect(evictions(ofType)).toBe(1);
+      for (let round = 1; round <= 2; round++) {
+        await startAll(base, "a");
+        expect(task.running).toBe(2);
+        expect(controller.snapshot().synchronization).toMatchObject({
+          instances: 4,
+        });
+        for (let turn = 0; turn < 4; turn++) await finishAll();
+        // The second time, only the first group had heard the count.
+        await clock.advance(TTL);
+        expect(evictions(ofType)).toBe(round + 1);
+      }
+    },
+  );
+
+  it("believes the scope again as soon as that knows better", async () => {
+    const base = setupShared(() => rate(8));
+    const { clock, finishAll, run, scopeOf, task } = base;
+    const scope = scopeOf("a");
+    scope.instances = 4;
+    void run(call(1));
+    await finishAll();
+    await clock.advance(TTL);
+    scope.instances = 2;
+    scope.onClaim = down;
+    await startAll(base, "a");
+    expect(task.running).toBe(4);
+  });
+
+  it("remembers as many groups as may exist", async () => {
+    const base = setupShared(() => rate(8), { maxActiveGroups: 2 });
+    const { clock, finishAll, run, scopeOf, task } = base;
+    // "b" was used again after "a", so "a" is the one that is forgotten.
+    for (const tenant of ["b", "a", "b", "c"]) {
+      const scope = scopeOf(tenant);
+      scope.instances = 4;
+      void run(call(1, tenant));
+      await finishAll();
+      await clock.advance(TTL);
+    }
+    for (const [tenant, share] of [
+      ["b", 2],
+      ["a", 8],
+    ] as const) {
+      const scope = scopeOf(tenant);
+      scope.instances = undefined;
+      scope.onClaim = down;
+      await startAll(base, tenant);
+      expect(task.running, tenant).toBe(share);
+      for (let turn = 0; turn < 4; turn++) await finishAll();
+      await clock.advance(TTL);
+    }
   });
 });
 
@@ -519,6 +623,80 @@ describe("a global limit over groups with a scope", () => {
     scope.onClaim = undefined;
     await clock.advance(1);
     expect(task.started).toEqual([1]);
+  });
+
+  // D-199: a scope that is slow to deny must not take every slot first
+  it("puts a denied group behind the calls that wait by then", async () => {
+    const { clock, finishAll, run, scopeOf, task } = setupShared(
+      () => rate(5),
+      { globalConcurrency: 1 },
+    );
+    const scope = scopeOf("a");
+    scope.onClaim = () =>
+      answerOf({
+        type: "denied",
+        retry: { type: "after", delay: milliseconds(10) },
+      });
+    void run(call(1, "a"));
+    void run(call(2, "local b"));
+    void run(call(3, "local c"));
+    await settle();
+    expect(task.started).toEqual([2]);
+    await clock.advance(10);
+    void run(call(4, "local b"));
+    void run(call(5, "a"));
+    scope.onClaim = undefined;
+    await finishAll();
+    expect(task.started).toEqual([2, 3]);
+    expect(scope.claims).toHaveLength(1);
+    await finishAll();
+    expect(task.started).toEqual([2, 3, 1]);
+    // A grant gives the group its old place back.
+    await finishAll();
+    expect(task.started).toEqual([2, 3, 1, 4]);
+    await finishAll();
+    expect(task.started).toEqual([2, 3, 1, 4, 5]);
+  });
+
+  it("follows the priority of a denied group when that changes", async () => {
+    const { finishAll, run, scopeOf, task } = setupShared(() => rate(5), {
+      globalConcurrency: 1,
+    });
+    const scope = scopeOf("a");
+    scope.onClaim = () => WAIT;
+    const urgent = new AbortController();
+    void run(call(1, "a"));
+    void run(call(2, "a"), { priority: 2, signal: urgent.signal });
+    await settle();
+    void run(call(3, "local b"));
+    void run(call(4, "local b"), { priority: 1 });
+    scope.onClaim = undefined;
+    scope.signal();
+    await settle();
+    // The group is in line with its urgent call. Without that one, "b" is first.
+    urgent.abort();
+    for (let turn = 0; turn < 3; turn++) await finishAll();
+    expect(task.started).toEqual([3, 4, 1]);
+  });
+
+  it("keeps the priority of a denied group", async () => {
+    const { clock, finishAll, run, scopeOf, task } = setupShared(
+      () => rate(5),
+      { globalConcurrency: 1 },
+    );
+    const scope = scopeOf("a");
+    scope.onClaim = () =>
+      answerOf({
+        type: "denied",
+        retry: { type: "after", delay: milliseconds(10) },
+      });
+    void run(call(1, "a"), { priority: 1 });
+    void run(call(2, "local b"));
+    void run(call(3, "local c"));
+    await clock.advance(10);
+    scope.onClaim = undefined;
+    await finishAll();
+    expect(task.started).toEqual([2, 1]);
   });
 
   it("holds a slot while the scope decides, and no longer", async () => {
@@ -601,6 +779,41 @@ describe("health and the snapshot of the owner", () => {
     expect(ofType("synchronization-degraded")).toHaveLength(1);
   });
 
+  // SP-018: every group starts healthy for a listener, and its eviction ends that
+  it("announces a group that starts degraded, and again when it comes back", async () => {
+    const { clock, controller, events, finishAll, run, scopeOf } =
+      setupShared();
+    const ids = { controllerId: controller.id, group: "a" };
+    const health = () =>
+      events
+        .map((it) => it.type)
+        .filter((it) => /^group-|-(degraded|recovered)$/.test(it));
+    const scope = scopeOf("a");
+    scope.instances = 2;
+    scope.health = "degraded";
+    void run(call(1));
+    expect(events.slice(0, 2)).toMatchObject([
+      { ...ids, type: "group-created" },
+      { ...ids, type: "synchronization-degraded", instances: 2 },
+    ]);
+    await finishAll();
+    await clock.advance(TTL);
+    void run(call(2));
+    await finishAll();
+    const once = ["group-created", "synchronization-degraded"];
+    expect(health()).toEqual([...once, "group-evicted", ...once]);
+
+    scope.setHealth("healthy");
+    await clock.advance(TTL);
+    void run(call(3));
+    await finishAll();
+    expect(health().slice(5)).toEqual([
+      "synchronization-recovered",
+      "group-evicted",
+      "group-created",
+    ]);
+  });
+
   it("sums up the groups that exist and have a scope", async () => {
     const { clock, controller, finishAll, run, scopeOf } = setupShared();
     const now = () => controller.snapshot().synchronization;
@@ -669,6 +882,43 @@ describe("closing groups with a scope", () => {
     },
   );
 });
+
+// D-199, LC-007
+it.each([undefined, 2])(
+  "cancel-pending ends with a scope that never answers (global limit %s)",
+  async (globalConcurrency) => {
+    const { clock, controller, finishAll, run, scopeOf, task } = setupShared(
+      () => rate(1),
+      { globalConcurrency },
+    );
+    scopeOf("silent").onClaim = () => new Promise(() => undefined);
+    void run(call(1, "b"));
+    await settle();
+    const calls = [run(call(2, "silent")), run(call(3, "silent"))];
+    await settle();
+    let isClosed = false;
+    const closed = controller
+      .close({ mode: "cancel-pending" })
+      .then(() => (isClosed = true));
+    for (const result of await Promise.all(calls)) {
+      expect(result).toMatchObject({
+        error: { type: "cancelled", stage: "queued", reason: "shutdown" },
+      });
+    }
+    await finishAll();
+    await clock.advance(1_999);
+    expect(isClosed).toBe(false);
+    await clock.advance(1);
+    await closed;
+    expect(task.started).toEqual([1]);
+    expect(controller.snapshot()).toMatchObject({
+      state: "closed",
+      activeGroups: 0,
+      queued: 0,
+    });
+    expect(clock.pendingTimers).toBe(0);
+  },
+);
 
 const lose = (): never => {
   throw new Error("lost");
