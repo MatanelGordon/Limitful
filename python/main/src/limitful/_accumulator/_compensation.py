@@ -22,7 +22,7 @@ async def run_compensation(
     clock: Clock,
     hub: EventHub,
 ) -> None:
-    """Hand the affected items to `compensate`. Its failure is an event, nothing else."""
+    """Hand the affected items to `compensate`. Its failure never reaches a caller."""
     # The callers just answered resume first, so one that was cancelled in that
     # same instant, and so never received its entry, is counted.
     await asyncio.sleep(0)
@@ -63,3 +63,7 @@ def _report(
 ) -> None:
     if hub.has_listeners:
         hub.emit(CompensationFailed(info.controller, clock.now(), info.id, error, affected))
+    else:
+        # Nobody may be subscribed, and a lost undo must not be silent.
+        message = f"compensation for a batch of {info.controller!r} failed"
+        asyncio.get_running_loop().call_exception_handler({"message": message, "exception": error})

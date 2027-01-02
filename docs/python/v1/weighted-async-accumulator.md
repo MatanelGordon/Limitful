@@ -55,7 +55,10 @@ or a proven upper bound, never an average such as "four characters per token".
   `max_batch_size` if set, at the end of the accumulation interval, on `flush()`,
   or at shutdown, whichever comes first.
 - The item that did not fit stays first in line for the next batch; its
-  queue-wait timeout keeps running and cancellation still removes it.
+  queue-wait timeout keeps running and cancellation still removes it. As in
+  [AsyncAccumulator](./async-accumulator.md#how-it-behaves), the interval runs
+  only while a batch slot is free: after every slot was busy, the queue leaves
+  as soon as one frees.
 - An item heavier than `max_batch_weight` on its own: `over_max="reject"` fails
   that submission with `OverweightItemError`; `over_max="run-alone"` runs it in a
   batch of one (D-051).

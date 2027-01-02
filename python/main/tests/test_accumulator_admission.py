@@ -1,6 +1,7 @@
 """The bounded queue in front of the batches: overflow, waiting, and stage timeouts."""
 
 import asyncio
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from limitful import (
     JobFinished,
     JobQueued,
     JobRejected,
+    LimitfulWarning,
     QueueFullError,
     TimedOutError,
     UnboundedWait,
@@ -279,6 +281,28 @@ async def test_pre_admission_timeout_fails_a_waiting_caller(
     assert clock.pending_timers == 0
 
 
+# QA-015: the pre-admission stage ends at admission
+async def test_an_admitted_waiter_leaves_the_pre_admission_stage(
+    kind: Kind, clock: ManualClock
+) -> None:
+    batch = Batch(gated=True)
+    async with make(
+        kind,
+        batch,
+        clock=clock,
+        size=1,
+        max_queued=1,
+        overflow=Wait(max_waiting=5),
+        pre_admission_timeout=1.0,
+    ) as acc:
+        tasks = await start(acc, "a", "b", "c")
+        await batch.release()  # b runs, c is admitted
+        await clock.advance(5.0)
+        assert not tasks[2].done()
+        await batch.open()
+        assert tasks[2].result() == "C"
+
+
 # QA-015: the queue-wait clock starts at admission, not while the caller waits outside
 async def test_the_stages_do_not_overlap(kind: Kind, clock: ManualClock) -> None:
     batch = Batch(gated=True)
@@ -312,7 +336,7 @@ async def test_expiry_and_claim_together_resolve_once(
     kind: Kind, clock: ManualClock, recorder: EventRecorder
 ) -> None:
     batch = Batch(gated=True)
-    async with make(kind, batch, clock=clock, size=1, queue_wait_timeout=1.0) as acc:
+    async with make(kind, batch, clock=clock, size=1, interval=0.5, queue_wait_timeout=1.0) as acc:
         acc.subscribe(recorder)
         tasks = await start(acc, "a", "b")
 
@@ -379,9 +403,12 @@ async def test_admission_after_a_cancellation_keeps_the_window(
     kind: Kind, clock: ManualClock
 ) -> None:
     batch = Batch()
-    async with make(
-        kind, batch, clock=clock, size=3, max_queued=2, overflow=Wait(max_waiting=5)
-    ) as acc:
+    # Only a queue smaller than the batch can be full while its batch still has room. That
+    # warns where the size bound counts items, which the weighted double does not set.
+    warned = pytest.warns(LimitfulWarning) if kind == "plain" else nullcontext()
+    with warned:
+        acc = make(kind, batch, clock=clock, size=3, max_queued=2, overflow=Wait(max_waiting=5))
+    async with acc:
         tasks = await start(acc, "a", "b", "c")
         await clock.advance(0.5)
         tasks[0].cancel()

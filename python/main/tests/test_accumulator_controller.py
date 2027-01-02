@@ -482,7 +482,7 @@ async def test_eager_task_factory_does_not_change_behaviour(kind: Kind, clock: M
     if sys.version_info >= (3, 12):
         loop.set_task_factory(asyncio.eager_task_factory)
     batch = Batch(gated=True)
-    acc = make(kind, batch, clock=clock, size=1, queue_wait_timeout=1.0)
+    acc = make(kind, batch, clock=clock, size=1, interval=0.5, queue_wait_timeout=1.0)
     closing: list[asyncio.Task[None]] = []
 
     def close_on_start(event: LimitfulEvent) -> None:
@@ -541,7 +541,13 @@ async def test_a_batch_nobody_waits_for_is_never_called(kind: Kind, clock: Manua
 
     batch = Batch()
     async with make(
-        kind, batch, clock=clock, size=1, controller=Stubborn(), queue_wait_timeout=1.0
+        kind,
+        batch,
+        clock=clock,
+        size=1,
+        interval=0.5,
+        controller=Stubborn(),
+        queue_wait_timeout=1.0,
     ) as acc:
         tasks = await start(acc, "a")
         await clock.advance(1.0)

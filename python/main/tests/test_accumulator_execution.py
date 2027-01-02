@@ -245,3 +245,18 @@ async def test_every_item_reaches_one_outcome(
     assert loop_errors == []
     await settle()
     assert len(asyncio.all_tasks()) == 1
+
+
+# A timeout that falls due after the function returned does not overturn its result.
+async def test_a_batch_timeout_in_the_tick_the_function_returned(
+    kind: Kind, clock: ManualClock
+) -> None:
+    async def batch(items: Sequence[str]) -> list[str | Exception]:
+        # Registered before the timeout's own sleeper, so it wakes first.
+        await clock.sleep_until(1.0)
+        return [item.upper() for item in items]
+
+    async with make(kind, batch, clock=clock, size=1, batch_execution_timeout=1.0) as acc:
+        (task,) = await start(acc, "a")
+        await clock.advance(1.0)
+        assert task.result() == "A"

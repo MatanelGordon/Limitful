@@ -2,8 +2,8 @@
 
 A batch leaves the queue when a slot is free and either nothing more can join it
 or its head is due. An item becomes due when its accumulation window ends, on
-flush or drain, and when it was left behind a full batch while waiting for a
-slot (D-046). An arrival that overflows a batch starts a window of its own.
+flush or drain, and when a slot frees after none was free: what queued up behind
+running batches has already waited (D-046). A window runs only while a slot is free.
 """
 
 import asyncio
@@ -23,7 +23,7 @@ from .._events import ItemCarriedOver, JobQueued, RejectionReason
 from .._options import Reject, Wait
 from .._outcomes import mark_job_failure
 from .._resource import CloseMode
-from ._records import Batch, Delivery, DueCause, Item, failure
+from ._records import Batch, Delivery, DueCause, Flush, Item, failure
 from ._running import Running
 from ._values import AccumulatorSnapshot
 
@@ -52,7 +52,15 @@ class Engine(Running[I]):
             return delivery.value
         if delivery.from_job:
             mark_job_failure(delivery.error, source=self.name, job_id=item.job_id)
-        raise delivery.error.with_traceback(delivery.traceback)
+        error = delivery.error.with_traceback(delivery.traceback)
+        # Callers of a batch may share one exception. Raising it chains whatever this
+        # caller is handling onto it, which the next caller must not see.
+        context = error.__context__
+        try:
+            raise error
+        finally:
+            error.__context__ = context
+            del error
 
     def _prepare(self, value: I, job_id: str | None) -> Item[I]:
         """Validate a submission and run the user's key and weight functions once."""
@@ -115,6 +123,7 @@ class Engine(Running[I]):
         item.queued_at = self._clock.now()
         self._forming.push(item)
         self._counts["accepted"] += 1
+        self._join_flushes(item)
         if self._queue_wait is not None:
             self._queue_wait.add(item)
         if self._hub.has_listeners:
@@ -128,6 +137,19 @@ class Engine(Running[I]):
                     len(self._forming.queue),
                 )
             )
+
+    def _join_flushes(self, item: Item[I]) -> None:
+        """A caller that was waiting for room at a flush is now part of its barrier."""
+        for flush in self._flushes:
+            if item in flush.joining:
+                del flush.joining[item]
+                flush.barrier = item.seq
+                self._mark_due("flush")
+
+    def _leave_flushes(self, item: Item[I]) -> None:
+        """A caller that gives up its wait for room is no longer waited for."""
+        for flush in self._flushes:
+            flush.joining.pop(item, None)
 
     def _admit_waiting(self, *, due: DueCause | None) -> None:
         forming = self._forming
@@ -178,9 +200,10 @@ class Engine(Running[I]):
         self._run(batch)
 
     def _arm_window(self) -> None:
-        """The window belongs to the oldest queued item; none runs on an empty queue."""
+        """The window belongs to the oldest queued item, and runs only with a free slot."""
         head = self._forming.head()
-        if head is None or self._forming.due_cause() is not None:
+        busy = len(self._batches) >= self._settings.slots
+        if head is None or busy or self._forming.due_cause() is not None:
             self._window.cancel()
         else:
             self._window.arm(head.queued_at + self._settings.interval)
@@ -194,7 +217,9 @@ class Engine(Running[I]):
         self._pump("window")
         self._publish()
 
-    def _slot_freed(self) -> None:
+    def _slot_freed(self, *, none_was_free: bool) -> None:
+        if none_was_free and self._forming.queue:
+            self._mark_due("interval")
         self._pump("slot")
 
     # Items that leave early.
@@ -203,6 +228,7 @@ class Engine(Running[I]):
         """Take an item that has not started out of wherever it waits."""
         if item.state == "waiting":
             del self._forming.waiting[item]
+            self._leave_flushes(item)
         elif item.state == "queued":
             self._forming.remove(item)
         elif item.state == "batched" and item.batch is not None:
@@ -252,12 +278,17 @@ class Engine(Running[I]):
     # Flush and shutdown.
 
     async def flush(self) -> None:
-        """Close the current batch now and wait until everything submitted so far has run."""
+        """Close the current batch now and wait until everything submitted so far has run.
+
+        That includes callers still waiting for room: they are waited for once
+        admitted. One that is refused, times out or is cancelled before that is not.
+        """
         self._bind_loop()
-        if not self._forming.queue and not self._batches:
+        forming = self._forming
+        if not forming.queue and not forming.waiting and not self._batches:
             return
         done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        waiter = (self._seq, done)
+        waiter = Flush(self._seq, dict(forming.waiting), done)
         self._flushes.append(waiter)
         self._mark_due("flush")
         self._pump("flush")
@@ -276,6 +307,8 @@ class Engine(Running[I]):
             self._pump("shutdown")
         else:
             self._cancel_everything()
+        # Refused waiters may have been the last thing a flush waited for.
+        self._check_flushes()
         self._publish()
 
     def _escalate_close(self) -> None:
@@ -287,6 +320,7 @@ class Engine(Running[I]):
         while self._forming.waiting:
             item = self._forming.waiting.popitem(last=False)[0]
             item.state = "settled"
+            self._leave_flushes(item)
             self._disarm(item)
             self._count_rejection(item.job_id, "controller-closed")
             if not item.future.done():

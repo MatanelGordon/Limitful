@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Hashable
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, cast
 
 from .._errors import (
     ContractViolationError,
@@ -146,7 +146,7 @@ def abandon(batch: Batch[I], *, source: str) -> list[Settlement[I]]:
 
 def conclude(
     batch: Batch[I], *, source: str, keyed: bool, mismatch: Mismatch
-) -> tuple[list[Settlement[I]], JobOutcome]:
+) -> tuple[list[Settlement[I]], JobOutcome, Exception | None]:
     """Settle a batch whose function has ended; also records its compensation results."""
     sent = list(batch.sent or ())
     own = _own_deliveries(batch, sent, source=source, keyed=keyed, mismatch=mismatch)
@@ -164,7 +164,25 @@ def conclude(
         for item, delivery in zip(sent, own, strict=True)
     ]
 
-    return settlements, _batch_outcome(batch, own, override)
+    return settlements, _batch_outcome(batch, own, override), _batch_error(batch, own)
+
+
+def _violated(own: list[Delivery]) -> bool:
+    """Whether the result as a whole broke the batch function's contract."""
+    return bool(own) and all(
+        isinstance(delivery.error, ContractViolationError) and not delivery.from_job
+        for delivery in own
+    )
+
+
+def _batch_error(batch: Batch[I], own: list[Delivery]) -> Exception | None:
+    """The failure of the batch function itself. Being cancelled is not one."""
+    if isinstance(batch.raised, asyncio.CancelledError):
+        return None
+    if batch.error is None and _violated(own):
+        # A copy: the first caller receives, and may mark, the original.
+        return outcome_copy(cast("ContractViolationError", own[0].error))
+    return batch.error
 
 
 def _batch_outcome(
@@ -179,10 +197,11 @@ def _batch_outcome(
         or isinstance(override, (asyncio.CancelledError, JobCancelledError))
     ):
         return "cancelled"
-    violated = bool(own) and all(
-        isinstance(delivery.error, ContractViolationError) and not delivery.from_job
-        for delivery in own
-    )
-    if override is not None or batch.raised is not None or batch.error is not None or violated:
+    if (
+        override is not None
+        or batch.raised is not None
+        or batch.error is not None
+        or _violated(own)
+    ):
         return "failed"
     return "succeeded"

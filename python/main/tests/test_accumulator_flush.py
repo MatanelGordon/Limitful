@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from _accumulator_helpers import KINDS, Batch, Kind, make, start
 
-from limitful import BatchStarted
+from limitful import BatchStarted, Wait
 from limitful.testing import EventRecorder, ManualClock, settle
 
 pytestmark = pytest.mark.parametrize("kind", KINDS)
@@ -202,3 +202,87 @@ async def test_flush_returns_when_the_awaited_items_are_cancelled(
         assert not flush.done()  # a caller leaving does not end the batch
         await batch.release()
         assert flush.done()
+
+
+# AA-028: the barrier covers callers that were waiting for room when flush was called
+async def test_flush_covers_a_caller_in_the_waiting_room(kind: Kind, clock: ManualClock) -> None:
+    batch = Batch(gated=True)
+    async with make(
+        kind, batch, clock=clock, size=2, max_queued=2, overflow=Wait(max_waiting=5)
+    ) as acc:
+        await start(acc, *"abcde")  # running a b, queued c d, waiting e
+        flush = asyncio.create_task(acc.flush())
+        await settle()
+        await batch.release()
+        await batch.release()
+        assert batch.calls == [["a", "b"], ["c", "d"], ["e"]]  # e leaves without a window
+        assert not flush.done()
+        await batch.release()
+        assert flush.done()
+
+
+async def test_flush_does_not_wait_for_a_later_caller_in_the_waiting_room(
+    kind: Kind, clock: ManualClock
+) -> None:
+    batch = Batch(gated=True)
+    async with make(
+        kind, batch, clock=clock, size=1, max_queued=1, overflow=Wait(max_waiting=5)
+    ) as acc:
+        await start(acc, *"abc")
+        flush = asyncio.create_task(acc.flush())
+        await settle()
+        (later,) = await start(acc, "d")
+        await batch.release()
+        await batch.release()
+        await batch.release()
+        assert flush.done()
+        assert not later.done()
+        await batch.open()
+
+
+@pytest.mark.parametrize("how", ["cancelled", "pre-admission-timeout"])
+async def test_a_waiting_caller_that_gives_up_leaves_the_flush(
+    kind: Kind, how: str, clock: ManualClock
+) -> None:
+    batch = Batch(gated=True)
+    options: dict[str, Any] = {}
+    if how == "pre-admission-timeout":
+        options["pre_admission_timeout"] = 1.0
+    async with make(
+        kind,
+        batch,
+        clock=clock,
+        size=1,
+        max_queued=1,
+        overflow=Wait(max_waiting=5),
+        **options,
+    ) as acc:
+        tasks = await start(acc, *"abc")
+        flush = asyncio.create_task(acc.flush())
+        await settle()
+        if how == "cancelled":
+            tasks[2].cancel()
+        await clock.advance(1.0)
+        await batch.release()
+        assert not flush.done()
+        await batch.release()
+        assert flush.done()
+        assert batch.calls == [["a"], ["b"]]
+
+
+async def test_flush_before_close_serves_the_waiting_room(kind: Kind, clock: ManualClock) -> None:
+    batch = Batch(gated=True)
+    async with make(
+        kind, batch, clock=clock, size=1, max_queued=1, overflow=Wait(max_waiting=5)
+    ) as acc:
+        tasks = await start(acc, *"abc")
+
+        async def flush_and_close() -> None:
+            await acc.flush()
+            await acc.aclose()
+
+        closing = asyncio.create_task(flush_and_close())
+        await settle()
+        await batch.open()
+        await closing
+        assert [task.result() for task in tasks] == ["A", "B", "C"]

@@ -8,6 +8,7 @@ import pytest
 from _accumulator_helpers import KINDS, Batch, Kind, failure_of, make, start
 
 from limitful import (
+    AsyncAccumulator,
     BatchFinished,
     BatchStarted,
     Compensation,
@@ -19,6 +20,7 @@ from limitful import (
     StateChanged,
     TimedOutError,
     Wait,
+    WeightedAsyncAccumulator,
     current_job,
 )
 from limitful._options import reset_current_job, set_current_job
@@ -255,10 +257,23 @@ async def test_cancelling_aclose_does_not_stop_the_shutdown(kind: Kind, clock: M
 
 
 async def test_leaving_the_block_on_an_error_still_drains(kind: Kind, clock: ManualClock) -> None:
+    # The library's own classes: what `make` returns cancels when its block fails.
     batch = Batch()
+    own: AsyncAccumulator[str, str] = (
+        AsyncAccumulator(batch, max_batch_size=5, accumulation_interval=1.0, clock=clock)
+        if kind == "plain"
+        else WeightedAsyncAccumulator(
+            batch,
+            weight=lambda _item: 1,
+            max_batch_weight=5,
+            over_max="reject",
+            accumulation_interval=1.0,
+            clock=clock,
+        )
+    )
     tasks: list[asyncio.Task[str]] = []
     with pytest.raises(KeyError):
-        async with make(kind, batch, clock=clock, size=5) as acc:
+        async with own as acc:
             tasks = await start(acc, "a")
             raise KeyError("boom")
     assert tasks[0].result() == "A"
@@ -339,7 +354,7 @@ async def test_library_outcomes_are_not_shared_between_callers(
         options["batch_execution_timeout"] = 1.0
     if cause == "queue-wait":
         options["queue_wait_timeout"] = 1.0
-    acc = make(kind, batch, clock=clock, size=2, **options)
+    acc = make(kind, batch, clock=clock, size=2, interval=0.5, **options)
     tasks = await start(acc, "a", "b", "c", "d")
     if cause == "cancel-pending":
         await acc.aclose(mode="cancel-pending")
@@ -385,3 +400,29 @@ async def test_a_batch_whose_callers_all_cancel_is_never_called(
     assert recorder.of_type(BatchStarted) == []
     assert [event.outcome for event in recorder.of_type(JobFinished)] == ["cancelled"] * 2
     assert clock.pending_timers == 0
+
+
+# INV-10: a cancel-pending close cannot overturn a result the function has already returned
+async def test_cancel_pending_in_the_tick_the_function_returned(
+    kind: Kind, clock: ManualClock
+) -> None:
+    closing: list[asyncio.Task[None]] = []
+
+    async def batch(items: Sequence[str]) -> list[str | Exception]:
+        closing.append(asyncio.create_task(acc.aclose(mode="cancel-pending")))
+        return [item.upper() for item in items]
+
+    acc = make(kind, batch, clock=clock, size=1)
+    (task,) = await start(acc, "a")
+    await asyncio.gather(*closing)
+    assert task.result() == "A"
+
+
+# The helper's classes: a failed assertion must fail, not hang on a gate nobody opens.
+async def test_a_failed_test_block_leaves_at_once(kind: Kind, clock: ManualClock) -> None:
+    batch = Batch(gated=True)
+    with pytest.raises(AssertionError):
+        async with make(kind, batch, clock=clock, size=1) as acc:
+            await start(acc, "a", "b")
+            raise AssertionError
+    assert batch.calls == [["a"]]

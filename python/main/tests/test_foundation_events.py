@@ -63,7 +63,7 @@ SAMPLES: list[tuple[LimitfulEvent, tuple[str, ...]]] = [
     (GroupEvicted("s", 1.0, "g", 0, 30.0), ("group", "active_groups", "idle_for")),
     (GroupCapacityReached("s", 1.0, "g", 5), ("group", "active_groups")),
     (BatchStarted("s", 1.0, "b", 3, None, "size"), ("batch_id", "size", "weight", "reason")),
-    (BatchFinished("s", 1.0, "b", "succeeded", 0.1), ("batch_id", "outcome", "duration")),
+    (BatchFinished("s", 1.0, "b", "succeeded", 0.1), ("batch_id", "outcome", "duration", "error")),
     (ItemCarriedOver("s", 1.0, 4, 7), ("weight", "batch_weight")),
     (CompensationFailed("s", 1.0, "b", ERROR, ("item",)), ("batch_id", "error", "affected")),
     (

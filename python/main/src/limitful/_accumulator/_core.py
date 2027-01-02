@@ -13,7 +13,7 @@ from .._resource import Resource
 from .._time import Clock
 from ._correlate import Mismatch
 from ._forming import Forming
-from ._records import Batch, Delivery, Item
+from ._records import Batch, Delivery, Flush, Item
 from ._timers import Deadlines, Timer
 from ._values import AbandonReason, Totals
 
@@ -64,7 +64,7 @@ class Core(Resource, Generic[I]):
         # Timer and compensation tasks, held until they end.
         self._tasks: set[asyncio.Task[None]] = set()
         self._counts: Counter[str] = Counter()
-        self._flushes: list[tuple[int, asyncio.Future[None]]] = []
+        self._flushes: list[Flush[I]] = []
         self._drained: asyncio.Event | None = None
         self._records: deque[LimitfulEvent] = deque()
         self._publishing = False
@@ -97,7 +97,7 @@ class Core(Resource, Generic[I]):
     def _pre_admission_expired(self, items: list[Item[I]]) -> None:
         raise NotImplementedError
 
-    def _slot_freed(self) -> None:
+    def _slot_freed(self, *, none_was_free: bool) -> None:
         raise NotImplementedError
 
     # Tasks.
@@ -201,12 +201,12 @@ class Core(Resource, Generic[I]):
         if head is not None:
             oldest.append(head.seq)
         first_pending = min(oldest, default=None)
-        waiting: list[tuple[int, asyncio.Future[None]]] = []
-        for barrier, done in self._flushes:
-            if first_pending is not None and first_pending <= barrier:
-                waiting.append((barrier, done))
-            elif not done.done():
-                done.set_result(None)
+        waiting: list[Flush[I]] = []
+        for flush in self._flushes:
+            if flush.joining or (first_pending is not None and first_pending <= flush.barrier):
+                waiting.append(flush)
+            elif not flush.done.done():
+                flush.done.set_result(None)
         self._flushes = waiting
 
     def _busy(self) -> bool:

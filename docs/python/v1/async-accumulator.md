@@ -49,17 +49,32 @@ its exception raised.
   `flush()`, or at shutdown ([D-131](../../decisions.md#d-131-batches-flush-on-size-weight-interval-manual-request-or-shutdown)).
 - Exactly one batch-function call per batch (D-040). It runs as soon as a batch
   slot is free; up to `max_concurrent_batches` run at once.
+- The interval runs only while a batch slot is free. When every slot was busy
+  and one frees, what is queued leaves at once, whether it was left behind a
+  full batch or arrived meanwhile: it has already waited (D-046). An item that
+  arrives while a slot is free gets the whole interval.
+- `flush()` closes the current batch and waits for everything submitted so far,
+  including callers still waiting for room under `overflow=Wait(...)`. Such a
+  caller is waited for once it is admitted; if it is refused, times out, or is
+  cancelled first, the flush no longer waits for it.
 - Wrong result count in positional mode fails the whole batch with
   `ContractViolationError`, unless `mismatch="fail-missing"` maps the returned
   prefix and fails only the rest ([D-181](../../decisions.md#d-181-batch-correlation-mismatches-fail-the-whole-batch-by-default)).
 - A batch function that raises fails every item in that batch with that
-  exception (D-045).
+  exception (D-045). `BatchFinished.error` carries it (or the contract violation)
+  even when every caller has already left; if nobody is subscribed and no caller
+  received it, it goes to the loop's exception handler.
 - A queued item that times out or is cancelled is removed and never joins a
   batch (INV-7). Once its batch is running, an item's own cancellation or
   timeout settles that caller only; it never cancels the shared batch (D-187).
 - An optional `controller` gates each batch call as one job (D-180); an
   optional `compensate` runs once per affected batch (D-188). Never combine
   `controller=` with a retrying batch function: see [Composition](#composition).
+- A setup that runs but cannot do what it says warns with `LimitfulWarning` at
+  the constructor call: `max_queued` below `max_batch_size` (a batch can never
+  fill; note that the default is 1024), and `queue_wait_timeout` not longer than
+  `accumulation_interval` (a batch that does not fill times out instead of
+  running).
 
 Full contract: [AsyncAccumulator](../../utilities/async-accumulator.md).
 
@@ -291,10 +306,12 @@ asyncio.run(main())
 | `result` | The batch's entry for this item; the batch's exception when it raised, was cancelled, or returned no entry |
 
 Compensation must be safe when nothing happened: a failed batch may or may not
-have done its work. A compensation failure only emits `CompensationFailed`,
-whose `error` is what `compensate` raised and whose `affected` is a tuple of
-the affected items it was given. It is never retried and never changes an
-outcome a caller already received. Wrap `compensate` in `limitful.retry(...)`
+have done its work. A compensation failure emits `CompensationFailed`, whose
+`error` is what `compensate` raised and whose `affected` is a tuple of the
+affected items it was given; with no subscriber, the error goes to the loop's
+exception handler instead. It is never retried and never changes an outcome a
+caller already received. `compensate` must be an `async def` function (or an
+object with an async `__call__`): a plain one is refused at construction. Wrap `compensate` in `limitful.retry(...)`
 yourself if it should retry.
 
 ## Options and defaults
@@ -588,16 +605,19 @@ async def test_partial_batch_flushes_when_the_window_ends() -> None:
     ) as acc:
         first = [asyncio.create_task(acc.submit(x)) for x in ("a", "b", "c", "d")]
         await settle()
-        assert calls == [["a", "b", "c"]]  # closed by size
-
-        await clock.advance(0.499)
-        assert calls == [["a", "b", "c"]]  # "d" is still accumulating
-        await clock.advance(0.001)
+        # closed by size; "d" had to wait for the slot, so it left as soon as it freed
+        assert calls == [["a", "b", "c"], ["d"]]
         assert await asyncio.gather(*first) == ["A", "B", "C", "D"]
-        assert calls == [["a", "b", "c"], ["d"]]  # closed by the interval
+
+        later = asyncio.create_task(acc.submit("e"))  # the slot is free
+        await settle()
+        await clock.advance(0.499)
+        assert len(calls) == 2  # "e" is still accumulating
+        await clock.advance(0.001)
+        assert await later == "E"  # closed by the interval
 
         await acc.flush()  # empty flush is a no-op
-        assert len(calls) == 2
+        assert len(calls) == 3
 
 
 async def test_keyed_results_follow_the_key_not_the_order() -> None:

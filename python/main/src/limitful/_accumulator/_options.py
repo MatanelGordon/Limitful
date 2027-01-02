@@ -1,11 +1,17 @@
 """Validating the constructor arguments into `Settings`."""
 
 import inspect
+import sys
+import typing
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from functools import partial
+from pathlib import Path
+from types import FrameType
 from typing import Any, Generic, Literal, TypedDict, TypeVar, cast
 
+from .._errors import LimitfulWarning
 from .._options import Overflow, Reject, UnboundedWait, Wait, require_int
 from .._protocols import Controller
 from .._time import Clock, duration_seconds, optional_seconds
@@ -15,6 +21,9 @@ from ._values import Compensation
 
 I = TypeVar("I")  # noqa: E741  # the name the docs and the type stub use for the item type
 T = TypeVar("T")
+
+# The module of the two constructors, whose frames a warning must skip.
+_PUBLIC = str(Path(__file__).with_name("_public.py"))
 
 Duration = float | timedelta
 OverMax = Literal["reject", "run-alone"]
@@ -48,6 +57,17 @@ def _require_plain(value: object, name: str) -> None:
         raise TypeError(f"{name} must be a plain function, not an async one")
 
 
+def _require_async(value: object, name: str) -> None:
+    _require_callable(value, name)
+    hook = value
+    while isinstance(hook, partial):
+        hook = cast("partial[object]", hook).func
+    # An object is as async as its class's `__call__`.
+    call = getattr(type(hook), "__call__", None)  # noqa: B004  # not a test of callability
+    if not (inspect.iscoroutinefunction(hook) or inspect.iscoroutinefunction(call)):
+        raise TypeError(f"{name} must be an async function, got {_task_name(value)}")
+
+
 def _task_name(batch: object) -> str:
     while isinstance(batch, partial):
         batch = batch.func
@@ -78,7 +98,7 @@ def build_settings(
     if key is not None:
         _require_plain(key, "key")
     if compensate is not None:
-        _require_callable(compensate, "compensate")
+        _require_async(compensate, "compensate")
     if controller is not None and not callable(getattr(controller, "run", None)):
         raise TypeError(f"controller must have a run method, got {type(controller).__name__}")
     if mismatch not in ("fail-batch", "fail-missing"):
@@ -113,6 +133,34 @@ def build_settings(
         compensate=compensate,
         controller=controller,
     )
+
+
+def warn_if_senseless(settings: Settings, max_batch_size: int | None) -> None:
+    """Warn about a setup that runs but cannot do what it says (D-266's convention)."""
+    if max_batch_size is not None and settings.max_queued < max_batch_size:
+        _warn(
+            f"max_queued ({settings.max_queued}) is below max_batch_size ({max_batch_size}), "
+            f"so a batch can never fill: raise max_queued to at least {max_batch_size}"
+        )
+    waited = settings.queue_wait_timeout
+    if waited is not None and waited <= settings.interval:
+        _warn(
+            f"queue_wait_timeout ({waited:g}s) is not longer than accumulation_interval "
+            f"({settings.interval:g}s), so a batch that does not fill times out instead of "
+            "running: raise queue_wait_timeout above accumulation_interval"
+        )
+
+
+def _warn(message: str) -> None:
+    """Warn at the line that called the constructor."""
+    # Counted, not fixed: `Class[I, T](...)` puts a frame of `typing` in between.
+    internal = {__file__, typing.__file__, _PUBLIC}
+    level = 1
+    frame: FrameType | None = sys._getframe()  # pyright: ignore[reportPrivateUsage]
+    while frame is not None and frame.f_code.co_filename in internal:
+        frame = frame.f_back
+        level += 1
+    warnings.warn(message, LimitfulWarning, stacklevel=level)
 
 
 def check_weighting(weight: Callable[[Any], int], max_batch_weight: int, over_max: OverMax) -> None:

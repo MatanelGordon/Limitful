@@ -67,7 +67,7 @@ is `GroupResolutionError` (your `configure_group` raised).
 | `AdaptivePolicyFailed` | adaptive controllers | `error` (your policy raised), `effective` (the limit kept) |
 | `CreditsSpent` | throughput | `job_id`, `cost`, `remaining` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | dynamic groups | `group`, `active_groups`; `idle_for` on eviction |
-| `BatchStarted`, `BatchFinished`, `ItemCarriedOver` | accumulators | `batch_id`, `size`, `weight`, `reason`, `outcome`, ... |
+| `BatchStarted`, `BatchFinished`, `ItemCarriedOver` | accumulators | `batch_id`, `size`, `weight`, `reason`, `outcome`, ...; `BatchFinished.error` (what the batch function raised, or its contract violation, else `None`) |
 | `CompensationFailed` | accumulators | `batch_id`, `error`, `affected` (a tuple of the [affected items](./async-accumulator.md#compensate-a-batch-whose-callers-gave-up)) |
 | `AttemptFailed`, `RetryFinished` | retry | `attempt`, `error`, `classified_as`, `next_delay`; `outcome` |
 | `ProbeRefreshed`, `ProbeFailed` | probes | `generation`, `duration`; `error`, `consecutive_failures` |
