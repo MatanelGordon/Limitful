@@ -1020,7 +1020,7 @@ constructors; two retry-delay controls and four `LoopThread` controls added).
   start says why, PY-010 § Decision and § Consequences record it, the README
   utility map, naming table, and Siblings cells read
   `@limitful.retry(attempts=3, delay=0.2)`, and the retry-delay default is a
-  row in [Owner decisions needed](./decisions.md#owner-decisions-needed)
+  row in [Owner decisions needed](./decisions.md#owner-decisions)
   beside `max_queued`. The Go author should update the Go README's Python
   column, which still shows `@limitful.retry(attempts=3)`.
 

@@ -2,6 +2,16 @@
 
 from importlib import metadata as _metadata
 
+from ._adaptive import (
+    AdaptiveCapacityPolicy,
+    AdaptiveSample,
+    CapacityProposal,
+    DefaultOverclockPolicy,
+    Keep,
+    Nominal,
+    SetCapacity,
+    adaptive_policy,
+)
 from ._errors import (
     AlreadyQueuedError,
     ContractViolationError,
@@ -70,6 +80,13 @@ from ._options import (
 from ._outcomes import Err, Ok, capture
 from ._probe import Probe, ProbeScheduler, ProbeSnapshot, ProbeValue
 from ._protocols import Controller
+from ._retry import (
+    DeferredRetryQueue,
+    RetryContext,
+    RetryPolicy,
+    exponential_backoff,
+    retry,
+)
 from ._time import Clock
 
 try:
@@ -78,12 +95,15 @@ except _metadata.PackageNotFoundError:  # pragma: no cover  # a source tree that
     __version__ = "0.0.0"
 
 __all__ = [
+    "AdaptiveCapacityPolicy",
     "AdaptivePolicyFailed",
+    "AdaptiveSample",
     "AlreadyQueuedError",
     "AttemptFailed",
     "BatchFinished",
     "BatchStarted",
     "CallCoalesced",
+    "CapacityProposal",
     "Clock",
     "CompensationFailed",
     "ContractViolationError",
@@ -91,6 +111,8 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
+    "DefaultOverclockPolicy",
+    "DeferredRetryQueue",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
@@ -108,10 +130,12 @@ __all__ = [
     "JobQueued",
     "JobRejected",
     "JobStarted",
+    "Keep",
     "LimitfulError",
     "LimitfulEvent",
     "LimitfulWarning",
     "ManualQuota",
+    "Nominal",
     "Ok",
     "OutcomeClass",
     "OverweightItemError",
@@ -128,9 +152,12 @@ __all__ = [
     "Reject",
     "RejectedError",
     "ResetQuota",
+    "RetryContext",
     "RetryEvent",
     "RetryExhaustedError",
     "RetryFinished",
+    "RetryPolicy",
+    "SetCapacity",
     "SlidingWindow",
     "StartEstimate",
     "StateChanged",
@@ -144,6 +171,9 @@ __all__ = [
     "UnmatchedGroupError",
     "Wait",
     "WaitingRoomFullError",
+    "adaptive_policy",
     "capture",
     "current_job",
+    "exponential_backoff",
+    "retry",
 ]

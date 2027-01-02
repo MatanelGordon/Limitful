@@ -2427,7 +2427,8 @@ A move to anyio, whose cancel scopes would be the primitive instead (same shape)
 > first `aclose`. A drain without one waits without limit; when a set period
 > ends, queued jobs fail and running jobs are cancelled. Cancel-pending fails
 > queued jobs at once and gives running jobs the period, or cancels them at
-> once when there is none. `aclose` returns when every job has really ended.
+> once when there is none. Callers of cancelled jobs hear at once, while
+> `aclose` returns only when every job has really ended.
 > A `slot()` block cannot be cancelled by the controller, so shutdown waits
 > for it. Accumulators, `DeferredRetryQueue`, and `Probe` have no such option.
 
@@ -4485,6 +4486,8 @@ are defined exactly:
   fires in the same call if it falls inside the window, and every sleeper sees
   `now()` equal to its own deadline. Finally `now()` becomes the target and the
   loop settles once more.
+- `clock.pending_timers` is the number of sleepers not yet woken, used to
+  assert that nothing left a timer armed.
 
 ### Why
 

@@ -23,6 +23,8 @@ asyncio_default_fixture_loop_scope = "function"
 xfail_strict = true
 addopts = ["--strict-markers", "--strict-config", "-ra"]
 filterwarnings = ["error"]
+# No test here waits on real time. If one ever hangs, this prints every stack instead of a silent stall.
+faulthandler_timeout = 120
 markers = [
     "redis: needs a real Redis server; set LIMITFUL_TEST_REDIS_URL to run it",
 ]

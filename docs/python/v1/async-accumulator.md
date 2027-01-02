@@ -219,8 +219,8 @@ asyncio.run(main())
 
 A caller can stop waiting after its batch has started: its own cancellation,
 `item_execution_timeout`, `batch_execution_timeout`, or cancel-pending
-shutdown. The batch function keeps running (D-187), so the seat it holds for
-that caller may really be held. `compensate` runs **once per affected batch**,
+shutdown. Except under cancel-pending shutdown, which cancels the batch, the
+batch function keeps running (D-187). Either way the seat may really be held. `compensate` runs **once per affected batch**,
 after the batch function finally returns or raises, and receives **only the
 affected items**. An item whose caller received its result is never in
 `affected`, so releasing every hold in it cannot undo another caller's success.
@@ -291,9 +291,11 @@ asyncio.run(main())
 | `result` | The batch's entry for this item; the batch's exception when it raised, was cancelled, or returned no entry |
 
 Compensation must be safe when nothing happened: a failed batch may or may not
-have done its work. A compensation failure only emits `CompensationFailed`; it
-is never retried and never changes an outcome a caller already received.
-Wrap `compensate` in `limitful.retry(...)` yourself if it should retry.
+have done its work. A compensation failure only emits `CompensationFailed`,
+whose `error` is what `compensate` raised and whose `affected` is a tuple of
+the affected items it was given. It is never retried and never changes an
+outcome a caller already received. Wrap `compensate` in `limitful.retry(...)`
+yourself if it should retry.
 
 ## Options and defaults
 

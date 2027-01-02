@@ -29,6 +29,7 @@ from limitful._options import (
     DEFAULT_CHILD_MAX_QUEUED,
     DEFAULT_MAX_QUEUED,
     ParsedJobOptions,
+    clear_current_job,
     parse_job_options,
     require_int,
     reset_current_job,
@@ -133,7 +134,7 @@ def _parse(options: JobOptions, *, allow_cost: bool = True) -> ParsedJobOptions:
     return parse_job_options(options, method="run", allow_cost=allow_cost, source="api")
 
 
-# JO-002: every JobOptions field is independently optional (parsing level).
+# JO-002 (helper only): every JobOptions field is independently optional (parsing level).
 @pytest.mark.parametrize(
     ("options", "expected"),
     [
@@ -186,9 +187,12 @@ def test_an_unknown_keyword_is_a_type_error_with_the_documented_message() -> Non
     assert not isinstance(info.value, InvalidJobOptionsError)
 
 
-def test_the_message_names_the_method() -> None:
-    with pytest.raises(TypeError, match=r"^slot\(\) got an unexpected keyword 'nope'"):
-        parse_job_options({"nope": 1}, method="slot", allow_cost=True, source="api")
+@pytest.mark.parametrize("method", ["slot", "can_start_now", "estimated_start_at"])
+def test_only_run_is_told_to_bind_arguments(method: str) -> None:
+    with pytest.raises(TypeError) as info:
+        parse_job_options({"nope": 1}, method=method, allow_cost=True, source="api")
+
+    assert str(info.value) == f"{method}() got an unexpected keyword 'nope'"
 
 
 def test_an_unknown_keyword_wins_over_a_bad_value() -> None:
@@ -196,14 +200,14 @@ def test_an_unknown_keyword_wins_over_a_bad_value() -> None:
         parse_job_options({"cost": 0, "expand": 1}, method="run", allow_cost=True, source="api")
 
 
-# JO-006: zero, negative, non-finite and non-integral cost fail at submission (parsing level).
+# JO-006 (helper only): zero, negative, non-finite and non-integral cost fail at submission (parsing level).
 @pytest.mark.parametrize("cost", [0, -1, 1.5, 2.0, math.inf, math.nan, True, "1", None])
 def test_invalid_cost(cost: object) -> None:
     with pytest.raises(InvalidJobOptionsError, match="cost"):
         parse_job_options({"cost": cost}, method="run", allow_cost=True, source="api")
 
 
-# JO-008: a supplied cost is refused where it is not supported, never ignored.
+# JO-008 (helper only): a supplied cost is refused where it is not supported, never ignored.
 @pytest.mark.parametrize("cost", [1, 5])
 def test_cost_is_refused_where_unsupported(cost: int) -> None:
     with pytest.raises(InvalidJobOptionsError, match="cost") as info:
@@ -269,3 +273,15 @@ async def test_current_job_follows_the_context_into_a_task() -> None:
 
     assert seen == [info]
     assert current_job() is None
+
+
+def test_the_current_job_can_be_cleared_and_restored() -> None:
+    info = JobInfo("j-1", "task", "controller", None)
+    outer = set_current_job(info)
+
+    cleared = clear_current_job()
+    assert current_job() is None
+    reset_current_job(cleared)
+
+    assert current_job() is info
+    reset_current_job(outer)

@@ -58,35 +58,58 @@ for ten. A short burst (1,000 rows drain in 10 s) never qualifies.
 - **Sampling starts with work.** No sampler runs before the controller's first
   submission, and sampling stops while it is idle (nothing queued or running).
   While there is work, the controller samples every `evaluate_every`, builds an
-  immutable `AdaptiveSample`, calls the policy outside its locks, clamps the
-  proposal to `[sample.minimum, sample.maximum]`, and applies hysteresis,
-  dwell, and cooldown.
+  immutable `AdaptiveSample`, calls the policy outside its locks, and clamps
+  the proposal to `[sample.minimum, sample.maximum]`.
 - **The effective limit starts at the nominal value.** A policy's `nominal` of
   `None` means the ceiling. `sample.maximum` is the ceiling, the number given
-  to the controller.
-- **Down is fast, up is slow.** A custom policy's reduction applies at the
-  sample that proposes it: moving down is always allowed for safety. Moving
-  up (recovery toward nominal, or overclock above it) needs dwell: the preset's
-  `enter_after` of sustained saturation with work still queued. One busy sample
-  never overclocks. A minimum hold time between ordinary adjustments is
-  `Undecided`
+  to the controller. A `nominal` above the ceiling is clamped to it, so
+  `sample.nominal` is then the ceiling, and the `check` warning says so.
+- **Hysteresis belongs to the policy.** A reduction applies at the sample that
+  proposes it. In v1 the controller adds no dwell, hold time or cooldown of its
+  own, so a custom policy's proposal applies as clamped: it can jump to the
+  ceiling on its first sample and stay there. Only `DefaultOverclockPolicy`
+  has dwell, expiry and cooldown. A minimum hold time between ordinary
+  adjustments is `Undecided`
   ([open item](../../utilities/adaptive-capacity-policy.md#open-items)).
 - **A setup that can run but makes no sense is a warning, not an error.** The
   controller's constructor calls `policy.check(ceiling)` and reports each
   message it returns as a `LimitfulWarning`. A nominal value at or above the
   ceiling is one: it leaves no room to overclock, and the ceiling still holds.
-- A policy that raises, returns an invalid proposal, or relies on a stale
-  signal ends any overclock at once, falls back toward nominal, and emits
-  `AdaptivePolicyFailed`; jobs are never failed by it. Falling back never jumps
-  *upward*: a controller running below nominal holds its lower value for a
-  grace period whose length is `Undecided`
-  ([throughput spec](../../utilities/throughput-controller.md#adaptive-failure-behavior)).
+  For a dynamic group's child the warnings are reported when the child is
+  created, that is at the first submission for that group.
+- A policy that raises or returns an invalid proposal ends any overclock at
+  once, falls back toward nominal, and emits `AdaptivePolicyFailed`; jobs are
+  never failed by it. The preset does this for an invalid `safety` reading, and
+  for a signal that goes stale during an overclock. Falling back never jumps
+  *upward*: a controller running below nominal holds its lower value until the
+  policy next answers (the neutral
+  [failure behavior](../../utilities/throughput-controller.md#adaptive-failure-behavior)
+  leaves a grace period `Undecided`). `KeyboardInterrupt`, `SystemExit` and
+  `GeneratorExit` also lower the limit, and then propagate.
 - Outcome classes come from the controller's `classify` function; without one,
   every failure counts as `"transient-failure"`, which is neutral (D-140).
   Cancellation is never counted.
 - Classification never changes what the caller receives.
 
 Full contract: [AdaptiveCapacityPolicy](../../utilities/adaptive-capacity-policy.md).
+
+## How the preset decides
+
+These are provisional v1 defaults. The numbers are **not options**, and a later
+release may change them.
+
+| Question | `DefaultOverclockPolicy` in v1 |
+| --- | --- |
+| Is a sample saturated? | Work is queued and at least 0.9 of the limit is in use |
+| Enter | Saturated for `enter_after`, over at least two samples; jumps to the ceiling |
+| Exit on demand | The use has stayed at or below the nominal value for `exit_after` |
+| Safety veto | A `safety` reading above 0.8 |
+| Dependency pressure | A `throttled` or `overloaded` outcome ends or blocks the overclock; the preset never goes below nominal |
+| Missed samples | Samples more than 1.5 intervals apart restart the dwell |
+| Longest overclock | Ends at the last sample that fits in `max_duration`, so it is never overrun but can end up to one interval early. A `max_duration` under one interval lasts one interval, with a warning |
+| Cooldown | `cooldown`, counted from when the overclock ended |
+
+An overclock also ends when the controller is found idle at a sampling tick.
 
 ## Recipes
 
@@ -178,7 +201,7 @@ async def main() -> None:
             def safety() -> float | None:
                 current = lag.current()
                 if current is None or not current.is_fresh:
-                    return None  # no fresh signal: the controller falls back to nominal
+                    return None  # no fresh signal: nominal, reported if it ends an overclock
                 return min(1.0, current.value / 10.0)  # 1.0 = maximum pressure
 
             writes = ThroughputController(
@@ -246,12 +269,12 @@ asyncio.run(main())
 | Name | Where | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | `adaptive` | `RateController`, `ThroughputController`, `GroupConfig` | `AdaptiveCapacityPolicy \| None` | `None` (off) | The policy. The controller's `concurrency` or `limit` is then the hard ceiling |
-| `classify` | `RateController`, `ThroughputController`, `GroupConfig` | `Callable[[Exception], OutcomeClass] \| None` | `None`: failures are `"transient-failure"` | Feeds `sample.outcomes`. On a dynamic group, set it on the same `GroupConfig` as `adaptive`: each child samples and classifies only its own outcomes |
+| `classify` | `RateController`, `ThroughputController`, `GroupConfig` | `Callable[[Exception], OutcomeClass] \| None` | `None`: failures are `"transient-failure"` | A plain function (an async one is a `TypeError`, as for `fn` below). Feeds `sample.outcomes`. On a dynamic group, set it on the same `GroupConfig` as `adaptive`: each child samples and classifies only its own outcomes |
 | `adaptive_policy(fn, *, initial, nominal=None, evaluate_every=1.0)` | helper | — | `nominal=None`: the ceiling | Builds a policy from a pure function |
 | `DefaultOverclockPolicy.nominal` | preset | `int` | **required** | The normal value, where the controller starts; it may overclock from here to the ceiling |
 | `enter_after`, `exit_after` | preset | `float \| timedelta` | **required** | Distinct entry and exit dwell (hysteresis) |
-| `max_duration`, `cooldown` | preset | `float \| timedelta` | **required** | Longest overclock, then rest |
-| `safety` | preset | `Callable[[], float \| None] \| None` | `None` | 0..1 pressure; `None` from the callable means stale, which ends overclock |
+| `max_duration`, `cooldown` | preset | `float \| timedelta` | **required** | Longest overclock, checked at each sample, then rest |
+| `safety` | preset | `Callable[[], float \| None] \| None` | `None` | A plain function returning 0..1 pressure, or `None` when stale. Above 0.8 vetoes; `None` during an overclock, or any other value, is a policy failure |
 | `evaluate_every` | both | `float \| timedelta` | `1.0` (mirrors D-174; the adaptive interval is not specified) | Sampling interval |
 | Gradual ramps, step schedules | — | — | Deferred | Jump-to-maximum only |
 | Congestion preset | — | — | Later ([D-142](../../decisions.md#d-142-adaptive-presets-are-opt-in-and-the-congestion-preset-comes-later)) | Write it as a custom policy today |
@@ -367,8 +390,8 @@ async def test_a_failing_policy_never_fails_jobs_or_jumps_upward() -> None:
 
 Cancellation carries no information about a dependency, so a cancelled job never
 reaches `classify` and never appears in `sample.outcomes` (INV-5). A
-`TimedOutError` from a stage timeout *is* an ordinary failure: classify it as
-`"overloaded"` if a slow dependency should shrink capacity.
+`TimedOutError` from a stage timeout does reach `classify`: return
+`"overloaded"` for it if a slow dependency should shrink capacity.
 
 ```python
 import httpx
@@ -467,7 +490,9 @@ asyncio.run(main())
 ```
 
 Every accepted change emits `EffectiveLimitChanged`; snapshots expose
-`effective_concurrency` (rate) or `effective_limit` (throughput).
+`effective_concurrency` (rate) or `effective_limit` (throughput). In v1 a
+refusal that changes nothing (a proposal clamped to the current limit, or a veto
+or cooldown while already at nominal) emits no event.
 
 ## Testing
 

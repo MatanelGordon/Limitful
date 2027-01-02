@@ -2,7 +2,7 @@
 
 How to use this from a utility
 ------------------------------
-A utility that runs a user function (a controller, an accumulator, retry,
+A utility that runs a user function (a controller, an accumulator,
 `Probe.refresh`) must tell `capture` which exceptions came out of that function:
 
     try:
@@ -19,23 +19,43 @@ Rules:
 - Mark in the caller's own frame, immediately before the exception propagates
   to the caller, with no `await` in between. One instance can reach several
   callers (a failed batch, a shared job), and each must stamp its own job id.
-- A nested utility has already marked; marking again replaces the provenance,
-  so the outermost submission wins.
+- A nested utility has already marked; marking again adds its stamp, and the
+  outermost submission wins.
+- `limitful.retry` is a transparent wrapper, not a submission: it marks an
+  exception only if it is neither marked already (`is_job_failure`) nor a
+  `LimitfulError`, so a `QueueFullError` from a wrapped call stays
+  `Err(QueueFullError)`.
+- A library-made outcome delivered to more than one caller (a shared job's
+  timeout or cancellation, one refused batch reaching many items, a shared read
+  cancelled at close) is a new instance per caller: use `outcome_copy`.
+  Otherwise one caller's outer controller marks the shared object and every
+  other caller's `capture` reports a false `TaskFailedError`.
+
+`capture` takes the provenance from the stamp made in the task it runs in. When
+that task made none (the submission ran in another one), it takes the last
+stamp, and drops the `job_id` if the same source also stamped a different one:
+a wrong id is worse than none.
 
 The mark is a private attribute on the exception object. It changes nothing
 else about it: type, `args`, `str`, `__cause__` and `__context__` stay as they
 were, so a plain `await` behaves as if there were no mark.
 """
 
+import asyncio
+import copy
 from collections.abc import Awaitable
 from dataclasses import dataclass
-from typing import Generic, Never, TypeVar
+from typing import Any, Generic, Never, TypeVar
+from weakref import WeakKeyDictionary
 
 from ._errors import LimitfulError, TaskFailedError
 
 T = TypeVar("T")
+E = TypeVar("E", bound=LimitfulError)
 
 _JOB_FAILURE = "_limitful_job_failure"
+# (source, job_id) of one submission an exception left.
+_Origin = tuple[str, str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +82,79 @@ class Err:
         raise self.error
 
 
+class _JobFailureMark:
+    """The submissions one exception object has left."""
+
+    __slots__ = ("_ambiguous", "_by_task", "_ids", "_last")
+
+    def __init__(
+        self,
+        ids: dict[str, str | None] | None = None,
+        ambiguous: set[str] | None = None,
+        last: _Origin = ("", None),
+    ) -> None:
+        self._ids = dict(ids or {})
+        self._ambiguous = set(ambiguous or ())
+        self._last = last
+        # Weak, so a mark on a long-lived exception keeps no finished task alive.
+        self._by_task: WeakKeyDictionary[asyncio.Task[Any], _Origin] = WeakKeyDictionary()
+
+    def add(self, origin: _Origin, task: "asyncio.Task[Any] | None") -> None:
+        source, job_id = origin
+        if self._ids.setdefault(source, job_id) != job_id:
+            self._ambiguous.add(source)
+        self._last = origin
+        if task is not None:
+            self._by_task[task] = origin
+
+    def origin(self, task: "asyncio.Task[Any] | None") -> _Origin:
+        own = None if task is None else self._by_task.get(task)
+        if own is not None:
+            return own
+        source, job_id = self._last
+        return source, None if source in self._ambiguous else job_id
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Tasks cannot be pickled or copied; the rest of the record can.
+        return (_JobFailureMark, (self._ids, self._ambiguous, self._last))
+
+
+def _current_task() -> "asyncio.Task[Any] | None":
+    try:
+        return asyncio.current_task()
+    except RuntimeError:  # no running loop
+        return None
+
+
 def mark_job_failure(error: BaseException, *, source: str, job_id: str | None) -> None:
     """Record on `error` that it left a job of `source`."""
-    # object.__setattr__ also works on frozen dataclass exceptions.
-    object.__setattr__(error, _JOB_FAILURE, (source, job_id))
+    mark = error.__dict__.get(_JOB_FAILURE)
+    if not isinstance(mark, _JobFailureMark):
+        mark = _JobFailureMark()
+        # object.__setattr__ also works on frozen dataclass exceptions.
+        object.__setattr__(error, _JOB_FAILURE, mark)
+    mark.add((source, job_id), _current_task())
+
+
+def is_job_failure(error: BaseException) -> bool:
+    """Whether some utility has recorded that `error` left one of its jobs."""
+    return isinstance(error.__dict__.get(_JOB_FAILURE), _JobFailureMark)
+
+
+def outcome_copy(error: E) -> E:
+    """A new, unmarked instance of a library outcome, for one more caller.
+
+    Same class, message, fields, provenance, notes and `__cause__`.
+    """
+    clone = copy.copy(error)
+    clone.__dict__.pop(_JOB_FAILURE, None)
+    notes = clone.__dict__.get("__notes__")
+    if notes is not None:
+        clone.__dict__["__notes__"] = list(notes)
+    # `copy` rebuilds the exception but not its chain.
+    clone.__cause__ = error.__cause__
+    clone.__suppress_context__ = error.__suppress_context__
+    return clone
 
 
 async def capture(awaitable: Awaitable[T]) -> Ok[T] | Err:
@@ -78,9 +167,10 @@ async def capture(awaitable: Awaitable[T]) -> Ok[T] | Err:
     try:
         value = await awaitable
     except Exception as error:
-        origin: tuple[str, str | None] | None = getattr(error, _JOB_FAILURE, None)
-        if origin is not None:
-            return Err(TaskFailedError(error, source=origin[0], job_id=origin[1]))
+        mark = error.__dict__.get(_JOB_FAILURE)
+        if isinstance(mark, _JobFailureMark):
+            source, job_id = mark.origin(_current_task())
+            return Err(TaskFailedError(error, source=source, job_id=job_id))
         if isinstance(error, LimitfulError):
             return Err(error)
         raise

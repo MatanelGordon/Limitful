@@ -42,7 +42,10 @@ Limitful's refusals, timeouts, and cancellations
 ## How it behaves
 
 - `attempts` counts every execution, including the first. `attempts=1` turns
-  retrying off.
+  retrying off: one execution and no delay. An eligible failure still raises
+  `RetryExhaustedError`, holding that one exception, so the caller's `except`
+  clauses do not change with the number of attempts. A failure that is not
+  eligible is raised unchanged.
 - A failure is retried when it matches `on` (default `Exception`) and
   `classify` (if given) returns a retryable class: `"throttled"`,
   `"overloaded"`, or `"transient-failure"`. `"caller-error"`, `"ignore"`, and
@@ -80,6 +83,16 @@ Limitful's refusals, timeouts, and cancellations
 - When attempts run out, `RetryExhaustedError` (an `ExceptionGroup`) carries
   every attempt's exception (D-017).
 - A first-attempt success incurs no delay and no hook.
+- The function must be async (return an awaitable). A plain `def` function is
+  called once and raises `TypeError`, with no retry and no hook, so its side
+  effect is not repeated.
+- **Each attempt runs in its own task** with a copy of the caller's context.
+  Two things follow: context variables **set** inside the function do not reach
+  the caller (or the next attempt), and `asyncio.current_task()` inside the
+  function is the attempt's task. This keeps the caller's cancellation count
+  honest: CPython 3.11 and 3.12 can leave a task marked as cancelled after a
+  `TaskGroup` in it fails while exiting, which would otherwise look like the
+  caller giving up.
 
 Full contract: [RetryDecorator](../../utilities/retry-decorator.md).
 
@@ -306,9 +319,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Pick one of the two. Stacking both multiplies attempts (3 × 3 calls), and once
-the inner batch policy is exhausted the item fails with `RetryExhaustedError`,
-which the outer `on=httpx.TransportError` no longer matches.
+Pick one of the two. Stacked, the outer policy adds nothing: an exhausted inner
+policy raises `RetryExhaustedError`, which is not retried unless a `classify`
+opts it in, and then attempts multiply (3 × 3 calls).
 
 ### Reuse one policy across functions, with variants
 
@@ -322,6 +335,11 @@ import limitful
 
 DEFAULT = limitful.retry(attempts=4, delay=0.5, on=httpx.TransportError)
 FAST_FAIL = dataclasses.replace(DEFAULT, attempts=2)  # frozen: derive, never mutate
+# Changing from a delay you chose to a backoff names both (the 0.1 s default
+# delay needs no `delay=None`).
+PATIENT = dataclasses.replace(
+    DEFAULT, delay=None, backoff=limitful.exponential_backoff(base=0.5, maximum=10.0)
+)
 
 
 async def ping(http: httpx.AsyncClient, url: str) -> int:
@@ -346,7 +364,7 @@ asyncio.run(main())
 | `backoff` | `Callable[[RetryContext], float \| timedelta] \| None` | `None` (the fixed delay) | Context-aware delay: attempt, error, elapsed, seeded `random` |
 | `on` | exception type or tuple | `Exception` | Which failures are eligible at all. It never makes a cancellation eligible |
 | `classify` | `Callable[[Exception, RetryContext], OutcomeClass] \| None` | `None`: the [default](#how-it-behaves) ([D-250](../../decisions.md#d-250-what-retry-treats-as-an-ordinary-failure)) | D-141 vocabulary; `"caller-error"`, `"ignore"`, `"success"` stop |
-| `on_event` | `Callable[[RetryEvent], object] \| None` | `None` | Receives `AttemptFailed` after each failed attempt that will be retried |
+| `on_event` | `Callable[[RetryEvent], object] \| None` | `None` | Receives `AttemptFailed` after each failed attempt (not for the always-terminal errors) and, from a `DeferredRetryQueue`, each job's `RetryFinished` |
 | `random` | `random.Random \| None` | a private `Random()` | Seed it in tests |
 | `clock` | `Clock \| None` | loop clock | Drives the delays |
 | Retry scheduling priority (D-016) | — | `Undecided`; not attachable in v1 ([PY-010](./decisions.md#py-010-what-is-the-retry-surface-and-how-does-it-compose)) | — |
@@ -425,6 +443,9 @@ asyncio.run(main())
 
 - Cancelling the caller during backoff ends retrying immediately; no attempt
   starts afterwards.
+- Cancelling the caller during an attempt cancels the attempt's task and waits
+  until it has ended. The caller then gets `CancelledError`, also when the
+  function swallowed the cancellation and returned or raised something else.
 - Cancelling while an attempt runs inside a controller follows that
   controller's rule: the caller is cancelled at once and the attempt's job
   task is cancelled ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)). The policy never retries it.
@@ -438,6 +459,10 @@ asyncio.run(main())
   [the backoff recipe](#exponential-backoff-with-jitter-for-transient-http-failures)
   does. An execution-stage timeout means the call may already have happened:
   opt it in only for a pure read or a call with an idempotency key.
+- The caller's deadline that D-250 makes terminal is your own
+  `asyncio.timeout`, which arrives as `CancelledError`. `deadline=` is a start
+  limit for one attempt and raises `TimedOutError` or
+  `DeadlineUnreachableError`.
 
 ## Composition
 
@@ -538,7 +563,7 @@ from limitful import AttemptFailed, RetryEvent
 def log_attempt(event: RetryEvent) -> None:
     if isinstance(event, AttemptFailed):
         print(
-            f"attempt {event.attempt} failed ({event.classified_as}): {event.error!r}; next in {event.next_delay}s"
+            f"attempt {event.attempt} failed ({event.classified_as}): {event.error!r}; next delay: {event.next_delay}"
         )
 
 
@@ -550,7 +575,13 @@ async def sync_ledger(account: str) -> None:
 asyncio.run(sync_ledger("acc-1"))
 ```
 
-`AttemptFailed` carries `attempt`, `error`, `classified_as`, and `next_delay`.
+`AttemptFailed` carries `attempt`, `error`, `classified_as`, and `next_delay`,
+which is `None` when no further attempt follows. `classified_as` is `"ignore"`
+for a failure that `on=` does not match or that the default leaves alone (a
+refusal, a timeout, a nested exhaustion), and `"transient-failure"` for one the
+default retries. For awaited calls, the `source` of the events and of
+`RetryExhaustedError` is `"retry"`; in a `DeferredRetryQueue` it is the queue's
+name.
 A retry policy is a value, not a resource, so it has no snapshot; a
 `DeferredRetryQueue` has one (below).
 
@@ -730,7 +761,8 @@ async def main() -> None:
 
     async with (
         httpx.AsyncClient() as http,
-        RateController(8, max_queued=500, name="hooks-api") as hooks_api,
+        # Room for every delivery the retry queue can hold, so none is refused here.
+        RateController(8, max_queued=10_000, name="hooks-api") as hooks_api,
     ):
 
         async def deliver(hook: Webhook) -> None:
@@ -776,6 +808,17 @@ asyncio.run(main())
   `JobCancelledError`, `ControllerClosedError`, or `InvalidJobOptionsError` ends
   its job at once.
 - The queue has no `graceful_shutdown_period`: its shutdown is as above.
+- Give a controller inside `fn` room for the queue's jobs. A `QueueFullError`
+  from it is a refusal, which is not retried unless a `classify` opts it in, so
+  the job would fail for good.
+- A job runs with a copy of the submitter's context, but outside any current
+  job: `current_job()` does not report the job that queued it.
+- A broken `classify` or `backoff` ends the job with
+  `Err(TaskFailedError(cause=...))` and is also reported to the loop's
+  exception handler. So is a `fn` that returns no awaitable.
+- Do not await `aclose()` from inside a job of the same queue: the queue waits
+  for its jobs, so that call waits for itself. This is a caller error and is
+  not detected.
 
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |

@@ -67,7 +67,8 @@ is `GroupResolutionError` (your `configure_group` raised).
 | `AdaptivePolicyFailed` | adaptive controllers | `error` (your policy raised), `effective` (the limit kept) |
 | `CreditsSpent` | throughput | `job_id`, `cost`, `remaining` |
 | `GroupCreated`, `GroupEvicted`, `GroupCapacityReached` | dynamic groups | `group`, `active_groups`; `idle_for` on eviction |
-| `BatchStarted`, `BatchFinished`, `ItemCarriedOver`, `CompensationFailed` | accumulators | `batch_id`, `size`, `weight`, `reason`, `outcome`, ... |
+| `BatchStarted`, `BatchFinished`, `ItemCarriedOver` | accumulators | `batch_id`, `size`, `weight`, `reason`, `outcome`, ... |
+| `CompensationFailed` | accumulators | `batch_id`, `error`, `affected` (a tuple of the [affected items](./async-accumulator.md#compensate-a-batch-whose-callers-gave-up)) |
 | `AttemptFailed`, `RetryFinished` | retry | `attempt`, `error`, `classified_as`, `next_delay`; `outcome` |
 | `ProbeRefreshed`, `ProbeFailed` | probes | `generation`, `duration`; `error`, `consecutive_failures` |
 | `SynchronizationDegraded`, `SynchronizationRecovered`, `PeerEvicted` | providers | `scope`, `reason`, `live_instances`; `degraded_for`; `instance_id`, `live_instances` (each controller's local share is in its own snapshot) |
@@ -280,6 +281,7 @@ context manager that copies its targets' frozen snapshots **on the event loop**
 every `every` seconds and publishes them as one immutable tuple; a scrape only
 reads that reference. Register it after entering it, and on the way out stop
 the HTTP server and unregister the collector **before** its targets close.
+The `SIGTERM` handler below is the application's own ([Shutting down on a signal](./controller.md#shutting-down-on-a-signal)).
 
 ```python
 import asyncio

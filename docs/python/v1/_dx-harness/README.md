@@ -40,10 +40,12 @@ coroutine object or job kwargs passed to `run`, a public `GroupConfig(...)`
 instead of `GroupConfig.rate`/`.throughput`, either of those without
 `max_queued`, a retry with both `delay` and `backoff`, a wrapper with both
 `deduplicate_by` and `share_job_by`, `graceful_shutdown_period` anywhere but a
-controller's constructor, a `maximum` on an adaptive policy, misuse of
+controller's constructor, a `maximum` on an adaptive policy or a policy without
+`nominal` or `check`, misuse of
 `limitful.sync.LoopThread`, `map` on a throughput controller without
 `max_pending`, an unchecked `None` from `estimated_start_at()`, ...). Every
-line marked `# expect-error` must fail strict Pyright and no other line may.
+line marked `# expect-error` (56 today) must fail strict Pyright and no other
+line may.
 Unmarked lines prove the opposite: a controller or a static group without
 `max_queued` (D-240) and `limitful.retry()` with no arguments (D-249) must be
 accepted. The file is type-checked on its own, outside the

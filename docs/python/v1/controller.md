@@ -431,10 +431,15 @@ with the key does not submit another job: it attaches to that one.
 | Outcome | Every attached caller gets the same one: the value, the job's exception, or the library outcome (a queue-wait timeout, a shutdown) |
 | Caching | None. Once the outcome is delivered, the next call with the key starts a new job |
 | One caller is cancelled | Only that caller leaves, with its own `asyncio.CancelledError`, at once |
-| Every caller is cancelled | The shared job is cancelled as any caller would cancel it (D-248): removed if queued, its task cancelled if running. The next call with the key starts a new job |
+| Every caller is cancelled | The shared job is cancelled as any caller would cancel it (D-248): removed if queued, its task cancelled if running. The next call with the key starts a new job, even while the old one is still unwinding |
 | With `deduplicate_by` | `ValueError`: a wrapper has one duplicate policy |
 | Keys | Per wrapper, not per group: on a grouped controller, put the group in the key when results differ by group |
 | Job options | A wrapped call takes none, so the per-caller `deadline` and `id` of [D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation) have no spelling in Python v1 |
+
+Every attached caller receives the same object, not a copy: return an immutable
+value, or treat it as read-only. When every caller has left, the old job may
+still be unwinding while a new call with the key starts a new job, so two
+executions can briefly overlap.
 
 ```python
 import asyncio
@@ -795,7 +800,8 @@ asyncio.run(main())
   `ValueError`. It counts from the first `aclose` call. When it ends, jobs
   still queued fail with `JobCancelledError(stage="queued")`, jobs still
   running are cancelled, and their callers get
-  `JobCancelledError(stage="executing")`.
+  `JobCancelledError(stage="executing")` at once, while `aclose` keeps waiting
+  for the jobs to end.
 - `aclose` returns when every job has really ended. A job that suppresses
   `CancelledError` keeps it waiting, and so does a `slot()` block, which runs in
   your task and cannot be cancelled by the controller.
@@ -887,6 +893,84 @@ What shutdown does to *running* work, the question C#
 raised, is answered for Python by D-248: it cancels after the period, and it
 still waits for the work to end.
 
+### Shutting down on a signal
+
+Limitful installs no signal handler and no `atexit` hook, and starts nothing at
+import. Shutting down on a signal is the application's choice, made per signal:
+
+| Signal | Usually means | What to do |
+| --- | --- | --- |
+| `SIGTERM` | A deploy or a stop | `drain`, with a grace period |
+| `SIGINT` | Ctrl+C | `drain`; on a second press, `cancel-pending` |
+| `SIGABRT` | `abort()` | Nothing: the process may die before any handler runs, so put no cleanup behind it |
+
+```python
+import asyncio
+import signal
+from typing import Literal
+
+from limitful import RateController
+
+
+async def export(export_id: str) -> str:
+    await asyncio.sleep(1)  # stands for a slow call
+    return export_id
+
+
+async def main() -> None:
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    exports = RateController(4, max_queued=100, graceful_shutdown_period=25.0)
+    closing: set[asyncio.Task[None]] = set()  # the loop holds tasks only weakly
+    interrupts = 0
+
+    def close(mode: Literal["drain", "cancel-pending"]) -> None:
+        closing.add(loop.create_task(exports.aclose(mode=mode)))
+        stop.set()
+
+    def interrupt() -> None:
+        nonlocal interrupts
+        interrupts += 1
+        close("drain" if interrupts == 1 else "cancel-pending")  # a drain may escalate
+
+    loop.add_signal_handler(signal.SIGTERM, close, "drain")
+    loop.add_signal_handler(signal.SIGINT, interrupt)
+    try:
+        async with exports:  # leaving waits for the shutdown to finish
+            jobs = [asyncio.create_task(exports.run(export, f"exp-{n}")) for n in range(20)]
+            await stop.wait()  # a service runs until it is told to stop
+        for result in await asyncio.gather(*jobs, return_exceptions=True):
+            print(result)  # an id, or the error that says why there is none
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        loop.remove_signal_handler(signal.SIGINT)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+- **The period is the controller's, not the signal's.** It is set at
+  construction and counts from the first `aclose`, whichever signal caused it.
+  After a second Ctrl+C, queued jobs fail at once, but running jobs still get
+  what is left of the period before they are cancelled; with no period they are
+  cancelled at once ([D-241](../../decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse)).
+- **To make the second Ctrl+C stop everything at once**, give the controller no
+  `graceful_shutdown_period` and time `SIGTERM` yourself: in its handler, after
+  `close("drain")`, call `loop.call_later(25.0, close, "cancel-pending")`.
+- With a handler installed for `SIGINT`, `asyncio.run` no longer turns Ctrl+C
+  into a cancellation of the main task, so a job that suppresses
+  `CancelledError` keeps the process alive until it is killed. Without a handler
+  that cancellation reaches your callers and so their running jobs, which is not
+  a drain.
+- `loop.add_signal_handler` exists only on Unix event loops and raises
+  `NotImplementedError` on Windows, where Ctrl+C arrives through `asyncio.run` as
+  task cancellation and `KeyboardInterrupt`; `signal.signal` with
+  `loop.call_soon_threadsafe` calling the same functions is the portable route.
+- With several controllers, close them in dependency order: first the one whose
+  jobs submit to another, then the one they submit to, or the draining jobs are
+  refused.
+
 ### Shutdown by resource
 
 Drain and cancel-pending mean the same thing for queued work everywhere. What
@@ -899,7 +983,7 @@ nothing
 
 | Resource | `drain` (`async with` exit, `aclose()`) | `aclose(mode="cancel-pending")` | Running work | Callers waiting to enter a full queue (`Wait`) | Submissions after close began |
 | --- | --- | --- | --- | --- | --- |
-| `RateController`, `ThroughputController`, `GroupedRateController`, `DynamicGroupController` | Runs everything queued, then waits for running jobs; with a `graceful_shutdown_period`, what is left when it ends is cancelled | Queued jobs raise `JobCancelledError(stage="queued")`; running jobs get the period, then are cancelled; with none, at once | Cancelled by shutdown as the two columns say; its callers get `JobCancelledError(stage="executing")` (D-248). `slot()` blocks are only waited for | `Undecided` ([open item](../../subsystems/queue-and-admission.md#open-items)) | `ControllerClosedError` |
+| `RateController`, `ThroughputController`, `GroupedRateController`, `DynamicGroupController` | Runs everything queued, then waits for running jobs; with a `graceful_shutdown_period`, what is left when it ends is cancelled | Queued jobs raise `JobCancelledError(stage="queued")`; running jobs get the period, then are cancelled; with none, at once | Cancelled by shutdown as the two columns say; its callers get `JobCancelledError(stage="executing")` at once, while `aclose` keeps waiting for the jobs to end (D-248). `slot()` blocks are only waited for | `Undecided` ([open item](../../subsystems/queue-and-admission.md#open-items)) | `ControllerClosedError` |
 | `AsyncAccumulator`, `WeightedAsyncAccumulator` | Flushes the partial batch, waits for running batches | Queued items raise `JobCancelledError(stage="queued")`; running batches are **cancelled** and their callers get `JobCancelledError(stage="executing")` (D-187); pending compensation is awaited | Cancelled by `cancel-pending` only | `Undecided` (same open item) | `ControllerClosedError` |
 | `DeferredRetryQueue` | Pending retries still run, with their backoff | Each pending job ends with `RetryFinished(outcome=Err(JobCancelledError(...)))` | An attempt already running finishes | Not applicable: `submit` rejects when full | `ControllerClosedError` |
 | `Probe`, `ProbeScheduler` | Cancels the in-flight read and stops scheduling (nothing is queued); a caller waiting in `refresh()` gets `JobCancelledError(stage="executing")` | Same as drain | The in-flight read is cancelled | Not applicable | `refresh()` raises `ControllerClosedError` |

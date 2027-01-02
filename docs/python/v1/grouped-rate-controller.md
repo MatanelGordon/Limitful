@@ -250,7 +250,7 @@ asyncio.run(main())
 | `Group.execution_timeout` | `float \| timedelta \| None` | `None`: no execution timeout (D-240) | Cancels the running job |
 | `default_group` | `str \| None` | `None`: unknown names raise `UnmatchedGroupError` | Fallback group |
 | `global_concurrency` | `int \| None` | `None` (off) | Shared ceiling across groups |
-| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; must be positive ([controller.md](./controller.md#lifecycle)) |
+| `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
 | `synchronization` | `SynchronizationScope \| None` | `None` | Needs an atomic grouped claim when accurate |
 | `clock` | `Clock \| None` | loop clock | Time source |
 | `name` | `str \| None` | generated | Labels events |
@@ -260,7 +260,9 @@ asyncio.run(main())
 `wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
 `run(fn, *args, group, **job_options)`. `cost` is rejected as on `RateController`.
 `deduplicate_by` and `share_job_by` are exclusive
-([call coalescing](./controller.md#call-coalescing)).
+([call coalescing](./controller.md#call-coalescing)). `share_job_by` keys are per wrapper, not per group. Put the group in the key
+(`lambda tenant, sku: (tenant, sku)`), or one tenant can receive another
+tenant's result.
 
 ## Errors and outcomes
 
