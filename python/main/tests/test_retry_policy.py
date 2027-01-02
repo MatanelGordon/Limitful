@@ -127,6 +127,83 @@ def test_replacing_keeps_the_validation() -> None:
         dataclasses.replace(limitful.retry(), attempts=0)
 
 
+# The common switch needs no `delay=None`: the default delay is not the user's choice.
+def test_replacing_the_default_delay_with_a_backoff_just_works() -> None:
+    def backoff(context: RetryContext) -> float:
+        return 1.0
+
+    for default in (limitful.retry(), pickle.loads(pickle.dumps(limitful.retry()))):
+        switched = dataclasses.replace(default, backoff=backoff)
+        assert (switched.delay, switched.backoff) == (None, backoff)
+        assert default.delay == 0.1
+
+    back = dataclasses.replace(switched, backoff=None)
+    assert (back.delay, back.backoff) == (0.1, None)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda f: dataclasses.replace(limitful.retry(delay=0.1), backoff=f),
+        lambda f: dataclasses.replace(limitful.retry(backoff=f), delay=0.1),
+    ],
+)
+def test_a_delay_the_user_chose_still_conflicts_with_a_backoff(
+    build: Callable[[Callable[[RetryContext], float]], RetryPolicy],
+) -> None:
+    with pytest.raises(ValueError, match="pass the other one as None"):
+        build(lambda context: 1.0)
+
+
+# A plain function would run its side effect once per attempt: "cannot await" is not
+# a failure of the call.
+@pytest.mark.parametrize("returned", [None, 3, "ok", iter(())])
+async def test_a_function_that_returns_no_awaitable_runs_once(returned: object) -> None:
+    calls = 0
+    events: list[object] = []
+
+    def charge() -> Any:
+        nonlocal calls
+        calls += 1
+        return returned
+
+    policy = limitful.retry(delay=0, on_event=events.append, classify=lambda *_: "throttled")
+
+    with pytest.raises(TypeError, match="async") as info:
+        await policy.run(charge)
+
+    assert (calls, events) == (1, [])
+    assert not hasattr(info.value, "__notes__")
+    with pytest.raises(TypeError, match="async"):
+        await capture(policy.run(charge))
+
+
+async def test_a_plain_function_that_returns_a_coroutine_is_awaited() -> None:
+    async def double(value: int) -> int:
+        return value * 2
+
+    assert await limitful.retry().run(lambda: double(2)) == 4
+
+
+# An exception that cannot describe itself must not replace the real failure.
+async def test_an_earlier_failure_with_a_broken_repr_does_not_hide_the_last() -> None:
+    class UnprintableError(Exception):
+        def __repr__(self) -> str:
+            raise RuntimeError("repr is broken")
+
+    last = PermissionError("no")
+    errors: list[Exception] = [UnprintableError(), last]
+
+    async def fn() -> None:
+        raise errors.pop(0)
+
+    with pytest.raises(PermissionError) as info:
+        await limitful.retry(delay=0, on=(UnprintableError, ConnectionError)).run(fn)
+
+    assert info.value is last
+    assert notes(last) == ["attempt 1 failed: UnprintableError"]
+
+
 def test_decorating_something_that_cannot_be_called_is_refused() -> None:
     with pytest.raises(TypeError, match="function"):
         limitful.retry()(3)  # type: ignore[arg-type]  # the untyped caller's mistake

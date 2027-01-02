@@ -1125,6 +1125,8 @@ _Classifier = Callable[[Exception, RetryContext], OutcomeClass]
 class RetryPolicy:
     """Built only by `retry(...)`; `delay` is set (0.1 s by default) unless `backoff` is.
 
+    Each attempt runs in its own task with a copy of the caller's context.
+
     A function it returns is an ordinary async function: controllers accept it
     (`controller.wrap(policy(fn))` is the documented usually-wrong order, PY-027).
     """

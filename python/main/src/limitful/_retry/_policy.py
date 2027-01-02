@@ -11,6 +11,7 @@ from typing import Any, ParamSpec, TypeVar, cast, overload
 from .._events import RetryEvent
 from .._options import require_int
 from .._time import Clock, optional_seconds, resolve_clock
+from ._attempt_task import awaitable
 from ._attempts import run_attempts
 from ._context import Backoff, Classifier
 
@@ -19,8 +20,13 @@ T = TypeVar("T")
 
 Eligible = type[Exception] | tuple[type[Exception], ...]
 
+
+class _DefaultDelay(float):
+    """The delay nobody chose, which a backoff may replace without a conflict."""
+
+
 _DEFAULT_ATTEMPTS = 3
-_DEFAULT_DELAY = 0.1  # D-249
+_DEFAULT_DELAY = _DefaultDelay(0.1)  # D-249
 
 
 def _require_hook(value: object, name: str) -> None:
@@ -46,6 +52,9 @@ class RetryPolicy:
     """How to retry an async function; build one with `retry(...)`.
 
     Calling it decorates a function; `run` calls a function once under the policy.
+    Every attempt runs in its own task with a copy of the caller's context:
+    `asyncio.current_task()` inside the function is that task, and context
+    variables it sets do not reach the caller.
     """
 
     attempts: int
@@ -71,8 +80,14 @@ class RetryPolicy:
         clock: Clock | None = None,
     ) -> None:
         require_int(attempts, "attempts", minimum=1)
+        # `dataclasses.replace(policy, backoff=f)` passes the old delay back in.
+        if backoff is not None and isinstance(delay, _DefaultDelay):
+            delay = None
         if delay is not None and backoff is not None:
-            raise ValueError("retry takes delay= or backoff=, not both")
+            raise ValueError(
+                "retry takes delay= or backoff=, not both; to switch a policy with "
+                "dataclasses.replace, pass the other one as None"
+            )
         optional_seconds(delay, "delay", allow_zero=True)
         _require_hook(backoff, "backoff")
         _require_eligible(on)
@@ -114,9 +129,10 @@ class RetryPolicy:
         clock = resolve_clock(self.clock)
         return await run_attempts(
             self,
-            lambda: fn(*args, **kwargs),
+            lambda: awaitable(fn(*args, **kwargs)),
             clock=clock,
             source="retry",
+            name=f"limitful retry of {getattr(fn, '__qualname__', type(fn).__name__)}",
             wait=clock.sleep_until,
         )
 

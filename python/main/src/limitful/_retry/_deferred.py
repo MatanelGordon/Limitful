@@ -17,10 +17,17 @@ from .._errors import (
     TimedOutError,
 )
 from .._events import RetryFinished
-from .._options import DEFAULT_MAX_QUEUED, require_int
+
+# TODO(lead): use the foundation helper that clears the current job.
+from .._options import (
+    DEFAULT_MAX_QUEUED,
+    _current_job,  # pyright: ignore[reportPrivateUsage]  # no public way to clear it
+    require_int,
+)
 from .._outcomes import Err, Ok, capture, mark_job_failure
 from .._resource import CloseMode, Resource
 from .._time import Clock
+from ._attempt_task import awaitable
 from ._attempts import is_marked, run_attempts, tell_hook
 from ._policy import RetryPolicy
 
@@ -98,6 +105,9 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
     Every accepted job gets exactly one `RetryFinished` event. The queue is in
     memory only, and holds at most `max_queued` unfinished jobs. Draining runs
     the pending retries; cancel-pending ends them, letting running attempts finish.
+    Each attempt runs in its own task with a copy of the submitter's context, but
+    outside any current job. Awaiting `aclose` from inside a job of the same queue
+    waits for itself.
     """
 
     def __init__(
@@ -158,6 +168,8 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
         )
 
     async def _run(self, job: _Job, args: tuple[*Ts]) -> None:
+        # The job outlives whoever submitted it, so it is not part of their job.
+        _current_job.set(None)
         # Even an eager task factory must not run an attempt before `submit` returned.
         await asyncio.sleep(0)
         if self._abandoning():
@@ -170,6 +182,7 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
                     partial(self._attempt, job, args),
                     clock=self._clock,
                     source=self.name,
+                    name=f"limitful retry of {self.name} job {job.id}",
                     job_id=job.id,
                     wait=partial(self._wait, job),
                     hub=self._hub,
@@ -198,7 +211,7 @@ class DeferredRetryQueue(Resource, Generic[*Ts]):
         # Stays set when a BaseException ends the attempt: that job was executing.
         job.attempting = True
         try:
-            result = await self._fn(*args)
+            result = await awaitable(self._fn(*args))
         except Exception as error:
             job.attempting = False
             job.last_error = error

@@ -130,6 +130,7 @@ async def test_a_raising_hook_is_reported_and_changes_nothing(
 
     assert await limitful.retry(delay=0, on_event=hook).run(fn) == "done"
     assert [context["exception"] for context in loop_errors] == [raised, raised]
+    assert [context["listener"] for context in loop_errors] == [hook, hook]
 
 
 # RD-013 (helper only): with a fake gate, no slot is held during backoff.

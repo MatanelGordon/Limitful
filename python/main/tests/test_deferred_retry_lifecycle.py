@@ -332,21 +332,22 @@ async def test_cancelling_aclose_stops_the_waiting_not_the_shutdown(
     assert clock.pending_timers == 0 and loop_errors == []
 
 
-async def test_a_cancelled_submit_leaves_nothing_behind(
+# `submit` never suspends, so a caller's cancellation cannot land inside it and
+# leave a job half accepted.
+async def test_submit_completes_on_its_first_step(
     clock: ManualClock, recorder: EventRecorder
 ) -> None:
     work = Work()
     queue = build(work, clock, recorder)
-    submitting = asyncio.create_task(queue.submit("a"))
+    submitting = queue.submit("a")
 
-    submitting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await submitting
-    await settle()
+    with pytest.raises(StopIteration) as done:
+        submitting.send(None)
 
-    assert work.calls == []
-    assert (queue.snapshot().pending, queue.snapshot().totals.accepted) == (0, 0)
+    assert isinstance(done.value.value, str)
+    assert queue.snapshot().totals.accepted == 1
     await queue.aclose()
+    assert list(results(recorder)) == [done.value.value]
 
 
 async def test_a_caller_cancelled_after_submit_does_not_cancel_the_job(

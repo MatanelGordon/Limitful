@@ -9,6 +9,7 @@ import pytest
 
 import limitful
 from limitful import (
+    AttemptFailed,
     DeferredRetryQueue,
     Err,
     JobCancelledError,
@@ -464,6 +465,27 @@ async def test_the_jobs_see_the_submitters_context() -> None:
         await queue.submit()
 
     assert seen == ["req-7"]
+
+
+async def test_a_job_that_cannot_be_awaited_runs_once_and_is_reported(
+    recorder: EventRecorder, loop_errors: list[dict[str, Any]]
+) -> None:
+    calls = 0
+
+    def send() -> Any:
+        nonlocal calls
+        calls += 1
+
+    async with DeferredRetryQueue(send, policy=limitful.retry(delay=0)) as queue:
+        queue.subscribe(recorder)
+        await queue.submit()
+
+    error = error_of(recorder.of_type(RetryFinished)[0])
+    assert isinstance(error, TaskFailedError)
+    assert isinstance(error.cause, TypeError)
+    assert calls == 1
+    assert recorder.of_type(AttemptFailed) == []
+    assert [context["exception"] for context in loop_errors] == [error.cause]
 
 
 async def test_the_queues_own_clock_drives_the_delays(recorder: EventRecorder) -> None:
