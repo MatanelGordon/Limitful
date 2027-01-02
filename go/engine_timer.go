@@ -31,6 +31,11 @@ func (e *engine) expire(j *job, state jobState) {
 	e.Lock()
 	now := e.config.clock.Now()
 	if j.state == state {
+		// The time limit is inclusive, and capacity that comes back with time
+		// may do so at this very moment.
+		e.pump(now, &fx)
+	}
+	if j.state == state {
 		stage := QueueWait
 		if state == jobWaiting {
 			stage = PreAdmission
