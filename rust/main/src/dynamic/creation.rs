@@ -269,12 +269,11 @@ impl<K: DynamicKey> Owner<K> {
         drop(reservation);
         // Whatever is left over is dropped here, outside the locks, with
         // whatever its policy owned.
-        let outcome = match added {
+        match added {
             Added::Live(_evicted) => Ok(engine),
             Added::Closed(_unused) => Err(Error::Closed),
             Added::Full(_unused) => Err(self.full()),
-        };
-        outcome
+        }
     }
 
     /// Adds a created child in place of its reservation. This is where an idle
