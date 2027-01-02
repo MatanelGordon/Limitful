@@ -69,7 +69,12 @@ func TestRefusalsBecomeStatusCodes(t *testing.T) {
 		{"outer gate timed out", refusal(limitful.ErrCancelled, limitful.Queued, limitful.ErrTimedOut), codes.DeadlineExceeded, "expired"},
 		{"cancelled", refusal(limitful.ErrCancelled, limitful.Queued, context.Canceled), codes.Canceled, "cancelled"},
 		{"cancelled for the caller's reason", refusal(limitful.ErrCancelled, limitful.Queued, secret), codes.Canceled, "cancelled"},
-		{"any other refusal", refusal(limitful.ErrContractViolation, "", secret), codes.Unknown, "refused"},
+		{"no room for another group", refusal(limitful.ErrGroupCapacityReached, "", nil), codes.ResourceExhausted, "busy"},
+		{"contract violation", refusal(limitful.ErrContractViolation, "", secret), codes.Internal, "internal error"},
+		{"invalid config", refusal(limitful.ErrInvalidConfig, "", secret), codes.Internal, "internal error"},
+		{"group matcher failed", refusal(limitful.ErrGroupMatcherFailed, "", secret), codes.Internal, "internal error"},
+		{"group resolution failed", refusal(limitful.ErrGroupResolutionFailed, "", secret), codes.Internal, "internal error"},
+		{"any other refusal", refusal(limitful.ErrUnmatchedGroup, "", secret), codes.Unknown, "refused"},
 		{"refused by the inner of two gates", &limitful.TaskError{Err: refusal(limitful.ErrQueueFull, "", nil)}, codes.ResourceExhausted, "busy"},
 	}
 	for kind, call := range calls {
@@ -116,6 +121,34 @@ func TestAHandlersOwnErrorPassesThroughUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// An error that has a status is the handler's answer, whatever it wraps. The
+// error of a gated client call made by the handler is one.
+func TestAStatusThatWrapsAPanicPassesThrough(t *testing.T) {
+	own := statusWithCause{status.New(codes.Aborted, "try again"), &limitful.PanicError{Value: "secret"}}
+	for kind, call := range calls {
+		t.Run(kind, func(t *testing.T) {
+			got := status.Convert(call(t, gate(open), func() error { return own }))
+			if got.Code() != codes.Aborted || got.Message() != "try again" {
+				t.Errorf("status changed to %v", got)
+			}
+		})
+	}
+	// On the client the error itself counts, not what the network made of it.
+	err := intercepted["unary client"](t.Context(), gate(open), func(context.Context) error { return own })
+	if err != error(own) {
+		t.Errorf("got %#v, want the same error", err)
+	}
+}
+
+type statusWithCause struct {
+	status *status.Status
+	cause  error
+}
+
+func (e statusWithCause) Error() string              { return e.status.Message() }
+func (e statusWithCause) GRPCStatus() *status.Status { return e.status }
+func (e statusWithCause) Unwrap() error              { return e.cause }
 
 func TestAHandlerPanicStaysOnTheServer(t *testing.T) {
 	handlers := map[string]func() error{

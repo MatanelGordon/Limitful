@@ -41,16 +41,24 @@ func toStatus(err error) error {
 		return err
 	}
 	if _, ok := errors.AsType[*limitful.PanicError](err); ok {
-		return &statusError{status.New(codes.Internal, "internal error"), err}
+		return internalError(err)
 	}
 	return err
 }
+
+func internalError(cause error) error {
+	return &statusError{status.New(codes.Internal, internalText), cause}
+}
+
+// internalText stands for a fault on this side that the peer cannot act on.
+const internalText = "internal error"
 
 // codeOf goes by the category. The cause may come from the handler, so it
 // counts only where Limitful itself sets it, in a cancellation.
 func codeOf(e *limitful.Error) (codes.Code, string) {
 	switch {
-	case errors.Is(e.Kind, limitful.ErrQueueFull), errors.Is(e.Kind, limitful.ErrWaitingRoomFull):
+	case errors.Is(e.Kind, limitful.ErrQueueFull), errors.Is(e.Kind, limitful.ErrWaitingRoomFull),
+		errors.Is(e.Kind, limitful.ErrGroupCapacityReached):
 		return codes.ResourceExhausted, "busy"
 	case errors.Is(e.Kind, limitful.ErrClosed):
 		return codes.Unavailable, "closing"
@@ -64,6 +72,9 @@ func codeOf(e *limitful.Error) (codes.Code, string) {
 			return codes.DeadlineExceeded, "expired"
 		}
 		return codes.Canceled, "cancelled"
+	case errors.Is(e.Kind, limitful.ErrContractViolation), errors.Is(e.Kind, limitful.ErrInvalidConfig),
+		errors.Is(e.Kind, limitful.ErrGroupMatcherFailed), errors.Is(e.Kind, limitful.ErrGroupResolutionFailed):
+		return codes.Internal, internalText
 	}
 	return codes.Unknown, "refused"
 }
