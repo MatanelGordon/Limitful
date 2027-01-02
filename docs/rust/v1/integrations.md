@@ -131,7 +131,7 @@ pub fn exports() -> Result<Router, limitful::ConfigError> {
         .route_layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(rejected)) // outermost: turns Limitful errors into responses
-                .layer(ControllerLayer::new(pace)), // admission happens in call(), poll_ready is always ready
+                .layer(ControllerLayer::new(pace)), // admission happens in the response future, at its first poll; poll_ready is always ready
         ))
 }
 
@@ -263,6 +263,44 @@ also counts time spent queued. Prefer the controller's own
 `queue_wait_timeout` and `execution_timeout`, which report which stage
 expired. tower's `retry` layer keeps only the last error; retry outside with
 [`Retry`](./retry-decorator.md) when you need every attempt's error.
+
+tower's `timeout`, `buffer`, and `load_shed` box the error of the service they
+wrap, so that error must convert into a `BoxError`. `Error<E>` does while `E`
+is an error type of yours or `Infallible`. With one of those layers inside the
+controller as well, `E` is itself a `BoxError`, and `Error<BoxError>` is not a
+`std::error::Error`. Convert it directly outside the `ControllerLayer` with
+`limitful_tower::ControllerError`, which keeps the controller's error whole:
+
+```rust
+use limitful::{Error, RateController};
+use limitful_tower::{ControllerError, ControllerLayer};
+use std::{convert::Infallible, time::Duration};
+use tower::{BoxError, ServiceBuilder, ServiceExt};
+
+pub async fn measure(limit: RateController, address: String) -> Result<usize, String> {
+    let service = ServiceBuilder::new()
+        .timeout(Duration::from_secs(5)) // outside: queueing and running together
+        .map_err(ControllerError::from) // Error<BoxError> becomes a std error
+        .layer(ControllerLayer::new(limit))
+        .timeout(Duration::from_secs(2)) // inside: running only; its error is a BoxError
+        .service_fn(|address: String| async move { Ok::<_, Infallible>(address.len()) });
+
+    let outcome: Result<usize, BoxError> = service.oneshot(address).await;
+    outcome.map_err(|error| match error.downcast::<ControllerError>() {
+        // The controller's outcome is still there, with its variant.
+        Ok(error) => match error.into_inner() {
+            Error::QueueFull => "busy, try again later".to_owned(),
+            Error::Task(inner) => format!("the lookup failed: {inner}"),
+            other => format!("not done: {other}"),
+        },
+        // An outer layer's own error, such as the outer timeout's `Elapsed`.
+        Err(other) => format!("gave up: {other}"),
+    })
+}
+```
+
+An outer `load_shed` has nothing to shed, because `poll_ready` is always ready:
+the controller's bounded queue does that work and fails with `Error::QueueFull`.
 
 ## reqwest
 
