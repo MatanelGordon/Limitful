@@ -454,6 +454,17 @@ without the rule:
 `run` cannot deduplicate (there is no typed input); deduplication is a
 `wrap` feature, as it is in TypeScript.
 
+A wrapper holds the function, so it decides when the function is called: when
+the job starts, at the first poll after admission, as a shared call does. A
+job that is refused or that leaves the queue without starting drops its input
+and runs nothing of the caller's. `call` therefore returns
+`Run<Call<I, F, Fut>>`, whose work is the function and its input until the job
+starts, and `spawn` needs `I: Send + 'static` and `F: Send + Sync + 'static`,
+because the function is called in the job's task. (Changed after the docs
+review, R10-6: `call` used to call the function while it built the `Run`, so a
+plain function that returns a future had already run its body when the job
+was refused.)
+
 ### What would change this decision
 
 If the owner wants deduplication available on `run`, a

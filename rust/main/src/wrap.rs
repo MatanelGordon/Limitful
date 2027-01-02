@@ -1,10 +1,20 @@
 //! Functions bound to a controller's budget.
 
-use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
+use std::{
+    fmt,
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use pin_project_lite::pin_project;
 
 use crate::{
     Coalesced, JobHandle, JobOptions, Run,
     engine::{Admission, Request},
+    run::polled_after_completion,
     spawn::spawn,
 };
 
@@ -18,9 +28,92 @@ pub enum Plain {}
 #[derive(Debug, Clone, Copy)]
 pub enum Deduplicating {}
 
+pin_project! {
+    /// The work of one call of a [`Controlled`] function: the function, its
+    /// input, and then the future the function returned.
+    ///
+    /// The function is called when the job starts, at the first poll after
+    /// admission. A call that is refused, that times out in the queue or that is
+    /// cancelled there drops the input and never calls the function.
+    ///
+    /// You meet this type only in the return type of
+    /// [`Controlled::call`], as `Run<Call<I, F, Fut>>`.
+    #[must_use = "futures do nothing unless polled"]
+    pub struct Call<I, F, Fut> {
+        start: Option<(Arc<F>, I)>,
+        #[pin]
+        work: Option<Fut>,
+    }
+}
+
+impl<I, F, Fut> Call<I, F, Fut> {
+    fn new(f: Arc<F>, input: I) -> Self {
+        Self {
+            start: Some((f, input)),
+            work: None,
+        }
+    }
+}
+
+impl<I, F, Fut> Future for Call<I, F, Fut>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future,
+{
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        if let Some((f, input)) = this.start.take() {
+            this.work.set(Some(f(input)));
+        }
+        let Some(work) = this.work.as_mut().as_pin_mut() else {
+            return polled_after_completion();
+        };
+        let output = std::task::ready!(work.poll(cx));
+        this.work.set(None);
+        Poll::Ready(output)
+    }
+}
+
+impl<I, F, Fut> fmt::Debug for Call<I, F, Fut> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Call")
+            .field("started", &self.start.is_none())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A function that runs under a controller's limits.
 ///
 /// Made by a controller's `wrap`. Clones share the function.
+///
+/// The function is called when a job starts, not when the call is made: a
+/// job that is refused, or that leaves the queue without starting, has run
+/// none of it. A plain function that returns a future (one that sends a
+/// request or spawns a task when it is called) is therefore as safe to wrap
+/// as an `async fn`.
+///
+/// ```
+/// use limitful::{Error, RateController};
+/// use std::sync::atomic::{AtomicU32, Ordering};
+///
+/// static SENT: AtomicU32 = AtomicU32::new(0);
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(1).max_queued(0).build()?;
+/// let send = limit.wrap(|message: &'static str| {
+///     SENT.fetch_add(1, Ordering::Relaxed); // runs when the function is called
+///     async move { Ok::<_, std::io::Error>(message.len()) }
+/// });
+///
+/// let _busy = limit.spawn(std::future::pending::<Result<(), std::io::Error>>());
+/// assert!(matches!(send.call("hello").await, Err(Error::QueueFull)));
+/// assert_eq!(SENT.load(Ordering::Relaxed), 0); // refused: nothing of it ran
+/// # Ok(())
+/// # }
+/// ```
 pub struct Controlled<I, F, D = Plain> {
     pub(crate) admission: Arc<dyn Admission>,
     pub(crate) name: Option<Arc<str>>,
@@ -139,24 +232,44 @@ where
     F: Fn(I) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    /// Calls the function as one job. See [`RateController::run`](crate::RateController::run).
-    pub fn call(&self, input: I) -> Run<Fut> {
+    /// Calls the function as one job, run by the task that awaits the returned
+    /// future. See [`RateController::run`](crate::RateController::run).
+    ///
+    /// Nothing happens before the first poll, which submits the job. The
+    /// function is called with `input` when the job starts. If the job never
+    /// starts, `input` is dropped and the function is not called.
+    ///
+    /// # Errors
+    ///
+    /// As [`RateController::run`](crate::RateController::run), and
+    /// [`Error::AlreadyQueued`](crate::Error::AlreadyQueued) from a wrapper
+    /// with [`deduplicate_by`](Controlled::deduplicate_by).
+    pub fn call(&self, input: I) -> Run<Call<I, F, Fut>> {
         self.call_with(input, JobOptions::new())
     }
 
     /// [`call`](Self::call) with job options.
-    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Fut> {
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call).
+    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Call<I, F, Fut>> {
         let request = self.request(&input, options);
-        Run::new(Arc::clone(&self.admission), request, (self.f)(input))
+        let work = Call::new(Arc::clone(&self.f), input);
+        Run::new(Arc::clone(&self.admission), request, work)
     }
 
-    /// Calls the function as a task of its own.
+    /// Calls the function as a task of its own. The job is submitted before
+    /// this returns, and the function is called in that task when the job
+    /// starts, so the function and its input must be `Send + 'static`.
     ///
     /// # Panics
     ///
     /// Outside a tokio runtime, like `tokio::spawn`.
     pub fn spawn(&self, input: I) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
@@ -171,12 +284,15 @@ where
     /// Outside a tokio runtime, like `tokio::spawn`.
     pub fn spawn_with(&self, input: I, options: JobOptions) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
     {
         let request = self.request(&input, options);
-        spawn(Arc::clone(&self.admission), request, (self.f)(input))
+        let work = Call::new(Arc::clone(&self.f), input);
+        spawn(Arc::clone(&self.admission), request, work)
     }
 }
 

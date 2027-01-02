@@ -179,7 +179,15 @@ impl Db {
   The wrapped function takes exactly one input `I`; several arguments become a
   tuple or a struct ([RS-003](./decisions.md#rs-003-how-does-work-receive-its-input)).
 - `call(input)` and `call_with(input, JobOptions)` return the same `Run`
-  future as `run`. `spawn(input)` and `spawn_with` detach.
+  future as `run`, here a `Run<Call<I, F, Fut>>`. `spawn(input)` and
+  `spawn_with` detach; they run the function in the job's task, so they need
+  `I: Send + 'static` and `F: Send + Sync + 'static`.
+- The function is called **when the job starts**, not when you call `call`.
+  A job that is refused, that times out in the queue or that is cancelled
+  there drops its input and runs nothing of yours. So a plain function that
+  returns a future (`client.post(..).send()`, `tokio::spawn`) is as safe to
+  wrap as an `async fn`. With `run` you get the same by building the operation
+  inside `async { .. }`.
 - `deduplicate_by` covers **queued** work only. A duplicate is rejected, never
   attached to the first call's result ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)).
   To attach it instead, [coalesce](#coalesce-concurrent-identical-calls).
@@ -193,7 +201,7 @@ impl Db {
 cannot write in a struct field. Pick one of three shapes:
 
 ```rust
-use limitful::{Controlled, Error, RateController, Run};
+use limitful::{Call, Controlled, Error, RateController, Run};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 // 1. Keep the controller handle; wrap where you call. Wrappers are cheap, and
@@ -228,7 +236,7 @@ where
     F: Fn(Entry) -> Fut,
     Fut: Future<Output = Result<EntryId, DbError>>,
 {
-    pub fn post(&self, entry: Entry) -> Run<Fut> {
+    pub fn post(&self, entry: Entry) -> Run<Call<Entry, F, Fut>> {
         self.post.call(entry)
     }
 }

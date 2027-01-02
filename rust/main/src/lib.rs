@@ -73,7 +73,8 @@
 //!   so the future needs neither `Send` nor `'static`, and it may borrow. The
 //!   library decides when it is polled for the first time. Build the whole
 //!   operation inside the future: a function called to make the future runs
-//!   before admission.
+//!   before admission. A function given to `wrap` is different: it is called
+//!   when its job starts, so a refused job has run none of it.
 //! - **A cancel drops the work.** A fired [`JobOptions::cancellation`] token,
 //!   [`JobHandle::cancel`] and dropping a [`Run`] all do the same. A queued job
 //!   is removed and never runs. Running work is dropped at its current
@@ -168,4 +169,4 @@ pub use throughput::{
 };
 pub use tokio_util::sync::CancellationToken;
 pub use typestate::{Set, Unset};
-pub use wrap::{Controlled, Deduplicating, Plain};
+pub use wrap::{Call, Controlled, Deduplicating, Plain};
