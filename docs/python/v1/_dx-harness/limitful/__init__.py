@@ -418,6 +418,9 @@ class SynchronizationClaim:
     cost: int = 1
     group: str | None = None
     global_limit: int | None = None
+    period: float | None = None
+    strategy: FixedWindow | SlidingWindow | TokenBucket | None = None
+    epoch: int = 1
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
