@@ -40,7 +40,7 @@ pub(crate) use window::Rule;
 
 use crate::{
     CancelStage, Clock, ControllerEvent, ControllerState, JobId, JobOptions, JobOutcome, Overflow,
-    RejectReason, Shutdown, error::Refusal, events::Hub,
+    RejectReason, Shutdown, clock::SleepCheck, error::Refusal, events::Hub,
 };
 use queue::Queue;
 use timer::Timer;
@@ -97,6 +97,9 @@ pub struct SampleContext {
 
 pub(crate) struct Engine {
     me: Weak<Engine>,
+    /// Whether every job needs the timer, whatever its options.
+    timed: bool,
+    sleeps: SleepCheck,
     settings: Settings,
     clock: Arc<dyn Clock>,
     hub: Arc<Hub<ControllerEvent>>,
@@ -231,8 +234,16 @@ impl Engine {
         let max_queued = settings.max_queued;
         let (closer, closed) = asyncband::completion::new();
         let now = clock.now();
+        let timed = gate.is_timed()
+            || sampler.is_some()
+            || settings.pre_admission_timeout.is_some()
+            || settings.queue_wait_timeout.is_some()
+            || settings.execution_timeout.is_some()
+            || settings.graceful_shutdown_period.is_some();
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
+            timed,
+            sleeps: SleepCheck::default(),
             settings,
             clock,
             hub,
@@ -276,7 +287,8 @@ impl Engine {
     /// Accepts a job or says why not. The outcome is announced either way.
     pub(crate) fn submit(&self, request: Request) -> Result<Arc<Ticket>, Refusal> {
         self.first_sample();
-        self.commit(|engine, state, effects| engine.admit(state, effects, request))
+        let timer_here = self.timer_here(&request);
+        self.commit(|engine, state, effects| engine.admit(state, effects, request, timer_here))
     }
 
     /// The caller left, or dropped work the engine had told it to stop.
@@ -390,15 +402,16 @@ impl Engine {
     }
 
     pub(crate) fn read(&self) -> Reading {
-        let state = self.lock();
-        Reading {
-            state: state.phase,
-            in_flight: state.in_flight,
-            queued: state.queue.len(),
-            waiting: state.waiting.len(),
-            rejected: state.rejected,
-            sampler_panics: state.sampling.panics,
-        }
+        self.lock().reading()
+    }
+
+    /// The counters and the gate of one moment, for a snapshot: the clock is
+    /// read first, and then everything under one lock.
+    pub(crate) fn read_with<R>(&self, read: impl FnOnce(Reading, &mut Gate, Instant) -> R) -> R {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let now = now.max(state.now);
+        read(state.reading(), &mut state.gate, now)
     }
 
     pub(crate) fn with_gate<R>(&self, read: impl FnOnce(&mut Gate, Instant) -> R) -> R {
@@ -527,6 +540,17 @@ impl Drop for Engine {
 }
 
 impl State {
+    fn reading(&self) -> Reading {
+        Reading {
+            state: self.phase,
+            in_flight: self.in_flight,
+            queued: self.queue.len(),
+            waiting: self.waiting.len(),
+            rejected: self.rejected,
+            sampler_panics: self.sampling.panics,
+        }
+    }
+
     fn sample_context(&mut self) -> SampleContext {
         let (concurrency, effective_concurrency) = match self.gate {
             Gate::Slots { limit, effective } => (limit, effective),
@@ -669,6 +693,12 @@ impl Watch {
         let seq = self.ticket.seq;
         self.engine
             .commit(|engine, state, effects| engine.review(state, effects, seq));
+    }
+
+    /// What the caller gets once the job's future is gone: the engine's verdict,
+    /// with the stage the job was in when it was taken out.
+    pub(crate) fn left(&self) -> Refusal {
+        self.ticket.refusal()
     }
 
     /// The stage that a caller leaving now is in.

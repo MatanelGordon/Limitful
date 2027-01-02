@@ -77,6 +77,9 @@ pub enum Shutdown {
 /// string with [`JobOptions::id`]. A job without one gets a generated id of
 /// the form `job-N`, which no other generated id in the process has.
 ///
+/// Ids are equal exactly when their text is, so a generated id that went
+/// through a log line or a message compares equal to itself again.
+///
 /// ```
 /// use limitful::JobId;
 ///
@@ -87,10 +90,23 @@ pub enum Shutdown {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct JobId(Id);
 
+/// Every text has one form here, so the derived equality is equality of text.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Id {
+    /// Any text that is not the text of a generated id.
     Given(Arc<str>),
+    /// Shown as `job-N`.
     Generated(u64),
+}
+
+impl Id {
+    /// `job-N` as the number it was generated from, any other text as it is.
+    fn of(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix("job-")?;
+        let n: u64 = digits.parse().ok()?;
+        // `parse` also takes `+7` and `007`, which are other texts.
+        (n.to_string() == digits).then_some(Self::Generated(n))
+    }
 }
 
 impl JobId {
@@ -103,13 +119,13 @@ impl JobId {
 
 impl From<String> for JobId {
     fn from(id: String) -> Self {
-        Self(Id::Given(id.into()))
+        Self(Id::of(&id).unwrap_or_else(|| Id::Given(id.into())))
     }
 }
 
 impl From<&str> for JobId {
     fn from(id: &str) -> Self {
-        Self(Id::Given(id.into()))
+        Self(Id::of(id).unwrap_or_else(|| Id::Given(id.into())))
     }
 }
 

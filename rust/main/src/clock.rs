@@ -4,13 +4,19 @@ use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use tokio::time::Instant;
+
+use crate::events::drop_quietly;
 
 /// A boxed, sendable future: what [`Clock::sleep_until`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -115,6 +121,53 @@ impl Clock for TokioClock {
 
     fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep_until(until))
+    }
+}
+
+/// Finds out whether a clock can wait where a job is submitted.
+///
+/// Tokio's timers cannot on a runtime built without `enable_time`, and tokio
+/// says so only by panicking when a sleep is made. Inside a timer task that
+/// panic is swallowed and every timeout is silently off, so the question is
+/// asked by the call that submits a job, whose answer can refuse it.
+#[derive(Debug, Default)]
+pub(crate) struct SleepCheck {
+    /// The clock made a sleep where tokio could not: it needs none of tokio's
+    /// timers, and is not asked again.
+    needs_no_tokio_timer: AtomicBool,
+}
+
+impl SleepCheck {
+    /// Whether `clock` can wait on the current runtime. Call it with no lock
+    /// held: the clock is the caller's code.
+    ///
+    /// Where tokio's timers work, `clock` is not asked, so a clock of the
+    /// caller's own sees no call that is not a real wait. Where they do not,
+    /// only a clock that needs none of them can still wait, and making it
+    /// sleep once is the only way to find out.
+    pub(crate) fn can_sleep(&self, clock: &dyn Clock) -> bool {
+        if self.needs_no_tokio_timer.load(Ordering::Relaxed) {
+            return true;
+        }
+        if makes(|| drop(tokio::time::sleep_until(Instant::now()))) {
+            return true;
+        }
+        let alone = makes(|| drop(clock.sleep_until(clock.now())));
+        if alone {
+            self.needs_no_tokio_timer.store(true, Ordering::Relaxed);
+        }
+        alone
+    }
+}
+
+/// Whether `sleep` ran without a panic.
+fn makes(sleep: impl FnOnce()) -> bool {
+    match catch_unwind(AssertUnwindSafe(sleep)) {
+        Ok(()) => true,
+        Err(payload) => {
+            drop_quietly(payload);
+            false
+        }
     }
 }
 

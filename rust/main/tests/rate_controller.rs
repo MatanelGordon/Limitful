@@ -4,17 +4,18 @@
 mod common;
 
 use std::{
+    panic::AssertUnwindSafe,
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
 };
 
 use common::{Log, Meter, forever, hold, ok, record, runtime};
-use futures::{future::join_all, poll};
+use futures::{FutureExt, future::join_all, poll};
 use limitful::{
     CapacityReason, ConfigError, ControllerEvent, Error, JobOutcome, ManualClock, RateController,
     Shutdown,
@@ -306,6 +307,107 @@ async fn work_that_panics_in_its_destructor_is_reported_as_panicked() {
     assert!(tokio::spawn(job).await.unwrap_err().is_panic());
     assert_eq!(events.outcomes()[0].1, JobOutcome::Panicked);
     assert_eq!(limit.snapshot().in_flight, 0);
+}
+
+// RC-007, RC-005: a panic frees the slot and is announced at once, also when
+// the caller catches it and keeps the job's future alive
+#[tokio::test]
+async fn a_caught_panic_releases_the_slot() {
+    let limit = RateController::builder(1).build().unwrap();
+    let events = record(&limit);
+    let mut job = pin!(limit.run(boom()));
+    let caught = AssertUnwindSafe(job.as_mut()).catch_unwind().await;
+    assert!(caught.is_err());
+    assert_eq!(limit.snapshot().in_flight, 0, "{:?}", events.outcomes());
+    assert_eq!(events.outcomes()[0].1, JobOutcome::Panicked);
+    limit.run(ok()).await.unwrap();
+
+    // Work whose destructor panics once it has finished is the same case.
+    let mut job = pin!(limit.run(common::ExplodesWhenDropped(common::Bomb)));
+    assert!(AssertUnwindSafe(job.as_mut()).catch_unwind().await.is_err());
+    assert_eq!(limit.snapshot().in_flight, 0);
+    assert_eq!(events.outcomes()[2].1, JobOutcome::Panicked);
+    assert_eq!(events.outcomes().len(), 3, "each job is announced once");
+}
+
+thread_local!(static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// A clock that runs a hook the next time the armed thread reads it.
+#[derive(Clone)]
+struct HookClock {
+    inner: ManualClock,
+    hook: Arc<Mutex<Option<Hook>>>,
+}
+
+impl limitful::Clock for HookClock {
+    fn now(&self) -> tokio::time::Instant {
+        if ARMED.replace(false) {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        limitful::Clock::now(&self.inner)
+    }
+
+    fn sleep_until(&self, until: tokio::time::Instant) -> limitful::BoxFuture<'static, ()> {
+        self.inner.sleep_until(until)
+    }
+}
+
+// RC-011, OB-004: a snapshot is one moment. Nothing of the caller's runs while
+// it is taken, so it cannot mix two states
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_is_one_moment() {
+    let clock = HookClock {
+        inner: ManualClock::new(),
+        hook: Arc::default(),
+    };
+    let low = Arc::new(AtomicBool::new(false));
+    let sampled = Arc::clone(&low);
+    let limit = RateController::builder(4)
+        .concurrency_sampler(move |_| Some(if sampled.load(Ordering::SeqCst) { 1 } else { 4 }))
+        .max_scaling_delta(3)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let mut held = hold(&limit).await;
+    let real = Log::default();
+    let (observer, seen, time) = (limit.clone(), real.clone(), clock.inner.clone());
+    // Run in the middle of a snapshot, this moves the controller through three
+    // states and records each.
+    *clock.hook.lock().unwrap() = Some(Box::new(move || {
+        let read = || {
+            let snapshot = observer.snapshot();
+            (snapshot.in_flight, snapshot.effective_concurrency)
+        };
+        seen.push(read());
+        held.release(());
+        while observer.snapshot().in_flight != 0 {
+            std::thread::yield_now();
+        }
+        seen.push(read());
+        low.store(true, Ordering::SeqCst);
+        futures::executor::block_on(time.advance(SECOND));
+        while observer.snapshot().effective_concurrency != 1 {
+            std::thread::yield_now();
+        }
+        seen.push(read());
+    }));
+    let snapshot = std::thread::spawn(move || {
+        ARMED.set(true);
+        let snapshot = limit.snapshot();
+        (snapshot.in_flight, snapshot.effective_concurrency)
+    });
+    let snapshot = tokio::task::spawn_blocking(move || snapshot.join().unwrap());
+    let snapshot = tokio::time::timeout(SECOND * 20, snapshot).await;
+    let (snapshot, states) = (snapshot.unwrap().unwrap(), real.all());
+    assert!(
+        states.is_empty() || states.contains(&snapshot),
+        "{snapshot:?} never existed; the states were {states:?}"
+    );
 }
 
 // RC-011: the snapshot matches what can be observed

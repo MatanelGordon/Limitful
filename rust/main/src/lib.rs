@@ -89,7 +89,9 @@
 //! - **Nothing runs before first use.** A builder spawns nothing and needs no
 //!   runtime. Jobs with a deadline or a timeout, every job of a
 //!   [`ThroughputController`] and every item of an [`AsyncAccumulator`] must
-//!   be submitted from inside a tokio runtime with time enabled.
+//!   be submitted from inside a tokio runtime with time enabled. A controller
+//!   refuses such a job anywhere else with [`Error::InvalidJobOptions`], so a
+//!   timeout is never silently off.
 //!
 //! # Shutdown
 //!

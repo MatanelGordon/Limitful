@@ -12,7 +12,19 @@ use std::{
 
 use tokio::{runtime::Handle, sync::Notify, time::Instant};
 
-use super::Engine;
+use super::{Engine, Request};
+
+impl Engine {
+    /// The caller's runtime, if the job needs the timer and the timer task can
+    /// run there: a runtime built without `enable_time` cannot keep a timeout
+    /// of tokio's clock. Call it before the lock is taken, because it may ask
+    /// the clock, which is the caller's code.
+    pub(super) fn timer_here(&self, request: &Request) -> Option<Handle> {
+        let timed = self.timed || request.options.deadline.is_some();
+        let runtime = Handle::try_current().ok()?;
+        (timed && self.sleeps.can_sleep(&*self.clock)).then_some(runtime)
+    }
+}
 
 /// Whether the timer task exists, and when it will wake.
 #[derive(Default)]
@@ -26,10 +38,11 @@ pub(super) struct Timer {
 }
 
 impl Timer {
-    /// Remembers the caller's runtime. Returns whether timers can run at all.
-    pub(super) fn attach(&mut self) -> bool {
-        if let Ok(handle) = Handle::try_current() {
-            self.runtime = Some(handle);
+    /// Remembers the caller's runtime, if the task can run there. Returns
+    /// whether timers can run at all.
+    pub(super) fn attach(&mut self, here: Option<&Handle>) -> bool {
+        if let Some(handle) = here {
+            self.runtime = Some(handle.clone());
         }
         self.runtime.is_some()
     }

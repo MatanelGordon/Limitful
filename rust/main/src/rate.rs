@@ -128,11 +128,12 @@ impl RateController {
     /// ```
     #[must_use]
     pub fn snapshot(&self) -> RateSnapshot {
-        let reading = self.engine.read();
-        let (concurrency, effective_concurrency) = self.engine.with_gate(|gate, _| match gate {
-            Gate::Slots { limit, effective } => (*limit, *effective),
-            Gate::Credits(_) => unreachable!("a rate controller is built with a slot gate"),
-        });
+        // One lock for all of it, so the values are of one moment.
+        let (reading, concurrency, effective_concurrency) =
+            self.engine.read_with(|reading, gate, _| match gate {
+                Gate::Slots { limit, effective } => (reading, *limit, *effective),
+                Gate::Credits(_) => unreachable!("a rate controller is built with a slot gate"),
+            });
         RateSnapshot {
             state: reading.state,
             concurrency,

@@ -39,11 +39,12 @@ impl Engine {
     /// Accepts the job or refuses it, unless the engine was retired: then the
     /// request comes back, for the child that replaces this one.
     pub(crate) fn admit_live(self: &Arc<Self>, request: Request) -> Entry {
+        let timer_here = self.timer_here(&request);
         let outcome = self.commit(|engine, state, effects| {
             if state.retired {
                 return Err(request);
             }
-            Ok(engine.admit(state, effects, request))
+            Ok(engine.admit(state, effects, request, timer_here))
         });
         match outcome {
             Ok(decided) => Entry::Decided(decided.map(|ticket| Admitted {

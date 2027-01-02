@@ -22,6 +22,7 @@ impl Engine {
         state: &mut State,
         effects: &mut Effects,
         request: Request,
+        timer_here: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<Ticket>, Refusal> {
         let Request {
             options,
@@ -30,7 +31,7 @@ impl Engine {
             callers,
         } = request;
         let job_id = options.id.clone().unwrap_or_else(JobId::generate);
-        let has_runtime = state.timer.attach();
+        let has_runtime = state.timer.attach(timer_here.as_ref());
         if state.phase == ControllerState::Created {
             self.enter(state, ControllerState::Running);
         }
@@ -67,7 +68,7 @@ impl Engine {
             cancellation: options.cancellation,
             callers,
             dedupe,
-            runtime: tokio::runtime::Handle::try_current().ok(),
+            runtime: timer_here,
         };
         if job.is_cancelled() {
             self.announce_finished(state, &job, cancelled(CancelStage::PreAdmission));
@@ -129,16 +130,9 @@ impl Engine {
             return Err(Error::Closed);
         }
         let cost = state.gate.cost(options)?;
-        let timed = state.gate.is_timed()
-            || start_by.is_some()
-            || self.sampler.is_some()
-            || self.settings.pre_admission_timeout.is_some()
-            || self.settings.queue_wait_timeout.is_some()
-            || self.settings.execution_timeout.is_some()
-            || self.settings.graceful_shutdown_period.is_some();
-        if timed && !has_runtime {
+        if (self.timed || start_by.is_some()) && !has_runtime {
             return Err(Error::InvalidJobOptions {
-                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime; submit from inside one"
+                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime with time enabled; submit from inside one"
                     .into(),
             });
         }

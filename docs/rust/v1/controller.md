@@ -117,6 +117,14 @@ submission — it is never silently ignored. `cost` is the sharpest case
 | `.cost(0)` | `InvalidJobOptions` | `InvalidJobOptions` |
 | `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds `limit` or the quota's capacity, because it could never start | `InvalidJobOptions` |
 
+The same rule covers time. A job that something must time (a deadline, any
+timeout of its controller, a grace period, a sampler, and every job of a
+throughput limit) is refused with `InvalidJobOptions` when it is submitted
+where nothing can time it: outside a tokio runtime, or on a runtime built
+without `enable_time`. `#[tokio::main]` and `#[tokio::test]` enable time. A
+`Clock` of your own that needs none of tokio's timers, such as `ManualClock`,
+works on a runtime without them.
+
 `StartDeadline::at` takes a `tokio::time::Instant`, the clock every Limitful
 timer reads ([RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested)).
 To give two gates or several attempts one budget, compute the instant once:
@@ -542,7 +550,7 @@ impl Crm {
 | `WaitingRoomFull` | `Overflow::Wait` and its `max_waiting` is also full | No | `true` | Yes, after backoff |
 | `DeadlineUnreachable` | The start deadline is provably unreachable | No | `true` | Only with a later deadline |
 | `AlreadyQueued { key }` | `deduplicate_by` found the key queued | No | `true` | No: the queued twin will run |
-| `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`) | No | `true` | No: a bug in the call |
+| `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`), or a timed job submitted where no tokio timer runs | No | `true` | No: a bug in the call |
 | `UnmatchedGroup { group }` | Grouped controllers: no group and no default | No | `true` | No: a routing bug |
 | `InvalidGroupConfiguration { group, reason }` | The group's policy could not build its controller | No | `true` | No: a bug in the group policy |
 | `GroupCapacityReached { .. }` | `DynamicGroupController` at `max_active_groups` | No | `true` | Yes, after idle groups expire |
