@@ -247,10 +247,9 @@ fn agree(told: &Outcome, seen: &Seen) -> bool {
     }
 }
 
-/// One round: jobs of every kind on two runtimes, then a shutdown.
-fn jobs_end_exactly_once(round: u32) {
-    const JOBS: u32 = 40;
-    let clock = ManualClock::new();
+/// A controller with three slots and a short limit on every stage. Every third
+/// round it also has a sampler.
+fn busy_controller(round: u32, clock: &ManualClock) -> RateController {
     let mut builder = RateController::builder(3)
         .max_queued(24)
         .overflow(Overflow::Wait { max_waiting: 24 })
@@ -265,10 +264,105 @@ fn jobs_end_exactly_once(round: u32) {
             .sample_interval(MS * 7)
             .max_scaling_delta(2);
     }
-    let limit = builder.build().unwrap();
+    builder.build().unwrap()
+}
+
+/// What the tasks of one round tell the test.
+#[derive(Clone)]
+struct Wires {
+    limit: RateController,
+    clock: ManualClock,
+    meter: Meter,
+    submitted: mpsc::Sender<()>,
+    report: mpsc::Sender<(String, Outcome)>,
+}
+
+/// One caller. It says when its job is in, and what it was told in the end,
+/// unless it is a caller that leaves.
+async fn caller(wires: Wires, i: u32, id: String, options: JobOptions) {
+    let Wires {
+        limit,
+        clock,
+        meter,
+        submitted,
+        report,
+    } = wires;
+    let work = work(i, &meter, &clock);
+    let told = match i % 9 {
+        4 => {
+            // A caller that leaves: the future is dropped wherever it is.
+            let mut job = pin!(limit.run_with(options, work));
+            let _ = poll!(job.as_mut());
+            submitted.send(()).ok();
+            clock.sleep_until(clock.now() + MS * (i % 13)).await;
+            return;
+        }
+        0 | 5 => {
+            let job = limit.spawn_with(options, work);
+            submitted.send(()).ok();
+            job.await
+        }
+        _ => {
+            let mut job = pin!(limit.run_with(options, work));
+            let first = poll!(job.as_mut());
+            submitted.send(()).ok();
+            match first {
+                Poll::Ready(told) => told,
+                Poll::Pending => job.await,
+            }
+        }
+    };
+    report.send((id, told)).ok();
+}
+
+/// Every job has one end and at most one start, and each caller that can still
+/// see its job was told what the event says.
+fn check_outcomes(
+    round: u32,
+    gone: bool,
+    events: &Log<ControllerEvent>,
+    reports: &mpsc::Receiver<(String, Outcome)>,
+) {
+    let seen = seen(events);
+    for (id, job) in &seen {
+        let (starts, ends) = (job.starts, job.ends.len());
+        assert!(
+            starts <= 1 && ends == 1,
+            "round {round}, {id}: {starts} starts, {ends} ends"
+        );
+    }
+    for (id, told) in reports.try_iter() {
+        // A handle that outlives its runtime answers for a job it can no longer
+        // see, and may name another stage than the event: not compared here.
+        if gone && id.starts_with("goes") {
+            continue;
+        }
+        let job = seen
+            .get(&id)
+            .unwrap_or_else(|| panic!("{id} left no event"));
+        let (starts, ends) = (job.starts, &job.ends);
+        assert!(
+            agree(&told, job),
+            "round {round}, {id}: told {told:?}, but {starts} starts and {ends:?}"
+        );
+    }
+}
+
+/// One round: jobs of every kind on two runtimes, then a shutdown.
+fn jobs_end_exactly_once(round: u32) {
+    const JOBS: u32 = 40;
+    let clock = ManualClock::new();
+    let limit = busy_controller(round, &clock);
     let (events, meter) = (record(&limit), Meter::default());
-    let (report, reports) = mpsc::channel::<(String, Outcome)>();
+    let (report, reports) = mpsc::channel();
     let (submitted, all_submitted) = mpsc::channel();
+    let wires = Wires {
+        limit: limit.clone(),
+        clock: clock.clone(),
+        meter: meter.clone(),
+        submitted,
+        report,
+    };
     let (stays, goes) = (threads(), threads());
     let (mut tokens, mut tasks) = (Vec::new(), Vec::new());
     for (name, runtime) in [("stays", &stays), ("goes", &goes)] {
@@ -282,41 +376,10 @@ fn jobs_end_exactly_once(round: u32) {
             if i % 6 == 1 {
                 tokens.push(token);
             }
-            let work = work(i, &meter, &clock);
-            let (limit, report) = (limit.clone(), report.clone());
-            let submitted = submitted.clone();
-            let clock = clock.clone();
-            let task = runtime.spawn(async move {
-                let told = match i % 9 {
-                    4 => {
-                        // A caller that leaves: the future is dropped wherever it is.
-                        let mut job = pin!(limit.run_with(options, work));
-                        let _ = poll!(job.as_mut());
-                        submitted.send(()).ok();
-                        clock.sleep_until(clock.now() + MS * (i % 13)).await;
-                        return;
-                    }
-                    0 | 5 => {
-                        let job = limit.spawn_with(options, work);
-                        submitted.send(()).ok();
-                        job.await
-                    }
-                    _ => {
-                        let mut job = pin!(limit.run_with(options, work));
-                        let first = poll!(job.as_mut());
-                        submitted.send(()).ok();
-                        match first {
-                            Poll::Ready(told) => told,
-                            Poll::Pending => job.await,
-                        }
-                    }
-                };
-                report.send((id, told)).ok();
-            });
-            tasks.push(task);
+            tasks.push(runtime.spawn(caller(wires.clone(), i, id, options)));
         }
     }
-    drop(report);
+    drop(wires);
     // Time moves only once every job is in, so that each round has the same load.
     for _ in 0..JOBS * 2 {
         let submitted = all_submitted.recv_timeout(PATIENCE);
@@ -357,29 +420,7 @@ fn jobs_end_exactly_once(round: u32) {
     );
     assert!(meter.peak() <= 3, "{} at once", meter.peak());
     assert_eq!(meter.current(), 0, "work is left behind");
-    let seen = seen(&events);
-    for (id, job) in &seen {
-        let (starts, ends) = (job.starts, job.ends.len());
-        assert!(
-            starts <= 1 && ends == 1,
-            "{id}: {starts} starts, {ends} ends"
-        );
-    }
-    for (id, told) in reports.try_iter() {
-        // A handle that outlives its runtime answers for a job it can no longer
-        // see, and may name another stage than the event: not compared here.
-        if gone && id.starts_with("goes") {
-            continue;
-        }
-        let job = seen
-            .get(&id)
-            .unwrap_or_else(|| panic!("{id} left no event"));
-        let (starts, ends) = (job.starts, &job.ends);
-        assert!(
-            agree(&told, job),
-            "round {round}, {id}: told {told:?}, but {starts} starts and {ends:?}"
-        );
-    }
+    check_outcomes(round, gone, &events, &reports);
 }
 
 // QA-012, QA-017, INV-4 under threads: a slot is handed from job to job on two

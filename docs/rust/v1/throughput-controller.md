@@ -59,8 +59,9 @@ async fn main() -> anyhow::Result<()> {
   later. When the downstream limit must hold at the moment the work begins, use
   `spawn`, or drive the stream from a task of its own
   ([streams](./integrations.md#streams)).
-- One timer for the earliest eligibility; credit math is lazy. A late timer
-  delays a start; it never creates a catch-up burst
+- One timer for the earliest eligibility, on each runtime that has a job
+  here, so a runtime that is idle holds nobody else up; credit math is lazy.
+  A late timer delays a start; it never creates a catch-up burst
   ([D-166](../../decisions.md#d-166-throughputcontroller-uses-one-bounded-event-driven-scheduler)).
 - Queue order is preserved: a cheap job does not overtake an expensive head.
 - Eligibility that depends only on time is computable, so `estimated_start_at`

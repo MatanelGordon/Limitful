@@ -48,8 +48,12 @@ async fn main() -> anyhow::Result<()> {
   concurrency at or below `N` ([RS-011](./decisions.md#rs-011-does-rust-keep-parallelworkers)).
   Applying the initial value emits no
   `EffectiveConcurrencyChanged`; only later changes do. The sampler is first
-  called when the first job is submitted; jobs submitted while that call runs
-  wait in the queue for its value. A closed controller is not sampled.
+  called when the first job is submitted. A job submitted while that call
+  runs cannot start yet, so it follows the overflow policy like any job that
+  has to wait: it waits in the queue for the value if the queue has room.
+  With `max_queued(0)` there is no queue, so such a job is refused with
+  `QueueFull`, or waits outside under `Overflow::Wait`. A closed controller is
+  not sampled.
 
 ## Recipes
 
@@ -214,7 +218,7 @@ One ceiling shared by every instance of a service arrives in v1.1, with
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `concurrency` | `usize` (`builder` argument) | **required** | The absolute in-flight **ceiling** `N`; `0` is a `ConfigError`. A sampler can only lower the effective value, never exceed `N` |
-| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or reject |
+| `max_queued` | `usize` | 1,024 ([D-240](../../decisions.md#d-240-the-portable-default-queue-bound-is-1024-and-32-for-a-dynamic-groups-child)) | Queue capacity; `0` means no queue: start now or overflow. With a `concurrency_sampler`, a job that arrives while the first sample is being taken cannot start now, so with `0` it overflows |
 | `overflow` | `Overflow` | `Overflow::Reject` | `Reject`, `Wait { max_waiting }`, or `UnboundedWait` |
 | `pre_admission_timeout` | `Duration` | not configured | Limit on waiting for queue room |
 | `queue_wait_timeout` | `Duration` | not configured | Limit on time queued; expired jobs are removed |

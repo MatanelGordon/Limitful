@@ -144,7 +144,15 @@ macro_rules! admission_methods {
         /// a limit on starts per period must hold at the moment the work
         /// begins, use [`spawn`](Self::spawn), or poll from a task of its own.
         ///
-        /// Dropping the returned future cancels the job.
+        /// Dropping the returned future cancels the job. Until then the job
+        /// holds its place, polled or not: running work keeps its slot, and a
+        /// timeout is noticed when the future is next polled. Drop a future
+        /// you have stopped polling (the losing branch of a `select!` over a
+        /// pinned future) before you ask the same controller again, or the
+        /// new call may wait for the slot the old one still holds.
+        ///
+        /// The job's deadline and timeouts are timed by the task that awaits
+        /// this future, on that task's runtime.
         ///
         /// # Errors
         ///

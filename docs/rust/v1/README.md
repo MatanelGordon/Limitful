@@ -34,7 +34,7 @@ reqwest = "0.13"
 thiserror = "2"
 ```
 
-Core needs Rust 1.86 or newer (edition 2024) and tokio 1.x
+Core needs Rust 1.86 or newer (edition 2024) and tokio 1.49 or newer
 ([RS-009](./decisions.md#rs-009-which-runtime-edition-and-minimum-rust-version)).
 Core uses [Apache Asyncband](./building-blocks.md) internally; you never
 name an Asyncband type, and you do not add it yourself ([RS-020](./decisions.md#rs-020-is-asyncband-limitfuls-building-block)).
@@ -354,6 +354,12 @@ explicit steps:
 - **Timers follow tokio time** (`TokioClock`), so `#[tokio::test(start_paused = true)]`
   makes every timeout virtual. A late timer delays a start; it never starts
   early or bursts to catch up.
+- **A job's timeouts run where the job runs.** Its deadline and stage timeouts
+  are timed by the task that awaits it (`run`), or by its own task (`spawn`),
+  on that task's runtime. Another runtime that is idle, blocked or gone delays
+  nothing, so one controller can serve several runtimes. A job that needs a
+  timer must be submitted from inside a runtime
+  ([timers](./building-blocks.md#timers)).
 - **Nothing runs before first use.** Builders spawn nothing. `Probe` and
   `RedisHealthcheck`, which come after v1, say `.spawn()` because they start tasks.
 - **Asyncband is used privately.** Shared outcomes and `closed()` use
@@ -383,7 +389,7 @@ explicit steps:
 | --- | --- |
 | [controller.md](./controller.md) | `run(future)` inline, `wrap` for reuse, `spawn` for detached work, one sealed `Controller` trait |
 | [rate-controller.md](./rate-controller.md) | A bounded queue in front of N in-flight futures |
-| [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer, lazy credit math |
+| [throughput-controller.md](./throughput-controller.md) | `builder(limit, per, strategy)`; one timer per runtime in use, lazy credit math |
 | [dynamic-group-controller.md](./dynamic-group-controller.md) | Runtime keys, bounded children, `GroupPolicy::rate`/`throughput`; an enum key for fixed classes |
 | [retry-decorator.md](./retry-decorator.md) | A reusable `Retry` policy runs a closure outside the controller |
 | [async-accumulator.md](./async-accumulator.md) | `submit(item).await` from any task; one batch call per batch |
