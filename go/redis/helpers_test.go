@@ -54,20 +54,26 @@ func startRedis(t *testing.T) *fakeRedis {
 }
 
 func (r *fakeRedis) observe(peer *server.Peer, command string, args ...string) bool {
+	isScript := strings.HasPrefix(command, "EVAL")
+	call := append([]string{command}, args...)
+	if command == "EVAL" {
+		call[1] = "script" // whose text mentions every operation
+	}
+	text := strings.Join(call, " ")
 	r.mu.Lock()
-	r.commands = append(r.commands, strings.Join(append([]string{command}, args...), " "))
+	r.commands = append(r.commands, text)
 	hanging := r.hanging
-	if r.late != "" && strings.HasPrefix(command, "EVAL") && strings.Contains(r.commands[len(r.commands)-1], r.late) {
+	if r.late != "" && strings.Contains(text, r.late) {
 		hanging = r.arrive
 	}
 	var wrong func(*server.Peer)
-	for text, reply := range r.wrong {
-		if strings.HasPrefix(command, "EVAL") && strings.Contains(r.commands[len(r.commands)-1], text) {
+	for part, reply := range r.wrong {
+		if isScript && strings.Contains(text, part) {
 			wrong = reply
 		}
 	}
 	r.mu.Unlock()
-	if hanging != nil && strings.HasPrefix(command, "EVAL") {
+	if hanging != nil && isScript {
 		<-hanging
 	}
 	if wrong != nil {
