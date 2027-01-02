@@ -21,7 +21,9 @@ var (
 	// [Error] Stage says which.
 	ErrTimedOut = errors.New("limitful: timed out")
 	// ErrCancelled reports that the caller, or a shutdown, stopped the job. The
-	// cause is the caller's context error, or [ErrClosed] for a shutdown.
+	// cause is the caller's context error, or [ErrClosed] for a shutdown. Check
+	// it before ErrClosed to tell a job that was stopped from one that was
+	// never accepted.
 	ErrCancelled = errors.New("limitful: cancelled")
 	// ErrAlreadyQueued rejects a job whose deduplication key is already queued.
 	ErrAlreadyQueued = errors.New("limitful: already queued")
@@ -30,8 +32,9 @@ var (
 	// ErrContractViolation reports that a function supplied by the caller
 	// returned something its contract forbids.
 	ErrContractViolation = errors.New("limitful: contract violation")
-	// ErrClosed rejects a job submitted after shutdown began. It never matches
-	// [ErrCancelled].
+	// ErrClosed rejects a job submitted after shutdown began. That rejection
+	// never matches [ErrCancelled]. An accepted job that the shutdown stopped,
+	// queued or running, matches both: it is an ErrCancelled caused by ErrClosed.
 	ErrClosed = errors.New("limitful: closed")
 	// ErrInvalidConfig reports a setting a constructor refused. The message
 	// names the setting.
