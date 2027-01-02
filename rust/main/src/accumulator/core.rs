@@ -7,7 +7,7 @@
 //! a caller's outcome never depends on another runtime being alive or driven.
 
 use std::{
-    panic::{catch_unwind, resume_unwind},
+    panic::resume_unwind,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     BoxFuture, CancelCause, Clock, Controller, Error, JobId, JobOptions, RejectReason, Shutdown,
-    error::Refusal, events::Hub,
+    clock::SleepCheck, error::Refusal, events::Hub,
 };
 
 pub(super) type BatchFn<I, T, E> =
@@ -94,6 +94,8 @@ pub(super) struct Inner<I, T, E> {
     pub(super) limits: Limits,
     pub(super) parts: Parts<I, T, E>,
     clock: Arc<dyn Clock>,
+    /// Whether the clock can wait on a caller's runtime.
+    sleeps: SleepCheck,
     pub(super) hub: Arc<Hub<AccumulatorEvent>>,
     state: Mutex<State<I, T, E>>,
     closed: Completion<()>,
@@ -120,6 +122,7 @@ where
             limits,
             parts,
             clock,
+            sleeps: SleepCheck::default(),
             hub,
             state: Mutex::new(state),
             closed,
@@ -257,7 +260,7 @@ where
             return Err(self.refuse(job_id, Refusal::InvalidJobOptions { reason }));
         }
         let runtime = Handle::try_current().ok();
-        if self.limits.tokio_time && runtime.is_some() && !timers_work() {
+        if runtime.is_some() && !self.sleeps.can_sleep(&*self.clock) {
             let reason = "this tokio runtime has no time driver, which the accumulation window \
                           and the timeouts need: build it with `enable_time`"
                 .to_owned();
@@ -371,12 +374,6 @@ impl<I, T, E> Inner<I, T, E> {
             listener_panics: self.hub.panics(),
         }
     }
-}
-
-/// Whether the tokio runtime of this thread can keep time. tokio has no
-/// question to ask: it panics when a timer is made without a time driver.
-fn timers_work() -> bool {
-    catch_unwind(|| drop(tokio::time::sleep_until(Instant::now()))).is_ok()
 }
 
 fn rejected(job_id: JobId, refusal: &Refusal) -> AccumulatorEvent {

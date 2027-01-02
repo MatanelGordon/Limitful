@@ -39,8 +39,6 @@ pub(super) struct Limits {
     pub(super) batch_execution_timeout: Option<Duration>,
     /// Whether an injected controller admits each batch.
     pub(super) gated: bool,
-    /// Whether time is tokio's: no clock was injected.
-    pub(super) tokio_time: bool,
 }
 
 /// An item that waits: for room in the queue, or in the queue for a batch.

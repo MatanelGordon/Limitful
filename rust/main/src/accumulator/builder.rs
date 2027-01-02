@@ -469,7 +469,6 @@ where
             item_execution_timeout: config.item_execution_timeout,
             batch_execution_timeout: config.batch_execution_timeout,
             gated: config.parts.gate.is_some(),
-            tokio_time: config.clock.is_none(),
         };
         let clock = config.clock.unwrap_or_else(|| Arc::new(TokioClock));
         let hub = Hub::new(config.listeners);
