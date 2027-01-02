@@ -353,3 +353,89 @@ func TestUnexpectedAnswers(t *testing.T) {
 		})
 	}
 }
+
+// A request can reach Redis long after its claim was decided locally, and
+// even after that claim has ended. It must not keep capacity.
+func TestLateCopyOfAClaimHoldsNothing(t *testing.T) {
+	for name, tt := range map[string]struct {
+		claim func() limitful.SynchronizationClaim
+		end   func(limitful.SynchronizationScope, context.Context, limitful.GrantedClaim) error
+	}{
+		"released slot":     {slots(1), limitful.SynchronizationScope.Release},
+		"withdrawn credits": {func() limitful.SynchronizationClaim { return rate(1, time.Hour, limitful.SlidingWindow()) }, limitful.SynchronizationScope.Withdraw},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				scope := r.accurate().Scope("payments")
+				synctest.Wait()
+				arrive := r.delay(" claim ")
+				defer arrive()
+				decision := decide(t, scope, tt.claim())
+				if decision.Granted == nil {
+					t.Fatal("denied")
+				}
+				if err := tt.end(scope, t.Context(), *decision.Granted); err != nil {
+					t.Fatal(err)
+				}
+				pass(20 * time.Second)
+				if scope.Snapshot().Degraded {
+					t.Fatal("not recovered")
+				}
+				arrive()
+				synctest.Wait()
+				if decide(t, scope, tt.claim()).Granted != nil {
+					t.Fatal("the late copy took nothing, so this test proves nothing")
+				}
+				pass(10 * time.Second) // one heartbeat
+				if decide(t, scope, tt.claim()).Granted == nil {
+					t.Error("the late copy still counts")
+				}
+				pass(time.Minute)
+				r.heard()
+				pass(10 * time.Second)
+				for _, command := range r.heard() {
+					if strings.Contains(command, " refund ") || strings.HasPrefix(command, "ZREM ") {
+						t.Errorf("still removed long after: %s", command)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A callback may use the scope and may stop itself, and a callback that was
+// stopped is not called again.
+func TestNotificationsMayCallBack(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		for name, p := range map[string]limitful.SynchronizationProvider{"accurate": r.accurate(), "loose": r.loose()} {
+			scope := p.Scope("payments")
+			held := take(t, scope, 1, slots(1))
+			calls := 0
+			var stop, stopOther func()
+			stop = scope.Notify(func() {
+				calls++
+				stop()
+				stopOther()
+				if decide(t, scope, slot(1)).Granted == nil {
+					t.Errorf("%s: nothing was free", name)
+				}
+			})
+			stopOther = scope.Notify(func() {
+				calls++
+				stopOther()
+				stop()
+				if decide(t, scope, slot(1)).Granted == nil {
+					t.Errorf("%s: nothing was free", name)
+				}
+			})
+			if decide(t, scope, slot(1)).Granted != nil {
+				t.Errorf("%s: the limit is exceeded", name)
+			}
+			release(t, scope, held...)
+			pass(30 * time.Second)
+			if calls != 1 {
+				t.Errorf("%s: %d calls, want 1", name, calls)
+			}
+		}
+	})
+}

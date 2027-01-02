@@ -31,6 +31,8 @@ type fakeRedis struct {
 	hanging  chan struct{} // commands wait for it to close, if not nil
 	commands []string
 	wrong    map[string]func(*server.Peer) // replies to calls with this text
+	late     string                        // calls with this text wait for arrive
+	arrive   chan struct{}
 }
 
 func startRedis(t *testing.T) *fakeRedis {
@@ -55,6 +57,9 @@ func (r *fakeRedis) observe(peer *server.Peer, command string, args ...string) b
 	r.mu.Lock()
 	r.commands = append(r.commands, strings.Join(append([]string{command}, args...), " "))
 	hanging := r.hanging
+	if r.late != "" && strings.HasPrefix(command, "EVAL") && strings.Contains(r.commands[len(r.commands)-1], r.late) {
+		hanging = r.arrive
+	}
 	var wrong func(*server.Peer)
 	for text, reply := range r.wrong {
 		if strings.HasPrefix(command, "EVAL") && strings.Contains(r.commands[len(r.commands)-1], text) {
@@ -162,6 +167,21 @@ func (r *fakeRedis) resume() {
 		close(r.hanging)
 		r.hanging = nil
 	}
+}
+
+// delay holds script calls that contain text, as a lossy network would, until
+// arrive is called. Later calls with that text pass.
+func (r *fakeRedis) delay(text string) (arrive func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	arrived := make(chan struct{})
+	r.late, r.arrive = text, arrived
+	return sync.OnceFunc(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.late = ""
+		close(arrived)
+	})
 }
 
 // answer makes every script call that contains text get this reply.

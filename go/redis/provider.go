@@ -62,38 +62,44 @@ func (l *lifecycle) Done() <-chan struct{} { return l.done }
 
 // watchers are the functions registered with Notify.
 type watchers struct {
-	mu   sync.Mutex
-	next uint64
-	all  map[uint64]func()
+	mu  sync.Mutex
+	all map[*watcher]struct{}
 }
+
+type watcher struct{ changed func() }
 
 func (w *watchers) add(changed func()) (stop func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.all == nil {
-		w.all = make(map[uint64]func())
+		w.all = make(map[*watcher]struct{})
 	}
-	id := w.next
-	w.next++
-	w.all[id] = changed
+	added := &watcher{changed}
+	w.all[added] = struct{}{}
 	return func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		delete(w.all, id)
+		delete(w.all, added)
 	}
 }
 
 // signal calls every function, in no particular order, so that none of them
-// always has the first chance at a freed slot.
+// always has the first chance at a freed slot. They may call back into the
+// scope, and none is called once it has been removed.
 func (w *watchers) signal() {
 	w.mu.Lock()
-	all := make([]func(), 0, len(w.all))
-	for _, changed := range w.all {
-		all = append(all, changed)
+	all := make([]*watcher, 0, len(w.all))
+	for one := range w.all {
+		all = append(all, one)
 	}
 	w.mu.Unlock()
-	for _, changed := range all {
-		changed()
+	for _, one := range all {
+		w.mu.Lock()
+		_, registered := w.all[one]
+		w.mu.Unlock()
+		if registered {
+			one.changed()
+		}
 	}
 }
 

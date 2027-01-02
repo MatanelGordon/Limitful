@@ -52,12 +52,18 @@ type start struct {
 	uncounted bool
 	// known: Redis may have heard of it, so its end has to be told too.
 	known bool
+	// doubtUntil is set if Redis never answered its claim. Until then a late
+	// copy of the request may still arrive there.
+	doubtUntil time.Time
 }
 
 // removal is a claim that Redis has to forget.
 type removal struct {
 	claim  limitful.SynchronizationClaim
 	refund bool // its job never started, so its credits come back too
+	// doubtUntil makes every heartbeat repeat the removal until then, because a
+	// late copy of the claim would take the slot again.
+	doubtUntil time.Time
 }
 
 type rule struct {
@@ -92,13 +98,13 @@ func holdsSlot(claim limitful.SynchronizationClaim) bool {
 // decide asks Redis, or decides locally while Redis is away.
 func (b *accurateBudget) decide(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
 	h := b.provider.healthcheck
-	sent := false
+	var doubtUntil time.Time // set once a claim has been sent in vain
 	for {
 		state, generation, settled := h.state()
 		if !isClosed(settled) {
 			if err := b.wait(ctx, settled); err != nil {
-				if sent {
-					b.undo(claim) //nolint:contextcheck // ctx has ended
+				if !doubtUntil.IsZero() {
+					b.undo(claim, doubtUntil) //nolint:contextcheck // ctx has ended
 				}
 				return limitful.ClaimDecision{}, err
 			}
@@ -108,16 +114,16 @@ func (b *accurateBudget) decide(ctx context.Context, claim limitful.Synchronizat
 			return known, nil
 		}
 		if state != healthy {
-			if decision, decided, err := b.decideLocally(claim, sent); decided { //nolint:contextcheck // never blocks
+			if decision, decided, err := b.decideLocally(claim, doubtUntil); decided { //nolint:contextcheck // never blocks
 				return decision, err
 			}
 			continue
 		}
-		sent = true
 		granted, retryAfter, err := b.ask(claim) //nolint:contextcheck // Redis may act although ctx ends, so the answer is needed
 		if err != nil {
 			// Redis may have granted it. The same identity is used from here on, so
 			// nothing can be taken twice.
+			doubtUntil = h.clock.Now().Add(h.staleAfter)
 			h.lost(err, generation)
 			continue
 		}
@@ -176,7 +182,7 @@ func (b *accurateBudget) deny(claim limitful.SynchronizationClaim, retryAfter ti
 
 // decideLocally grants out of this instance's part of the limit. It does not
 // decide if the health has changed or is settling.
-func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, sent bool) (decision limitful.ClaimDecision, decided bool, err error) {
+func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, doubtUntil time.Time) (decision limitful.ClaimDecision, decided bool, err error) {
 	h := b.provider.healthcheck
 	member := b.member(claim)
 	b.mu.Lock()
@@ -188,7 +194,7 @@ func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, sent
 		return decision, false, nil
 	}
 	b.sweep()
-	s := &start{claim: claim, at: h.clock.Now(), slot: holdsSlot(claim), uncounted: claim.Per > 0, known: sent}
+	s := &start{claim: claim, at: h.clock.Now(), slot: holdsSlot(claim), uncounted: claim.Per > 0, known: !doubtUntil.IsZero(), doubtUntil: doubtUntil}
 	b.starts[member] = s
 	b.use(claim)
 	b.mu.Unlock()
@@ -201,7 +207,7 @@ func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, sent
 	defer b.mu.Unlock()
 	delete(b.starts, member)
 	if s.known {
-		b.removed[member] = &removal{claim: claim, refund: true}
+		b.remove(member, removal{claim: claim, refund: true, doubtUntil: doubtUntil})
 	}
 	return decision, true, err
 }
@@ -215,7 +221,9 @@ func (b *accurateBudget) giveBack(claim limitful.SynchronizationClaim, unused bo
 	s := b.starts[member]
 	// Redis alone remembers a rate claim that holds no slot.
 	tell := s == nil && refund
+	var doubtUntil time.Time
 	if s != nil {
+		doubtUntil = s.doubtUntil
 		tell = s.known && (s.slot || refund)
 		s.slot = false
 		if refund {
@@ -226,7 +234,7 @@ func (b *accurateBudget) giveBack(claim limitful.SynchronizationClaim, unused bo
 		}
 	}
 	if tell {
-		b.removed[member] = &removal{claim: claim, refund: refund}
+		b.remove(member, removal{claim: claim, refund: refund, doubtUntil: doubtUntil})
 	}
 	b.mu.Unlock()
 
@@ -243,12 +251,26 @@ func (b *accurateBudget) giveBack(claim limitful.SynchronizationClaim, unused bo
 
 // undo takes back a claim that Redis may have granted although its caller
 // heard of no decision.
-func (b *accurateBudget) undo(claim limitful.SynchronizationClaim) {
+func (b *accurateBudget) undo(claim limitful.SynchronizationClaim, doubtUntil time.Time) {
 	member := b.member(claim)
 	b.mu.Lock()
-	b.removed[member] = &removal{claim: claim, refund: true}
+	b.remove(member, removal{claim: claim, refund: true, doubtUntil: doubtUntil})
 	b.mu.Unlock()
 	b.tell(member)
+}
+
+// remove notes that Redis has to forget a member, without weakening a removal
+// that is already due. b.mu is held.
+func (b *accurateBudget) remove(member string, r removal) {
+	if due := b.removed[member]; due != nil {
+		if due.refund && !r.refund {
+			r.claim, r.refund = due.claim, true
+		}
+		if due.doubtUntil.After(r.doubtUntil) {
+			r.doubtUntil = due.doubtUntil
+		}
+	}
+	b.removed[member] = &r
 }
 
 // tell removes one claim from Redis now. If that is not possible, the next

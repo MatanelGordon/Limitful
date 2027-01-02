@@ -95,20 +95,11 @@ func (b *accurateBudget) extend() error {
 		defer b.mu.Unlock()
 		for _, member := range members {
 			if s := b.starts[member]; s == nil || !s.slot {
-				b.forgetLater(member, &removal{claim: claim})
+				b.remove(member, removal{claim: claim})
 			}
 		}
 		return nil
 	})
-}
-
-// forgetLater notes a removal without weakening one that is already due. b.mu
-// is held.
-func (b *accurateBudget) forgetLater(member string, r *removal) {
-	if due := b.removed[member]; due != nil && due.refund {
-		r = &removal{claim: due.claim, refund: true}
-	}
-	b.removed[member] = r
 }
 
 // count records the credits of starts that were granted without Redis.
@@ -146,7 +137,7 @@ func (b *accurateBudget) count() error {
 		for _, member := range members {
 			s := b.starts[member]
 			if s == nil || !s.uncounted { // withdrawn in the meantime
-				b.removed[member] = &removal{claim: claims[member], refund: true}
+				b.remove(member, removal{claim: claims[member], refund: true})
 				continue
 			}
 			s.uncounted = false
@@ -182,12 +173,13 @@ func (b *accurateBudget) sendRemovals(only []string) error {
 			releases.add(r.claim, member)
 		}
 	}
+	now := b.provider.healthcheck.clock.Now()
 	confirm := func(members []string) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		for _, member := range members {
 			// It may have been extended and ended once more since.
-			if b.removed[member] == due[member] {
+			if r := due[member]; b.removed[member] == r && !now.Before(r.doubtUntil) {
 				delete(b.removed, member)
 			}
 		}
@@ -221,7 +213,7 @@ func (b *accurateBudget) clear() error {
 	b.mu.Lock()
 	for member, s := range b.starts {
 		if s.slot && s.known {
-			b.forgetLater(member, &removal{claim: s.claim})
+			b.remove(member, removal{claim: s.claim})
 		}
 	}
 	clear(b.starts)
