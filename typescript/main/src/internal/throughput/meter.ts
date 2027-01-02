@@ -76,20 +76,24 @@ export class ThroughputMeter {
     if (left.balance(now) < this.#quota.balance(now)) this.#quota = left;
   }
 
-  /** Never NaN: a time that cannot be worked out is not one to start at. */
-  eligibleAt(cost: number, now: number): number {
+  /**
+   * Never NaN: a time that cannot be worked out is not one to start at.
+   * `quotaCost` differs from `cost` if the limit cannot hold all of a job.
+   */
+  eligibleAt(cost: number, now: number, quotaCost = cost): number {
     const at = Math.max(
       this.#strategy.eligibleAt(cost, now),
-      this.#quota?.eligibleAt(cost, now) ?? -Infinity,
+      this.#quota?.eligibleAt(quotaCost, now) ?? -Infinity,
       this.#pacedUntil,
       this.#lastStart + (this.rule.minimumStartSpacing ?? 0),
     );
     return Number.isNaN(at) ? Infinity : at;
   }
 
-  spend(cost: number, now: number): void {
+  spend(cost: number, now: number, quotaCost = cost): void {
+    if (quotaCost > 0) this.#quota?.spend(quotaCost, now);
+    if (cost <= 0) return;
     this.#strategy.spend(cost, now);
-    this.#quota?.spend(cost, now);
     this.#lastStart = now;
     this.#pacedFrom = this.#paceFrom(cost, now);
     this.#lastCost = cost;
@@ -150,9 +154,9 @@ export class ThroughputMeter {
   }
 
   /** Takes back the credits of a start that did not happen. Pacing is not undone. */
-  refund(cost: number, spentAt: number): void {
-    this.#strategy.refund(cost, spentAt);
-    this.#quota?.refund(cost, spentAt);
+  refund(cost: number, spentAt: number, quotaCost = cost): void {
+    if (cost > 0) this.#strategy.refund(cost, spentAt);
+    if (quotaCost > 0) this.#quota?.refund(quotaCost, spentAt);
   }
 
   /** Whole credits a job could spend now under the strategy. */

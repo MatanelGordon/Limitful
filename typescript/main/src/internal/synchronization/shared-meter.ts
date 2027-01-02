@@ -192,7 +192,7 @@ export class SharedMeter {
 }
 
 /** Credits taken under one rule, as needed to give them back. */
-type Spend = Readonly<{ at: number; credits: number }>;
+type Spend = Readonly<{ at: number; credits: number; ofQuota: number }>;
 
 /** One rule and what has been spent under it. */
 class EnforcedRule {
@@ -231,35 +231,46 @@ class EnforcedRule {
   }
 
   eligibleAt(cost: number, weight: number, now: number): number {
-    const charge = Math.min(cost * weight, this.#mostAtOnce);
-    return Math.max(this.#heldUntil, this.meter.eligibleAt(charge, now));
+    const charge = cost * weight;
+    return Math.max(
+      this.#heldUntil,
+      this.meter.eligibleAt(
+        Math.min(charge, this.#mostAtOnce),
+        now,
+        Math.min(charge, this.#mostOfQuota),
+      ),
+    );
   }
 
   spend(key: string, cost: number, weight: number, now: number): void {
     const { rule } = this.meter;
     const charge = cost * weight;
     const credits = Math.min(charge, this.#mostAtOnce);
-    this.meter.spend(credits, now);
+    // A limit that cannot hold all of a job does not make the quota forget it.
+    const ofQuota = Math.min(charge, this.meter.quota?.balance(now) ?? charge);
+    this.meter.spend(credits, now, ofQuota);
     this.#heldUntil = Math.max(
       this.#heldUntil,
       now + (rule.minimumStartSpacing ?? 0) * weight,
       // What does not fit in the limit at once is paid for with time.
       credits < charge ? now + timeToEarn(charge, rule) : -Infinity,
     );
-    this.#spends.set(key, { at: now, credits });
+    this.#spends.set(key, { at: now, credits, ofQuota });
   }
 
   record(key: string, cost: number, weight: number, now: number): void {
-    const credits = Math.min(cost * weight, this.available(now));
-    if (credits > 0) this.meter.spend(credits, now);
-    this.#spends.set(key, { at: now, credits });
+    const charge = cost * weight;
+    const credits = Math.min(charge, this.meter.available(now));
+    const ofQuota = Math.min(charge, this.meter.quota?.balance(now) ?? charge);
+    this.meter.spend(credits, now, ofQuota);
+    this.#spends.set(key, { at: now, credits, ofQuota });
   }
 
   refund(key: string): void {
     const spend = this.#spends.get(key);
     if (spend === undefined) return;
     this.#spends.delete(key);
-    if (spend.credits > 0) this.meter.refund(spend.credits, spend.at);
+    this.meter.refund(spend.credits, spend.at, spend.ofQuota);
   }
 
   freshAt(now: number): number {
@@ -267,11 +278,16 @@ class EnforcedRule {
   }
 
   get #mostAtOnce(): number {
-    const { rule } = this.meter;
-    return Math.min(
-      maxCostOf(rule),
-      rule.quota?.type === "reset" ? rule.quota.credits : Infinity,
-    );
+    return Math.min(maxCostOf(this.meter.rule), this.#mostOfQuota);
+  }
+
+  /** The most that the quota can hold when it is whole. */
+  get #mostOfQuota(): number {
+    const { quota } = this.meter.rule;
+    if (quota === undefined) return Infinity;
+    return quota.type === "reset"
+      ? Math.min(quota.capacity, quota.credits)
+      : quota.capacity;
   }
 }
 

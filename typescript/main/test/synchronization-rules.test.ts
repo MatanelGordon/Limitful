@@ -379,6 +379,55 @@ describe("a quota that rules of a scope share", () => {
     },
   );
 
+  // SP-015: a rule that allows less at once still counts all of a large job
+  it.each(["claimed", "adopted"] as const)(
+    "counts all of a large job in the quota of a rule with a small limit: %s",
+    async (way) => {
+      const { ask, clock, drain, scope, take } = sharedScope();
+      const small = { ...withQuota(daily), limit: 2 };
+      await take("large", online);
+      await take("small", small);
+      clock.skip(1_000);
+      const large = { type: "throughput", cost: 6, epoch: 1 } as const;
+      const request = claimOf({ ...large, rule: online }, "large");
+      if (way === "claimed") expect(await ask(request)).toHaveProperty("claim");
+      else scope.adopt({ request, coordinated: true });
+      // 3 of 10 are left, and a single controller would make a cost of 6 wait.
+      clock.skip(70_000_000);
+      expect(await take("large", online, 6)).toBe(0);
+      scope.forgetRule("large");
+      expect(await drain("small", small)).toBe(3);
+    },
+  );
+
+  // SP-015: more than the quota holds takes all of it, once it is whole
+  it("lets a cost above the quota of another rule wait until it is whole", async () => {
+    const { clock, take } = sharedScope();
+    const small = { ...withQuota(daily), limit: 2 };
+    const other = { ...online, limit: 100 };
+    await take("other", other);
+    await take("small", small);
+    clock.skip(1_000);
+    expect(await take("other", other, 15)).toBe(0);
+    clock.skip(DAY);
+    expect(await take("other", other, 15)).toBe(15);
+  });
+
+  // SP-015: a start that did not happen gives back all that it took
+  it("gets all of a large job back when it never starts", async () => {
+    const { ask, clock, drain, scope, take } = sharedScope();
+    const small = { ...withQuota(daily), limit: 2 };
+    await take("large", online);
+    await take("small", small);
+    clock.skip(1_000);
+    const large = { type: "throughput", cost: 6, epoch: 1 } as const;
+    const decision = await ask(claimOf({ ...large, rule: online }, "large"));
+    if (decision.type !== "granted") throw new Error("The claim was denied.");
+    await scope.release(decision.claim, { signal });
+    clock.skip(70_000_000);
+    expect(await drain("small", small)).toBe(9);
+  });
+
   // SP-015: whoever joins, leaves or changes, one period grants one quota
   it.each(Array.from({ length: 40 }, (_, seed) => seed + 1))(
     "grants no more than the quota in any order (seed %i)",
