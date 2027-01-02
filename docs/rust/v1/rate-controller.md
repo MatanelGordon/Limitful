@@ -311,11 +311,10 @@ impl Exporter {
 }
 ```
 
-- A `RateController` cannot know when a slot will free, so it rejects a
-  deadline at submission (`DeadlineUnreachable`) only when the queue is
-  provably too deep — for example when `max_queued` jobs are ahead and none
-  can finish in time. Otherwise the job queues and an expired deadline
-  removes it (`TimedOut { stage: QueueWait }`).
+- A `RateController` cannot know when a slot will free, so it rejects at
+  submission (`DeadlineUnreachable`) only a deadline that has already passed.
+  Any other deadline lets the job queue, and an expired deadline removes it
+  (`TimedOut { stage: QueueWait }`).
 - The token removes queued work. Running work is dropped: it is never polled
   again, the caller gets `Cancelled { stage: Executing }` at once, and the slot
   is released. Dropping the `run` future drops the work the same way. Effects

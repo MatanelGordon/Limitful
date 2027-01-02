@@ -503,8 +503,8 @@ Timeouts are per stage and configured on the controller, never as one bare
 A `deadline` is checked twice: at submission, where a controller rejects only
 when it can **prove** the start is too late (`DeadlineUnreachable`), and again
 just before launch, where an expired deadline is a `QueueWait` timeout, also
-for a caller that is still waiting for queue room. A `RateController` never
-rejects on a guess.
+for a caller that is still waiting for queue room. A `RateController` rejects
+at submission only a deadline that has already passed.
 
 ## Errors and outcomes
 
@@ -633,9 +633,18 @@ pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Opt
 }
 ```
 
-`estimated_start_at` returns `None` when no honest estimate exists — always
-the case for a `RateController` without history — and never a made-up number
+`estimated_start_at` never returns a made-up number
 ([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
+It returns `None` when:
+
+- the options are invalid, the queue is full under `Overflow::Reject`, or the
+  controller is closing or closed;
+- a `RateController` has no free slot, or has jobs queued: a slot frees when
+  work ends, which nobody can compute. With a free slot and an empty queue it
+  answers `Computed` with a zero wait;
+- only `adjust_quota` can raise a quota's balance far enough for the work
+  ahead, as with `Quota::Manual`;
+- the `global_concurrency` ceiling of a dynamic group controller has no room.
 
 `can_start_now` is `false` for options that submission would refuse: a
 `deadline` that has passed, or a token that has fired. `estimated_start_at`
