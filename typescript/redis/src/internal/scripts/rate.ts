@@ -21,7 +21,10 @@ import { defineScript } from "./script.js";
  * The state hash has one field per distinct rule in force, `rule|` and its text,
  * with the numbers of that rule. The last one stays when its controller leaves.
  *
- * The log is a sorted set by server time in microseconds. It makes repeats
+ * Times are the server time in microseconds, plus an `offset` that grows when
+ * the server clock is set back by more than a lease.
+ *
+ * The log is a sorted set by these times. It makes repeats
  * harmless and is the sliding window of every rule. Its members are
  * `s|cost|id` for a start, and `m|cost|time` for older starts that were merged.
  * `used` of a rule is a sum over the log that saves reading all of it for every
@@ -30,7 +33,7 @@ import { defineScript } from "./script.js";
  */
 export const RATE = defineScript(
   "rate",
-  "ca83a90295858423f5e542121290578eebd5544e",
+  "cae917856af7bbd179ec6639c03178e234605731",
   `
 local STATE, LOG, RULES = KEYS[1], KEYS[2], KEYS[3]
 local operation, lease = ARGV[1], tonumber(ARGV[2]) * 1000
@@ -72,7 +75,8 @@ end
 
 -- What the state has once, and what it has for every rule. 'held' is for fixed
 -- windows. Sliding ones have a list of 'holds', each with a time and credits.
-local SHARED = { 'time', 'checked', 'last', 'lastCost', 'past', 'pastAt' }
+local SHARED = { 'time', 'offset', 'checked', 'last', 'lastCost', 'past',
+  'pastAt' }
 local OWN = { 'order', 'start', 'used', 'held', 'edge', 'full', 'filled',
   'paced', 'blocked', 'balance', 'applied', 'quoted' }
 
@@ -104,14 +108,16 @@ local function load()
 end
 
 load()
+-- The time of a scope never goes back, or starts that were counted would be
+-- free again. A server clock that is a little behind is waited for.
 if state then
+  now = now + state.offset
   if state.time - now > lease then
-    -- The server clock moved far back. Waiting for it would stop all starts.
-    redis.call('DEL', STATE, LOG)
-    state, inForce = nil, {}
-  else
-    now = math.max(now, state.time)
+    -- It moved far back. Waiting would stop all starts, so the difference is
+    -- added from now on.
+    state.offset = state.offset + state.time - now
   end
+  now = math.max(now, state.time)
 end
 
 -- What a cost takes from a rule. One that can never fit at once takes all of
@@ -419,8 +425,8 @@ end
 if operation == 'claim' or operation == 'record' then
   keep(ARGV[3], tonumber(ARGV[4]), ARGV[5], false)
   if not state then
-    state = { time = now, checked = now, last = 0, lastCost = 0, past = 0,
-      pastAt = 0 }
+    state = { time = now, offset = 0, checked = now, last = 0, lastCost = 0,
+      past = 0, pastAt = 0 }
     redis.call('DEL', LOG)
     for wire, count in pairs(countUsers()) do
       if count > 0 then inForce[wire] = fresh(wire) end

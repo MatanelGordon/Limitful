@@ -10,6 +10,7 @@ import {
 import type { RedisAdapter } from "./adapter.js";
 import type { RedisHealthcheckOptions } from "./healthcheck.js";
 import { AccurateScope } from "./internal/accurate-scope.js";
+import { forEachFew } from "./internal/for-each-few.js";
 import { createProvider } from "./internal/provider.js";
 import {
   type OutageOptions,
@@ -123,11 +124,23 @@ export function createRedisSynchronization(
     forgetRule: (name, controllerId) =>
       scopes.get(name).forgetRule(controllerId),
     onChange: (name, listener) => scopes.get(name).onChange(listener),
-    synchronize: async () => {
-      await settleAll(scopes.all().map((scope) => scope.synchronize()));
+    synchronize: async (isStopped) => {
+      const { generation } = membership;
+      // A loss is reported at once, and not when every scope has had its turn.
+      const lost = (cause: unknown) => {
+        membership.lost(cause, generation);
+        throw cause;
+      };
+      await forEachFew(
+        scopes.all(),
+        (scope) => scope.synchronize().catch(lost),
+        isStopped,
+      );
     },
     healthChanged: () => {
-      for (const scope of scopes.all()) scope.healthChanged();
+      const all = scopes.all();
+      for (const scope of all) scope.healthChanged();
+      void forEachFew(all, (scope) => scope.catchUp());
     },
     close: async () => {
       await settleAll(scopes.all().map((scope) => scope.close()));

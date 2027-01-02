@@ -90,6 +90,10 @@ export class Membership implements RedisHealthcheck {
     return this.#generation;
   }
 
+  get isClosed(): boolean {
+    return this.#closed !== undefined;
+  }
+
   /**
    * Joins on first use, and waits for the answer. Resolves to false if that
    * took longer than one call may take, counted from `since`.

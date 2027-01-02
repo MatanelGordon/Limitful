@@ -206,8 +206,11 @@ keeps what it has confirmed:
   credits.
 - **Heartbeats in time.** A process that is silent for longer than `staleAfter` loses
   its claims, although its tasks may still run.
-- **A steady server clock.** If the clock of Redis is set back, throughput starts can
-  pause for up to `staleAfter`.
+- **A steady server clock.** If the clock of Redis is set back, for example by a
+  failover to a server that is behind, nothing that was counted is free again. A step
+  of up to `staleAfter` pauses throughput starts for that long. After a longer one
+  they continue at once, from where they were. A clock that jumps forward counts as
+  time that has passed.
 
 ## Outage behavior
 

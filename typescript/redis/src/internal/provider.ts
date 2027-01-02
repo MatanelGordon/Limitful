@@ -34,7 +34,8 @@ export type ProviderParts<Mode extends "accurate" | "loose"> = Readonly<{
   release: (scope: string, claim: GrantedClaim) => Promise<void>;
   forgetRule: (scope: string, controllerId: string) => void;
   onChange: (scope: string, listener: () => void) => () => void;
-  synchronize: () => Promise<void>;
+  /** Starts no further work once `isStopped`. */
+  synchronize: (isStopped: () => boolean) => Promise<void>;
   healthChanged: () => void;
   /** Gives back all claims. Rejects if Redis could not be told. */
   close: () => Promise<void>;
@@ -56,9 +57,12 @@ export function createProvider<Mode extends "accurate" | "loose">(
   let closing: LimitfulPromise<void, SynchronizationCloseError> | undefined;
   let synchronizing: Promise<void> = Promise.resolve();
 
+  // Closing does not wait for the scopes whose turn has not come.
+  const isStopped = () => closing !== undefined || membership.isClosed;
+
   const leave = membership.join({
     synchronize: () => {
-      synchronizing = parts.synchronize();
+      synchronizing = parts.synchronize(isStopped);
       return synchronizing;
     },
     healthChanged: parts.healthChanged,
