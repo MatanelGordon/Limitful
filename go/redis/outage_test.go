@@ -133,6 +133,79 @@ func TestOutageLeavesEachInstanceItsPart(t *testing.T) {
 	})
 }
 
+// SP-012, SP-029, RDS-014: instances recover one after the other. What the later
+// one starts in between counts for the earlier one, which has the whole limit
+// again already.
+func TestInstancesRecoverOneByOne(t *testing.T) {
+	for name, next := range map[string]func() limitful.SynchronizationClaim{
+		"slots":   slots(8),
+		"credits": func() limitful.SynchronizationClaim { return rate(8, time.Hour, limitful.SlidingWindow()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, r *fakeRedis) {
+				first, second := r.accurate(), r.accurate()
+				a, b := first.Scope("payments"), second.Scope("payments")
+				pass(10 * time.Second)
+				r.goDown()
+				running := take(t, a, 1, next) // notices the outage
+				pass(900 * time.Millisecond)
+				running = append(running, take(t, b, 1, next)...)
+				r.comeBack()
+				apart := false
+				for range 500 {
+					pass(10 * time.Millisecond)
+					if first.Snapshot().Degraded && second.Snapshot().Degraded {
+						continue
+					}
+					apart = apart || first.Snapshot().Degraded || second.Snapshot().Degraded
+					// Whoever has recovered may take everything, and the other one too.
+					for _, scope := range []limitful.SynchronizationScope{a, b} {
+						if !scope.Snapshot().Degraded {
+							running = append(running, take(t, scope, 99, next)...)
+						}
+					}
+					for _, scope := range []limitful.SynchronizationScope{a, b} {
+						running = append(running, take(t, scope, 99, next)...)
+					}
+				}
+				if len(running) != 8 {
+					t.Errorf("%d started, want the limit of 8", len(running))
+				}
+				if !apart {
+					t.Error("both recovered at once, so this test proves nothing")
+				}
+			})
+		})
+	}
+}
+
+// Work goes on while an instance reconciles: slots that become free are free at
+// once.
+func TestSlotsAreReusedWhileReconciling(t *testing.T) {
+	inBubble(t, func(t *testing.T, r *fakeRedis) {
+		scope := r.accurate().Scope("payments")
+		r.goDown()
+		pass(10 * time.Second)
+		r.comeBack()
+		rounds := 0
+		for range 500 {
+			pass(10 * time.Millisecond)
+			if !scope.Snapshot().Reconciling {
+				continue
+			}
+			rounds++
+			grants := take(t, scope, 99, slots(3))
+			if len(grants) != 3 {
+				t.Fatalf("round %d: %d granted, want 3", rounds, len(grants))
+			}
+			release(t, scope, grants...)
+		}
+		if rounds < 10 {
+			t.Errorf("%d rounds", rounds)
+		}
+	})
+}
+
 // A release during an outage reaches Redis with the recovery.
 func TestReleaseDuringAnOutageIsNotLost(t *testing.T) {
 	inBubble(t, func(t *testing.T, r *fakeRedis) {

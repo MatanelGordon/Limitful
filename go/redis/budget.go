@@ -94,22 +94,20 @@ func holdsSlot(claim limitful.SynchronizationClaim) bool {
 	return claim.Per == 0 || claim.GlobalConcurrency > 0
 }
 
-// decide asks Redis, or decides locally while Redis is away.
+// decide asks Redis, or decides locally while Redis is away. During the
+// reconciliation both must agree.
 func (b *accurateBudget) decide(ctx context.Context, claim limitful.SynchronizationClaim) (limitful.ClaimDecision, error) {
 	h := b.provider.healthcheck
 	var doubtUntil time.Time // set once a claim has been sent in vain
 	for {
 		state, generation, settled := h.state()
-		if !isClosed(settled) {
+		if state == joining {
 			if err := b.wait(ctx, settled); err != nil {
-				if !doubtUntil.IsZero() {
-					b.undo(claim, doubtUntil) //nolint:contextcheck // ctx has ended
-				}
 				return limitful.ClaimDecision{}, err
 			}
 			continue
 		}
-		if state != healthy {
+		if state == degraded {
 			if decision, decided, err := b.decideLocally(claim, doubtUntil); decided { //nolint:contextcheck // never blocks
 				return decision, err
 			}
@@ -129,11 +127,11 @@ func (b *accurateBudget) decide(ctx context.Context, claim limitful.Synchronizat
 			}
 			return b.deny(retryAfter), nil
 		}
-		return b.accept(claim, doubtUntil), nil
+		return b.accept(claim, state, doubtUntil) //nolint:contextcheck // never blocks for long
 	}
 }
 
-// wait blocks while the health settles.
+// wait blocks until the first heartbeat has ended.
 func (b *accurateBudget) wait(ctx context.Context, settled <-chan struct{}) error {
 	select {
 	case <-settled:
@@ -145,16 +143,26 @@ func (b *accurateBudget) wait(ctx context.Context, settled <-chan struct{}) erro
 	}
 }
 
-func (b *accurateBudget) accept(claim limitful.SynchronizationClaim, doubtUntil time.Time) limitful.ClaimDecision {
+// accept notes a claim that Redis granted in the given state.
+func (b *accurateBudget) accept(claim limitful.SynchronizationClaim, state health, doubtUntil time.Time) (limitful.ClaimDecision, error) {
 	h := b.provider.healthcheck
 	if holdsSlot(claim) {
 		b.mu.Lock()
 		b.starts[b.member(claim)] = &start{claim: claim, at: h.clock.Now(), slot: true, known: true, doubtUntil: doubtUntil}
 		b.mu.Unlock()
 	}
+	if state == reconciling {
+		// Redis may not know yet what other instances run, so this one keeps to
+		// its part.
+		decision, err := b.local.ClaimPart(context.Background(), claim, h.divisor(claim, h.Snapshot().LiveInstances))
+		if decision.Granted == nil {
+			b.giveBack(claim, true)
+		}
+		return decision, err
+	}
 	// If Redis is lost, this instance's part has to include what it runs.
 	_ = b.local.Adopt(claim, h.Snapshot().LimitDivisor) // fails only for claims refused before
-	return limitful.ClaimDecision{Granted: &limitful.GrantedClaim{Claim: claim}}
+	return limitful.ClaimDecision{Granted: &limitful.GrantedClaim{Claim: claim}}, nil
 }
 
 func (b *accurateBudget) deny(retryAfter time.Duration) limitful.ClaimDecision {
@@ -165,15 +173,14 @@ func (b *accurateBudget) deny(retryAfter time.Duration) limitful.ClaimDecision {
 }
 
 // decideLocally grants out of this instance's part of the limit. It does not
-// decide if the health has changed or is settling.
+// decide if the health has changed.
 func (b *accurateBudget) decideLocally(claim limitful.SynchronizationClaim, doubtUntil time.Time) (decision limitful.ClaimDecision, decided bool, err error) {
 	h := b.provider.healthcheck
 	member := b.member(claim)
 	b.mu.Lock()
 	// Checked under the lock that a reconciliation takes: either it sees the
 	// start below, or this sees that the recovery has begun.
-	state, _, settled := h.state()
-	if state == healthy || !isClosed(settled) {
+	if state, _, _ := h.state(); state != degraded {
 		b.mu.Unlock()
 		return decision, false, nil
 	}
@@ -262,7 +269,7 @@ func (b *accurateBudget) remove(member string, r removal) {
 func (b *accurateBudget) tell(member string) {
 	h := b.provider.healthcheck
 	state, generation, _ := h.state()
-	if state != healthy {
+	if state == joining || state == degraded {
 		return
 	}
 	if err := b.sendRemovals([]string{member}); err != nil {
@@ -357,13 +364,4 @@ func (b *accurateBudget) idle() bool {
 		}
 	}
 	return len(b.starts) == 0 && len(b.removed) == 0 && b.watchers.empty()
-}
-
-func isClosed(c <-chan struct{}) bool {
-	select {
-	case <-c:
-		return true
-	default:
-		return false
-	}
 }

@@ -3,9 +3,9 @@
 // These tests need real servers, one of them in cluster mode. Run them with
 //
 //	docker run -d --rm -p 127.0.0.1:6379:6379 redis:7.4-alpine
-//	docker run -d --rm -p 127.0.0.1:6380:6380 redis:7.4-alpine \
-//	  redis-server --port 6380 --cluster-enabled yes
-//	redis-cli -p 6380 cluster addslotsrange 0 16383
+//	docker run -d --rm -p 127.0.0.1:6380:6380 --name cluster redis:7.4-alpine \
+//	  redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+//	docker exec cluster redis-cli -p 6380 cluster addslotsrange 0 16383
 //	LIMITFUL_TEST_REDIS=127.0.0.1:6379 LIMITFUL_TEST_REDIS_CLUSTER=127.0.0.1:6380 \
 //	  go test -tags integration -run Integration ./...
 package redis_test
@@ -249,5 +249,90 @@ func TestIntegrationCluster(t *testing.T) {
 		if decide(t, scope, claim).Granted == nil {
 			t.Errorf("%s: nothing came back", name)
 		}
+	}
+}
+
+// SP-024, SP-029, SP-030, LC-007: controllers of two processes, through an
+// outage and until they are closed.
+func TestIntegrationControllers(t *testing.T) {
+	const limit = 6
+	for name, open := range map[string]func(*lfredis.RedisHealthcheck) (limitful.SynchronizationProvider, error){
+		"accurate": func(h *lfredis.RedisHealthcheck) (limitful.SynchronizationProvider, error) {
+			return lfredis.NewRedisSynchronization(h)
+		},
+		"loose": func(h *lfredis.RedisHealthcheck) (limitful.SynchronizationProvider, error) {
+			return lfredis.NewLooseRedisSynchronization(h, lfredis.WithResampleEvery(time.Millisecond))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prefix := rand.Text()
+			var total gauge
+			var replicas []*replica
+			var client *goredis.Client
+			var providers []limitful.SynchronizationProvider
+			for range 2 {
+				client = realClient(t)
+				h, err := lfredis.NewRedisHealthcheck(client, "orders", lfredis.WithKeyPrefix(prefix),
+					lfredis.WithHeartbeatEvery(100*time.Millisecond), lfredis.WithStaleAfter(30*time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(h.Close)
+				p, err := open(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(p.Close)
+				providers = append(providers, p)
+			}
+			eventually(t, "both are known", func() bool {
+				return providers[0].Snapshot().LiveInstances == 2 && providers[1].Snapshot().LiveInstances == 2
+			})
+			for _, p := range providers {
+				replicas = append(replicas, serve(t, p, limit, &total, brief))
+			}
+			goOn := func(starts int) {
+				t.Helper()
+				for _, one := range replicas {
+					one.gauge.restart()
+					seen := 0
+					eventually(t, "work goes on", func() bool {
+						_, more := one.gauge.restart()
+						seen += more
+						return seen >= starts
+					})
+				}
+			}
+			within := func(when string) {
+				t.Helper()
+				if peak, _ := total.restart(); peak > limit {
+					t.Errorf("%s: peak of %d, limit %d", when, peak, limit)
+				}
+			}
+			goOn(100)
+			within("healthy")
+			if err := client.ClientPause(t.Context(), 3*time.Second).Err(); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "the outage is noticed", func() bool {
+				return replicas[0].provider.Snapshot().Degraded && replicas[1].provider.Snapshot().Degraded
+			})
+			goOn(60) // until the jobs of before have ended
+			total.restart()
+			eventually(t, "recovery", func() bool {
+				return !replicas[0].provider.Snapshot().Degraded && !replicas[1].provider.Snapshot().Degraded
+			})
+			goOn(100)
+			within("since the outage")
+			for _, one := range replicas {
+				one.stop()
+				one.Close(limitful.Drain)
+				one.provider.Close()
+			}
+			keys, err := client.Keys(t.Context(), prefix+":*claims*").Result()
+			if err != nil || len(keys) > 0 {
+				t.Errorf("left behind: %v, %v", keys, err)
+			}
+		})
 	}
 }

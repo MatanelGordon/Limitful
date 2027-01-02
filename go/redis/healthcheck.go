@@ -25,7 +25,7 @@ const (
 	// degraded: Redis is unreachable and limits are local.
 	degraded
 	// reconciling: Redis answers again, but other instances may not have told
-	// it yet what they run. Limits are still local.
+	// it yet what they run. Limits are still local, and Redis has to agree.
 	reconciling
 )
 
@@ -190,9 +190,10 @@ func (h *RedisHealthcheck) untilNextBeat() time.Duration {
 	case degraded:
 		return retry
 	case reconciling:
-		// Every other instance that lost Redis tries again within this time and
-		// records what it runs, so nobody takes capacity that is in use.
-		return retry + h.backend.timeout
+		// Another instance that lost Redis may have sent a last call in vain. In
+		// this time that one is given up and the next one answered, which records
+		// what the instance runs. So nobody takes capacity that is in use.
+		return retry + 2*h.backend.timeout
 	default:
 		return h.heartbeatEvery
 	}
@@ -200,8 +201,9 @@ func (h *RedisHealthcheck) untilNextBeat() time.Duration {
 
 // beat sends one heartbeat and then lets every participant reconcile.
 //
-// Recovery takes two of them. The first only records what runs, and the second
-// one, a little later, also lifts the local limits.
+// Recovery takes two of them. The first records what runs without Redis, and
+// from then on every start is recorded at once. The second one, a little later,
+// also lifts the local limits.
 func (h *RedisHealthcheck) beat() {
 	before, generation, _ := h.state()
 	reply, err := h.backend.run(heartbeatScript, []string{h.keys.members(h.domain)}, h.instance, h.staleAfter.Microseconds())
@@ -214,14 +216,8 @@ func (h *RedisHealthcheck) beat() {
 		return
 	}
 	h.count(int(live))
-	switch before {
-	case degraded:
+	if before == degraded {
 		if generation, ok = h.change(generation, reconciling, limitful.Event{Kind: limitful.Reconciling}); !ok {
-			return
-		}
-	case reconciling:
-		// Nothing may start between recording what runs and the recovery.
-		if !h.hold(generation) {
 			return
 		}
 	}
@@ -241,8 +237,8 @@ func (h *RedisHealthcheck) beat() {
 	}
 }
 
-// state returns the health, its generation, and a channel that is open while
-// claims must wait for the health to settle.
+// state returns the health, its generation, and a channel that is open until
+// the first heartbeat has ended.
 func (h *RedisHealthcheck) state() (health, uint64, <-chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -310,18 +306,6 @@ func (h *RedisHealthcheck) become(next health) {
 	default:
 		close(h.settled)
 	}
-}
-
-// hold makes claims wait for the next change of health, unless it has changed
-// since generation.
-func (h *RedisHealthcheck) hold(generation uint64) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.generation != generation {
-		return false
-	}
-	h.settled = make(chan struct{})
-	return true
 }
 
 // abandon lets claims go on locally after Close.

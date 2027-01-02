@@ -136,7 +136,7 @@ func TestOutageAndRecoveryAreReported(t *testing.T) {
 			t.Errorf("while reconciling: %+v", got)
 		}
 		wantEvents(t, events, limitful.Reconciling)
-		pass(1500 * time.Millisecond)
+		pass(2 * time.Second)
 		if got := h.Snapshot(); got.Degraded || got.Reconciling || got.LiveInstances != 1 {
 			t.Errorf("after the recovery: %+v", got)
 		}
@@ -162,7 +162,7 @@ func TestMembershipIsFrozenDuringAnOutage(t *testing.T) {
 		if got := h.Snapshot(); !got.Reconciling || got.LimitDivisor != 2 {
 			t.Errorf("the share grew before the recovery: %+v", got)
 		}
-		pass(1500 * time.Millisecond)
+		pass(2 * time.Second)
 		if got := h.Snapshot(); got.Degraded || got.LiveInstances != 1 {
 			t.Errorf("after the recovery: %+v", got)
 		}
