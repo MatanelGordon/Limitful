@@ -48,7 +48,11 @@ class RateControllerOptions:
 
 
 class RateController(QueueController):
-    """Run at most `concurrency` jobs at once and hold the rest in a bounded queue."""
+    """Run at most `concurrency` jobs at once and hold the rest in a bounded queue.
+
+    Do not await `aclose` from inside one of its own jobs: without a grace period
+    the drain would wait for that job, which is waiting for the drain.
+    """
 
     def __init__(
         self,

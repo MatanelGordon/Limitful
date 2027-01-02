@@ -52,10 +52,10 @@ class ControllerResource(Resource):
         self._dispatcher.pump()
 
     async def _wait_closed(self) -> None:
-        try:
-            await self._dispatcher.wait_idle()
-        finally:
-            await self._dispatcher.timers.aclose()
+        await self._dispatcher.wait_idle()
+        # Not in a `finally`: if this is cancelled, a later `aclose` waits again and
+        # still needs the grace and stage timers.
+        await self._dispatcher.timers.aclose()
 
     def _cancel_pending(self) -> None:
         # Queued first, so a freed slot is not filled by a job about to be cancelled.
@@ -76,7 +76,7 @@ class ControllerResource(Resource):
 
     def _end_grace(self) -> None:
         self._grace_over = True
-        # A drain that ran out of time is cancel-pending from here on.
         if self._state == "draining":
-            self._transition("cancelling")
-        self._escalate_close()
+            self._escalate()  # a drain that ran out of time is cancel-pending from here on
+        else:
+            self._escalate_close()  # already cancelling: the period was all that held it

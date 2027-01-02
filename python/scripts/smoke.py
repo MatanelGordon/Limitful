@@ -20,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from email.parser import HeaderParser
@@ -31,6 +32,8 @@ SKIP_MARKER = "<!-- smoke: skip -->"
 DEFAULT_TIMEOUT = 30.0
 
 _FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+_MARKED_FENCE = re.compile(r"^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)+(`{3,}|~{3,})(.*)$")
+_LOOKS_LIKE_PYTHON = re.compile(r"\{?\.?(?:py|py3|python|python3)(?![\w-])", re.IGNORECASE)
 _EXTRA = re.compile(r"""\bextra\s*==\s*['"][^'"]+['"]""")
 
 # Runs inside the fresh environment and reports what an installed user sees.
@@ -74,30 +77,58 @@ class Metadata:
     classifiers: tuple[str, ...]
 
 
+def _is_inline_code(fence: str, info: str) -> bool:
+    # A backtick fence cannot have a backtick after it: that is an inline span.
+    return fence[0] == "`" and "`" in info
+
+
 def extract_examples(markdown: str) -> list[Example]:
-    """Return every ```python block; raise ValueError for an unclosed fence."""
+    """Return every ```python block; refuse any that could be skipped without notice."""
     lines = markdown.splitlines()
+    # Refused rather than parsed: list and quote nesting changes where a block ends.
+    for number, line in enumerate(lines, 1):
+        marked = _MARKED_FENCE.match(line)
+        if marked and not _is_inline_code(marked[1], marked[2]):
+            raise SmokeError(
+                f"README line {number}: a code fence on a list or quote line is not run; "
+                "start the fence on its own line, without `>` or a list marker"
+            )
     examples: list[Example] = []
     index = 0
     while index < len(lines):
         opening = _FENCE.match(lines[index])
-        # A backtick fence cannot have a backtick after it: that is inline code.
-        if opening is None or (opening[2][0] == "`" and "`" in opening[3]):
+        if opening is None or _is_inline_code(opening[2], opening[3]):
             index += 1
             continue
-        indent, fence, info = len(opening[1]), opening[2], opening[3]
-        closing = re.compile(rf"^[ \t]{{0,{indent + 3}}}{fence[0]}{{{len(fence)},}}[ \t]*$")
-        for end in range(index + 1, len(lines)):
-            if closing.match(lines[end]):
-                break
-        else:
-            raise ValueError(f"line {index + 1}: unclosed code fence")
-        if info.split()[:1] == ["python"]:
+        indent, fence, info = len(opening[1]), opening[2], opening[3].strip()
+        is_python = info.split()[:1] == ["python"]
+        if not is_python and _LOOKS_LIKE_PYTHON.match(info):
+            raise SmokeError(
+                f"README line {index + 1}: a block marked {info!r} is not run; write ```python"
+            )
+        end = _closing_line(lines, index, indent, fence)
+        if is_python:
             body = (_dedent(line, indent) for line in lines[index + 1 : end])
             skipped = index > 0 and lines[index - 1].strip() == SKIP_MARKER
             examples.append(Example(index + 1, "".join(f"{line}\n" for line in body), skipped))
         index = end + 1
     return examples
+
+
+def _closing_line(lines: Sequence[str], opening: int, indent: int, fence: str) -> int:
+    closing = re.compile(rf"^[ \t]{{0,{indent + 3}}}{fence[0]}{{{len(fence)},}}[ \t]*$")
+    for index in range(opening + 1, len(lines)):
+        if closing.match(lines[index]):
+            return index
+        # A python opener that could have closed this block means a fence is missing,
+        # and the python block would vanish inside this one.
+        inner = _FENCE.match(lines[index])
+        if inner and inner[2].startswith(fence) and _LOOKS_LIKE_PYTHON.match(inner[3].strip()):
+            raise SmokeError(
+                f"README line {index + 1}: a python fence inside the block opened on line "
+                f"{opening + 1}; a closing fence is probably missing"
+            )
+    raise SmokeError(f"README line {opening + 1}: unclosed code fence")
 
 
 def _dedent(line: str, width: int) -> str:
@@ -236,15 +267,29 @@ def _find_uv(explicit: str | None) -> str:
     return os.path.abspath(found)
 
 
+def _read_wheel(wheel: Path) -> tuple[list[str], Metadata]:
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            names = archive.namelist()
+            found = [n for n in names if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)]
+            if len(found) != 1:
+                raise SmokeError(f"{wheel.name} has no single dist-info/METADATA")
+            return names, parse_metadata(archive.read(found[0]).decode("utf-8"))
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as error:
+        raise SmokeError(f"cannot read the wheel {wheel.name}: {error}") from error
+
+
+def _read_sdist(sdist: Path) -> list[str]:
+    try:
+        with tarfile.open(sdist) as tar:
+            return tar.getnames()
+    except (tarfile.TarError, zlib.error, EOFError, OSError) as error:
+        raise SmokeError(f"cannot read the sdist {sdist.name}: {error}") from error
+
+
 def _inspect(wheel: Path, sdist: Path) -> Metadata:
-    with zipfile.ZipFile(wheel) as archive:
-        names = archive.namelist()
-        found = [n for n in names if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)]
-        if len(found) != 1:
-            raise SmokeError(f"{wheel.name} has no single dist-info/METADATA")
-        metadata = parse_metadata(archive.read(found[0]).decode("utf-8"))
-    with tarfile.open(sdist) as tar:
-        source_names = tar.getnames()
+    names, metadata = _read_wheel(wheel)
+    source_names = _read_sdist(sdist)
     _fail_on(
         [*wheel_problems(names), *metadata_problems(metadata), *sdist_problems(source_names)],
         "the built artifacts are wrong",
@@ -252,18 +297,22 @@ def _inspect(wheel: Path, sdist: Path) -> Metadata:
     return metadata
 
 
-def _probe(python: Path, work: Path) -> Mapping[str, object]:
+def _probe(python: Path, work: Path, timeout: float = DEFAULT_TIMEOUT) -> Mapping[str, object]:
     script = work / "probe.py"
     script.write_text(_PROBE, encoding="utf-8")
-    result = subprocess.run(
-        [str(python), "-I", "-X", "utf8", str(script)],
-        cwd=work,
-        env=_clean_env(),
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=DEFAULT_TIMEOUT,
-    )
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-X", "utf8", str(script)],
+            cwd=work,
+            env=_clean_env(),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        message = f"importing the installed wheel timed out after {timeout:g} s"
+        raise SmokeError(message) from error
     if result.returncode != 0:
         raise SmokeError(f"importing the installed wheel failed:\n{result.stderr}")
     report: dict[str, object] = json.loads(result.stdout.splitlines()[-1])
@@ -320,10 +369,7 @@ def smoke_test(options: argparse.Namespace, work: Path) -> str:
         "the installed package is wrong",
     )
 
-    try:
-        examples = extract_examples(README.read_text(encoding="utf-8-sig"))
-    except ValueError as error:
-        raise SmokeError(f"{README}: {error}") from error
+    examples = extract_examples(README.read_text(encoding="utf-8-sig"))
     problem = example_count_problem(examples, allow_none=options.allow_no_examples)
     if problem:
         raise SmokeError(problem)

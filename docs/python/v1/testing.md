@@ -13,6 +13,7 @@ them, and assert the observed peak.
 | --- | --- |
 | `ManualClock(start=0.0)` | A `Clock` whose `now()` moves only when you call `await clock.advance(seconds)` |
 | `await clock.advance(seconds)` | First settles (so tasks created just before have armed their timers), then steps time to each due deadline up to the target in deadline order, settling after each step; a timer armed during a wake-up fires in the same call if it falls inside the window. Finally `now()` is the target and the loop settles once more |
+| `clock.pending_timers` | How many sleepers are armed and not yet woken; assert `0` to check that nothing left a timer behind |
 | `settle()` | `await settle()` runs every ready task and callback until the loop is idle, without moving time; it cannot wait for real I/O |
 | `EventRecorder()` | A listener that records events; `recorder.of_type(JobRejected)` filters them |
 | `FakeRedisAdapter(clock=...)` | In-memory Redis for the Lua scripts, with `fail()`, `stall()`, and `recover()` to induce outages; `stored_keys()` lists what it holds |
@@ -184,14 +185,15 @@ from limitful import JobFinished, RateController
 from limitful.testing import EventRecorder, settle
 
 
-async def test_caller_cancellation_cancels_started_work() -> None:  # QA-021
+async def test_caller_cancellation_cancels_started_work() -> None:  # QA-021 (as amended by D-248)
+    answer = asyncio.Event()  # what the job is waiting for
     cleanup_done = asyncio.Event()
     seen: list[str] = []
     events = EventRecorder()
 
     async def capture() -> str:
         try:
-            await asyncio.Event().wait()  # still waiting for its answer
+            await answer.wait()
         except asyncio.CancelledError:
             seen.append("cancelled")
             await cleanup_done.wait()  # a slow unwind: a rollback, a closing socket
@@ -204,14 +206,16 @@ async def test_caller_cancellation_cancels_started_work() -> None:  # QA-021
             try:
                 await settle()
                 caller.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await caller  # released at once, before the job has unwound
                 await settle()
+                assert caller.done()  # released at once, before the job has unwound
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                assert seen == ["cancelled"]  # the job's own task was cancelled
                 assert controller.snapshot().in_flight == 1  # the slot is still held
             finally:
-                cleanup_done.set()  # never leave the job blocked
+                answer.set()  # a job that was never cancelled can still finish
+                cleanup_done.set()  # a cancelled job can finish unwinding
             await controller.aclose()  # drain while still subscribed, so JobFinished is seen
-    assert seen == ["cancelled"]  # the job's own task was cancelled
     assert [e.outcome for e in events.of_type(JobFinished)] == ["cancelled"]
 ```
 

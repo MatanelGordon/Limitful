@@ -70,6 +70,13 @@ from ._options import (
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
 from ._rate import RateController
+from ._retry import (
+    DeferredRetryQueue,
+    RetryContext,
+    RetryPolicy,
+    exponential_backoff,
+    retry,
+)
 from ._snapshots import RateControllerSnapshot, ScopeStatus
 from ._time import Clock
 
@@ -92,6 +99,7 @@ __all__ = [
     "ControllerClosedError",
     "CreditsSpent",
     "DeadlineUnreachableError",
+    "DeferredRetryQueue",
     "EffectiveLimitChanged",
     "Err",
     "FixedWindow",
@@ -127,9 +135,11 @@ __all__ = [
     "Reject",
     "RejectedError",
     "ResetQuota",
+    "RetryContext",
     "RetryEvent",
     "RetryExhaustedError",
     "RetryFinished",
+    "RetryPolicy",
     "ScopeStatus",
     "SlidingWindow",
     "StartEstimate",
@@ -146,4 +156,6 @@ __all__ = [
     "WaitingRoomFullError",
     "capture",
     "current_job",
+    "exponential_backoff",
+    "retry",
 ]

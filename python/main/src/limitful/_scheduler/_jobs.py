@@ -2,13 +2,12 @@
 
 import asyncio
 import contextvars
-import copy
 from collections.abc import Callable
 from enum import Enum, auto
 from typing import Protocol
 
 from .._errors import LimitfulError
-from .._outcomes import mark_job_failure
+from .._outcomes import mark_job_failure, outcome_copy
 from ._gates import Gate
 from ._timers import TimerHandle
 
@@ -66,18 +65,6 @@ class Execution(Protocol):
     def cancel(self) -> None:
         """Ask the work to stop. Called at most once."""
         ...
-
-
-def outcome_copy(error: LimitfulError) -> LimitfulError:
-    """A fresh, unmarked instance of a library-made outcome, one for each caller.
-
-    A caller's outer controller marks what it raises, so a shared instance would
-    make every other caller's `capture` report a false task failure.
-    """
-    duplicate = copy.copy(error)
-    duplicate.__dict__.pop("_limitful_job_failure", None)
-    duplicate.__cause__ = error.__cause__
-    return duplicate
 
 
 class Job:
