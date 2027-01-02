@@ -187,6 +187,8 @@ class _AccurateScope(RedisScope):
                         return self._deny_for_now(claim_id)
                     self.hold(claim_id, held)
                     return GrantedClaim(identity=request.identity)
+        # A closing provider refuses the calls that wait, and grants nothing itself.
+        provider.require_open()
         if self.ledger.fits(request, self._share):
             self.hold(claim_id, held)
             return GrantedClaim(identity=request.identity)
