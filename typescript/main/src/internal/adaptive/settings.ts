@@ -4,6 +4,7 @@ import type {
   AdaptiveSettings,
   CapacityProposal,
   CapacityReason,
+  PolicyCheck,
   SafetySignal,
 } from "../../adaptive-capacity.js";
 import type { ConfigurationWarning } from "../../controller.js";
@@ -36,19 +37,22 @@ export type CheckedPolicy = Readonly<{
   warnings: readonly ConfigurationWarning[];
 }>;
 
+/** What the check of a policy gets to know about a controller. */
+export type LimitToCheck = Parameters<PolicyCheck>[0];
+
 /** Runs the policy's own check. `path` prefixes names in messages. */
 export function readPolicy(
   policy: AdaptiveCapacityPolicy,
-  ceiling: number,
+  controller: LimitToCheck,
   path = "",
 ): CheckedPolicy {
   requireFunction(`${path}adaptive`, policy);
   const settings = readSettings(policy.settings ?? {});
-  const warnings = policy.check?.({ ceiling }) ?? [];
+  const warnings = policy.check?.(controller) ?? [];
   return {
     decide: policy,
     settings,
-    ceiling,
+    ceiling: controller.ceiling,
     warnings:
       path === ""
         ? warnings
@@ -107,8 +111,17 @@ const REASONS: ReadonlySet<unknown> = new Set(
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null;
 
+/**
+ * A promise is refused like any other wrong value. Without this, one that
+ * rejects would also end a Node process.
+ */
+export function ignoreRejection(returned: unknown): void {
+  if (returned instanceof Promise) returned.catch(() => undefined);
+}
+
 /** What a policy returned, or undefined if it cannot be used. */
 export function readDecision(returned: unknown): AdaptiveDecision | undefined {
+  ignoreRejection(returned);
   if (!isObject(returned)) return undefined;
   const { proposal, state } = returned;
   return isObject(state) && isProposal(proposal)
@@ -137,6 +150,7 @@ export function readSafety(source: AdaptiveSettings["safety"]): Readonly<{
 }
 
 function signalOf(reading: unknown): SafetySignal {
+  ignoreRejection(reading);
   if (!isObject(reading)) return { type: "invalid" };
   const { isFresh, type, value: pressure } = reading;
   if (type === "empty") return { type: "stale" };

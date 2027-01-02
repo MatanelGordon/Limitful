@@ -33,13 +33,16 @@ export const overclockOnDemand =
       return { state: {}, proposal: { type: "nominal", reason: veto } };
     }
     if (sample.isSaturated) {
-      const { ceiling: capacity } = sample;
+      const { ceiling: capacity, phase } = sample;
       return {
         state: {},
-        proposal: { type: "set", capacity, reason: "sustained-demand" },
+        proposal:
+          phase === "cooling-down"
+            ? { type: "keep", reason: "steady" }
+            : { type: "set", capacity, reason: "sustained-demand" },
       };
     }
-    if (sample.used >= sample.nominal * LOW_DEMAND) {
+    if (sample.isWarmingUp || sample.used >= sample.nominal * LOW_DEMAND) {
       return { state: {}, proposal: { type: "keep", reason: "steady" } };
     }
     const quietSince = previous.quietSince ?? sample.now;

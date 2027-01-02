@@ -71,10 +71,14 @@ export function createRateController(
   options: RateControllerOptions,
 ): RateController {
   const concurrency = requireInteger("concurrency", options.concurrency);
-  const connection = readConnection(options, concurrency, {
-    name: "RateController",
-    limit: "rate",
-  });
+  const connection = readConnection(
+    options,
+    { ceiling: concurrency },
+    {
+      name: "RateController",
+      limit: "rate",
+    },
+  );
   const lane = readQueueOptions(options);
   const limit = limitConcurrency(concurrency, connection);
   const { adaptation, controller, scheduler } = createScheduledController<
