@@ -113,6 +113,7 @@ from ._synchronization import (
     SynchronizationScope,
     ThroughputRule,
 )
+from ._throughput import QuotaSnapshot
 from ._time import Clock
 
 try:
@@ -190,6 +191,7 @@ __all__ = [
     "ProbeValue",
     "ProviderSnapshot",
     "QueueFullError",
+    "QuotaSnapshot",
     "RateController",
     "RateControllerSnapshot",
     "RateJobOptions",
