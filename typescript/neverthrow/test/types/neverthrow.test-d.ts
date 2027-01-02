@@ -65,8 +65,12 @@ void asResultAsync(throughput.wrap(async (_: Lookup) => 1))(
   { userId: "1" },
   { cost: 2 },
 );
+const ordinary = Promise.resolve<Result<User, Missing>>({
+  ok: true,
+  value: user,
+});
 // @ts-expect-error Any other promise may reject, so neverthrow has to convert it.
-asResultAsync(Promise.resolve(user));
+asResultAsync(ordinary);
 
 // Results become plain data. Object errors stay, primitive ones are boxed.
 declare const found: NeverthrowResult<User, Missing>;
@@ -83,6 +87,71 @@ expectType<
 declare const untyped: NeverthrowResult<User, unknown>;
 const unknownError = fromResult(untyped);
 expectType<Equal<typeof unknownError, Result<User, object>>>();
+
+// A branded primitive is an object to TypeScript only, so it is boxed as well.
+type UserId = string & { readonly __brand: "UserId" };
+type Code = number & { readonly __brand: "Code" };
+declare const branded: NeverthrowResult<User, UserId | Code | Missing>;
+const brandedError = fromResult(branded);
+expectType<
+  Equal<
+    typeof brandedError,
+    Result<User, PrimitiveError<UserId> | PrimitiveError<Code> | Missing>
+  >
+>();
+declare const empty: NeverthrowResult<User, null | undefined | symbol | 1n>;
+const emptyError = fromResult(empty);
+expectType<
+  Equal<
+    typeof emptyError,
+    Result<
+      User,
+      | PrimitiveError<null>
+      | PrimitiveError<undefined>
+      | PrimitiveError<symbol>
+      | PrimitiveError<1n>
+    >
+  >
+>();
+
+// Another installed version of neverthrow has types of its own.
+interface OtherOk<T> {
+  readonly value: T;
+  isOk(): boolean;
+  isErr(): boolean;
+}
+interface OtherErr<E> {
+  readonly error: E;
+  isOk(): boolean;
+  isErr(): boolean;
+}
+type OtherResult<T, E> = OtherOk<T> | OtherErr<E>;
+interface OtherResultAsync<T, E> {
+  then<A, B>(
+    successCallback?: (result: OtherResult<T, E>) => A | PromiseLike<A>,
+    failureCallback?: (reason: unknown) => B | PromiseLike<B>,
+  ): PromiseLike<A | B>;
+}
+declare const other: OtherResult<User, Missing | "gone">;
+declare const otherLater: OtherResultAsync<User, Missing | "gone">;
+const fromOther = fromResult(other);
+expectType<
+  Equal<typeof fromOther, Result<User, Missing | PrimitiveError<"gone">>>
+>();
+const fromOtherLater = fromResult(otherLater);
+expectType<Equal<typeof fromOtherLater, Promise<typeof fromOther>>>();
+const fromOtherTask = controller.wrapResult(
+  fromResult((_: Lookup) => otherLater),
+);
+expectType<
+  Equal<
+    Awaited<ReturnType<typeof fromOtherTask>>,
+    LimitfulResult<
+      User,
+      LimitfulError | TaskFailed<Missing | PrimitiveError<"gone">>
+    >
+  >
+>();
 
 // Tasks infer input, value and error, also from several return statements.
 const find = controller.wrapResult(
@@ -129,8 +198,18 @@ expectType<
     LimitfulResult<User, LimitfulError | TaskFailed<never>>
   >
 >();
-// @ts-expect-error The task has to return a neverthrow result.
+// @ts-expect-error A promise of a number is no result.
 fromResult(async (_: Lookup) => 5);
+// @ts-expect-error Nor is a number.
+fromResult((_: Lookup) => 5);
+// @ts-expect-error Nor is nothing.
+fromResult((_: Lookup) => {});
+// @ts-expect-error One branch without a result is enough to refuse the task.
+fromResult((_: Lookup) => (user.name === "" ? ok(user) : undefined));
+// @ts-expect-error A plain Limitful result needs no adapter.
+fromResult((_: Lookup) => ({ ok: true, value: user }) as const);
+// @ts-expect-error A task takes one object.
+fromResult((_: string) => ok(user));
 // @ts-expect-error A neverthrow task needs the adapter.
 controller.wrapResult((_: Lookup) => okAsync(user));
 

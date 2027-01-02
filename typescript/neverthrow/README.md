@@ -61,4 +61,5 @@ and `fromResult` when only the task uses neverthrow.
 - Limitful errors are objects. An error that is not, as in `err("not found")`,
   becomes `{ type: "primitive-error", value: "not found" }`.
 - The function that `asResultAsync` returns has no `map` for many inputs. Use
-  `load.map(items).map((call) => asResultAsync(call))`.
+  `load.map(items).map((call) => asResultAsync(call))`. Keep the arrow function:
+  with `.map(asResultAsync)` TypeScript loses the value and error types.

@@ -50,7 +50,7 @@
   },
   "peerDependencies": {
     "limitful": "0.x",
-    "neverthrow": "^8.2.0"
+    "neverthrow": ">=6.0.0 <9"
   },
   "devDependencies": {
     "limitful": "*",

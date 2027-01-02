@@ -177,6 +177,13 @@ describe("fromResult with a result", () => {
     },
   );
 
+  it("boxes a branded primitive, as its type says", () => {
+    type UserId = string & { readonly __brand: "UserId" };
+    const value = "42" as UserId;
+    const converted = fromResult(err<User, UserId>(value));
+    expect(converted.ok ? undefined : converted.error.value).toBe(value);
+  });
+
   it("keeps any kind of object error as it is", () => {
     for (const error of [new Error("boom"), [1], () => 1]) {
       const converted = fromResult(err(error));
@@ -259,6 +266,20 @@ describe("fromResult with a task", () => {
       });
     }
   });
+
+  it.each([undefined, null, 5, { ok: true, value: ada }])(
+    "reports an untyped task that returns %s instead of a result",
+    async (returned) => {
+      const task = (() => returned) as unknown as () => NeverthrowResult<
+        User,
+        Missing
+      >;
+      expect(await run(task)).toMatchObject({
+        ok: false,
+        error: { type: "task-threw", cause: expect.any(TypeError) },
+      });
+    },
+  );
 
   it("works in both directions around one controller", async () => {
     let requests = 0;
