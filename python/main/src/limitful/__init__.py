@@ -61,6 +61,7 @@ from ._events import (
     SynchronizationDegraded,
     SynchronizationRecovered,
 )
+from ._grouped import GroupedRateController
 from ._groups import Group, GroupConfig
 from ._options import (
     FixedWindow,
@@ -88,7 +89,7 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import RateControllerSnapshot
+from ._snapshots import GroupedSnapshot, RateControllerSnapshot
 from ._synchronization import (
     Capability,
     ClaimDecision,
@@ -144,6 +145,8 @@ __all__ = [
     "GroupCreated",
     "GroupEvicted",
     "GroupResolutionError",
+    "GroupedRateController",
+    "GroupedSnapshot",
     "InMemorySynchronization",
     "InvalidJobOptionsError",
     "ItemCarriedOver",

@@ -31,10 +31,11 @@ earliest such time. After changing a gate from outside (a new limit), call
 
 The pump
 --------
-Synchronous, never nested, run after every state change. Among the schedulers'
-head jobs that their own gates grant, it takes the one queued longest, then asks
-the shared gates. If they refuse, it stops: a costlier head is never skipped.
-Then it admits waiting callers into free places and repeats.
+Synchronous, never nested, run after every state change. Among the schedulers
+whose head job their own gates grant, it takes the one with the oldest turn (every
+queued job earns its scheduler one, see `_ready`), then asks the shared gates. If
+they refuse, it stops: a costlier head is never skipped. Then it admits waiting
+callers into free places and repeats.
 
 Sharing a gate
 --------------

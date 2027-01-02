@@ -4,6 +4,11 @@ Higher priority first, first in first out within a priority, and every 8th start
 goes to the job that has been queued longest, so ordinary work keeps a turn.
 D-112 leaves the band count and the aging rule undecided, so this is all in one
 replaceable class.
+
+Queues that share a gate take turns by arrival, not by priority: every queued job
+earns its queue one turn, dated when it was queued, and a start spends the oldest
+turn whichever job takes it. So priority reorders the jobs of one queue and never
+moves the queue itself forward or back among the others (D-186).
 """
 
 import bisect
@@ -18,7 +23,7 @@ FAIR_EVERY = 8
 class ReadyQueue:
     """The queued jobs of one scheduler. It holds them; it does not bound them."""
 
-    __slots__ = ("_bands", "_priorities", "_size", "_taken")
+    __slots__ = ("_bands", "_priorities", "_size", "_taken", "_turns")
 
     def __init__(self) -> None:
         # One FIFO per priority in use; OrderedDict so the head stays O(1).
@@ -26,6 +31,8 @@ class ReadyQueue:
         self._priorities: list[int] = []
         self._size = 0
         self._taken = 0
+        # One per queued job, oldest first.
+        self._turns: OrderedDict[int, None] = OrderedDict()
 
     def __len__(self) -> int:
         return self._size
@@ -35,6 +42,11 @@ class ReadyQueue:
             yield from self._bands[priority]
 
     def add(self, job: Job) -> None:
+        """Queue a newly arrived job, which earns a turn."""
+        self._turns[job.sequence] = None
+        self._insert(job)
+
+    def _insert(self, job: Job) -> None:
         band = self._bands.get(job.priority)
         if band is None:
             band = self._bands[job.priority] = OrderedDict()
@@ -45,11 +57,20 @@ class ReadyQueue:
     def restore(self, job: Job) -> None:
         """Put back a job that was selected and did not start, in its old place."""
         self._taken -= 1  # it did not use its turn
-        self.add(job)
+        self._turns = OrderedDict.fromkeys(sorted((*self._turns, job.turn)))
+        self._insert(job)
         band = self._bands[job.priority]
         self._bands[job.priority] = OrderedDict.fromkeys(sorted(band, key=lambda j: j.sequence))
 
     def remove(self, job: Job) -> None:
+        """Take out a job that will never start, with one turn."""
+        if job.sequence in self._turns:
+            del self._turns[job.sequence]
+        else:
+            self._turns.popitem()  # its own was spent by another job; drop the newest
+        self._extract(job)
+
+    def _extract(self, job: Job) -> None:
         band = self._bands[job.priority]
         del band[job]
         self._size -= 1
@@ -68,9 +89,14 @@ class ReadyQueue:
         return next(iter(self._bands[self._priorities[-1]]))
 
     def take(self, job: Job) -> None:
-        """Remove the job that `peek` returned, counting its turn."""
-        self.remove(job)
+        """Remove the job that `peek` returned, spending the oldest turn."""
+        job.turn, _ = self._turns.popitem(last=False)
+        self._extract(job)
         self._taken += 1
+
+    def next_turn(self) -> int:
+        """The date of the oldest turn of a queue that holds a job."""
+        return next(iter(self._turns))
 
     def has_ahead(self, priority: int) -> bool:
         """Whether `ahead_of(priority)` is not empty, without building it."""

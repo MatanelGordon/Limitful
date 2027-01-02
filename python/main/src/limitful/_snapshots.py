@@ -1,5 +1,6 @@
 """Frozen point-in-time values of the controllers: counts and configuration only."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ._events import ResourceState
@@ -46,3 +47,12 @@ class RateControllerSnapshot(ControllerSnapshot):
 
     concurrency: int
     effective_concurrency: int
+
+
+@dataclass(frozen=True, slots=True)
+class GroupedSnapshot:
+    """A `GroupedRateController` at one moment: each group, and the jobs running in all of them."""
+
+    groups: Mapping[str, RateControllerSnapshot]
+    in_flight: int
+    global_concurrency: int | None

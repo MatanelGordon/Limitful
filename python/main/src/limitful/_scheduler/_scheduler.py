@@ -301,6 +301,10 @@ class Scheduler:
             self._time_out(job, stage)
         return None
 
+    def next_turn(self) -> int:
+        """Where this queue stands among those that share a gate; lower goes first."""
+        return self._ready.next_turn()
+
     def reserve(self, job: Job, gates: tuple[Gate, ...]) -> None:
         """Take a job whose gates have committed out of the ready queue."""
         self._ready.take(job)

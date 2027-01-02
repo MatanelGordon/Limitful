@@ -92,6 +92,7 @@ class Job:
         "state",
         "task_name",
         "timer",
+        "turn",
         "value",
         "waiters",
     )
@@ -124,6 +125,8 @@ class Job:
         self.on_dequeue = on_dequeue
         self.state = JobState.SUBMITTED
         self.sequence = 0
+        # The turn its start spent (see `_ready`).
+        self.turn = 0
         self.queued_at = 0.0
         self.started_at = 0.0
         self.admit_by: float | None = None
