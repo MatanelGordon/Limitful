@@ -69,7 +69,8 @@
 //!
 //! `?` converts an `Error<E>` into a boxed or `anyhow` error only when `E`
 //! implements [`std::error::Error`], which `Box<dyn Error>` and
-//! `anyhow::Error` themselves do not. [`Error`] shows the line they need.
+//! `anyhow::Error` themselves do not. [`Error`] shows a conversion that keeps
+//! your error.
 //!
 //! # Runtime model
 //!
