@@ -164,6 +164,7 @@ export type GroupLifecycleEvent =
       Readonly<{ type: "group-created"; policy: "rate" | "throughput" }>)
   | (GroupEnvelope &
       Readonly<{
+        /** Ends the health of its scope too: no `synchronization-recovered` follows. */
         type: "group-evicted";
         policy: "rate" | "throughput";
         idleForMs: number;

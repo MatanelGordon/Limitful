@@ -331,6 +331,13 @@ export class ClaimDesk {
     this.#announceHealth();
   }
 
+  /** For a scope that was degraded already, when nobody could listen yet. */
+  announceStart(): void {
+    if (this.#announcedHealth === "healthy") return;
+    this.#announcedHealth = "healthy";
+    this.#announceHealth();
+  }
+
   #announceHealth(): void {
     const { health, instances } = this.snapshot();
     if (health === this.#announcedHealth) return;

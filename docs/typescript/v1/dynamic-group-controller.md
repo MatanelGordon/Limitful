@@ -264,5 +264,9 @@ The events are `group-created`, `group-evicted`, `group-capacity-reached` and th
 to. A refused call names its group too, if `groupBy` returned one. Do not use `group`
 as a metric label. It can have any number of values.
 
+A group whose scope is degraded when the group is created announces
+`synchronization-degraded` right after `group-created`. `group-evicted` also ends the
+health state of its group: no `synchronization-recovered` follows.
+
 [`close()`](./controller.md#lifecycle) closes all groups in the same way and
 resolves when all have ended.

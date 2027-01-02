@@ -679,6 +679,41 @@ describe("health and the snapshot of the owner", () => {
     expect(ofType("synchronization-degraded")).toHaveLength(1);
   });
 
+  // SP-018: every group starts healthy for a listener, and its eviction ends that
+  it("announces a group that starts degraded, and again when it comes back", async () => {
+    const { clock, controller, events, finishAll, run, scopeOf } =
+      setupShared();
+    const ids = { controllerId: controller.id, group: "a" };
+    const health = () =>
+      events
+        .map((it) => it.type)
+        .filter((it) => /^group-|-(degraded|recovered)$/.test(it));
+    const scope = scopeOf("a");
+    scope.instances = 2;
+    scope.health = "degraded";
+    void run(call(1));
+    expect(events.slice(0, 2)).toMatchObject([
+      { ...ids, type: "group-created" },
+      { ...ids, type: "synchronization-degraded", instances: 2 },
+    ]);
+    await finishAll();
+    await clock.advance(TTL);
+    void run(call(2));
+    await finishAll();
+    const once = ["group-created", "synchronization-degraded"];
+    expect(health()).toEqual([...once, "group-evicted", ...once]);
+
+    scope.setHealth("healthy");
+    await clock.advance(TTL);
+    void run(call(3));
+    await finishAll();
+    expect(health().slice(5)).toEqual([
+      "synchronization-recovered",
+      "group-evicted",
+      "group-created",
+    ]);
+  });
+
   it("sums up the groups that exist and have a scope", async () => {
     const { clock, controller, finishAll, run, scopeOf } = setupShared();
     const now = () => controller.snapshot().synchronization;

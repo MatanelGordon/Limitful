@@ -336,11 +336,14 @@ export class DynamicGroups {
     this.#peak = Math.max(this.#peak, this.#active.size);
     this.#count(group, 1);
     this.#expireLater(group);
-    this.#announce(() => ({
-      type: "group-created",
-      group: group.key,
-      policy: group.policy.limit.type,
-    }));
+    this.#effects.change(() => {
+      this.#announce(() => ({
+        type: "group-created",
+        group: group.key,
+        policy: group.policy.limit.type,
+      }));
+      group.scheduler.announceStart();
+    });
   }
 
   #count({ policy }: Group, change: 1 | -1): void {

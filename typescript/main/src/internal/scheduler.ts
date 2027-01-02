@@ -183,6 +183,11 @@ export class Scheduler {
     return this.#claims?.lastInstances;
   }
 
+  /** Announces that the scope was degraded from the start. */
+  announceStart(): void {
+    this.#claims?.announceStart();
+  }
+
   /** Calls `listener` once, when closing begins. Returns an unsubscribe function. */
   onClosing(listener: () => void): () => void {
     const listeners = (this.#closingListeners ??= new Set());
