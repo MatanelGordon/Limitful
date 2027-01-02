@@ -282,3 +282,63 @@ fn an_abandoned_running_job_frees_its_slot_when_its_task_runs() {
     runtime.block_on(settle());
     assert_eq!(limit.snapshot().in_flight, 0);
 }
+
+// JO-032, D-252: a caller that misses its deadline while polled is announced as
+// timed out, not as a cancellation
+#[tokio::test(start_paused = true)]
+async fn a_missed_deadline_is_announced_as_timed_out() {
+    let limit = one_slot();
+    let _held = hold(&limit).await;
+    let events = record(&limit);
+    let load = share(&limit, loader());
+    let options = within(SECOND).id("a");
+    let stage = TimeoutStage::QueueWait;
+    assert_eq!(
+        load.call_with(1, options).await,
+        Err(Error::TimedOut { stage })
+    );
+    assert_eq!(
+        events.outcomes(),
+        [("a".into(), JobOutcome::TimedOut { stage })]
+    );
+}
+
+// JO-032: an execution timeout is an outcome that every caller shares, and the
+// slot is free by then
+#[tokio::test(start_paused = true)]
+async fn an_execution_timeout_reaches_every_caller() {
+    let limit = RateController::builder(1)
+        .execution_timeout(SECOND)
+        .build()
+        .unwrap();
+    let load = share(&limit, stuck());
+    let all = join_all([load.call(1), load.call(1), load.call(1)]).await;
+    let stage = TimeoutStage::Execution;
+    assert_eq!(all, vec![Err(Error::TimedOut { stage }); 3]);
+    assert_eq!(limit.snapshot().in_flight, 0);
+}
+
+// JO-031, LC-003: a drain lets a call join work that is running, and refuses a
+// new key
+#[tokio::test]
+async fn a_call_joins_running_work_during_a_drain() {
+    let limit = one_slot();
+    let load = share(
+        &limit,
+        Box::new(|n| {
+            async move {
+                tokio::task::yield_now().await;
+                Ok(n)
+            }
+            .boxed()
+        }),
+    );
+    let mut first = pin!(load.call(1));
+    assert!(poll!(first.as_mut()).is_pending());
+    limit.close(Shutdown::Drain);
+    let mut joiner = pin!(load.call(1));
+    assert!(matches!(poll!(joiner.as_mut()), Poll::Pending));
+    assert_eq!(load.call(2).await, Err(Error::Closed));
+    assert_eq!((first.await, joiner.await), (Ok(1), Ok(1)));
+    assert_eq!(load.call(1).await, Err(Error::Closed));
+}
