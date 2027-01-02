@@ -7,7 +7,7 @@ type Carried = Readonly<{
   strategy: StrategyMeter;
   quota: QuotaLedger | undefined;
   lastStart: number;
-  pacedUntil: number;
+  lastCost: number;
 }>;
 
 /**
@@ -20,6 +20,7 @@ export class ThroughputMeter {
   #strategy: StrategyMeter;
   #quota: QuotaLedger | undefined;
   #lastStart = -Infinity;
+  #lastCost = 0;
   #pacedUntil = -Infinity;
 
   constructor(
@@ -42,7 +43,9 @@ export class ThroughputMeter {
           new QuotaLedger(rule.quota, now));
     if (carried !== undefined) {
       this.#lastStart = carried.lastStart;
-      this.#pacedUntil = carried.pacedUntil;
+      this.#lastCost = carried.lastCost;
+      // The last start is paced as if the new rule had been in force.
+      if (rule.smooth) this.#pacedUntil = this.#nextPaceAfter(this.#lastStart);
     }
   }
 
@@ -73,10 +76,13 @@ export class ThroughputMeter {
     this.#strategy.spend(cost, now);
     this.#quota?.spend(cost, now);
     this.#lastStart = now;
-    if (this.rule.smooth) {
-      // Counting from the real start means a late timer is never caught up.
-      this.#pacedUntil = now + (cost * this.rule.per) / this.#limit;
-    }
+    this.#lastCost = cost;
+    // Counting from the real start means a late timer is never caught up.
+    if (this.rule.smooth) this.#pacedUntil = this.#nextPaceAfter(now);
+  }
+
+  #nextPaceAfter(at: number): number {
+    return at + (this.#lastCost * this.rule.per) / this.#limit;
   }
 
   /** Whether a job of this cost waits for the limit, and not for the quota or minimum spacing. */
@@ -134,7 +140,7 @@ export class ThroughputMeter {
       strategy: this.#strategy,
       quota: this.#quota,
       lastStart: this.#lastStart,
-      pacedUntil: this.#pacedUntil,
+      lastCost: this.#lastCost,
     });
   }
 
@@ -145,6 +151,7 @@ export class ThroughputMeter {
     copy.#strategy = this.#strategy.clone();
     copy.#quota = this.#quota?.clone();
     copy.#lastStart = this.#lastStart;
+    copy.#lastCost = this.#lastCost;
     copy.#pacedUntil = this.#pacedUntil;
     return copy;
   }

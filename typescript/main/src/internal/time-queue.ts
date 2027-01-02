@@ -76,14 +76,19 @@ export class TimeQueue {
     // A timer that fires before the next entry only causes one harmless check.
     if (this.#armed !== undefined && this.#armed.at <= next.at) return;
     this.#armed?.timer.cancel();
+    // The clock may throw below, and then nothing is armed.
+    this.#armed = undefined;
     const delay = Math.max(0, Math.ceil(next.at - this.#clock.now()));
     this.#armed = {
       at: next.at,
       timer: this.#clock.setTimer(
         () => {
           this.#armed = undefined;
-          this.#onWake();
-          this.#arm();
+          try {
+            this.#onWake();
+          } finally {
+            this.#arm();
+          }
         },
         delay,
         { background: this.#background },

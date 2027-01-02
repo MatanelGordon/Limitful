@@ -64,8 +64,8 @@ export class Job {
   stage: JobStage = "submitted";
   /** The caller has its outcome. */
   settled = false;
-  /** It starts because the turn of the oldest job has come. */
-  hasFairTurn = false;
+  /** How its start changed the counts of its lane and of all lanes. */
+  turn: Readonly<{ inLane: number; inAll: number }> = { inLane: 0, inAll: 0 };
   startedAt: number | undefined;
   timer: TimeEntry | undefined;
   reservedAt = 0;

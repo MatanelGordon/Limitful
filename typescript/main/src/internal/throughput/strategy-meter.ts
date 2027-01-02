@@ -93,11 +93,34 @@ export function createStrategyMeter(
       ) {
         return previous;
       }
-      const tokens = Math.min(before?.available ?? initialTokens, capacity);
-      const past = merge(previous?.history() ?? []);
+      const history = previous?.history() ?? [];
+      const tokens = Math.min(
+        before?.available ?? initialTokens,
+        // A bucket hands over its tokens, so its starts are paid for already.
+        previous instanceof TokenBucket
+          ? capacity
+          : tokensLeft(history, limit / per, capacity, now),
+      );
+      const past = merge(history);
       return new TokenBucket(limit, per, capacity, now, tokens, past);
     }
   }
+}
+
+/** What a bucket that was full before the first of these starts would hold now. */
+function tokensLeft(
+  history: readonly Entry[],
+  perMs: number,
+  capacity: number,
+  now: number,
+): number {
+  let tokens = capacity;
+  let last = -Infinity;
+  for (const { at, cost } of [...history, { at: now, cost: 0 }]) {
+    tokens = Math.min(capacity, tokens + (at - last) * perMs) - cost;
+    last = at;
+  }
+  return Math.max(0, tokens);
 }
 
 function holdBack(

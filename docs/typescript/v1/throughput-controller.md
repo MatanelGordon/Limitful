@@ -160,6 +160,10 @@ it is.
 - After a longer `per` or another `strategy`, starts that had stopped counting may
   count again. If the exact times are no longer known, they all count from the last
   one. New starts can then wait for up to one period, but never come too early.
+- After a switch to a token bucket, it holds what the earlier starts would have left
+  of a full one. A bucket that you update keeps its tokens instead.
+- The distance to the last start follows the new `smooth` and `minimumStartSpacing`
+  at once.
 - A lower limit or a lower `maxQueued` never removes a queued job.
 - `initialTokens` has no effect in an update.
 - `expectedGeneration` is optional. It refuses the update if someone else has

@@ -36,7 +36,7 @@ export class Lane {
   /** Queued jobs, including the ones a scope is deciding on. */
   queued = 0;
   inFlight = 0;
-  /** Starts of this lane since its oldest job last had its turn. */
+  /** Starts by priority since the oldest job had its turn. Negative after a turn that came early. */
   startsSinceFair = 0;
   readonly #bands: (JobList | undefined)[] = Array.from({ length: BANDS });
 

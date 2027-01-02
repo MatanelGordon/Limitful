@@ -157,6 +157,44 @@ describe("TimeQueue", () => {
     expect(log).toHaveLength(5);
   });
 
+  it("arms again after a clock that threw once", async () => {
+    const clock = new VirtualClock(0);
+    let isBroken = false;
+    const log: number[] = [];
+    const queue: TimeQueue = new TimeQueue(
+      {
+        now: () => clock.now(),
+        setTimer: (callback, delay) => {
+          if (isBroken) throw new Error("clock");
+          return clock.setTimer(callback, delay);
+        },
+      },
+      () => queue.runDue(),
+    );
+    const add = (at: number) => queue.add(at, () => log.push(at));
+    add(100);
+    isBroken = true;
+    expect(() => add(10)).toThrow("clock");
+    isBroken = false;
+    // The timer for 100 is gone, so an entry after it must set one too.
+    add(200);
+    await clock.advance(200);
+    expect(log).toEqual([10, 100, 200]);
+  });
+
+  it("arms again after a callback that threw", async () => {
+    const clock = new VirtualClock(0);
+    const log: number[] = [];
+    const queue: TimeQueue = new TimeQueue(clock, () => queue.runDue());
+    queue.add(10, () => {
+      throw new Error("callback");
+    });
+    queue.add(20, () => log.push(20));
+    await expect(clock.advance(15)).rejects.toThrow("callback");
+    await clock.advance(10);
+    expect(log).toEqual([20]);
+  });
+
   it("stays sorted under random additions and removals", async () => {
     const clock = new VirtualClock(0);
     const log: number[] = [];

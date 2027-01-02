@@ -158,6 +158,7 @@ export function createGroupedRateController<
             : { globalLimit: globalConcurrency }),
         }),
       },
+      ...(globalConcurrency === undefined ? {} : { lanesShareLimit: true }),
       announces: "slots",
     },
     router: {

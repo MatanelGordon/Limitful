@@ -1,4 +1,4 @@
-import type { Clock, ClockTimer } from "../clock.js";
+import type { Clock } from "../clock.js";
 import type {
   CloseOptions,
   ControllerSnapshot,
@@ -32,6 +32,7 @@ import {
 } from "./job.js";
 import { Lane, type LaneOptions } from "./lane.js";
 import { cancelled, threw, timedOut, waitingStageOf } from "./outcomes.js";
+import { Pause } from "./pause.js";
 import {
   type CallIdentity,
   type EventBody,
@@ -58,6 +59,8 @@ export type SchedulerOptions = Readonly<{
   events: EventHub<Readonly<{ type: string }>>;
   gracefulShutdownPeriod?: Duration | undefined;
   claims?: ClaimSource | undefined;
+  /** Jobs of one lane can take what jobs of another wait for. */
+  lanesShareLimit?: boolean;
   /** What each start and end is announced as, next to the common events. */
   announces?: "slots" | "credits" | undefined;
   /** Starts committed before control returns to the event loop. Defaults to no limit. */
@@ -82,7 +85,7 @@ export class Scheduler {
   readonly timers: TimeQueue;
   readonly #options: SchedulerOptions;
   readonly #effects = new Effects();
-  readonly #order = new StartOrder();
+  readonly #order: StartOrder;
   readonly #running = new Set<Job>();
   readonly #reporter: Reporter;
   readonly #closed = deferResult<void, never>();
@@ -102,12 +105,13 @@ export class Scheduler {
   #isStale = false;
   /** A job was let in since `onIdle` was last called. */
   #hasWorked = false;
-  /** Set while other work on the event loop goes first, before more jobs start. */
-  #pause: ClockTimer | undefined;
+  /** Between two batches of starts. */
+  readonly #pause: Pause;
   #wakeUp: TimeEntry | undefined;
 
   constructor(options: SchedulerOptions) {
     this.#options = options;
+    this.#order = new StartOrder(options.lanesShareLimit ?? false);
     this.#reporter = new Reporter(
       options.controllerId,
       () => options.clock.now(),
@@ -116,6 +120,7 @@ export class Scheduler {
     );
     this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
     this.timers = new TimeQueue(options.clock, () => this.wake());
+    this.#pause = new Pause(options.clock, () => this.wake());
     this.#claims =
       options.claims &&
       new ClaimDesk(options.claims, options.controllerId, this.#effects, {
@@ -437,7 +442,7 @@ export class Scheduler {
       // A late timer must not let an expired job start.
       this.timers.runDue();
       this.#admitWaiting();
-      if (this.#pause !== undefined) return Infinity;
+      if (this.#pause.isOn) return Infinity;
       const now = this.now;
       const next = this.#order.next(this.lanes, this.#options.gate, now);
       if (next.job === undefined) return next.wakeAt;
@@ -445,14 +450,7 @@ export class Scheduler {
         this.#cancel(next.job, "caller");
         continue;
       }
-      if (budget-- <= 0) {
-        // Its own clock timer: an entry in `timers` would be due at the next pump.
-        this.#pause = this.#options.clock.setTimer(() => {
-          this.#pause = undefined;
-          this.wake();
-        }, 0);
-        return Infinity;
-      }
+      if (budget-- <= 0 && this.#pause.start()) return Infinity;
       this.#start(next.job, now);
     }
   }
@@ -482,6 +480,7 @@ export class Scheduler {
 
   #rollBack(job: Job, lane: Lane): void {
     this.#options.gate.rollback(lane.index, job.cost, job.reservedAt);
+    this.#order.uncountStart(job, lane);
   }
 
   /** Keeps one timer entry for the earliest time a queued job could start. */
@@ -664,7 +663,6 @@ export class Scheduler {
       if (job.settled) return;
       job.stage = "queued";
       lane.restore(job);
-      this.#order.returnTurn(job, lane);
       return;
     }
     job.grant = permission.grant;
@@ -738,7 +736,7 @@ export class Scheduler {
     if (this.#state !== "draining" && this.#state !== "cancelling") return;
     this.#claims?.disconnect();
     this.timers.clear();
-    this.#pause?.cancel();
+    this.#pause.cancel();
     this.#enter("closed");
     this.#closed.settle(succeed(undefined));
   }
