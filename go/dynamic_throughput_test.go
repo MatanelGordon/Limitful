@@ -113,6 +113,40 @@ func TestSpentGroupIsKept(t *testing.T) {
 	})
 }
 
+// shifted is a clock that runs as fast as the real one but shows another time.
+type shifted struct{ by time.Duration }
+
+func (c shifted) Now() time.Time { return time.Now().Add(c.by) }
+
+func (shifted) AfterFunc(d time.Duration, fn func()) func() bool { return time.AfterFunc(d, fn).Stop }
+
+// DGC-032: the same when the group has a clock of its own, which must not be
+// mixed up with the owner's.
+func TestSpentGroupWithItsOwnClockIsKept(t *testing.T) {
+	for _, by := range []time.Duration{-1000 * time.Hour, 1000 * time.Hour} {
+		t.Run(by.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hourly := limitful.ThroughputGroup(1, time.Hour, limitful.SlidingWindow(), limitful.MaxQueued(1),
+					limitful.WithClock(shifted{by}))
+				c := newTenants(t, hourly, time.Minute, 1)
+				begin := time.Now()
+				wantNil(t, c.For("a").Do(t.Context(), nothing))
+				elapse(time.Hour / 2)
+				wantRefusal(t, c.For("b").Do(t.Context(), mustNotRun(t)), limitful.ErrGroupCapacityReached, "")
+				wantNil(t, c.For("a").Do(t.Context(), nothing))
+				if waited := time.Since(begin); waited != time.Hour {
+					t.Errorf("the second job started after %v", waited)
+				}
+				elapse(time.Hour - 1)
+				wantRefusal(t, c.For("b").Do(t.Context(), mustNotRun(t)), limitful.ErrGroupCapacityReached, "")
+				elapse(1)
+				wantNil(t, c.For("b").Do(t.Context(), nothing))
+				c.Close(limitful.Drain)
+			})
+		})
+	}
+}
+
 // DGC-010: a job that waits for the rate keeps its group.
 func TestQueuedRatedJobKeepsItsGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

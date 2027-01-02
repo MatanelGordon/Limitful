@@ -110,12 +110,16 @@ func (o *groupOwner) refuse(s submission, group string, refusal *Error) error {
 // close shuts all groups down together and returns when that is over. It calls
 // last when nothing is left, before the end is announced.
 func (o *groupOwner) close(mode ShutdownMode, last func()) {
+	// Deferred, because shut calls the observer, which may leave through
+	// runtime.Goexit.
+	defer func() {
+		if o.stopped.CompareAndSwap(false, true) {
+			o.wait()
+			last()
+			o.hub.close()
+			close(o.done)
+		}
+		<-o.done
+	}()
 	o.shut(mode)
-	if o.stopped.CompareAndSwap(false, true) {
-		o.wait()
-		last()
-		o.hub.close()
-		close(o.done)
-	}
-	<-o.done
 }

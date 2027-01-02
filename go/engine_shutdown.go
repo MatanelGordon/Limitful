@@ -19,7 +19,7 @@ func (d *domain) shut(mode ShutdownMode) {
 	}
 	if mode == CancelPending {
 		for e := range d.engines {
-			now := e.config.clock.Now()
+			now := e.clock.Now()
 			e.cancelQueued(now, &fx)
 			if grace == 0 {
 				e.stopRunning(now, &fx)
@@ -35,7 +35,7 @@ func (d *domain) endGrace() {
 	var fx effects
 	d.Lock()
 	for e := range d.engines {
-		now := e.config.clock.Now()
+		now := e.clock.Now()
 		e.cancelQueued(now, &fx)
 		e.stopRunning(now, &fx)
 	}
@@ -45,7 +45,7 @@ func (d *domain) endGrace() {
 
 // closeDoors turns away the callers outside the queue and ends the sampling.
 func (e *engine) closeDoors(fx *effects) {
-	now := e.config.clock.Now()
+	now := e.clock.Now()
 	for j := e.waiting.first; j != nil; j = e.waiting.first {
 		e.withdraw(j)
 		e.settle(j, jobFinished, &Error{Kind: ErrClosed}, now, fx)
