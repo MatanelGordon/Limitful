@@ -18,7 +18,7 @@ ESM-only on purpose, so the profile ignores the CommonJS resolution modes
 
 ## `check:docs`
 
-Compiles the `` ```ts `` blocks of `docs/typescript/v1` against the built package
+Compiles the `` ```ts `` blocks of `docs/typescript/v1` against the built packages
 and runs the blocks that are marked for it. The comment at the top of
 `docs/typescript/v1/_dx-harness/check.mjs` explains the markers, and the list
 below it names the pages that are left out. Functions of the reader's

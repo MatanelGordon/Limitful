@@ -39,10 +39,16 @@ export class TimeQueue {
     return this.#heap.size;
   }
 
+  /** Throws if the clock does. Nothing is added then. */
   add(at: number, run: () => void): TimeEntry {
     const entry = { at, order: this.#order++, run, index: -1 };
     this.#heap.add(entry);
-    this.#arm();
+    try {
+      this.#arm();
+    } catch (error) {
+      this.#heap.remove(entry);
+      throw error;
+    }
     return entry;
   }
 
@@ -55,15 +61,17 @@ export class TimeQueue {
     this.#arm();
   }
 
-  /** Runs every callback whose time has come, earliest first. */
-  runDue(): void {
-    for (;;) {
+  /** Runs callbacks whose time has come, earliest first. Returns how many, at most `most`. */
+  runDue(most = Infinity): number {
+    let count = 0;
+    for (; count < most; count++) {
       const next = this.#heap.first;
       if (next === undefined || next.at > this.#clock.now()) break;
       this.#heap.remove(next);
       next.run();
     }
     this.#arm();
+    return count;
   }
 
   #arm(): void {
@@ -75,7 +83,7 @@ export class TimeQueue {
     }
     // A timer that fires before the next entry only causes one harmless check.
     if (this.#armed !== undefined && this.#armed.at <= next.at) return;
-    this.#armed?.timer.cancel();
+    const last = this.#armed;
     const delay = Math.max(0, Math.ceil(next.at - this.#clock.now()));
     this.#armed = {
       at: next.at,
@@ -89,6 +97,8 @@ export class TimeQueue {
         { background: this.#background },
       ),
     };
+    // Only now, because the clock may have thrown.
+    last?.timer.cancel();
   }
 }
 

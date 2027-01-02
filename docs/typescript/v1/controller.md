@@ -367,7 +367,6 @@ Invalid configuration throws a `TypeError` or `RangeError` at creation instead.
 The optional `@limitful/neverthrow` package converts between these results and
 neverthrow's:
 
-<!-- dx: later -->
 ```ts
 import { asResultAsync } from "@limitful/neverthrow";
 import { createRateController } from "limitful";
@@ -462,11 +461,13 @@ async function stop(mode: "drain" | "cancel-pending") {
   process.exit();
 }
 
-let presses = 0;
+let firstPress: number | undefined;
 process.on("SIGTERM", () => void stop("drain"));
 process.on("SIGINT", () => {
-  presses++;
-  void stop(presses === 1 ? "drain" : "cancel-pending");
+  firstPress ??= Date.now();
+  // npm can pass one Ctrl+C on twice.
+  const isSecond = Date.now() - firstPress >= 500;
+  void stop(isSecond ? "cancel-pending" : "drain");
 });
 ```
 
@@ -476,7 +477,10 @@ yourself, as `stop` does, after you have closed everything else, such as your se
 The grace period belongs to the controller, so here it also applies to `SIGINT`. Keep
 it shorter than the time your platform waits before it kills the process.
 
-The package [`@limitful/node`](../../../typescript/node/README.md) does this for you.
+The package [`@limitful/node`](../../../typescript/node/README.md) handles the
+signals and ends the process for you. It has a `gracePeriod` of its own, which
+covers all controllers and applies to `SIGTERM` only. So do not set
+`gracefulShutdownPeriod` on the controllers you give it.
 
 ## Options every controller takes
 

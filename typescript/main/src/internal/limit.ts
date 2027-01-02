@@ -11,7 +11,11 @@ export type Limit = Readonly<{
   gate: Gate;
   /** Asks a synchronization scope before every start. */
   claims?:
-    Omit<ClaimSource, "clock" | "claimantId" | "openReturns"> | undefined;
+    | Omit<
+        ClaimSource,
+        "clock" | "claimantId" | "openReturns" | "lastInstances"
+      >
+    | undefined;
   /** Lets a policy move the limit. Undefined when the user gave none. */
   adaptive?: AdaptiveLimit | undefined;
   /** The most credits one call may cost. Undefined refuses `cost`. */
@@ -35,13 +39,15 @@ export function enforce(
   limit: Limit,
   options: Omit<
     SchedulerOptions,
-    "gate" | "claims" | "announces" | "dispatchBatch" | "onOutcome"
+    "gate" | "claims" | "announces" | "dispatchBatch" | "onOutcome" | "onQueued"
   > &
     Readonly<{
       /** Who the scope sees. Left out if no other scheduler has the same `controllerId`. */
       claimantId?: string;
       /** Given to schedulers that one owner creates and removes. */
       openReturns?: OpenReturns;
+      /** How many processes are known to share the limit, if the scope cannot tell. */
+      lastInstances?: number | undefined;
       /** Puts a limit that is shared with other schedulers in front of this one. */
       behind?: ((gate: Gate) => Gate) | undefined;
     }>,
@@ -50,6 +56,7 @@ export function enforce(
     behind = (gate) => gate,
     claimantId = options.controllerId,
     openReturns,
+    lastInstances,
     ...rest
   } = options;
   const { adaptive, claims, dispatchBatch } = limit;
@@ -62,11 +69,18 @@ export function enforce(
         ? (adaptation?.watch(limit.gate) ?? limit.gate)
         : limitClaims(limit.gate, options.lanes.length),
     ),
-    claims: claims && { ...claims, clock, claimantId, openReturns },
+    claims: claims && {
+      ...claims,
+      clock,
+      claimantId,
+      openReturns,
+      lastInstances,
+    },
     // A task that ran was routed to its group, so its error is never about routing.
     onOutcome:
       adaptation &&
       ((outcome) => adaptation.observe(outcome as AdaptiveOutcome)),
+    onQueued: adaptation && (() => adaptation.onQueued()),
     announces: limit.announces,
     ...(dispatchBatch === undefined ? {} : { dispatchBatch }),
   });

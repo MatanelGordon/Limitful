@@ -3,6 +3,7 @@ import type {
   AdaptiveSample,
   AdaptiveSettings,
 } from "../../adaptive-capacity.js";
+import { ignoreRejection } from "./settings.js";
 
 type Signal = keyof AdaptiveSample["outcomes"];
 
@@ -14,16 +15,18 @@ const SIGNALS: readonly Signal[] = [
   "success",
 ];
 
-const classOf = (
+function classOf(
   outcome: AdaptiveOutcome,
   classify: AdaptiveSettings["classify"],
-): string =>
-  classify === undefined
-    ? outcome.ok
-      ? "success"
-      : "transient-failure"
-    : // The cast covers a classifier that is not type checked.
-      String((classify(outcome) as { type?: unknown } | undefined)?.type);
+): string {
+  if (classify === undefined) {
+    return outcome.ok ? "success" : "transient-failure";
+  }
+  // The cast covers a classifier that is not type checked.
+  const returned = classify(outcome) as { type?: unknown } | undefined;
+  ignoreRejection(returned);
+  return String(returned?.type);
+}
 
 /** Counts what ended tasks say about capacity since the last sample. */
 export class OutcomeTally {
@@ -50,6 +53,11 @@ export class OutcomeTally {
           `classify must return an outcome class such as { type: "throttled" }. Received type ${type}.`,
         );
     }
+  }
+
+  /** Something asked for less load since the last sample. */
+  get hasPressure(): boolean {
+    return this.#counts.throttled > 0 || this.#counts.overloaded > 0;
   }
 
   /** Returns the counts and starts again from zero. */

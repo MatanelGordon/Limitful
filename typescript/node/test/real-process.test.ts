@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import process from "node:process";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
-import { buildForChildren, packageFolder, runChild } from "./support/child.js";
+import { buildFolder, buildForChildren, runChild } from "./support/child.js";
 
 const isWindows = process.platform === "win32";
 
@@ -79,7 +79,7 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       setTimeout(() => {
         console.log(controller.snapshot().state);
         raise("SIGINT");
-      }, 50);
+      }, 600);
     `);
     expect(await ended()).toEqual({
       ...endedBy("SIGINT"),
@@ -88,10 +88,56 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
     });
   });
 
-  it("does not end with status 0 when nothing could finish the drain", async () => {
+  // npm passes on the SIGINT that the terminal has sent to the process as well
+  it("drains when one press arrives twice", async () => {
+    const { ended } = runChild(`
+      const work = controller.wrap(async (_, { signal }) => {
+        signal.addEventListener("abort", () => console.log("aborted"));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        console.log("done");
+      });
+      let signals = 0;
+      process.on("SIGINT", () => console.log("signal", ++signals));
+      closeOnSignals([controller], { gracePeriod: seconds(20), onError });
+      void work({});
+      raise("SIGINT");
+      setTimeout(() => raise("SIGINT"), 1);
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGINT"),
+      lines: ["signal 1", "signal 2", "done"],
+      stderr: "",
+    });
+  });
+
+  it("ends at once on a SIGINT while cleanup hangs", async () => {
     const { ended } = runChild(`
       closeOnSignals([controller], {
         gracePeriod: seconds(20),
+        forceExitAfter: seconds(300),
+        onError,
+        cleanup: () => {
+          console.log("cleanup");
+          setTimeout(() => raise("SIGINT"), 10);
+          return new Promise(() => {});
+        },
+      });
+      raise("SIGTERM");
+      setInterval(() => {}, 1000);
+    `);
+    expect(await ended()).toEqual({
+      ...endedBy("SIGTERM"),
+      lines: ["cleanup"],
+      stderr: "",
+    });
+  });
+
+  it.each(["SIGINT", "SIGTERM"] as const)(
+    "does not wait or end with status 0 when nothing could finish the drain of %s",
+    async (signal) => {
+      const { ended } = runChild(`
+      closeOnSignals([controller], {
+        gracePeriod: seconds(300),
         forceExitAfter: milliseconds(50),
         onError,
         cleanup: () => console.log("cleanup"),
@@ -99,15 +145,16 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       void controller.wrap(() => new Promise(() => {}))({});
       // Linux delivers the signal a moment later.
       const waiting = setTimeout(() => {}, 5_000);
-      process.once("SIGINT", () => clearTimeout(waiting));
-      raise("SIGINT");
+      process.once("${signal}", () => clearTimeout(waiting));
+      raise("${signal}");
     `);
-    expect(await ended()).toEqual({
-      ...endedBy("SIGINT"),
-      lines: ["error close-timed-out", "cleanup"],
-      stderr: "",
-    });
-  });
+      expect(await ended()).toEqual({
+        ...endedBy(signal),
+        lines: ["error close-timed-out", "cleanup"],
+        stderr: "",
+      });
+    },
+  );
 
   it("ends with the signal although other listeners are left", async () => {
     const { ended } = runChild(`
@@ -138,6 +185,20 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       lines: ["error cleanup-failed"],
       stderr: "",
     });
+  });
+
+  it("refuses to be called in a worker thread, which gets no signals", async () => {
+    const { ended } = runChild(`
+      import { Worker } from "node:worker_threads";
+      new Worker(\`
+        import("@limitful/node").then(({ closeOnSignals }) =>
+          closeOnSignals([], { gracePeriod: 1000, onError: console.error }),
+        ).catch((error) => console.log(error.message));
+      \`, { eval: true });
+    `);
+    const { status, lines } = await ended();
+    expect(status).toBe(0);
+    expect(lines).toEqual([expect.stringMatching(/main thread/)]);
   });
 
   it("does not stay alive because of the handlers", async () => {
@@ -191,7 +252,7 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
       ["SIGINT", 130],
     ])("gives a shell the status of %s", async (signal, status) => {
       const script = `
-        import { closeOnSignals } from "./build/index.js";
+        import { closeOnSignals } from "@limitful/node";
         closeOnSignals([], { gracePeriod: 1000, onError: console.error });
         process.kill(process.pid, "${signal}");
         setInterval(() => {}, 1000);
@@ -204,7 +265,7 @@ describe("a process that gets a signal", { timeout: 30_000 }, () => {
           process.execPath,
           script,
         ],
-        { cwd: packageFolder },
+        { cwd: buildFolder },
       );
       expect(stdout).toContain(`status ${status}`);
     });

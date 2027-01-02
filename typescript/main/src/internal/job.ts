@@ -56,6 +56,11 @@ export const BANDS = 11;
 export const bandOf = (priority: number | undefined): number =>
   Math.min(5, Math.max(-5, priority ?? 0)) + NEUTRAL_BAND;
 
+let lastSequence = 0;
+
+/** A place in line. All schedulers share the numbers, so that age can be compared between them. */
+export const nextSequence = (): number => ++lastSequence;
+
 /** A submitted call. Only the scheduler changes it. */
 export class Job {
   readonly request: JobRequest;
@@ -116,6 +121,11 @@ export class Job {
   /** Created on first use: most tasks never look at it. */
   get signal(): AbortSignal {
     return this.#abortController().signal;
+  }
+
+  /** The signal, if the task or an abort has asked for it. */
+  get usedSignal(): AbortSignal | undefined {
+    return this.#controller?.signal;
   }
 
   abort(reason: unknown): void {

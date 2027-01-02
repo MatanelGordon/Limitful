@@ -68,7 +68,7 @@ export function createScheduledController<
     clock: owner.clock,
     gracefulShutdownPeriod: owner.gracefulShutdownPeriod,
     lanes: options.lanes,
-    events: events as EventHub<Readonly<{ type: string }>>,
+    events,
   });
   const { scheduler } = enforced;
   const maxCost = (): number | undefined => limit.maxCost?.();

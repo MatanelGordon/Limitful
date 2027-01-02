@@ -74,12 +74,21 @@ function adaptiveLimit(
   const spendRate = new SpendRate();
   return {
     policy,
-    setCapacity: (capacity, now) => gate.meter.setLimit(capacity, now),
+    setCapacity: (capacity, now, nominal) => {
+      if (capacity > gate.meter.limit) spendRate.raised(now);
+      gate.meter.setLimit(capacity, now, nominal);
+    },
     onResume: (now) => spendRate.restart(gate.spentCredits, now),
     used: (now) =>
       spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
+    isWarmingUp: (now) => spendRate.isSettling(gate.meter.rule.per, now),
     holdsBack: (cost, used, now) =>
-      gate.meter.isLimiting(cost, now) ||
+      gate.meter.isLimiting(
+        cost,
+        // Nobody knows yet how much would be used during a whole period.
+        spendRate.isSettling(gate.meter.rule.per, now) ? Infinity : used,
+        now,
+      ) ||
       // A large batch of starts may still be under way.
       (gate.meter.eligibleAt(cost, now) <= now &&
         used >= gate.meter.limit * NEARLY_ALL),
@@ -117,7 +126,10 @@ class ThroughputGate implements Gate {
   trial(now: number, atCeiling = false): ThroughputMeter {
     const copy = this.meter.clone(now);
     const { limit } = copy.rule;
-    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now);
+    if (atCeiling && copy.limit < limit) {
+      // The best that may happen, so that a refused deadline is certain.
+      copy.setLimit(limit, now, limit);
+    }
     return copy;
   }
 }

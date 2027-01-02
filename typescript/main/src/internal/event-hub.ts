@@ -1,5 +1,11 @@
 import { requireFunction } from "./validate.js";
 
+/** Where a reporter sends its events. */
+export type EventSink = Pick<
+  EventHub<Readonly<{ type: string }>>,
+  "active" | "emit"
+>;
+
 /** Delivers events synchronously and keeps a throwing listener away from the emitter. */
 export class EventHub<Event> {
   readonly #listeners = new Map<symbol, (event: Event) => void>();

@@ -20,7 +20,7 @@ changed case IDs must be updated in the same change.
 ## Implementation status
 
 C# has a local `RateController` and `RateLimiter` implementation. TypeScript has
-every utility of this matrix except `ParallelWorkers` and the Redis provider. Rust,
+every utility of this matrix except `ParallelWorkers`. Rust,
 Go, and Python have development scaffolds. The matrix below remains the portability
 contract. A successful scaffold build does not establish business coverage.
 
@@ -65,6 +65,11 @@ through the public API. Each test has its case IDs in a comment above it.
 | Job options | JO-001 through JO-023, JO-027 through JO-037 |
 | Errors | ER-001 through ER-005 |
 
+[`typescript/redis/test`](../typescript/redis/test) adds the cases that need a backend:
+SP-012, SP-022, SP-023, SP-031 through SP-034, RDS-001 through RDS-017, RDS-020, and
+RDS-022 through RDS-026. They run on a Redis in memory. Those in its `integration`
+folder run on a real one, if `LIMITFUL_REDIS_URL` names it.
+
 Some of these rows are marked Blocked. Their tests check the behavior the package has
 now. They do not decide the row.
 
@@ -72,8 +77,6 @@ These Ready cases have no TypeScript test:
 
 - RC-003, RC-004 and LC-005 are about workers, which TypeScript does not have.
 - QA-024 is about deadlines that Go keeps apart from cancellation.
-- SP-012, SP-022, SP-023, SP-031 through SP-034 and the other RDS cases need a provider with
-  a backend.
 - OB-007 and OB-012: the package has no sample event and no queued subscription.
 - OB-009, OB-011, ER-006, QA-006 and WAA-016 have no test that names them.
 
@@ -548,7 +551,7 @@ Every queue-owning utility must pass this suite against its own surface.
 | LC-009 | Durable persistence across process exit | [D-072](./decisions.md#d-072-job-persistence-across-restarts-is-out-of-scope) | Not applicable — out of scope by decision |
 | LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation, and stops running jobs as cancel-pending does | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
-| LC-012 | TypeScript, `@limitful/node`: SIGTERM drains with a grace period; SIGINT drains, and a second one is cancel-pending; the process then ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
+| LC-012 | TypeScript, `@limitful/node`: SIGTERM drains with a grace period; SIGINT drains, and a second press is cancel-pending; signals within 500 ms are one press; the process then ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-013 | Core installs no process signal handler and has no check for its runtime | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 
 ### SynchronizationProvider (SP)

@@ -6,7 +6,7 @@ import type {
   DynamicGroupControllerOptions,
 } from "../../dynamic-group-controller.js";
 import type { ThroughputRule } from "../../throughput-rule.js";
-import { type Connection, readConnection } from "../connection.js";
+import { type Connection, readConnection, ruleToCheck } from "../connection.js";
 import type { LaneOptions } from "../lane.js";
 import { queueWarnings, readQueueOptions } from "../options.js";
 import { readThroughputRule } from "../throughput/read-rule.js";
@@ -142,7 +142,9 @@ function readGroupPolicy(
   const limit = readLimit(config, path, has);
   const connection = readConnection(
     config,
-    limit.type === "rate" ? limit.concurrency : limit.rule.limit,
+    limit.type === "rate"
+      ? { ceiling: limit.concurrency }
+      : ruleToCheck(limit.rule),
     { name: "DynamicGroupController", limit: limit.type, path },
   );
   return {

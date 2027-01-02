@@ -1,0 +1,9 @@
+{
+  "$schema": "https://turbo.build/schema.v2.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": { "env": ["LIMITFUL_REDIS_URL"] },
+    "test:coverage": { "env": ["LIMITFUL_REDIS_URL"] },
+    "ci": { "env": ["LIMITFUL_REDIS_URL"] }
+  }
+}

@@ -11,7 +11,8 @@ type Members<Member> = {
  */
 export class SharedSignals<Member> {
   readonly #onAbort: (members: Iterable<Member>, reason: unknown) => void;
-  readonly #bySignal = new Map<AbortSignal, Members<Member>>();
+  /** Created on first use: many owners never see a signal. */
+  #bySignal: Map<AbortSignal, Members<Member>> | undefined;
 
   /** `onAbort` gets the members that are left, oldest first. It may remove any of them. */
   constructor(onAbort: (members: Iterable<Member>, reason: unknown) => void) {
@@ -21,20 +22,21 @@ export class SharedSignals<Member> {
   /** The signal must not be aborted yet. */
   add(signal: AbortSignal | undefined, member: Member): void {
     if (signal === undefined) return;
-    let members = this.#bySignal.get(signal);
+    const bySignal = (this.#bySignal ??= new Map());
+    let members = bySignal.get(signal);
     if (members === undefined) {
       members = this.#listen(signal);
-      this.#bySignal.set(signal, members);
+      bySignal.set(signal, members);
     }
     members.present.add(member);
   }
 
   remove(signal: AbortSignal | undefined, member: Member): void {
     if (signal === undefined) return;
-    const members = this.#bySignal.get(signal);
+    const members = this.#bySignal?.get(signal);
     if (members === undefined || !members.present.delete(member)) return;
     if (members.present.size > 0) return;
-    this.#bySignal.delete(signal);
+    this.#bySignal?.delete(signal);
     // An aborted signal is about to call the listener, and then drops it.
     if (!signal.aborted) members.stopListening();
   }
@@ -46,7 +48,7 @@ export class SharedSignals<Member> {
       try {
         this.#onAbort(present, signal.reason);
       } finally {
-        this.#bySignal.delete(signal);
+        this.#bySignal?.delete(signal);
       }
     };
     signal.addEventListener("abort", onAbort, { once: true });
