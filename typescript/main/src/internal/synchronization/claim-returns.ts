@@ -11,59 +11,67 @@ const LONGEST_PAUSE = 10_000;
 const REPEATED_AT_ONCE = 8;
 
 /**
- * With this many failed releases, a scope is not asked any more, because every
- * claim that fails may add another one.
+ * With this many failed releases of its own, a scope is not asked any more,
+ * because every claim that fails may add another one. What other scopes have
+ * open never counts here: a scope that is not asked can exceed its limit.
  */
 const MOST_OF_ONE_SCOPE = 1_024;
 /**
- * The same for all scopes together. From here on, only a scope that has worked
- * and has nothing open is asked, so that memory stays bounded with any number
- * of scopes.
+ * The most that the groups of a dynamic group controller keep together, so that
+ * memory stays bounded when groups come and go. One more gives up the oldest,
+ * if possible one of a claim the backend never confirmed. Its slot may then
+ * stay taken.
  */
 const MOST_OF_ALL_SCOPES = 4_096;
 
 /** Releases that failed and have not been confirmed since. */
 type Tally = { count: number };
 
-type ScopeReturns = Tally & {
-  /** The scope has answered a claim before. */
-  hasAnswered: boolean;
-};
-
 /** What controllers that belong together know about the claims they still have to give back. */
-export type OpenReturns = Tally & {
+export type OpenReturns = {
   /** Closing waits until every claim is given back, however long that takes. */
   isPatient: boolean;
-  readonly scopes: WeakMap<SynchronizationScope, ScopeReturns>;
+  readonly mostKept: number;
+  readonly scopes: WeakMap<SynchronizationScope, Tally>;
+  /**
+   * One entry for each open release, the oldest first. Each gives its release
+   * up. Apart are those whose claim the backend surely holds.
+   */
+  readonly held: Set<() => void>;
+  readonly maybeHeld: Set<() => void>;
 };
 
-export const createOpenReturns = (isPatient: boolean): OpenReturns => ({
-  count: 0,
-  isPatient,
+/** `isShared` is true for the groups of a dynamic group controller. */
+export const createOpenReturns = (isShared: boolean): OpenReturns => ({
+  isPatient: isShared,
+  // A controller of its own is bounded by not asking its scope any more.
+  mostKept: isShared ? MOST_OF_ALL_SCOPES : Infinity,
   scopes: new WeakMap(),
+  held: new Set(),
+  maybeHeld: new Set(),
 });
 
 export function returnsOf(
   all: OpenReturns,
   scope: SynchronizationScope,
-): ScopeReturns {
+): Tally {
   let returns = all.scopes.get(scope);
   if (returns === undefined) {
-    returns = { count: 0, hasAnswered: false };
+    returns = { count: 0 };
     all.scopes.set(scope, returns);
   }
   return returns;
 }
 
 /** Whether a claim may go to the scope, although its release may fail too. */
-export const mayAsk = (all: OpenReturns, scope: ScopeReturns): boolean =>
-  scope.count < MOST_OF_ONE_SCOPE &&
-  (all.count < MOST_OF_ALL_SCOPES || (scope.hasAnswered && scope.count === 0));
+export const mayAsk = (scope: Tally): boolean =>
+  scope.count < MOST_OF_ONE_SCOPE;
 
 type Options = Readonly<{
   clock: Clock;
-  /** Each counts the failed releases of everyone who uses it. */
-  tallies: readonly Tally[];
+  all: OpenReturns;
+  /** Counts the failed releases of everyone who uses the same scope. */
+  scope: Tally;
   /** Gives one claim back. Rejects if the scope did not confirm it. */
   release: (claim: GrantedClaim) => Promise<void>;
   onFailure: (error: unknown) => void;
@@ -79,8 +87,11 @@ type Options = Readonly<{
  */
 export class ClaimReturns {
   readonly #options: Options;
-  /** Claims whose release failed, the one to try next first. */
-  readonly #open = new Set<GrantedClaim>();
+  /**
+   * Claims whose release failed, the one to try next first. Each comes with its
+   * entry in `all`.
+   */
+  readonly #open = new Map<GrantedClaim, () => void>();
   #underWay = 0;
   #isRepeating = false;
   #failures = 0;
@@ -113,9 +124,9 @@ export class ClaimReturns {
     const isConfirmed = await this.#try(claim);
     this.#underWay--;
     if (!isConfirmed && !this.#isStopped) {
-      this.#open.add(claim);
-      this.#count(1);
-      if (this.#open.size === 1) this.#options.onHealth();
+      const isFirst = this.#open.size === 0;
+      this.#keep(claim);
+      if (isFirst) this.#options.onHealth();
       this.#schedule();
     }
     this.#options.onAnswer();
@@ -141,13 +152,45 @@ export class ClaimReturns {
 
   stop(): void {
     this.#isStopped = true;
-    this.#count(-this.#open.size);
+    for (const giveUp of this.#open.values()) this.#uncount(giveUp);
+    this.#cancelNext();
+  }
+
+  #cancelNext(): void {
     this.#next?.timer.cancel();
     this.#next = undefined;
   }
 
-  #count(change: number): void {
-    for (const tally of this.#options.tallies) tally.count += change;
+  #keep(claim: GrantedClaim): void {
+    if (this.#open.has(claim)) return;
+    const giveUp = (): void => this.#giveUp(claim, giveUp);
+    this.#open.set(claim, giveUp);
+    const { all, scope } = this.#options;
+    scope.count++;
+    (claim.coordinated ? all.held : all.maybeHeld).add(giveUp);
+    if (all.held.size + all.maybeHeld.size > all.mostKept) {
+      const [oldest] = all.maybeHeld.size > 0 ? all.maybeHeld : all.held;
+      oldest?.();
+    }
+  }
+
+  #uncount(giveUp: () => void): void {
+    const { all, scope } = this.#options;
+    if (all.held.delete(giveUp) || all.maybeHeld.delete(giveUp)) scope.count--;
+  }
+
+  /** Forgets a release that has not worked, to make room for a newer one. */
+  #giveUp(claim: GrantedClaim, entry: () => void): void {
+    this.#open.delete(claim);
+    this.#uncount(entry);
+    if (this.#open.size === 0) this.#cancelNext();
+    this.#options.onFailure(
+      new Error(
+        "Gave up a release because too many are open. " +
+          "Its slot may stay taken until the provider closes.",
+      ),
+    );
+    this.#options.onAnswer();
   }
 
   #schedule(): void {
@@ -167,16 +210,15 @@ export class ClaimReturns {
 
   /** Tries one claim, and the others only if that works or there is no next time. */
   async #repeat(): Promise<void> {
-    this.#next?.timer.cancel();
-    this.#next = undefined;
-    const [first] = this.#open;
+    this.#cancelNext();
+    const [first] = this.#open.keys();
     if (first === undefined) return;
     this.#isRepeating = true;
     const before = this.#open.size;
     const works = this.#hadLastTry || (await this.#retry(first));
     if (works) {
       // All workers take their claims from the same iterator.
-      const claims = Array.from(this.#open).values();
+      const claims = Array.from(this.#open.keys()).values();
       const work = async (): Promise<void> => {
         for (const claim of claims) await this.#retry(claim);
       };
@@ -184,17 +226,24 @@ export class ClaimReturns {
     }
     this.#isRepeating = false;
     this.#failures = works ? 0 : this.#failures + 1;
-    if (this.#open.size === 0 && !this.#isStopped) this.#options.onHealth();
+    // Empty without success means given up, which is no recovery.
+    if (works && this.#open.size === 0 && !this.#isStopped) {
+      this.#options.onHealth();
+    }
     this.#schedule();
     if (this.#open.size < before || this.#hadLastTry) this.#options.onAnswer();
   }
 
   async #retry(claim: GrantedClaim): Promise<boolean> {
+    // It may have been given up while others were tried.
+    if (!this.#open.has(claim)) return false;
     const isConfirmed = await this.#try(claim);
+    const entry = this.#open.get(claim);
+    if (entry === undefined) return isConfirmed;
     this.#open.delete(claim);
     // At the end, so that one claim cannot keep the others from being tried.
-    if (!isConfirmed) this.#open.add(claim);
-    else if (!this.#isStopped) this.#count(-1);
+    if (!isConfirmed) this.#open.set(claim, entry);
+    else this.#uncount(entry);
     return isConfirmed;
   }
 

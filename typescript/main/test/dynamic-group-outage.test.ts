@@ -166,41 +166,127 @@ describe("a scope that cannot release, next to healthy ones", () => {
     expect(bad.claims.length).toBeGreaterThan(asked);
     expect(announced("synchronization-recovered")).toContain("bad2");
   });
+});
 
-  // SP-018: the open releases stay bounded, however many scopes there are
-  it("stops asking new scopes once all together have very many open", async () => {
-    const scopes: ScriptedScope[] = [];
-    const good = new ScriptedScope();
-    const { clock, controller, ofType } = setup({
-      maxActiveGroups: 501,
-      configureGroup: (key) => {
-        if (key === "good") return { ...rate(), synchronization: good };
-        const scope = new ScriptedScope();
-        scope.onClaim = down;
-        scope.onRelease = down;
-        scopes.push(scope);
-        return { ...rate(), synchronization: scope };
+/**
+ * `good` allows one job at a time. Every other key has a scope of its own that
+ * does not take back, until `repair()`. One of a `dead` key does not grant either.
+ */
+function setupMany(maxActiveGroups = 10) {
+  const good = new ScriptedScope();
+  const broken: ScriptedScope[] = [];
+  const base = setup({
+    maxActiveGroups,
+    configureGroup: (key) => {
+      if (key.startsWith("good")) return { ...rate(), synchronization: good };
+      const scope = new ScriptedScope();
+      if (key.startsWith("dead")) scope.onClaim = down;
+      scope.onRelease = down;
+      broken.push(scope);
+      return { ...rate(10_000), synchronization: scope };
+    },
+  });
+  const started: string[] = [];
+  const run = base.controller.wrap(
+    async ({ tenant }: { id: number; tenant: string }) => {
+      started.push(tenant);
+    },
+  );
+  /** Runs `count` jobs of one key, which leaves as many releases open. */
+  const leave = async (key: string, count: number) => {
+    const results = await Promise.all(
+      Array.from({ length: count }, (_, id) => run(call(id, key))),
+    );
+    expect(results.every(({ ok }) => ok)).toBe(true);
+  };
+  /** Leaves as many releases open as all scopes together may have, or more. */
+  const fill = async (prefix = "full") => {
+    for (let key = 0; key < 5; key++) await leave(`${prefix}${key}`, 1_000);
+  };
+  /** Makes every broken scope work, and says how many releases arrive then. */
+  const repair = async () => {
+    const before = broken.map((it) => it.releases.length);
+    for (const it of broken) it.onRelease = undefined;
+    await base.clock.advance(20_000);
+    for (let round = 0; round < 50; round++) await settle();
+    return broken.reduce(
+      (sum, it, at) => sum + it.releases.length - (before[at] ?? 0),
+      0,
+    );
+  };
+  return { ...base, good, broken, started, run, leave, fill, repair };
+}
+
+describe("very many open releases in all groups together", () => {
+  // SP-018, SP-029: what others cannot give back never opens a healthy limit
+  it("keeps a new healthy group to its shared limit", async () => {
+    const { clock, fill, good, ofType, run, started } = setupMany();
+    // Another process holds the only slot of the good scope.
+    await good.claim(
+      {
+        type: "concurrency",
+        identity: { controllerId: "other", jobId: "j", reservation: 1 },
+        limit: 1,
       },
-    });
-    const run = controller.wrap(async () => {});
+      { signal: new AbortController().signal },
+    );
+    await fill();
+    void run(call(0, "good"));
+    await clock.advance(10_000);
+    expect(good.claims.length).toBeGreaterThan(1);
+    expect(started).not.toContain("good");
+    expect(
+      ofType("synchronization-degraded").map(
+        (it) => (it as { group?: string }).group,
+      ),
+    ).not.toContain("good");
+  });
+
+  // SP-018: a healthy group gets its slot back
+  it("still repeats a failed release of a healthy group", async () => {
+    const { clock, fill, good, run } = setupMany();
+    await fill();
+    good.onRelease = down;
     await run(call(0, "good")).orThrow();
+    good.onRelease = undefined;
+    await clock.advance(10_000);
+    expect(good.claims).toHaveLength(1);
+    expect(good.releases.length).toBeGreaterThan(1);
+    expect(good.held).toBe(0);
+  });
+
+  // SP-018: a slot that is surely taken matters more than one that may be
+  it("gives up releases of claims without an answer first", async () => {
+    const { clock, fill, good, run } = setupMany(20);
+    good.onRelease = down;
+    await run(call(0, "good")).orThrow();
+    await fill("dead");
+    good.onRelease = undefined;
+    await clock.advance(10_000);
+    expect(good.held).toBe(0);
+  });
+
+  // SP-018: the open releases stay bounded, also when keys come and go
+  it("gives up the releases that have waited longest, and says so", async () => {
+    const { broken, clock, controller, leave, ofType, repair } = setupMany(501);
     for (let round = 0; round < 12; round++) {
-      const results = await Promise.all(
-        Array.from({ length: 500 }, (_, id) => run(call(id, `${round}/${id}`))),
+      await Promise.all(
+        Array.from({ length: 500 }, (_, id) => leave(`${round}/${id}`, 1)),
       );
-      expect(results.every(({ ok }) => ok)).toBe(true);
       await clock.advance(TTL);
     }
-    const asked = scopes.filter((it) => it.claims.length > 0).length;
-    expect(scopes).toHaveLength(6_000);
-    expect(asked).toBeGreaterThan(4_000);
-    expect(asked).toBeLessThan(4_096 + 500);
-    expect(ofType("synchronization-degraded")).toHaveLength(6_000);
-
-    // A scope that has answered before, and has nothing open, is still asked.
-    const before = good.claims.length;
-    await run(call(1, "good")).orThrow();
-    expect(good.claims).toHaveLength(before + 1);
+    expect(broken).toHaveLength(6_000);
+    // Every scope is asked, whatever the others have open.
+    expect(broken.every((it) => it.claims.length === 1)).toBe(true);
+    const givenUp = ofType("synchronization-failed").filter((it) =>
+      String(it.error).includes("Gave up"),
+    );
+    expect(givenUp).toHaveLength(6_000 - 4_096);
+    // A group with nothing left to give back is gone.
+    await clock.advance(5 * TTL);
+    expect(broken.filter((it) => it.listeners > 0)).toHaveLength(4_096);
+    expect(await repair()).toBe(4_096);
     await controller.close().orThrow();
+    expect(clock.pendingTimers).toBe(0);
   });
 });

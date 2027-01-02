@@ -135,7 +135,8 @@ export class ClaimDesk {
     this.#scopeReturns = returnsOf(this.#openReturns, scope);
     this.#returns = new ClaimReturns({
       clock,
-      tallies: [this.#openReturns, this.#scopeReturns],
+      all: this.#openReturns,
+      scope: this.#scopeReturns,
       release: async (claim) => {
         const { signal } = this.#releasing;
         readRelease(await scope.release(claim, { signal }));
@@ -302,7 +303,7 @@ export class ClaimDesk {
 
   async #decide(request: SynchronizationClaim): Promise<Permission> {
     const { signal } = this.#stopping;
-    if (!mayAsk(this.#openReturns, this.#scopeReturns)) {
+    if (!mayAsk(this.#scopeReturns)) {
       this.#isNotAsking = true;
       this.#announceHealth();
       return this.#decideLocally(request, undefined);
@@ -314,7 +315,6 @@ export class ClaimDesk {
     );
     this.#asked.delete(request);
     if (answer.ok) {
-      this.#scopeReturns.hasAnswered = true;
       this.#isBroken = false;
       this.#isNotAsking = false;
       this.#announceHealth();
