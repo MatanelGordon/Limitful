@@ -138,7 +138,7 @@ impl Engine {
     /// Removes every job that must not start any more but still holds a place,
     /// in the queue or outside it. Returns whether there was one.
     pub(super) fn drop_stale(&self, state: &mut State, effects: &mut Effects) -> bool {
-        let outside = state.waiting.iter().copied();
+        let outside = state.waiting.iter();
         let places: Vec<u64> = state.queue.iter().chain(outside).collect();
         let mut any = false;
         for seq in places {
@@ -169,7 +169,7 @@ impl Engine {
             Wanted::Until(latest) => {
                 job.start_by = latest;
                 let expiry = earliest(job.timeout, latest);
-                state.set_expiry(seq, expiry);
+                state.set_expiry(effects, seq, expiry);
                 return false;
             }
             // A caller's deadline is a queue-wait limit wherever the job waits.

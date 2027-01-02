@@ -228,15 +228,38 @@ async fn an_expired_queue_wait_removes_the_job() {
     assert!(poll!(queued.as_mut()).is_pending());
     assert_eq!(limit.snapshot().queued, 1);
     clock.advance(MS).await;
-    assert_eq!(
-        limit.snapshot().queued,
-        0,
-        "removed without waiting for its caller"
-    );
-    assert_eq!(queued.await, timed_out(TimeoutStage::QueueWait));
+    // The caller's own timer has fired: its next poll has the engine decide.
+    let outcome = poll!(queued.as_mut());
+    assert_eq!(outcome, Poll::Ready(timed_out(TimeoutStage::QueueWait)));
+    assert_eq!(limit.snapshot().queued, 0, "removed, not only given up on");
     held.finish(()).await;
     limit.run(ok()).await.unwrap();
     assert_eq!(ran.all().len(), 0);
+}
+
+// QA-008, INV-7: a caller that is too busy to poll does not keep its expired job
+// alive. The job never starts, and it is taken out and announced at the next
+// change of the controller, whoever makes that change
+#[tokio::test]
+async fn an_expired_job_of_a_busy_caller_never_starts() {
+    let clock = ManualClock::new();
+    let limit = one_slot()
+        .queue_wait_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let held = hold(&limit).await;
+    let mut queued = pin!(limit.run_with(JobOptions::new().id("late"), must_not_run()));
+    assert!(poll!(queued.as_mut()).is_pending());
+    clock.advance(SECOND * 5).await; // and `queued` is not polled
+    held.finish(()).await; // the slot is free: the expired job must not take it
+    let now = limit.snapshot();
+    assert_eq!((now.in_flight, now.queued), (0, 0));
+    let stage = TimeoutStage::QueueWait;
+    let outcome = ("late".to_owned(), limitful::JobOutcome::TimedOut { stage });
+    assert!(events.outcomes().contains(&outcome));
+    assert_eq!(queued.await, timed_out(stage));
 }
 
 // QA-009, QA-011: a cancelled queued job never runs; older jobs are untouched

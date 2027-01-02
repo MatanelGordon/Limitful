@@ -1,9 +1,12 @@
-//! The order in which queued jobs start.
+//! The order in which queued jobs start, and in which callers get into the queue.
 
-use std::{cmp::Reverse, collections::BTreeMap, collections::BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// After this many starts in a row that overtook the oldest job, it goes next.
-const MAX_OVERTAKES: u8 = 8;
+const MAX_OVERTAKES: u64 = 8;
 
 /// Queued jobs by priority, first in first out within one priority.
 ///
@@ -11,8 +14,12 @@ const MAX_OVERTAKES: u8 = 8;
 #[derive(Debug, Default, Clone)]
 pub(super) struct Queue {
     by_rank: BTreeSet<(Reverse<i32>, u64)>,
-    by_age: BTreeMap<u64, i32>,
-    overtakes: u8,
+    /// Each job's priority, and how many starts there had been when it came.
+    by_age: BTreeMap<u64, (i32, u64)>,
+    /// How many jobs have started from this queue.
+    starts: u64,
+    /// The value of `starts` when the oldest job of its moment last started.
+    oldest_started_at: u64,
 }
 
 impl Queue {
@@ -26,13 +33,14 @@ impl Queue {
 
     pub(super) fn push(&mut self, seq: u64, priority: i32) {
         self.by_rank.insert((Reverse(priority), seq));
-        self.by_age.insert(seq, priority);
+        self.by_age.insert(seq, (priority, self.starts));
     }
 
     /// The job that starts next.
     pub(super) fn head(&self) -> Option<u64> {
-        if self.overtakes >= MAX_OVERTAKES {
-            self.oldest()
+        let (oldest, overtakes) = self.oldest()?;
+        if overtakes >= MAX_OVERTAKES {
+            Some(oldest)
         } else {
             self.by_rank.first().map(|&(_, seq)| seq)
         }
@@ -41,23 +49,24 @@ impl Queue {
     /// Removes the head because it starts, which counts as overtaking the oldest job.
     pub(super) fn pop(&mut self) -> Option<u64> {
         let head = self.head()?;
-        let overtakes = self.overtakes;
-        let was_oldest = self.oldest() == Some(head);
+        let was_oldest = self.oldest().is_some_and(|(oldest, _)| oldest == head);
         self.remove(head);
-        self.overtakes = if was_oldest { 0 } else { overtakes + 1 };
+        self.starts += 1;
+        if was_oldest {
+            self.oldest_started_at = self.starts;
+        }
         Some(head)
     }
 
     /// Removes a job that will not start. Returns whether it was queued.
+    ///
+    /// Nothing is counted again: the jobs behind it were overtaken by the same
+    /// starts, so a caller that gives up does not make them wait longer.
     pub(super) fn remove(&mut self, seq: u64) -> bool {
-        let was_oldest = self.oldest() == Some(seq);
-        let Some(priority) = self.by_age.remove(&seq) else {
+        let Some((priority, _)) = self.by_age.remove(&seq) else {
             return false;
         };
         self.by_rank.remove(&(Reverse(priority), seq));
-        if was_oldest {
-            self.overtakes = 0;
-        }
         true
     }
 
@@ -66,18 +75,24 @@ impl Queue {
         self.by_age.keys().copied()
     }
 
-    fn oldest(&self) -> Option<u64> {
-        self.by_age.first_key_value().map(|(&seq, _)| seq)
+    /// The oldest job, and how many starts in a row have overtaken it: those
+    /// since it came, or since an oldest job last started, whichever is later.
+    fn oldest(&self) -> Option<(u64, u64)> {
+        let (&seq, &(_, came_at)) = self.by_age.first_key_value()?;
+        Some((seq, self.starts - came_at.max(self.oldest_started_at)))
     }
 }
 
 /// Callers waiting outside a full queue, in the order they arrived.
+///
+/// A caller leaves from any place at the cost of a lookup, not of a walk
+/// through the room: under overload thousands leave together.
 #[derive(Debug, Clone)]
-pub(super) struct Room<K = u64>(std::collections::VecDeque<K>);
+pub(super) struct Room<K = u64>(BTreeSet<K>);
 
 impl<K> Default for Room<K> {
     fn default() -> Self {
-        Self(std::collections::VecDeque::new())
+        Self(BTreeSet::new())
     }
 }
 
@@ -92,19 +107,17 @@ impl<K: Ord + Copy> Room<K> {
 
     /// The caller that arrived first.
     pub(super) fn first(&self) -> Option<K> {
-        self.0.front().copied()
+        self.0.first().copied()
     }
 
     /// Adds a caller. Numbers rise with the time of arrival.
     pub(super) fn push(&mut self, caller: K) {
-        self.0.push_back(caller);
+        self.0.insert(caller);
     }
 
     /// Removes a caller. Returns whether it was waiting.
     pub(super) fn remove(&mut self, caller: K) -> bool {
-        let before = self.0.len();
-        self.0.retain(|each| *each != caller);
-        self.0.len() < before
+        self.0.remove(&caller)
     }
 
     /// Every caller, the first to arrive first.

@@ -6,7 +6,7 @@ mod common;
 use std::{
     convert::Infallible,
     future::{Future, Pending, Ready},
-    pin::Pin,
+    pin::{Pin, pin},
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
     task::{Context, Wake, Waker},
@@ -159,6 +159,8 @@ async fn a_listener_whose_destructor_panics_is_isolated() {
 /// A waker that owns a task, as in an executor whose tasks live in their wakers.
 struct Owner<F>(#[allow(dead_code)] Mutex<Option<Pin<Box<F>>>>);
 
+// Waking does nothing here, but dropping the waker drops the task it owns.
+#[allow(clippy::manual_noop_waker)]
 impl<F: Send + 'static> Wake for Owner<F> {
     fn wake(self: Arc<Self>) {}
 }
@@ -175,7 +177,7 @@ fn a_replaced_waker_is_dropped_without_a_lock() {
         let mut running = Box::pin(limit.run(forever()));
         let first = running.as_mut().poll(&mut Context::from_waker(noop));
         assert!(first.is_pending());
-        let mut queued = Box::pin(limit.run(forever()));
+        let mut queued = pin!(limit.run(forever()));
         {
             let owner = Waker::from(Arc::new(Owner(Mutex::new(Some(running)))));
             let waiting = queued.as_mut().poll(&mut Context::from_waker(&owner));
