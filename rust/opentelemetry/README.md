@@ -60,12 +60,23 @@ never become attributes.
 
 One set can serve several controllers: the counters and histograms add up, and
 each gauge reports the sum over the controllers the set observes. To tell
-controllers apart, give each its own set with its own attributes.
+controllers apart, give each its own set with its own attributes. Observe each
+controller once through a set: one that is observed twice is counted twice.
 
 `observe_rate` holds a handle to the controller, and a handle keeps a controller
-alive. Dropping the returned `Subscription` ends the observation. A detached
-observation ends once the controller has closed; for a controller that you end
-by dropping it instead of closing it, keep the `Subscription` and drop it too.
+alive: one that you drop without closing it lives on while it is observed, and
+a concurrency sampler that it has is still called. Dropping the returned
+`Subscription` ends the observation. A detached observation ends at the first
+collection after the controller has closed; for a controller that you end by
+dropping it instead of closing it, keep the `Subscription` and drop it too.
+
+A collection never drops a controller, because the SDK collects under a lock of
+its own. The handle of a closed controller is dropped by your next call to
+`observe_rate` on the set, or when you next drop a `Subscription` of the set or
+the set itself. No background task does it.
+
+This crate records metrics only. The library spans of Limitful's design
+(admission wait, batch, backoff wait) are not in Rust v1.
 
 The two histograms record seconds and ask the SDK for these bucket boundaries,
 in seconds, from a millisecond to ten minutes:

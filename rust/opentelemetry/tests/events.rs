@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration}
 
 use common::{attrs, counter, finished, rejected, sdk, seconds, started};
 use limitful::{
-    CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, JobId, JobOutcome,
-    RateController, RejectReason, TimeoutStage,
+    CancelCause, CancelStage, CapacityReason, ControllerEvent, ControllerState, GroupPolicy, JobId,
+    JobOutcome, RateController, RejectReason, TimeoutStage,
 };
 use limitful_opentelemetry::ControllerMetrics;
 use opentelemetry::KeyValue;
@@ -228,7 +228,8 @@ fn without_an_allow_list_no_name_is_an_attribute() {
     );
 }
 
-// The other events record nothing
+// Cardinality, review R09b-10: the other events record nothing, the group events of
+// a `DynamicGroupController` among them, so no group key becomes an attribute
 #[test]
 fn other_events_record_nothing() {
     let sdk = sdk();
@@ -294,6 +295,24 @@ fn other_events_record_nothing() {
             occurred_at: now,
             queued: 1,
             in_flight: 1,
+        },
+        ControllerEvent::GroupCreated {
+            controller_id: id(),
+            occurred_at: now,
+            group: "tenant-a".to_owned(),
+            policy: GroupPolicy::rate(8).max_queued(100).into(),
+        },
+        ControllerEvent::GroupEvicted {
+            controller_id: id(),
+            occurred_at: now,
+            group: "tenant-a".to_owned(),
+            idle_for: Duration::from_secs(90),
+        },
+        ControllerEvent::GroupCapacityReached {
+            controller_id: id(),
+            occurred_at: now,
+            group: "tenant-z".to_owned(),
+            active_groups: 5_000,
         },
     ] {
         listener(&event);
