@@ -27,7 +27,8 @@ npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 
 ## Scope
 
-Three commands, nothing else.
+Three commands that run things, plus two read-only ones that inspect
+(`config`, `status`). Nothing else.
 
 | Command | Job | Limitful utility behind it |
 | --- | --- | --- |
@@ -35,7 +36,7 @@ Three commands, nothing else.
 | `batch` | Collect inputs (changed files or lines), then run **one** command for the whole batch | A deliberately simple [AsyncAccumulator](../docs/utilities/async-accumulator.md) |
 | `retry` | Run **one** command again when it fails | [RetryDecorator](../docs/utilities/retry-decorator.md) |
 
-There is no fourth verb.
+There is no sixth verb.
 
 ## Install
 
@@ -72,9 +73,29 @@ limitful each --from urls.txt --rate 10/s -- curl -fsS {}
 | `--timeout <dur>` | off | Kill a command that runs longer (`30s`, `2m`) |
 | `--keep-going` | off | Do not stop launching after the first failure |
 | `--from <file>` | stdin | Read inputs, one per line, from a file |
+| `--dry-run` | off | Print the commands that would run, and run nothing |
 
-`{}` is replaced by the input. Use `{}` more than once if you need to. Without
-`{}`, the input is appended as the last argument.
+Placeholders, replaced per input (use them as often as you like):
+
+| Placeholder | For input `videos/a.mov` |
+| --- | --- |
+| `{}` | `videos/a.mov` |
+| `{name}` | `a` (last path segment, extension removed) |
+
+Without any placeholder, the input is appended as the last argument. `@@` and
+`@@name` are accepted everywhere as synonyms, so PowerShell needs no quoting.
+
+```sh
+limitful each -- ffmpeg -i {} out/{name}.mkv ::: videos/a.mov videos/b.mov
+```
+
+Add `--dry-run` to print the exact commands that would run, one per line, and
+run nothing. The profile, env injection, and placeholders are all applied, and
+configuration errors still fail, but Redis is not contacted.
+
+```sh
+limitful each --dry-run --profile encode --from files.txt
+```
 
 Output of each command is **buffered and printed whole** when it finishes, so
 parallel jobs never interleave lines. Use `--stream` to print live with a
@@ -192,7 +213,7 @@ tool removes the class of problem instead of papering over it:
    re-parses a string, so an input containing spaces, quotes, `$`, `&`, or `%`
    is one argument on every platform.
 2. **No shell-specific syntax in the tool.** The separator is `--`, inputs use
-   `:::`, and placeholders are `{}` and `{files}`. None of these are special in
+   `:::`, and placeholders are `{}`, `{name}`, and `{files}`. None of these are special in
    bash, PowerShell, or cmd.
 3. **Paths are normalized** to the platform's native form before substitution;
    glob patterns always use `/` in config and flags.
@@ -224,8 +245,8 @@ limitful each -j 4 -- npm test {} ::: pkg-a pkg-b
 ```
 
 (PowerShell needs `'{}'` quoted because it treats a bare `{}` as a script
-block; this is the one documented quirk, and `limitful` also accepts `@@` as a
-synonym for `{}` so no quoting is ever required.)
+block; this is the one documented quirk, and `limitful` also accepts `@@` for
+`{}` and `@@name` for `{name}` so no quoting is ever required.)
 
 ## The `limitful.toml` file
 
@@ -311,7 +332,7 @@ limitful config                  # print the resolved config, and where each val
 limitful config --profile api
 ```
 
-This is the only command besides `each` and `batch`; it exists because layered config
+`config` and `status` are the only read-only commands; `config` exists because layered config
 is impossible to debug without it.
 
 ## Environment injection
@@ -386,6 +407,7 @@ limitful each --profile lan --from tasks.txt -- ./run-task {}
 | `backend` | required | `"redis"` (the only backend in v1) |
 | `url` | required | Connection string; use `${...}` |
 | `key` | required | Name of the shared limit. Machines with different keys do not affect each other |
+| `name` | hostname | How this machine is shown in `limitful status`. Must be unique per machine |
 | `mode` | `"accurate"` | `accurate`: each start asks Redis, and the total never exceeds `concurrency` (one round trip per start and one per finish). `loose`: each machine enforces `concurrency ÷ live machines` locally with no per-job Redis call |
 
 This maps to the library's `RedisSynchronization` and `LooseRedisSynchronization`
@@ -412,6 +434,26 @@ What is shared and what is not:
   During an outage the total can therefore exceed `concurrency`; a warning is
   printed once.
 - With `limitful config`, the `key` and `mode` are shown; the `url` is not.
+
+### Seeing the shared limit
+
+```sh
+limitful status                 # uses the sync table of the selected profile
+limitful status --profile lan
+```
+
+```text
+key: team/nightly-build   mode: accurate   limit: 6   in use: 5
+  pc-studio   3 running   oldest 4m12s
+  pc-laptop   2 running   oldest 0m41s
+  pc-nas      0 running   (live, last seen 2s ago)
+```
+
+It only reads Redis. It is for answering "why is nothing starting?" Exit `0` if
+it could read Redis, `2` with no `[sync]` configured, `1` if Redis is
+unreachable. In `loose` mode there are no per-job claims, so it shows each live
+machine and its share (`limit ÷ machines`) instead of running counts. The
+`url` is never printed.
 
 ## Precedence
 
@@ -499,5 +541,6 @@ Anything here can be added later without breaking the v1 surface.
 | 2 | Is `:::` for inline inputs worth keeping, or should inputs only come from stdin and `--from`? | Keep; it is the easiest thing to type |
 | 3 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
 | 4 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
-| 5 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
-| 6 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
+| 5 | `limitful status` needs each claim to carry the machine `name` and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
+| 6 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
+| 7 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |

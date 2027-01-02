@@ -36,7 +36,7 @@ reimplemented natively in C#, TypeScript, Rust, Go, and Python.
 | AsyncAccumulator | [utilities/async-accumulator.md](./utilities/async-accumulator.md) | Accumulate inputs and invoke one batch function per batch, returning per-input outcomes |
 | WeightedAsyncAccumulator | [utilities/weighted-async-accumulator.md](./utilities/weighted-async-accumulator.md) | AsyncAccumulator with per-item weights and a never-overshoot weight budget |
 | RetryDecorator | [utilities/retry-decorator.md](./utilities/retry-decorator.md) | Wrap a function with attempt budget, backoff, predicates, and hooks |
-| `@limitful/cmd` | [../cmd/README.md](../cmd/README.md) | **Proposed.** CLI that runs commands under a concurrency limit (`each`, optionally shared across PCs through Redis) and collapses bursts of changes into one run (`batch`), and retries a single command (`retry`). Configured by a TOML `limitful.toml` file |
+| `@limitful/cmd` | [../cmd/README.md](../cmd/README.md) | **Proposed.** CLI that runs commands under a concurrency limit (`each`, optionally shared across PCs through Redis) and collapses bursts of changes into one run (`batch`), and retries a single command (`retry`); `config` and `status` inspect settings and the shared limit. Configured by a TOML `limitful.toml` file |
 
 ### Cross-cutting subsystems
 
