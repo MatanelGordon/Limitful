@@ -232,7 +232,7 @@ class Scheduler:
             except asyncio.CancelledError:
                 job.waiters -= 1
                 if not job.waiters:
-                    self._abandon(job)
+                    self.abandon(job)
                 raise
             job.waiters -= 1
         return job.deliver(self.source)
@@ -385,8 +385,11 @@ class Scheduler:
             if job.execution.cancellable_by_shutdown:
                 self.cancel_running(job, CancelReason.SHUTDOWN)
 
-    def _abandon(self, job: Job) -> None:
-        """Every caller has been cancelled."""
+    def abandon(self, job: Job) -> None:
+        """Every caller has gone: withdraw the job, or cancel it if it is running.
+
+        `join` does this itself; call it only for a job that nothing has joined.
+        """
         if job.state in _NOT_LAUNCHED:
             self._withdraw(job, "cancelled", None)
             self._dispatcher.pump()

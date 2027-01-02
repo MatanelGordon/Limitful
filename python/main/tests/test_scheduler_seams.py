@@ -207,3 +207,19 @@ async def test_an_owner_can_refuse_a_submission(clock: ManualClock) -> None:
             TaskExecution(Bench().gate("x").wait, controller="q"), NO_OPTIONS, task_name="x"
         )
     await rig.close()
+
+
+async def test_in_caller_work_can_be_withdrawn_before_it_is_granted(
+    clock: ManualClock,
+) -> None:
+    rig = Rig(clock)
+    gate = ConcurrencyGate(0)
+    scheduler = rig.scheduler("q", gate)
+    block = InCaller()
+    job = scheduler.submit(block, NO_OPTIONS, task_name="block")
+    scheduler.abandon(job)  # its caller was cancelled while waiting for the grant
+    assert (scheduler.queued, job.done.done()) == (0, True)
+    assert not block.granted.is_set()
+    scheduler.abandon(job)  # harmless once it has ended
+    assert [event.outcome for event in finished(rig.events.events)] == ["cancelled"]
+    await rig.close()
