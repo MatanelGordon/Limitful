@@ -154,11 +154,14 @@ where
     }
 
     /// Gives back a batching slot. What is queued at that moment while no slot
-    /// was free has waited for this one: it is a backlog, and starts at once.
+    /// was free, or waits for queue room, has waited for this one: it is a
+    /// backlog, and starts at once.
     fn free_slot(&mut self, limits: &Limits) {
         if self.slots_held >= limits.max_concurrent {
-            if let Some((last, _)) = self.queue.last_key_value() {
-                self.backlog_upto = Some(*last);
+            let waiting = self.waiting.keys().next_back().copied();
+            let last = waiting.max(self.queue.keys().next_back().copied());
+            if last.is_some() {
+                self.backlog_upto = last;
             }
         }
         self.slots_held = self.slots_held.saturating_sub(1);
@@ -319,7 +322,9 @@ where
     }
 
     /// Fails the batch at the head of the queue with `refusal`: the controller
-    /// refused to run it.
+    /// refused to run it. That also ends a backlog: no batch ran, so what is
+    /// not due for another reason waits for its window, and one busy moment of
+    /// the controller does not fail it early.
     pub(super) fn refuse_batch(
         &mut self,
         limits: &Limits,
@@ -332,11 +337,12 @@ where
         for (_, entry) in self.take_head(planned.count) {
             self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
         }
+        self.backlog_upto = None;
     }
 
     /// A function behind the controller panicked while `task` asked it to
     /// admit the batch at the head of the queue: the callers of that batch see
-    /// the panic, and the slot goes back.
+    /// the panic, and the slot goes back. It ends a backlog as a refusal does.
     pub(super) fn panic_admission(
         &mut self,
         limits: &Limits,
@@ -359,6 +365,7 @@ where
                 effects.progress = true;
             }
         }
+        self.backlog_upto = None;
         self.release(task);
     }
 

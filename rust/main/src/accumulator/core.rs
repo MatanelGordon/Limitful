@@ -190,14 +190,20 @@ where
 
     fn settle(&self, state: &mut State<I, T, E>, effects: &mut Effects<I>) {
         let polled_on = effects.polled_on.take();
-        state.promote(&self.limits, effects);
-        state.launch(&self.limits, polled_on.as_ref(), effects);
-        // What is due exactly now could still start now; what did not, ends now
-        // and may leave room for someone else.
-        if state.expire(true, effects) {
+        loop {
             state.promote(&self.limits, effects);
             state.launch(&self.limits, polled_on.as_ref(), effects);
+            // What is due exactly now could still start now; what did not, ends
+            // now. That makes room, and so does forming a batch or leaving out
+            // its cancelled items: repeat while a caller waits for room that
+            // is there. Each round takes someone out of the waiting room or out
+            // of the queue.
+            let expired = state.expire(true, effects);
+            if !expired && !state.room_for_waiting(&self.limits) {
+                break;
+            }
         }
+        state.watch_room(effects);
         state.close_if_done(effects);
     }
 

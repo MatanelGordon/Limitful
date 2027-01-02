@@ -210,6 +210,9 @@ where
         arrival: Arrival<I, T, E>,
         effects: &mut Effects<I>,
     ) -> Admission<I> {
+        // What has just expired may have left room: those who wait for it come
+        // before the newcomer, which then finds their places free.
+        self.promote(limits, effects);
         let open = matches!(
             self.phase,
             ControllerState::Created | ControllerState::Running
@@ -362,6 +365,26 @@ where
                 self.enqueue(limits, Some(seq), entry, effects);
             }
         }
+    }
+
+    /// Whether a caller waits although the queue has room.
+    pub(super) fn room_for_waiting(&self, limits: &Limits) -> bool {
+        !self.waiting.is_empty() && self.queue.len() < limits.max_queued
+    }
+
+    /// The caller at the head of the waiting room also waits for the next
+    /// moment at which time alone makes room: the end of the window of the
+    /// batch at the head of the queue, or the head item's own timeout. The
+    /// queued callers, who watch those too, may not be polled.
+    pub(super) fn watch_room(&self, effects: &mut Effects<I>) {
+        let Some(first) = self.waiting.values().next() else {
+            return;
+        };
+        let head = self.queue.keys().next();
+        let room = head.and_then(|&seq| self.wake_at(seq));
+        effects
+            .wakers
+            .extend(first.slot.schedule(earliest(first.expiry, room)));
     }
 
     pub(super) fn take_waiting(&mut self, seq: u64) -> Option<Entry<I, T, E>> {
