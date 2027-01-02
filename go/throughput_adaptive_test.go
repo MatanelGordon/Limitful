@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -209,6 +210,33 @@ func TestThroughputCloseEndsAnOverclock(t *testing.T) {
 		}
 		if all, later := s.within(0, time.Hour), s.within(12*time.Second, 13*time.Second); all != 80 || later != 4 {
 			t.Errorf("%d jobs ran, %d in one second of the drain, want 80 and 4", all, later)
+		}
+	})
+}
+
+// The end of the overclock is announced on the goroutine of Close. An observer
+// that leaves there through runtime.Goexit does not stop the shutdown.
+func TestThroughputCloseSurvivesAnObserverOfTheOverclock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 6, time.Second, limitful.SlidingWindow(),
+			limitful.WithAdaptive(limitful.DefaultOverclockPolicy(4)), limitful.WithObserver(func(e limitful.Event) {
+				if e.Kind == limitful.CapacityChanged && e.Reason == "shutdown" {
+					runtime.Goexit()
+				}
+			}))
+		for range 80 {
+			go func() { wantNil(t, c.Do(t.Context(), nothing)) }()
+		}
+		passEvaluations(sustained + evaluation/2)
+		returned := false
+		go func() {
+			c.Close(limitful.Drain)
+			returned = true
+		}()
+		<-c.Done()
+		synctest.Wait()
+		if returned {
+			t.Error("the observer did not leave on the goroutine of Close")
 		}
 	})
 }

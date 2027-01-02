@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -147,6 +148,7 @@ func TestThroughputRefusesInvalidConfiguration(t *testing.T) {
 		{"WithQuota", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithQuota(limitful.ManualQuota(1))}},
 		{"WithMinimumStartSpacing", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithMinimumStartSpacing(1)}},
 		{"WithSmooth", 1, time.Second, window, []limitful.ThroughputOption{shared, limitful.WithSmooth(true)}},
+		{"WithSynchronization", 1, time.Second, window, []limitful.ThroughputOption{shared}},
 	} {
 		c, err := limitful.NewThroughputController(test.limit, test.per, test.strategy, test.options...)
 		if c != nil || !errors.Is(err, limitful.ErrInvalidConfig) || !strings.Contains(err.Error(), test.setting+": ") {
@@ -383,6 +385,80 @@ func TestThroughputRefusesDeadlinesItCannotMeet(t *testing.T) {
 	})
 }
 
+// JO-018: the proof counts the cost of the job itself.
+func TestThroughputDeadlineProofCountsTheCost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 2, time.Second, limitful.SlidingWindow())
+		defer c.Close(limitful.Drain)
+		wantNil(t, c.Do(t.Context(), nothing))
+		soon := time.Now().Add(time.Second / 2)
+		err := c.DoWith(t.Context(), limitful.JobOptions{Cost: new(2), Deadline: soon}, mustNotRun(t))
+		wantRefusal(t, err, limitful.ErrDeadlineUnreachable, "")
+		wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Deadline: soon}, nothing))
+	})
+}
+
+// The snapshot tells what is left without an event, also after time has brought
+// credits back and nothing has happened since.
+func TestThroughputSnapshotOfCredits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 5, time.Second, limitful.FixedWindow(),
+			limitful.WithMinimumStartSpacing(time.Second), limitful.WithQuota(limitful.ManualQuota(7)))
+		defer c.Close(limitful.CancelPending)
+		want := func(when string, credits, balance int) {
+			t.Helper()
+			if s := c.Snapshot(); s.CreditsLeft != credits || s.QuotaBalance != balance {
+				t.Errorf("%s: %d credits and a balance of %d, want %d and %d",
+					when, s.CreditsLeft, s.QuotaBalance, credits, balance)
+			}
+		}
+		want("new", 5, 7)
+		wantNil(t, c.DoWith(t.Context(), limitful.JobOptions{Cost: new(3)}, nothing))
+		want("after a start", 2, 4)
+		<-time.After(time.Second)
+		want("in the next window", 4, 4)
+		wantNil(t, c.AdjustQuota(10))
+		want("after an addition", 5, 14)
+		wantNil(t, c.AdjustQuota(-14))
+		want("after taking all away", 0, 0)
+
+		free := newThroughput(t, 5, time.Second, limitful.TokenBucket(8))
+		defer free.Close(limitful.Drain)
+		if s := free.Snapshot(); s.CreditsLeft != 8 || s.QuotaBalance != 0 {
+			t.Errorf("without a quota: %+v", s)
+		}
+	})
+}
+
+// An observer that leaves through runtime.Goexit ends the goroutine of Close
+// and not the shutdown.
+func TestThroughputCloseSurvivesAnObserverThatLeaves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newThroughput(t, 1, time.Hour, limitful.FixedWindow(),
+			limitful.WithObserver(leaveOnce(limitful.ItemComplete)))
+		stream := c.Subscribe(8)
+		running := hold(t.Context(), c)
+		queued := submit(t.Context(), c, mustNotRun(t))
+		synctest.Wait()
+		returned := false
+		go func() {
+			c.Close(limitful.CancelPending)
+			returned = true
+		}()
+		wantRefusal(t, <-queued, limitful.ErrCancelled, limitful.Queued)
+		wantRefusal(t, <-running.outcome, limitful.ErrCancelled, limitful.Executing)
+		running.finish(nil)
+		<-c.Done()
+		synctest.Wait()
+		if returned {
+			t.Error("the observer did not leave on the goroutine of Close")
+		}
+		for range stream.Events { // ends, because the stream is closed
+		}
+		c.Close(limitful.Drain) // returns at once
+	})
+}
+
 // OB-001, OB-004, JO-003: credits and delays are announced with the job they
 // belong to, and the snapshot describes the rate.
 func TestThroughputAnnouncesCreditsAndDelays(t *testing.T) {
@@ -402,6 +478,7 @@ func TestThroughputAnnouncesCreditsAndDelays(t *testing.T) {
 		}
 		wantNil(t, <-a)
 		wantNil(t, <-b)
+		synctest.Wait() // credits may be announced after the outcome
 
 		spent := events.of(limitful.CreditsSpent)
 		if len(spent) != 2 || spent[0].JobID != "a" || spent[0].Size != 3 || spent[0].Current != 2 ||
@@ -421,6 +498,51 @@ func TestThroughputAnnouncesCreditsAndDelays(t *testing.T) {
 			t.Error("the stream is open after the shutdown")
 		}
 	})
+}
+
+// OB-001: Close waits until the credits of every start and every delay are
+// announced, so that no subscription misses one and no observer is called later.
+func TestThroughputCloseWaitsForItsAnnouncements(t *testing.T) {
+	for _, slow := range []struct {
+		kind limitful.EventKind
+		job  string // the event about it takes long
+	}{{limitful.CreditsSpent, "c"}, {limitful.EligibilityDelayed, "c"}} {
+		bubble(slow.kind.String(), t, func(t *testing.T) {
+			release := make(chan struct{})
+			var closed atomic.Bool
+			c := newThroughput(t, 2, time.Second, limitful.FixedWindow(), limitful.WithObserver(func(e limitful.Event) {
+				if e.Kind == slow.kind && e.JobID == slow.job {
+					<-release
+				}
+				if closed.Load() {
+					t.Errorf("%v of %s was announced after Close", e.Kind, e.JobID)
+				}
+			}))
+			stream := c.Subscribe(64)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				submitWith(t.Context(), c, limitful.JobOptions{ID: id}, nothing)
+				synctest.Wait()
+			}
+			returned := closingAny(c, limitful.Drain)
+			time.Sleep(time.Minute) // c and d have started together and ended
+			synctest.Wait()
+			if isClosed(returned) {
+				closed.Store(true)
+				t.Error("Close returned while the observer was still inside an event")
+			}
+			close(release)
+			<-returned
+			closed.Store(true)
+			synctest.Wait()
+			got := map[limitful.EventKind]int{}
+			for e := range stream.Events {
+				got[e.Kind]++
+			}
+			if got[limitful.CreditsSpent] != 4 || got[limitful.EligibilityDelayed] != 1 {
+				t.Errorf("the subscription got %v", got)
+			}
+		})
+	}
 }
 
 // JO-029: every wrapper option works with a throughput controller.

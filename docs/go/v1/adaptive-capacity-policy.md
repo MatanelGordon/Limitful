@@ -68,9 +68,13 @@ them [open](../../utilities/adaptive-capacity-policy.md#open-items).
 
 A setup that can run but makes no sense is a warning, not an error: with a
 nominal of 120 and a ceiling of 100 there is no room to overclock, and the gate
-runs at 100. `Warnings() []ConfigWarning` on rate and throughput controllers
+runs at 100. Every controller has `Warnings() []ConfigWarning`, which
 returns what the check found. Limitful does not log it, so read it at startup.
 A nominal of zero or less is an error, `ErrInvalidConfig`.
+
+A dynamic group adapts on its own: give the options to its
+[`ConcurrencyGroup` or `ThroughputGroup`](dynamic-group-controller.md#options-and-defaults),
+whose number is then the ceiling of that group.
 
 Two combinations are not supported yet and return `ErrInvalidConfig`:
 `WithAdaptive` on `ParallelWorkers`, and `WithAdaptive` together with

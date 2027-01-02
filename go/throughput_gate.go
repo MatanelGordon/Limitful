@@ -2,27 +2,28 @@ package limitful
 
 import (
 	"fmt"
-	"math/bits"
 	"time"
 )
 
 // credits is the gate of a throughput limit: a job spends its cost when it
 // starts and never gets it back. The strategy, the two kinds of spacing and the
 // quota must all agree to a start. Whoever uses it provides the lock.
+//
+// It works on a time of its own, which never steps backwards: see steady. Every
+// time it returns is one of the caller's clock: see onClock.
 type credits struct {
 	meter   meter
-	limit   int // in force now
-	ceiling int // the highest limit there will ever be
-	most    int // the highest cost that can ever start
-	smooth  pace
+	limit   int           // in force now
+	ceiling int           // the highest limit there will ever be
+	most    int           // the highest cost that can ever start
+	smooth  time.Duration // the period of the limit, or zero without a smooth pace
+	paced   time.Time     // earliest next start under the smooth pace
 	spacing time.Duration
 	spaced  time.Time // earliest next start under spacing
 	quota   *balance  // or nil
 
-	// seen and behind repair a clock that steps backwards: the step counts as
-	// no time at all, and time goes on from there.
-	seen   time.Time
-	behind time.Duration
+	seen   time.Time     // the latest steady time
+	behind time.Duration // by how much the clock has stepped back in total
 }
 
 // newThroughputGate returns the gate of a rate. It reads only the smoothing,
@@ -47,7 +48,7 @@ func newThroughputGate(limit int, per time.Duration, strategy ThroughputStrategy
 	}
 	g.most = g.meter.most()
 	if c.smooth {
-		g.smooth = pace{limit: limit, per: per}
+		g.smooth = per
 	}
 	if c.quota.kind != 0 {
 		g.quota = newBalance(c.quota, now)
@@ -66,7 +67,10 @@ func (g *credits) clone() *credits {
 	return &c
 }
 
-// steady returns now on a clock that never steps backwards.
+// steady returns now as the gate's own time, which never steps backwards. If the
+// clock does, against its contract, the step counts as no time at all. So does
+// the time between the last look at the clock and the step, because nobody can
+// tell how much it was. Jobs may start that much later, but never too early.
 func (g *credits) steady(now time.Time) time.Time {
 	now = now.Add(g.behind)
 	if step := g.seen.Sub(now); step > 0 {
@@ -75,6 +79,13 @@ func (g *credits) steady(now time.Time) time.Time {
 	}
 	g.seen = now
 	return now
+}
+
+// onClock returns at, a time of the gate, on the clock that has just read now. It
+// counts from that reading. A time derived from an old reading would keep that
+// one's wall clock, which is wrong once the system clock has been set.
+func (g *credits) onClock(now, at time.Time) time.Time {
+	return now.Add(max(0, at.Sub(g.steady(now))))
 }
 
 func (g *credits) price(requested *int) (int, error) {
@@ -90,27 +101,27 @@ func (g *credits) price(requested *int) (int, error) {
 }
 
 // resize changes the limit from now on, to at most the one that the gate was
-// made with. It neither adds nor takes back credits.
+// made with. It neither adds nor takes back credits, and a smooth pace keeps the
+// distance to the last start.
 func (g *credits) resize(now time.Time, limit int) {
-	now = g.steady(now)
-	g.meter.resize(now, limit)
-	g.smooth.resize(now, limit)
+	g.meter.resize(g.steady(now), limit)
 	g.limit = limit
 }
 
 func (g *credits) check(now time.Time, cost int) eligibility {
-	at := g.soonest(now, cost)
+	steady := g.steady(now)
+	at := g.soonest(steady, cost)
 	if g.quota != nil {
-		covered, known := g.quota.fits(g.seen, cost)
+		covered, known := g.quota.fits(steady, cost)
 		if !known {
 			return eligibility{}
 		}
-		at = later(at, covered.Add(-g.behind))
+		at = later(at, covered)
 	}
-	if !at.After(now) {
+	if !at.After(steady) {
 		return eligibility{ready: true}
 	}
-	return eligibility{at: at}
+	return eligibility{at: g.onClock(now, at)}
 }
 
 // earliest returns a time before which no job of this cost can start, whatever
@@ -121,14 +132,14 @@ func (g *credits) earliest(now time.Time, cost int) time.Time {
 		g = g.clone()
 		g.resize(now, g.ceiling)
 	}
-	return g.soonest(now, cost)
+	return g.onClock(now, g.soonest(g.steady(now), cost))
 }
 
 // soonest returns when a job of this cost can start at the limit in force, if
-// nothing else starts and the quota covers it.
-func (g *credits) soonest(now time.Time, cost int) time.Time {
-	at := later(g.meter.fits(g.steady(now), cost), later(g.smooth.next, g.spaced))
-	return at.Add(-g.behind)
+// nothing else starts and the quota covers it. Both times are the gate's own. Any
+// time that is not after the given one means that it can start now.
+func (g *credits) soonest(steady time.Time, cost int) time.Time {
+	return later(g.meter.fits(steady, cost), later(g.paced, g.spaced))
 }
 
 // inUse returns how much of the limit is in use, as a number of credits. It is
@@ -136,7 +147,7 @@ func (g *credits) soonest(now time.Time, cost int) time.Time {
 // costs front. Without one, front is zero.
 func (g *credits) inUse(now time.Time, front int) int {
 	now = g.steady(now)
-	if front > 0 && later(g.meter.fits(now, front), g.smooth.next).After(now) {
+	if front > 0 && later(g.meter.fits(now, front), g.paced).After(now) {
 		return g.limit
 	}
 	return g.meter.use(now)
@@ -145,7 +156,11 @@ func (g *credits) inUse(now time.Time, front int) int {
 func (g *credits) take(now time.Time, cost int) {
 	now = g.steady(now)
 	g.meter.spend(now, cost)
-	g.smooth.start(now, cost)
+	if g.smooth > 0 {
+		// Counted from the real start: what a late one has missed is never made
+		// up for.
+		g.paced = now.Add(divideUp(cost, g.smooth, 0, g.limit))
+	}
 	g.spaced = now.Add(g.spacing)
 	if g.quota != nil {
 		g.quota.spend(now, cost)
@@ -171,12 +186,14 @@ func (g *credits) left(now time.Time) int {
 // as a new one. It reports false if that never happens by itself, because a
 // manual quota was used.
 func (g *credits) restoredAt(now time.Time) (time.Time, bool) {
-	at := g.soonest(now, g.meter.most())
-	if g.quota == nil {
-		return at, true
+	steady := g.steady(now)
+	at, known := g.soonest(steady, g.meter.most()), true
+	if g.quota != nil {
+		var full time.Time
+		full, known = g.quota.restored(steady)
+		at = later(at, full)
 	}
-	full, ok := g.quota.restored(g.seen)
-	return later(at, full.Add(-g.behind)), ok
+	return g.onClock(now, at), known
 }
 
 // adjust changes the balance of the quota, which must exist.
@@ -189,49 +206,4 @@ func later(a, b time.Time) time.Time {
 		return a
 	}
 	return b
-}
-
-// pace keeps the next start away for as long as the rate takes to earn what
-// the last one cost. The zero value keeps nothing away.
-type pace struct {
-	limit int
-	per   time.Duration
-	next  time.Time
-	// rounded is how much later next is than the exact time, in units of
-	// 1/limit nanoseconds. A start at next takes it into account, so that
-	// rounding does not add up.
-	rounded uint64
-}
-
-// start moves the schedule on from the time the job really started: what a late
-// start has missed is never made up for.
-func (p *pace) start(now time.Time, cost int) {
-	if p.limit == 0 {
-		return
-	}
-	var early uint64
-	if now.Equal(p.next) {
-		early = p.rounded
-	}
-	if hi, lo := bits.Mul64(uint64(cost), uint64(p.per)); hi == 0 && lo <= early {
-		p.rounded = early - lo // the next start falls into the same nanosecond
-		return
-	}
-	wait, rounded := divideUp(cost, p.per, early, p.limit)
-	p.next, p.rounded = now.Add(wait), rounded
-}
-
-// resize changes the limit. The credits that are still to be earned for the
-// last start stay the same and are earned at the new rate.
-func (p *pace) resize(now time.Time, limit int) {
-	if p.limit == 0 {
-		return
-	}
-	if wait := p.next.Sub(now); wait > 0 {
-		wait, p.rounded = divideUp(p.limit, wait, p.rounded, limit)
-		p.next = now.Add(wait)
-	} else {
-		p.rounded = 0
-	}
-	p.limit = limit
 }

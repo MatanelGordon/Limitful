@@ -6,7 +6,7 @@ docs/go/v1/_dx-harness/check.sh
 
 Runs from any directory. It extracts every fenced `go` block from
 `docs/go/v1/*.md` (including the review), writes each block **unchanged** to its own package under
-`gen/`, and checks it against a stub of the documented API. The last line is
+`gen/`, and checks it against the library in [`go/`](../../../../go). The last line is
 `checked=<n> passed=<n> failed=<n> skipped=<n>`; the script exits non-zero if
 any block or newcomer program fails.
 
@@ -18,56 +18,57 @@ any block or newcomer program fails.
 2. **go vet** — type-checks the package with the go1.27.5 toolchain. Blocks
    that declare `Test*`, `Example*`, `Benchmark*` or `Fuzz*` are written as
    `block_test.go`, so vet's `tests` analyzer also checks them.
-3. **Example output** — a block that does not import Limitful and contains
-   `// Output:` is run with `go test -run '^Example'`.
+3. **go test** — a block that is a test, or prints a documented output
+   (`// Output:`), is run. So is a block that names a test from `testdata/`.
 
 Required settings need no check of their own: every setting without a
 default is a positional parameter (GO-004), so a missing one fails go vet.
 
-A block whose fence is directly preceded by `<!-- dx: fragment -->` is skipped
-and counted in `skipped`. A block after `<!-- dx: helper NAME -->` defines a
-helper, and a block after `<!-- dx: uses NAME -->` is checked with a copy of it
-in its package. Use that when a page calls a helper that another page shows in
-full, and link to that page in the text.
+A comment directly before the fence says more about a block. Commas separate
+several directives, as in `<!-- dx: uses joined, test grpc_local -->`:
 
-Informational (not counted): every passing block is re-checked with the
-**go1.26.12** toolchain in a throwaway `go 1.26.0` module, so both the 1.26
-language and the 1.26 standard library are enforced. Only blocks that need
-1.27 are listed. Today that is the rejected GO-009 option C (generic method).
+| Directive | Meaning |
+| --- | --- |
+| `fragment` | Not a whole file: skipped, and counted in `skipped` |
+| `helper NAME` | Defines a helper |
+| `uses NAME` | Checked with a copy of that helper in its package. For a page that calls a helper which another page shows in full; link to that page in the text |
+| `test NAME` | Run with `testdata/NAME_test.go` in its package. For a recipe whose behavior matters but whose test would only distract the reader |
 
-The script also gofmt-checks and vets the stubs, the extractor and
-`newcomer/`, and runs a self-test (`tools/dxcheck/testdata/fixture.md`) that
-proves the pipeline rejects a gofmt failure, a type error and a wrong
-example output, and skips a marked fragment.
+Informational (not counted): every passing block is vetted again with the
+**go1.26.12** toolchain and the 1.26 language version, the oldest that the
+library supports. Only blocks that need 1.27 are listed. Today that is the
+rejected GO-009 option C (generic method).
+
+The script also gofmt-checks and vets the extractor and `newcomer/`, and runs
+a self-test (`tools/dxcheck/testdata/fixture.md`) that proves the pipeline
+rejects a gofmt failure, a type error, a wrong example output and a failing
+test, and skips a marked fragment.
+
+## Pending tests
+
+`pending.txt` names the tests on the pages whose behavior `go/` does not have
+yet. They are type-checked and run like the others, but their failure only
+prints a `PENDING` line. When one passes, the line says so: delete its name.
+A name that no block declares is an error.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `check.sh` | Entry point (forces `GOTOOLCHAIN=go1.27.5`, `GOWORK=off`, `-mod=readonly`) |
-| `go.mod`, `go.sum` | Harness module (`go 1.27.0`). Real third-party modules: go-redis v9, grpc, conc, x/sync, client_golang, otel |
-| `stub/limitful` | Module `github.com/MatanelGordon/Limitful/go` (`go 1.26.0`): every documented type, function, option, error and event; bodies `panic("unimplemented")`. Includes the `limitfultest` package (`ManualClock`) |
-| `stub/redis`, `stub/opentelemetry`, `stub/grpc`, `stub/prometheus` | The separate adapter modules from GO-016 |
+| `go.mod`, `go.sum` | Harness module (`go 1.27.0`). Real third-party modules: go-redis v9, grpc, conc, x/sync, client_golang, otel. Every Limitful module comes from `go/` through a `replace` |
+| `pending.txt` | Tests that may still fail |
+| `testdata/` | The tests that blocks name |
 | `tools/dxcheck` | Extractor and checker, with its self-test |
 | `tools/deps` | Blank imports that pin the real third-party modules in `go.mod` |
 | `newcomer/` | Round-1 programs (`flakyhttp`, `batchinsert`, `tenants`), plus `round2/` with the three programs the round-2 tester wrote from the docs alone (see `dx-review.md`). Both sets are kept up to date with the current API. Both trees are gofmt-checked and vetted |
 | `gen/` | Generated, git-ignored |
 
-## Stub rules
+## What it does not prove
 
-- The stub copies the exported names and signatures of the library in `go/` and
-  follows the docs for what is not built yet. Where pages disagree, the README and
-  `controller.md` win and the disagreement is a finding in `dx-review.md`.
-- The stub must not be more permissive than the options tables. Round 2
-  removed `WithObserver` from `Retry`/`RetryDo` (no table grants it); an
-  option an example uses that its page's table omits is a finding, not a
-  reason to widen the stub.
-- Options are sealed per utility. Typed batch hooks preserve the input and
-  output parameters independently of reusable options (S9).
-- Snapshot types match the owner table in `observability.md` (S6).
-
-The harness proves signatures, not behavior. It cannot establish scheduling,
-cancellation or timing semantics.
+A block that is not run is only type-checked: a constructor in it may still
+return an error, and a sentence next to it may still be wrong. The behavior
+itself is tested in `go/`.
 
 ## Maintenance
 

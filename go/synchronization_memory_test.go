@@ -34,9 +34,9 @@ func newSync(t *testing.T) (*limitful.InMemorySynchronization, *limitfultest.Man
 	return p, clock
 }
 
-func joinSync(t *testing.T, p *limitful.InMemorySynchronization, clock limitful.Clock) *limitful.InMemorySynchronization {
+func joinSync(t *testing.T, p *limitful.InMemorySynchronization) *limitful.InMemorySynchronization {
 	t.Helper()
-	peer, err := p.Join(limitful.WithClock(clock))
+	peer, err := p.Join()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,9 +109,6 @@ func TestInMemorySynchronizationValidatesItsOptions(t *testing.T) {
 		t.Errorf("New: %v", err)
 	}
 	p, _ := newSync(t)
-	if _, err := p.Join(limitful.WithClock(nil)); !errors.Is(err, limitful.ErrInvalidConfig) {
-		t.Errorf("Join: %v", err)
-	}
 	p.Close()
 	if _, err := p.Join(); !errors.Is(err, limitful.ErrClosed) {
 		t.Errorf("Join after Close: %v", err)
@@ -131,8 +128,8 @@ func TestInMemorySynchronizationValidatesItsOptions(t *testing.T) {
 			t.Errorf("ClaimPart with divisor %d: %v", divisor, err)
 		}
 	}
-	if !p.Snapshot().Degraded {
-		t.Error("a closed provider shares nothing and has to say so")
+	if got := p.Snapshot(); got != (limitful.ProviderSnapshot{LimitDivisor: 1}) {
+		t.Errorf("after Close: %+v", got)
 	}
 }
 
@@ -153,71 +150,10 @@ func TestClaimCarriesOnlyPlainData(t *testing.T) {
 	check(reflect.TypeFor[limitful.GrantedClaim](), "GrantedClaim")
 }
 
-// SP-022: every instance renews its own membership and removes stale peers
-// with their claims. SP-023: two that do it at once leave one result.
-// An instance that was only slow counts its running jobs again.
-func TestHungInstanceIsRemovedAndComesBack(t *testing.T) {
-	p, clock := newSync(t)
-	if clock.Pending() != 0 {
-		t.Error("a single instance needs no heartbeat")
-	}
-	hungClock := limitfultest.NewManualClock(syncStart)
-	other, hung := joinSync(t, p, clock), joinSync(t, p, hungClock)
-	scope, hungScope := p.Scope("orders"), hung.Scope("orders")
-	running := mustClaim(t, hungScope, slotClaim(2))
-	ended := mustClaim(t, hungScope, slotClaim(2))
-	mustDeny(t, scope, slotClaim(2))
-	notified := 0
-	defer scope.Notify(func() { notified++ })()
-
-	clock.Advance(45 * time.Second)
-	if live := p.Snapshot().LiveInstances; live != 3 {
-		t.Fatalf("%d live instances before the limit, want 3", live)
-	}
-	clock.Advance(10 * time.Second)
-	if p.Snapshot().LiveInstances != 2 || other.Snapshot() != p.Snapshot() {
-		t.Fatalf("after the limit: %+v and %+v", p.Snapshot(), other.Snapshot())
-	}
-	if notified != 1 {
-		t.Errorf("notified %d times, want once", notified)
-	}
-	mine := mustClaim(t, scope, slotClaim(2))
-
-	mustRelease(t, hungScope, ended) // ends while nobody counts it
-	hungClock.Advance(10 * time.Second)
-	if live := p.Snapshot().LiveInstances; live != 3 {
-		t.Fatalf("%d live instances after the return, want 3", live)
-	}
-	mustDeny(t, scope, slotClaim(2)) // its running job counts again
-	mustRelease(t, hungScope, running)
-	mustClaim(t, scope, slotClaim(2))
-	mustRelease(t, scope, mine)
-}
-
-func TestReturningInstanceCountsItsJobsBeforeItGetsMore(t *testing.T) {
-	p, clock := newSync(t)
-	hung := joinSync(t, p, limitfultest.NewManualClock(syncStart))
-	mustClaim(t, hung.Scope("orders"), slotClaim(1))
-	clock.Advance(time.Minute)
-	mustDeny(t, hung.Scope("orders"), slotClaim(1))
-	if live := p.Snapshot().LiveInstances; live != 2 {
-		t.Errorf("%d live instances, want 2", live)
-	}
-}
-
-func TestHeartbeatsEndWithTheLastPeer(t *testing.T) {
-	p, clock := newSync(t)
-	joinSync(t, p, clock).Close()
-	clock.Advance(time.Minute)
-	if clock.Pending() != 0 {
-		t.Errorf("%d timers left", clock.Pending())
-	}
-}
-
 // SP-007, LC-007: closing one instance gives back its claims and no others.
 func TestCloseReleasesOnlyItsOwnClaims(t *testing.T) {
-	p, clock := newSync(t)
-	peer := joinSync(t, p, clock)
+	p, _ := newSync(t)
+	peer := joinSync(t, p)
 	mustClaim(t, p.Scope("orders"), slotClaim(2))
 	mustClaim(t, peer.Scope("orders"), slotClaim(2))
 	peer.Close()
@@ -324,7 +260,7 @@ func TestAdoptedClaimsCountBeyondTheLimit(t *testing.T) {
 	mustClaim(t, search, rateClaim(2, 4))
 }
 
-// SP-012, SP-015: a newer configuration raises a limit, but never makes credit
+// SP-015: a newer configuration raises a limit, but never makes credit
 // available at the moment it arrives.
 func TestNewConfigurationOfARate(t *testing.T) {
 	strategies := []limitful.ThroughputStrategy{limitful.FixedWindow(), limitful.SlidingWindow(), limitful.TokenBucket(2)}
@@ -360,7 +296,16 @@ func TestNewConfigurationOfARate(t *testing.T) {
 	})
 }
 
-func TestNotifyTellsEveryWatcherInTurn(t *testing.T) {
+// denyAndRelease holds the only slot of a scope, lets a claim be denied and gives the slot
+// back.
+func denyAndRelease(t *testing.T, scope limitful.SynchronizationScope) {
+	t.Helper()
+	held := mustClaim(t, scope, slotClaim(1))
+	mustDeny(t, scope, slotClaim(1))
+	mustRelease(t, scope, held)
+}
+
+func TestNotifyTellsEveryWatcherAfterADenial(t *testing.T) {
 	p, _ := newSync(t)
 	scope := p.Scope("orders")
 	var order []string
@@ -376,19 +321,122 @@ func TestNotifyTellsEveryWatcherInTurn(t *testing.T) {
 	if len(order) != 0 {
 		t.Errorf("notified %v although nobody was denied", order)
 	}
-	for range 2 {
-		held := mustClaim(t, scope, slotClaim(1))
-		mustDeny(t, scope, slotClaim(1))
-		mustRelease(t, scope, held)
-	}
+	denyAndRelease(t, scope)
 	stopA()
 	stopA()
-	held := mustClaim(t, scope, slotClaim(1))
-	mustDeny(t, scope, slotClaim(1))
-	mustRelease(t, scope, held)
-	if want := []string{"a", "b", "b", "a", "b"}; !reflect.DeepEqual(order, want) {
+	denyAndRelease(t, scope)
+	if want := []string{"a", "b", "b"}; !reflect.DeepEqual(order, want) {
 		t.Errorf("order %v, want %v", order, want)
 	}
+}
+
+// No call begins after stop has returned, not even one that was due already.
+func TestStopEndsANotificationThatIsDue(t *testing.T) {
+	p, _ := newSync(t)
+	scope := p.Scope("orders")
+	var stopSecond func()
+	defer scope.Notify(func() { stopSecond() })()
+	stopSecond = scope.Notify(func() { t.Error("called after stop") })
+	denyAndRelease(t, scope)
+}
+
+// The number of instances is part of a snapshot, so every scope hears of it.
+func TestJoiningAndLeavingNotifies(t *testing.T) {
+	p, _ := newSync(t)
+	var live []int
+	for _, name := range []string{"orders", "refunds"} {
+		defer p.Scope(name).Notify(func() { live = append(live, p.Snapshot().LiveInstances) })()
+	}
+	joinSync(t, p).Close()
+	if want := []int{2, 2, 1, 1}; !reflect.DeepEqual(live, want) {
+		t.Errorf("heard of %v instances, want %v", live, want)
+	}
+}
+
+// A denial without a time promises to tell when the claim could succeed. That
+// is also so when another controller brings a newer configuration.
+func TestNewerConfigurationWakesTheDenied(t *testing.T) {
+	at := func(epoch uint64, limit int) limitful.SynchronizationClaim {
+		claim := slotClaim(limit)
+		claim.Epoch = epoch
+		return claim
+	}
+	for name, arrives := range map[string]func(*testing.T, *limitful.InMemoryScope){
+		"claimed": func(t *testing.T, scope *limitful.InMemoryScope) { mustClaim(t, scope, at(2, 3)) },
+		"adopted": func(t *testing.T, scope *limitful.InMemoryScope) {
+			if err := scope.Adopt(at(2, 3), 1); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := newSync(t)
+			scope := p.Scope("orders").(*limitful.InMemoryScope)
+			mustClaim(t, scope, at(1, 1))
+			notified := 0
+			defer scope.Notify(func() {
+				if notified++; notified == 1 {
+					mustClaim(t, scope, at(1, 1))
+				}
+			})()
+			if wait := mustDeny(t, scope, at(1, 1)); wait != 0 {
+				t.Errorf("wait %v, although only a notification can help", wait)
+			}
+			arrives(t, scope)
+			if notified != 1 {
+				t.Errorf("notified %d times, want once", notified)
+			}
+			mustDeny(t, scope, at(1, 1))
+		})
+	}
+}
+
+// LC-007: whoever hears that the provider is closed may close it, too.
+func TestCloseFromANotification(t *testing.T) {
+	p, _ := newSync(t)
+	p.Scope("orders").Notify(p.Close)
+	p.Close()
+	<-p.Done()
+}
+
+func TestEndedContextClaimsNothing(t *testing.T) {
+	p, _ := newSync(t)
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	decision, err := p.Scope("orders").Claim(ended, slotClaim(1))
+	if decision.Granted != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("got %+v, %v", decision, err)
+	}
+	mustClaim(t, p.Scope("orders"), slotClaim(1))
+}
+
+// What a claim has spent comes back although others were denied meanwhile.
+func TestDenialsDoNotCrowdOutAGrant(t *testing.T) {
+	p, _ := newSync(t)
+	scope := p.Scope("search")
+	unused := mustClaim(t, scope, rateClaim(1, 2))
+	for range 2000 {
+		mustDeny(t, scope, rateClaim(2, 2))
+	}
+	if err := scope.Withdraw(t.Context(), unused); err != nil {
+		t.Fatal(err)
+	}
+	mustClaim(t, scope, rateClaim(2, 2))
+}
+
+// A claim that comes again after its release is a new one, also for a rate.
+func TestRepeatedClaimAfterItsReleaseHoldsASlot(t *testing.T) {
+	p, _ := newSync(t)
+	scope := p.Scope("search")
+	underCeiling := func() limitful.SynchronizationClaim {
+		claim := rateClaim(1, 10)
+		claim.GlobalConcurrency = 1
+		return claim
+	}
+	first := underCeiling()
+	mustRelease(t, scope, mustClaim(t, scope, first))
+	mustClaim(t, scope, first)
+	mustDeny(t, scope, underCeiling())
 }
 
 // SP-029: the limit holds at every moment while instances claim, release,
@@ -440,8 +488,8 @@ func TestLimitHoldsUnderConcurrentUse(t *testing.T) {
 	}
 }
 
-// Two controllers of one process share a limit by using the same scope. A
-// controller does this when it is given the scope with WithSynchronization.
+// Two replicas share a limit by using the same scope. A controller makes the
+// claims by itself when it is given the scope with [limitful.WithSynchronization].
 func ExampleInMemorySynchronization() {
 	p, err := limitful.NewInMemorySynchronization()
 	if err != nil {
@@ -455,8 +503,18 @@ func ExampleInMemorySynchronization() {
 		return
 	}
 	defer replica.Close()
-	fmt.Println(p.Snapshot().LiveInstances, p.Scope("payments").Capabilities().Mode)
-	// Output: 2 in-memory
+	claim := limitful.SynchronizationClaim{ID: "1", Limit: 1, Cost: 1}
+	for _, instance := range []*limitful.InMemorySynchronization{p, replica} {
+		decision, err := instance.Scope("payments").Claim(context.Background(), claim)
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		fmt.Println(decision.Granted != nil)
+	}
+	// Output:
+	// true
+	// false
 }
 
 func TestWithdrawingALargeJobEndsItsWaitToo(t *testing.T) {

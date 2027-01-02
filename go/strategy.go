@@ -40,8 +40,8 @@ type ThroughputStrategy struct {
 func FixedWindow() ThroughputStrategy { return ThroughputStrategy{kind: FixedWindowKind} }
 
 // SlidingWindow allows the limit in every interval of one period's length. It
-// remembers 4096 distinct start times exactly; in a busier period a later job
-// may wait up to 1/4096 of the period longer than the rule asks.
+// remembers 1024 distinct start times exactly; in a busier period a later job
+// may wait up to 1/1024 of the period longer than the rule asks, never shorter.
 func SlidingWindow() ThroughputStrategy { return ThroughputStrategy{kind: SlidingWindowKind} }
 
 // TokenBucket refills credits evenly at the configured rate and lets at most
@@ -76,7 +76,9 @@ type Quota struct {
 }
 
 // ManualQuota starts with initial credits and changes only through
-// AdjustQuota.
+// [ThroughputController.AdjustQuota]. Nobody knows when that comes, so a job
+// that waits for it has no estimated start, and its [EligibilityDelayed] event
+// has a zero Duration.
 func ManualQuota(initial int) Quota { return Quota{kind: quotaManual, capacity: initial} }
 
 // RefillQuota starts full and adds amount credits per interval, up to

@@ -66,8 +66,7 @@ func (b *balance) fits(now time.Time, cost int) (time.Time, bool) {
 	}
 	switch b.quota.kind {
 	case quotaRefill:
-		wait, _ := divideUp(refills(cost-b.stored, b.quota.amount), b.quota.every, 0, 1)
-		return b.applied.Add(wait), true
+		return b.applied.Add(divideUp(refills(cost-b.stored, b.quota.amount), b.quota.every, 0, 1)), true
 	case quotaReset:
 		return b.applied.Add(b.quota.every), true
 	}

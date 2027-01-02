@@ -73,13 +73,16 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	e.Lock()
 	now := e.config.clock.Now()
 	e.desk.asking--
-	e.gate.release(now, j.cost)
 	// A late timer must not let an expired job start.
 	if j.state == jobClaiming && !j.expires.IsZero() && now.After(j.expires) {
 		e.withdraw(j)
 		e.settle(j, jobFinished, &Error{Kind: ErrTimedOut, Stage: QueueWait}, now, &fx)
 	}
 	late, alone := j.state != jobClaiming, false
+	unused := late && err == nil && decision.Granted != nil
+	if !unused {
+		e.gate.release(now, j.cost)
+	}
 	switch {
 	case late:
 		e.queue.uncountStart()
@@ -103,8 +106,8 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 	}
 	e.pump(now, &fx)
 	e.Unlock()
-	if late && err == nil && decision.Granted != nil {
-		defer e.giveBack(j, *decision.Granted, e.desk.scope.Withdraw)
+	if unused {
+		defer e.release(j, *decision.Granted, e.desk.scope.Withdraw)
 	}
 	fx.apply()
 	if alone {
@@ -119,10 +122,10 @@ func (e *engine) putBack(j *job) {
 	e.queue.uncountStart()
 }
 
-// release returns the grant of a job whose function has returned, and then its
-// slot: until the scope has the grant back, a claim for the next job would be
-// denied.
-func (e *engine) release(j *job) {
+// release returns a grant through Release or Withdraw, and then the slot of the
+// gate that j had for it: until the scope has the grant back, a claim for the
+// next job would be denied.
+func (e *engine) release(j *job, grant GrantedClaim, back func(context.Context, GrantedClaim) error) {
 	defer func() {
 		var fx effects
 		e.Lock()
@@ -132,12 +135,7 @@ func (e *engine) release(j *job) {
 		e.Unlock()
 		fx.apply()
 	}()
-	e.giveBack(j, *j.permit.grant, e.desk.scope.Release)
-}
-
-// giveBack returns a grant through Release or Withdraw. It follows the values
-// of the job's context but not its end.
-func (e *engine) giveBack(j *job, grant GrantedClaim, back func(context.Context, GrantedClaim) error) {
+	// With the values of the job's context, but not its end.
 	err := protect(func() error { return back(context.WithoutCancel(j.ctx), grant) })
 	if err != nil {
 		e.desk.failed(j, err)

@@ -1,6 +1,10 @@
 package limitful
 
-import "time"
+import (
+	"slices"
+	"sync/atomic"
+	"time"
+)
 
 // claimKey is the identity of a claim among all instances. Claim IDs are unique
 // only within one instance.
@@ -16,7 +20,7 @@ type sharedScope struct {
 	held     map[claimKey]SynchronizationClaim // every claim that holds a slot
 	groups   map[string]*sharedGroup
 	sweepAt  int
-	answers  answerLog
+	spends   spendLog
 	watchers []*watcher
 	awaited  bool // a claim was denied since the last signal
 }
@@ -30,7 +34,11 @@ type sharedGroup struct {
 	rule SynchronizationClaim
 }
 
-type watcher struct{ changed func() }
+// watcher is one registration with Notify.
+type watcher struct {
+	changed func()
+	stopped atomic.Bool
+}
 
 func newSharedScope() *sharedScope {
 	return &sharedScope{
@@ -44,79 +52,92 @@ func newSharedScope() *sharedScope {
 // without a ceiling leaves nothing behind but spent credits.
 func (c SynchronizationClaim) holdsSlot() bool { return c.Per == 0 || c.GlobalConcurrency > 0 }
 
-// part returns what one of divisor instances may hold of a concurrency limit.
+// part returns what one of divisor instances may hold of a concurrency limit. It
+// is never zero, or some instance could start nothing at all.
 func part(limit, divisor int) int { return max(1, limit/divisor) }
 
-func (s *sharedScope) claim(key claimKey, claim SynchronizationClaim, divisor int, now time.Time) ClaimDecision {
-	if held, ok := s.held[key]; ok {
-		return ClaimDecision{Granted: &GrantedClaim{Claim: held}}
+// known reports whether the claim has been granted already. A slot that was
+// given back is not known any more.
+func (s *sharedScope) known(key claimKey, claim SynchronizationClaim) bool {
+	if claim.holdsSlot() {
+		_, held := s.held[key]
+		return held
 	}
-	if known, ok := s.answers.get(key); ok {
-		return known.decision
+	_, spent := s.spends.get(key)
+	return spent
+}
+
+// claim decides, and returns the watchers to tell. A newer configuration may let
+// in a claim that was denied before.
+func (s *sharedScope) claim(key claimKey, claim SynchronizationClaim, divisor int, now time.Time) (ClaimDecision, []*watcher) {
+	if s.known(key, claim) {
+		return ClaimDecision{Granted: &GrantedClaim{Claim: claim}}, nil
 	}
 	group := s.group(claim.Group, now)
-	rule := group.follow(claim, now)
+	rule, newer := group.follow(claim, now)
+	var changed []*watcher
+	if newer && s.awaited {
+		changed = s.signal()
+	}
 	ceiling := claim.GlobalConcurrency
 	if ceiling > 0 && rule.GlobalConcurrency > 0 {
 		ceiling = rule.GlobalConcurrency
 	}
 	if claim.Per == 0 && len(group.held) >= part(rule.Limit, divisor) ||
 		ceiling > 0 && len(s.held) >= part(ceiling, divisor) {
-		return s.deny(key, 0)
+		return s.deny(0), changed
 	}
 	if claim.Per > 0 {
 		if wait := group.rate.wait(claim.Cost*divisor, now); wait > 0 {
-			return s.deny(key, wait)
+			return s.deny(wait), changed
 		}
 	}
-	return s.grant(key, claim, divisor, group, now)
+	s.grant(key, claim, divisor, group, now)
+	return ClaimDecision{Granted: &GrantedClaim{Claim: claim}}, changed
 }
 
-func (s *sharedScope) grant(key claimKey, claim SynchronizationClaim, divisor int, group *sharedGroup, now time.Time) ClaimDecision {
-	decision := ClaimDecision{Granted: &GrantedClaim{Claim: claim}}
+func (s *sharedScope) grant(key claimKey, claim SynchronizationClaim, divisor int, group *sharedGroup, now time.Time) {
 	if claim.holdsSlot() {
 		s.held[key] = claim
 		group.held[key] = struct{}{}
 	}
 	if claim.Per > 0 {
-		spent := group.rate.spend(claim.Cost*divisor, now)
-		s.answers.add(key, claimAnswer{decision: decision, group: group, spent: spent})
+		s.spends.add(key, group, group.rate.spend(claim.Cost*divisor, now))
 	}
-	return decision
 }
 
-func (s *sharedScope) deny(key claimKey, wait time.Duration) ClaimDecision {
+func (s *sharedScope) deny(wait time.Duration) ClaimDecision {
 	s.awaited = true
-	decision := ClaimDecision{RetryAfter: wait}
-	s.answers.add(key, claimAnswer{decision: decision})
-	return decision
+	return ClaimDecision{RetryAfter: wait}
 }
 
-// adopt records a grant that was decided elsewhere.
-func (s *sharedScope) adopt(key claimKey, claim SynchronizationClaim, divisor int, now time.Time) {
-	if _, ok := s.held[key]; ok {
-		return
-	}
-	if known, ok := s.answers.get(key); ok && known.decision.Granted != nil {
-		return
+// adopt records a grant that was decided elsewhere, and returns the watchers to
+// tell, like claim.
+func (s *sharedScope) adopt(key claimKey, claim SynchronizationClaim, divisor int, now time.Time) []*watcher {
+	if s.known(key, claim) {
+		return nil
 	}
 	group := s.group(claim.Group, now)
-	group.follow(claim, now)
+	_, newer := group.follow(claim, now)
 	s.grant(key, claim, divisor, group, now)
+	if newer && s.awaited {
+		return s.signal()
+	}
+	return nil
 }
 
 // giveBack removes exactly this claim, and its credits too if its job never
-// started. It returns the functions to call if that leaves room for others.
-func (s *sharedScope) giveBack(key claimKey, unused bool, now time.Time) []func() {
+// started. It returns the watchers to tell if that leaves room for others.
+func (s *sharedScope) giveBack(key claimKey, unused bool, now time.Time) []*watcher {
 	claim, freed := s.held[key]
 	if freed {
 		delete(s.held, key)
 		delete(s.groups[claim.Group].held, key)
 	}
 	if unused {
-		if known, ok := s.answers.get(key); ok && known.decision.Granted != nil {
-			known.group.rate.refund(known.spent, now)
-			s.answers.remove(key)
+		if spent, ok := s.spends.get(key); ok {
+			spent.group.rate.refund(spent.rateSpend, now)
+			s.spends.remove(key)
 			freed = true
 		}
 	}
@@ -126,43 +147,24 @@ func (s *sharedScope) giveBack(key claimKey, unused bool, now time.Time) []func(
 	return s.signal()
 }
 
-// evict removes the claims of one instance and returns them.
-func (s *sharedScope) evict(owner *InMemorySynchronization) []SynchronizationClaim {
-	var evicted []SynchronizationClaim
+// evict removes the claims of one instance.
+func (s *sharedScope) evict(owner *InMemorySynchronization) {
 	for key, claim := range s.held {
 		if key.owner == owner {
 			delete(s.held, key)
 			delete(s.groups[claim.Group].held, key)
-			evicted = append(evicted, claim)
 		}
 	}
-	return evicted
 }
 
-// signal returns every registered function. They take turns at being the
-// first, because the first one called has the best chance of the free slot.
-func (s *sharedScope) signal() []func() {
+// signal returns every watcher, for the caller to tell without the lock.
+func (s *sharedScope) signal() []*watcher {
 	s.awaited = false
-	if len(s.watchers) == 0 {
-		return nil
-	}
-	changed := make([]func(), len(s.watchers))
-	for i, w := range s.watchers {
-		changed[i] = w.changed
-	}
-	first := s.watchers[0]
-	copy(s.watchers, s.watchers[1:])
-	s.watchers[len(s.watchers)-1] = first
-	return changed
+	return slices.Clone(s.watchers)
 }
 
 func (s *sharedScope) unwatch(w *watcher) {
-	for i, other := range s.watchers {
-		if other == w {
-			s.watchers = append(s.watchers[:i], s.watchers[i+1:]...)
-			return
-		}
-	}
+	s.watchers = slices.DeleteFunc(s.watchers, func(other *watcher) bool { return other == w })
 }
 
 // group returns the budget of a group, creating it if needed.
@@ -197,21 +199,21 @@ func (s *sharedScope) idle(now time.Time) bool {
 	return true
 }
 
-// idle reports whether a new group would decide like this one. A group with an
-// epoch has to remember it.
+// idle reports whether the group holds and has spent nothing. Only as long as it
+// does not, it has to know the newest configuration.
 func (g *sharedGroup) idle(now time.Time) bool {
-	return len(g.held) == 0 && g.rule.Epoch == 0 && (g.rate == nil || g.rate.idle(now))
+	return len(g.held) == 0 && (g.rate == nil || g.rate.idle(now))
 }
 
-// follow takes over the configuration of a claim unless a newer one is known,
-// and returns the configuration in force.
-func (g *sharedGroup) follow(claim SynchronizationClaim, now time.Time) SynchronizationClaim {
+// follow takes over the configuration of a claim unless a newer one is known.
+// It returns the configuration in force and whether that is newer than before.
+func (g *sharedGroup) follow(claim SynchronizationClaim, now time.Time) (rule SynchronizationClaim, newer bool) {
 	known := g.rule.Limit > 0
 	// A claim of the other kind has no configuration in common with the rule.
 	if known && claim.Epoch < g.rule.Epoch && (claim.Per > 0) == (g.rule.Per > 0) {
-		return g.rule
+		return g.rule, false
 	}
-	newer := known && claim.Epoch > g.rule.Epoch
+	newer = known && claim.Epoch > g.rule.Epoch
 	g.rule = claim
 	if claim.Per > 0 {
 		if g.rate == nil {
@@ -220,49 +222,48 @@ func (g *sharedGroup) follow(claim SynchronizationClaim, now time.Time) Synchron
 			g.rate.follow(claim, newer, now)
 		}
 	}
-	return g.rule
+	return g.rule, newer
 }
 
-// rememberedAnswers bounds the decisions kept for a repeated claim.
-const rememberedAnswers = 1024
+// rememberedSpends bounds the granted rate claims that can still be withdrawn.
+const rememberedSpends = 1024
 
-// claimAnswer is a decision that leaves no held claim behind.
-type claimAnswer struct {
-	decision ClaimDecision
-	group    *sharedGroup // of a granted rate claim
-	spent    rateSpend
-	number   uint64
+// spentClaim is what a granted rate claim took, and from which group.
+type spentClaim struct {
+	rateSpend
+	group  *sharedGroup
+	number uint64
 }
 
-// answerLog keeps the latest answers. Its zero value is empty.
-type answerLog struct {
-	byKey map[claimKey]claimAnswer
-	ring  []claimKey // the key of answer n is at n modulo its size
+// spendLog keeps the latest granted rate claims. Its zero value is empty.
+type spendLog struct {
+	byKey map[claimKey]spentClaim
+	ring  []claimKey // the key of claim n is at n modulo its size
 	next  uint64
 }
 
-func (l *answerLog) get(key claimKey) (claimAnswer, bool) {
-	known, ok := l.byKey[key]
-	return known, ok
+func (l *spendLog) get(key claimKey) (spentClaim, bool) {
+	spent, ok := l.byKey[key]
+	return spent, ok
 }
 
-func (l *answerLog) add(key claimKey, a claimAnswer) {
+func (l *spendLog) add(key claimKey, group *sharedGroup, spent rateSpend) {
 	if l.byKey == nil {
-		l.byKey = make(map[claimKey]claimAnswer)
+		l.byKey = make(map[claimKey]spentClaim)
 	}
-	a.number = l.next
+	n := l.next
 	l.next++
-	if len(l.ring) < rememberedAnswers {
+	if len(l.ring) < rememberedSpends {
 		l.ring = append(l.ring, key)
 	} else {
-		place := &l.ring[a.number%rememberedAnswers]
+		place := &l.ring[n%rememberedSpends]
 		// The key may have been removed and added again since.
-		if old, ok := l.byKey[*place]; ok && old.number == a.number-rememberedAnswers {
+		if old, ok := l.byKey[*place]; ok && old.number == n-rememberedSpends {
 			delete(l.byKey, *place)
 		}
 		*place = key
 	}
-	l.byKey[key] = a
+	l.byKey[key] = spentClaim{rateSpend: spent, group: group, number: n}
 }
 
-func (l *answerLog) remove(key claimKey) { delete(l.byKey, key) }
+func (l *spendLog) remove(key claimKey) { delete(l.byKey, key) }

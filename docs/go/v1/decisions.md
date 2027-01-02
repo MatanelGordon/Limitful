@@ -1518,8 +1518,8 @@ cancel-pending.
 
 Resources without a queue use `Close()`. Core close is a join, not a second
 job outcome; asynchronous failures surface through events. An external
-adapter with a fallible final operation (such as an OpenTelemetry flush)
-uses `Close() error`.
+adapter whose final operation can fail (the OpenTelemetry observer unregisters its
+queues) uses `Close() error`.
 
 ### Why
 
