@@ -184,6 +184,7 @@ fn throughput_events_carry_their_numbers() {
     let spent = traced(&ControllerEvent::CreditsSpent {
         controller_id: id(),
         occurred_at: now,
+        group: None,
         cost: 4,
         remaining: Some(6),
     });
@@ -202,14 +203,25 @@ fn throughput_events_carry_their_numbers() {
     let no_quota = traced(&ControllerEvent::CreditsSpent {
         controller_id: id(),
         occurred_at: now,
+        group: None,
         cost: 1,
         remaining: None,
     });
     assert!(!no_quota.fields.contains_key("remaining"));
+    assert!(!no_quota.fields.contains_key("group"));
+    let of_a_group = traced(&ControllerEvent::CreditsSpent {
+        controller_id: id(),
+        occurred_at: now,
+        group: Some("tenant-7".into()),
+        cost: 1,
+        remaining: None,
+    });
+    assert_eq!(of_a_group.fields["group"], text("tenant-7"));
 
     let delayed = traced(&ControllerEvent::EligibilityDelayed {
         controller_id: id(),
         occurred_at: now,
+        group: None,
         until: now + Duration::from_millis(400),
     });
     assert_eq!(
@@ -217,6 +229,14 @@ fn throughput_events_carry_their_numbers() {
         (Level::DEBUG, "eligibility delayed")
     );
     assert_eq!(delayed.fields["eligible_in_seconds"], Value::F64(0.4));
+    assert!(!delayed.fields.contains_key("group"));
+    let delayed_group = traced(&ControllerEvent::EligibilityDelayed {
+        controller_id: id(),
+        occurred_at: now,
+        group: Some("tenant-7".into()),
+        until: now + Duration::from_millis(400),
+    });
+    assert_eq!(delayed_group.fields["group"], text("tenant-7"));
 
     let adjusted = traced(&ControllerEvent::QuotaAdjusted {
         controller_id: id(),

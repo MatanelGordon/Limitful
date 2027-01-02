@@ -80,12 +80,14 @@ fn controller_wide_events() -> Vec<ControllerEvent> {
         ControllerEvent::CreditsSpent {
             controller_id: controller_id(),
             occurred_at,
+            group: None,
             cost: 1,
             remaining: Some(2),
         },
         ControllerEvent::EligibilityDelayed {
             controller_id: controller_id(),
             occurred_at,
+            group: None,
             until: occurred_at + Duration::from_secs(1),
         },
         ControllerEvent::QuotaAdjusted {

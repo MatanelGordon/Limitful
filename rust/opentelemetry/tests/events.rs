@@ -255,12 +255,14 @@ fn other_events_record_nothing() {
         ControllerEvent::CreditsSpent {
             controller_id: id(),
             occurred_at: now,
+            group: None,
             cost: 1,
             remaining: None,
         },
         ControllerEvent::EligibilityDelayed {
             controller_id: id(),
             occurred_at: now,
+            group: None,
             until: now,
         },
         ControllerEvent::QuotaAdjusted {
