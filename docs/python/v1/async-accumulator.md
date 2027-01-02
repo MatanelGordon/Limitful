@@ -197,7 +197,9 @@ asyncio.run(main())
 The controller is borrowed: each batch call is one job under it, and the
 accumulator never closes it. This is the right shape only when the batch
 function does not retry; a retrying batch goes through `policy(gate.wrap(batch))`
-instead ([Composition](#composition)).
+instead ([Composition](#composition)). A controller whose `run` needs more than
+the function, such as `GroupedRateController` with its `group=`, is refused with
+a `TypeError` at construction.
 
 ```python
 import asyncio
