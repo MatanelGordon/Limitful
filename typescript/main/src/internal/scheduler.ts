@@ -65,6 +65,8 @@ export type SchedulerOptions = Readonly<{
   dispatchBatch?: number;
   /** Receives the outcome of every job that started. */
   onOutcome?: ((outcome: JobOutcome) => void) | undefined;
+  /** Called during a state change, for every job that has to wait. */
+  onQueued?: (() => void) | undefined;
 }>;
 
 /**
@@ -407,6 +409,7 @@ export class Scheduler {
     if (job.request.key !== undefined) lane.keys.add(job.request.key.unique);
     this.#armPendingTimer(job, lane.options.queueWaitTimeout);
     this.#emitJob(job, () => ({ type: "job-queued", queueDepth: lane.queued }));
+    this.#options.onQueued?.();
   }
 
   #pump(): void {

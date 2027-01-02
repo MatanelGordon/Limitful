@@ -91,6 +91,7 @@ export function createScheduledController<
     onOutcome:
       adaptation &&
       ((outcome) => adaptation.observe(outcome as AdaptiveOutcome)),
+    onQueued: adaptation && (() => adaptation.onQueued()),
     lanes: options.lanes,
     claims: claims && { ...claims, clock: owner.clock },
     events: events as EventHub<Readonly<{ type: string }>>,

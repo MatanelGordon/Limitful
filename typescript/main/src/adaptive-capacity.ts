@@ -8,6 +8,7 @@ import {
 import { readSettings } from "./internal/adaptive/settings.js";
 import { optionalDuration, requireFunction } from "./internal/validate.js";
 import type { OutcomeClass } from "./retry.js";
+import type { ThroughputStrategy } from "./throughput-rule.js";
 
 /** What a policy remembers between samples. Treat it as immutable. It starts as `{}`. */
 export type AdaptivePolicyState = Readonly<Record<string, unknown>>;
@@ -96,6 +97,11 @@ export type AdaptiveSample = Readonly<{
   phase: CapacityPhase;
   /** Running tasks, or credits spent during the last `per`. */
   used: number;
+  /**
+   * The last `per` began before work arrived or before capacity was raised, so
+   * a low `used` does not mean low demand yet. Never true on a rate controller.
+   */
+  isWarmingUp: boolean;
   /** Queued calls, including callers waiting for queue room. */
   queued: number;
   /** Queued work is held back by this capacity, and not by a quota or something else. */
@@ -160,9 +166,14 @@ export interface AdaptiveCapacityPolicy {
   readonly check?: PolicyCheck | undefined;
 }
 
-/** Finds settings that work but make no sense for a controller with this ceiling. */
+/** Finds settings that work but make no sense for this controller. */
 export type PolicyCheck = (
-  controller: Readonly<{ ceiling: number }>,
+  controller: Readonly<{
+    ceiling: number;
+    /** Only on a controller that limits work over time. */
+    per?: Duration | undefined;
+    strategy?: ThroughputStrategy | undefined;
+  }>,
 ) => readonly ConfigurationWarning[];
 
 export type AdaptivePolicyOptions<State extends object> = AdaptiveSettings &
@@ -236,27 +247,53 @@ export function createAdaptivePolicy<State extends object>(
   const { check, decide, initialState, ...settings } = options;
   requireFunction("decide", decide);
   if (check !== undefined) requireFunction("check", check);
-  const { minimum, nominal } = readSettings(settings);
-  return definePolicy(settings, decide, initialState, ({ ceiling }) => [
-    ...(nominal !== undefined && nominal > ceiling
-      ? [
-          {
-            code: "nominal-above-ceiling",
-            message: `The policy's nominal is ${nominal}, but the controller never allows more than ${ceiling}.`,
-          },
-        ]
-      : []),
-    ...(minimum > Math.min(nominal ?? ceiling, ceiling)
-      ? [
-          {
-            code: "minimum-above-nominal",
-            message: `The policy's minimum is ${minimum}, above its normal capacity of ${Math.min(nominal ?? ceiling, ceiling)}, so it can never lower capacity.`,
-          },
-        ]
-      : []),
-    ...(check?.({ ceiling }) ?? []),
-  ]);
+  const { minimum, nominal, overclockFor } = readSettings(settings);
+  return definePolicy(
+    settings,
+    decide,
+    initialState,
+    ({ ceiling, ...time }) => [
+      ...(nominal !== undefined && nominal > ceiling
+        ? [
+            {
+              code: "nominal-above-ceiling",
+              message: `The policy's nominal is ${nominal}, but the controller never allows more than ${ceiling}.`,
+            },
+          ]
+        : []),
+      ...(minimum > Math.min(nominal ?? ceiling, ceiling)
+        ? [
+            {
+              code: "minimum-above-nominal",
+              message: `The policy's minimum is ${minimum}, above its normal capacity of ${Math.min(nominal ?? ceiling, ceiling)}, so it can never lower capacity.`,
+            },
+          ]
+        : []),
+      ...(nominal === undefined
+        ? []
+        : tooShortToHelp(nominal, overclockFor, { ceiling, ...time })),
+      ...(check?.({ ceiling, ...time }) ?? []),
+    ],
+  );
 }
+
+/** A window starts more work only once it has passed after the raise. */
+const tooShortToHelp = (
+  nominal: number,
+  overclockFor: Duration,
+  { ceiling, per, strategy }: Parameters<PolicyCheck>[0],
+): readonly ConfigurationWarning[] =>
+  nominal < ceiling &&
+  per !== undefined &&
+  overclockFor <= per &&
+  strategy?.type !== "token-bucket"
+    ? [
+        {
+          code: "overclock-too-short",
+          message: `An overclock ends after ${overclockFor} ms, but a higher limit only counts once the current period of ${per} ms is over, so it may end before it starts more work. Set overclockFor to more than per.`,
+        },
+      ]
+    : [];
 
 /**
  * Creates a policy that goes from `nominal` to the controller's ceiling while
@@ -272,7 +309,7 @@ export function createDefaultOverclockPolicy(
   const { exitAfter: givenExit, ...settings } = options;
   const exitAfter =
     optionalDuration("exitAfter", givenExit) ?? DEFAULT_EXIT_AFTER;
-  const { nominal } = readSettings(settings);
+  const { nominal, overclockFor } = readSettings(settings);
   if (nominal === undefined) {
     throw new TypeError("nominal is required: the capacity to normally use.");
   }
@@ -280,9 +317,9 @@ export function createDefaultOverclockPolicy(
     settings,
     overclockOnDemand(exitAfter),
     {},
-    ({ ceiling }) =>
+    ({ ceiling, ...time }) =>
       nominal < ceiling
-        ? []
+        ? tooShortToHelp(nominal, overclockFor, { ceiling, ...time })
         : [
             {
               code: "no-room-to-overclock",

@@ -15,8 +15,9 @@ type StrategyRule = Pick<ThroughputRule, "limit" | "per" | "strategy">;
  * Counts credits for one strategy. Time is passed in and never read, so the
  * same calls always give the same answers.
  *
- * `limit` may be lowered and raised again below the rule's own limit. A job
- * that costs more than a lowered limit starts once nothing else counts.
+ * `limit` may be lowered and raised again below the rule's own limit. As with
+ * a new rule, a raise makes no credit available that was not available before.
+ * A job that costs more than a lowered limit starts once nothing else counts.
  */
 export interface StrategyMeter {
   /** The most one job may cost. */
@@ -179,8 +180,10 @@ class FixedWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number): void {
+  setLimit(limit: number, now: number): void {
+    const before = this.usage(now);
     this.#limit = limit;
+    holdBack(this, limit, before, now);
   }
 
   clone(): FixedWindow {
@@ -315,8 +318,10 @@ class SlidingWindow implements StrategyMeter {
     };
   }
 
-  setLimit(limit: number): void {
+  setLimit(limit: number, now: number): void {
+    const before = this.usage(now);
     this.#limit = limit;
+    holdBack(this, limit, before, now);
   }
 
   clone(): SlidingWindow {
@@ -352,6 +357,13 @@ class SlidingWindow implements StrategyMeter {
    * change keep their time, so repeated changes cannot hold them forever.
    */
   hold(credits: number, now: number): void {
+    const more = credits - (this.#used - this.#spent);
+    if (more >= 0) {
+      if (more > 0) this.#append({ at: now, cost: more, held: true });
+      return;
+    }
+    this.#entries = [...this.#shared, ...this.#entries];
+    this.#shared = [];
     const entries = this.#entries.splice(this.#first);
     this.#used = 0;
     this.#spent = 0;
@@ -361,7 +373,6 @@ class SlidingWindow implements StrategyMeter {
       if (entry.held) missing -= cost;
       if (cost > 0) this.#append({ ...entry, cost });
     }
-    if (missing > 0) this.#append({ at: now, cost: missing, held: true });
   }
 
   #append(entry: Entry): void {

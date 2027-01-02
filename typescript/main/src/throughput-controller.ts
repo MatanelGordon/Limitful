@@ -208,10 +208,15 @@ export function createThroughputController(
       adaptive: options.adaptive && {
         policy: options.adaptive,
         ceiling: rule.limit,
-        setCapacity: (capacity, now) => gate.meter.setLimit(capacity, now),
+        rule,
+        setCapacity: (capacity, now) => {
+          if (capacity > gate.meter.limit) spendRate.raised(now);
+          gate.meter.setLimit(capacity, now);
+        },
         onResume: (now) => spendRate.restart(gate.spentCredits, now),
         used: (now) =>
           spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
+        isWarmingUp: (now) => spendRate.isSettling(gate.meter.rule.per, now),
         holdsBack: (cost, used, now) =>
           gate.meter.isLimiting(cost, now) ||
           // A large batch of starts may still be under way.

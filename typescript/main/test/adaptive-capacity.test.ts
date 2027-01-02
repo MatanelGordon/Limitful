@@ -332,6 +332,7 @@ describe("observing", () => {
       effective: 20,
       phase: "nominal",
       used: 20,
+      isWarmingUp: false,
       queued: 5,
       isSaturated: true,
       outcome: { type: "ignore" },

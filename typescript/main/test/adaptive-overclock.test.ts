@@ -126,10 +126,10 @@ describe("throughput", () => {
     const { controller, load, run } = throughputSetup(policy);
     load(20);
     expect(controller.estimateStart()).toMatchObject({ startsIn: 20_000 });
-    void run(item(0), within(500));
+    void run(item(0), within(1_500));
     expect(controller.snapshot().queued).toBe(20);
     load(20);
-    expect(await run(item(0), within(500))).toMatchObject({
+    expect(await run(item(0), within(1_500))).toMatchObject({
       error: { type: "deadline-unreachable" },
     });
   });

@@ -39,7 +39,7 @@ export const overclockOnDemand =
         proposal: { type: "set", capacity, reason: "sustained-demand" },
       };
     }
-    if (sample.used >= sample.nominal * LOW_DEMAND) {
+    if (sample.isWarmingUp || sample.used >= sample.nominal * LOW_DEMAND) {
       return { state: {}, proposal: { type: "keep", reason: "steady" } };
     }
     const quietSince = previous.quietSince ?? sample.now;
