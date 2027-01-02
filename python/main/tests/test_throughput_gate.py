@@ -265,6 +265,18 @@ def test_a_new_sliding_period_never_frees_an_old_start_early(new_per: float) -> 
     assert start(gate, max(2.0, new_per)) is None
 
 
+@pytest.mark.parametrize("new_per", [0.5, 4.0])
+def test_a_start_after_a_period_change_is_held_for_the_new_period(new_per: float) -> None:
+    gate = gate_of(SlidingWindow(), limit=2, per=2.0)
+    commit(gate, 0.0)
+    gate.update(1.0, per=new_per, largest_queued_cost=0)
+    commit(gate, 1.0)
+    old_leaves, new_leaves = max(2.0, new_per), 1.0 + new_per
+
+    assert start(gate, 1.0) == Blocked(min(old_leaves, new_leaves))
+    assert start(gate, min(old_leaves, new_leaves)) is None
+
+
 def test_a_higher_bucket_rate_mints_no_tokens() -> None:
     gate = gate_of(TokenBucket(capacity=10), limit=10)
     commit(gate, 0.0, cost=10)

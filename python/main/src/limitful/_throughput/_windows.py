@@ -117,6 +117,10 @@ class _Start:
     cost: int
 
 
+def _expiry(start: _Start) -> int:
+    return start.expires
+
+
 @dataclass(frozen=True, slots=True)
 class _StartTicket:
     gate: "SlidingWindowGate"
@@ -140,11 +144,11 @@ class SlidingWindowGate(TimeGate):
         super().__init__()
         self._limit = limit
         self._per = nanoseconds(per, "per")
-        # Oldest first, and `expires` never decreases along it.
+        # In the order the starts leave the window, which after `per` was
+        # shortened is not the order they were made.
         self._log: deque[_Start] = deque()
         self._used = 0
-        # Every start expiring by this instant has left the log.
-        self._pruned_to: int | None = None
+        self._newest = 0  # the latest start time logged
 
     @property
     def limit(self) -> int:
@@ -176,28 +180,27 @@ class SlidingWindowGate(TimeGate):
     def _prune(self, now: int) -> None:
         while self._log and self._log[0].expires <= now:
             self._used -= self._log.popleft().cost
-        self._pruned_to = now if self._pruned_to is None else max(self._pruned_to, now)
 
     def spend(self, cost: int, at: At) -> Ticket:
         """Log the start and drop what has left the window."""
         self._prune(at.reached)
-        expires = at.stamp + self._per
-        if self._log:
-            # After `per` was shortened, a new start cannot leave before an older one.
-            expires = max(expires, self._log[-1].expires)
-        entry = _Start(at.stamp, expires, cost)
-        self._log.append(entry)
+        # A clock that stepped back must not make this start leave early.
+        self._newest = start = max(at.stamp, self._newest) if self._log else at.stamp
+        entry = _Start(start, start + self._per, cost)
+        position = len(self._log)
+        while position and self._log[position - 1].expires > entry.expires:
+            position -= 1
+        self._log.insert(position, entry)
         self._used += cost
         return _StartTicket(self, entry)
 
     def forget(self, entry: _Start) -> None:
-        """Take back a start that is still in the log."""
-        if self._pruned_to is not None and entry.expires <= self._pruned_to:
+        """Take back a start, if it is still in the log."""
+        try:
+            self._log.remove(entry)
+        except ValueError:
             return
         self._used -= entry.cost
-        entry.cost = 0
-        if self._log[-1] is entry:
-            self._log.pop()
 
     def plan(self) -> Plan:
         """A copy of the log; spending never changes the shared entries."""
@@ -226,6 +229,7 @@ class SlidingWindowGate(TimeGate):
         self._per = period
         for entry in self._log:
             entry.expires = max(entry.expires, entry.at + period)
+        self._log = deque(sorted(self._log, key=_expiry))
 
     def charge(self, now: float, cost: int) -> None:
         """Count `cost` as spent now, for a gate that replaces another strategy."""
