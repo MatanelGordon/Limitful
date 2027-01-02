@@ -62,7 +62,10 @@ export type SynchronizationClaim =
   | Readonly<{
       type: "concurrency";
       identity: ClaimIdentity;
-      /** Grant only while fewer claims than this are held. */
+      /**
+       * Grant only while fewer claims than this are held. Each claim is decided
+       * by its own number, also if other controllers have another one.
+       */
       limit: number;
     }>
   | Readonly<{
@@ -85,11 +88,11 @@ export type SynchronizationClaim =
        * scope has seen from it is decided by the newer rule. It says nothing
        * about other controllers.
        *
-       * While controllers of a scope have different rules, the strictest one
-       * decides every claim: the rule that lets the fewest jobs of cost 1 start
-       * over time, and among equal ones the fewest at once. A controller takes
-       * part from its first claim until `forgetRule` or the end of its process.
-       * A changed rule never makes credit available at once.
+       * While controllers of a scope have different rules, a claim is granted
+       * only if every one of them allows it, and a grant spends its cost under
+       * all of them. Equal rules count as one. A controller takes part from its
+       * first claim until `forgetRule` or the end of its process. Earlier starts
+       * count under a new rule, which never makes credit available at once.
        */
       epoch: number;
     }>;
@@ -170,10 +173,14 @@ export interface SynchronizationScope {
   ): PromiseLike<Result<void, SynchronizationError>>;
 
   /**
-   * The {@link ThroughputRule} this controller has used so far no longer
-   * applies. Called when the controller closes and when its rule is updated. The
-   * next claim brings the new rule. Repeating it is harmless, and it must not
-   * throw. A scope without throughput claims has nothing to do here.
+   * The controller has closed, so its {@link ThroughputRule} no longer applies.
+   * An `update()` does not call it: the next claim brings the new rule, and the
+   * old one applies until then.
+   *
+   * It is called once, returns nothing and must not throw, so a backend call
+   * behind it has to be repeated by the provider until it works. A claim that
+   * was sent earlier may still arrive afterwards, and must not bring the rule
+   * back. A scope without throughput claims has nothing to do here.
    */
   forgetRule(controllerId: string): void;
 

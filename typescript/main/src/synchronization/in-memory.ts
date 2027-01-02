@@ -100,7 +100,9 @@ export function createInMemorySynchronization(
       adopt: (claim) => {
         if (!isClosed) limitOf(name).adopt(claim, clock.now());
       },
-      forgetRule: (controllerId) => limits.get(name)?.forgetRule(controllerId),
+      forgetRule: (controllerId) => {
+        if (!isClosed) limitOf(name).forgetRule(controllerId);
+      },
       snapshot,
       onChange: (listener) => limitOf(name).onChange(listener),
     });

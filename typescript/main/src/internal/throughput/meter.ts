@@ -141,6 +141,17 @@ export class ThroughputMeter {
     });
   }
 
+  /** A meter for another rule as `replaceRule` makes it, while this one stays in use. */
+  branch(rule: ThroughputRule, now: number): ThroughputMeter {
+    const branch = this.replaceRule(rule, now);
+    // A replacement takes over what does not change instead of copying it.
+    if (branch.#strategy === this.#strategy) {
+      branch.#strategy = this.#strategy.clone();
+    }
+    if (branch.#quota === this.#quota) branch.#quota = this.#quota?.clone();
+    return branch;
+  }
+
   /** An independent copy, to try starts on. */
   clone(now: number): ThroughputMeter {
     const copy = new ThroughputMeter(this.rule, now);

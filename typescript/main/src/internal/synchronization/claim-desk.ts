@@ -236,24 +236,19 @@ export class ClaimDesk {
     this.#stopping.abort();
   }
 
-  /** Tells the scope that the rule of this controller has changed or is gone. */
-  forgetRule(): void {
-    this.#effects.push(() => {
-      try {
-        this.#source.scope.forgetRule(this.#source.claimantId);
-      } catch (error) {
-        this.#fail("forget-rule", error);
-      }
-    });
+  /** Leaves the scope, which then no longer counts the rule of this controller. */
+  disconnect(): void {
+    const { claimantId, scope } = this.#source;
+    this.#tell("forget-rule", () => scope.forgetRule(claimantId));
+    this.#tell("disconnect", this.#stopListening);
   }
 
-  disconnect(): void {
-    this.forgetRule();
+  #tell(operation: "forget-rule" | "disconnect", call: () => void): void {
     this.#effects.push(() => {
       try {
-        this.#stopListening();
+        call();
       } catch (error) {
-        this.#fail("disconnect", error);
+        this.#fail(operation, error);
       }
     });
   }

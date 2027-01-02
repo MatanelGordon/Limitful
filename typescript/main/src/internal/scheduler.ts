@@ -175,7 +175,7 @@ export class Scheduler {
   reconfigure(apply: () => void, event: () => EventBody): void {
     this.#change(() => {
       apply();
-      this.#claims?.forgetRule();
+      this.#unblockLanes();
       this.#reporter.emit(event);
     });
   }

@@ -52,8 +52,12 @@ function createPaymentControllers(provider: SynchronizationProvider) {
 
 - Scopes with different names share nothing. Equal names share one limit.
 - Give all controllers of one scope the same kind of limit and the same numbers. If
-  the numbers of time limits differ, the strictest rule applies to all. Raising a
-  limit takes effect once every open controller of the scope has it.
+  the numbers of time limits differ, a call starts only if all of them allow it. If
+  the numbers of `concurrency` differ, each controller compares its own number with
+  the tasks of all.
+- The scope learns of an `update()` with the next call of that controller, and uses
+  the old limit until then. So a raised limit takes effect once every open controller
+  of the scope has made a call with it.
 - Do not put secrets in a scope name.
 
 You can use a scope with a rate, a throughput and a grouped controller. In a
@@ -267,15 +271,22 @@ The rules for a scope:
   released only if the job never started. Return their credits then, but not those
   that have come back with time already.
 - **An old rule never raises the limit.** `epoch` rises with every `update()` of a
-  controller and orders the rules of that controller only. A changed rule never makes
-  credits available at once.
-- **Between controllers, the strictest rule decides every claim.** That is the rule
-  that lets the fewest jobs of cost 1 start over time, and among equal ones the fewest
-  at once. Each group of a dynamic group controller counts as a controller and has a
-  `controllerId` of its own.
-- **`forgetRule` ends the part of a controller.** It is called when the controller
-  closes and before an updated rule is used. A controller whose process is gone must
-  not count either. Without throughput claims, the method can be empty.
+  controller and orders the rules of that controller only. Its newest rule replaces
+  the one before. Starts that were made before count under a new rule, and it never
+  makes credits available at once.
+- **Every rule has to allow a claim.** Controllers of a scope may have different rules.
+  Grant a claim only if each of them allows it now, and then spend its cost under each
+  of them. Otherwise spend nothing, and name the time at which all of them will allow
+  it. Equal rules count as one. Each group of a dynamic group controller counts as a
+  controller and has a `controllerId` of its own.
+- **A job may cost more than the rule of another controller ever allows at once.** It
+  starts when nothing else counts under that rule, and the next start waits until time
+  has paid for it.
+- **`forgetRule` ends the part of a controller.** It is called once, when the controller
+  closes. It returns nothing, so repeat the request to your backend until it works. A
+  claim that was sent before may arrive later and must not bring the rule back. A
+  controller whose process is gone must not count either. Without throughput claims, the
+  method can be empty.
 - **Call `onChange` listeners** when a denied claim may succeed now, and when the
   health changes.
 

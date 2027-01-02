@@ -6,16 +6,13 @@ import type {
   SynchronizationClaim,
 } from "../../synchronization/types.js";
 import { RecentMap } from "./recent-map.js";
-import { SharedMeter, type Spend } from "./shared-meter.js";
+import { SharedMeter } from "./shared-meter.js";
 
 type ThroughputClaim = Extract<
   SynchronizationClaim,
   Readonly<{ type: "throughput" }>
 >;
 type ConcurrencyClaim = Exclude<SynchronizationClaim, ThroughputClaim>;
-
-/** Decisions that hold no task, kept so that a repeated claim gets the same answer. */
-type Answer = Readonly<{ decision: ClaimDecision; spend?: Spend }>;
 
 const REMEMBERED_ANSWERS = 1_024;
 
@@ -29,9 +26,10 @@ export class LocalLimit {
   readonly #held = new Map<string, GrantedClaim>();
   /** The same claims, as one set for each limit that counts them. */
   readonly #sets = new Map<string, Set<string>>();
-  readonly #answers = new RecentMap<Answer>(REMEMBERED_ANSWERS);
+  /** Decisions that hold no task, kept so that a repeated claim gets the same answer. */
+  readonly #answers = new RecentMap<ClaimDecision>(REMEMBERED_ANSWERS);
   readonly #listeners = new Set<Readonly<{ listener: () => void }>>();
-  #meter: SharedMeter | undefined;
+  readonly #meter = new SharedMeter((limit) => this.#weightOf(limit));
   /** A claim was denied since listeners were last told to ask again. */
   #isAwaited = false;
 
@@ -44,7 +42,7 @@ export class LocalLimit {
     const held = this.#held.get(key);
     if (held !== undefined) return { type: "granted", claim: held };
     const answer = this.#answers.get(key);
-    if (answer !== undefined) return answer.decision;
+    if (answer !== undefined) return answer;
     return request.type === "throughput"
       ? this.#reserve(key, request, now)
       : this.#enter(key, request);
@@ -53,14 +51,13 @@ export class LocalLimit {
   adopt(claim: GrantedClaim, now: number): void {
     const { request } = claim;
     const key = keyOf(request.identity);
-    if (this.#held.has(key) || this.#answers.get(key)?.spend !== undefined) {
+    if (this.#held.has(key) || this.#answers.get(key)?.type === "granted") {
       return;
     }
     if (request.type === "throughput") {
-      const meter = this.#meterFor(request, now);
-      const weight = this.#weightOf(meter.limit);
-      const spend = meter.record(request.cost, weight, now);
-      this.#answers.set(key, { decision: { type: "granted", claim }, spend });
+      this.#follow(request, now);
+      this.#meter.record(key, request.cost, now);
+      this.#answers.set(key, { type: "granted", claim });
     } else {
       this.#hold(key, request, claim);
     }
@@ -69,10 +66,9 @@ export class LocalLimit {
   release({ request }: GrantedClaim): void {
     const key = keyOf(request.identity);
     if (request.type === "throughput") {
-      const spend = this.#answers.get(key)?.spend;
-      if (spend === undefined) return;
+      if (this.#answers.get(key)?.type !== "granted") return;
       this.#answers.delete(key);
-      this.#meter?.refund(spend);
+      this.#meter.refund(key);
     } else {
       if (!this.#held.delete(key)) return;
       for (const { name } of limitsOf(request)) {
@@ -85,8 +81,7 @@ export class LocalLimit {
   }
 
   forgetRule(controllerId: string): void {
-    const mayAllowMore = this.#meter?.forget(controllerId) ?? false;
-    if (mayAllowMore && this.#isAwaited) this.signal();
+    if (this.#meter.forget(controllerId) && this.#isAwaited) this.signal();
   }
 
   onChange(listener: () => void): () => void {
@@ -110,7 +105,7 @@ export class LocalLimit {
 
   /** When a new limit would allow nothing that this one does not. */
   freshAt(now: number): number {
-    return this.#meter?.freshAt(now) ?? -Infinity;
+    return this.#meter.freshAt(now);
   }
 
   /** True if nobody uses this limit and forgetting it would allow nothing more. */
@@ -144,9 +139,8 @@ export class LocalLimit {
   }
 
   #reserve(key: string, request: ThroughputClaim, now: number): ClaimDecision {
-    const meter = this.#meterFor(request, now);
-    const weight = this.#weightOf(meter.limit);
-    const at = meter.eligibleAt(request.cost, weight, now);
+    this.#follow(request, now);
+    const at = this.#meter.reserve(key, request.cost, now);
     if (at > now) {
       if (Number.isFinite(at)) {
         return this.#deny(key, {
@@ -156,9 +150,8 @@ export class LocalLimit {
       }
       return this.#deny(key, { type: "when-signalled" });
     }
-    const spend = meter.spend(request.cost, weight, now);
     const decision = { type: "granted", claim: grant(request) } as const;
-    this.#answers.set(key, { decision, spend });
+    this.#answers.set(key, decision);
     return decision;
   }
 
@@ -167,16 +160,15 @@ export class LocalLimit {
     retry: Extract<ClaimDecision, Readonly<{ type: "denied" }>>["retry"],
   ): ClaimDecision {
     const decision = { type: "denied", retry } as const;
-    this.#answers.set(key, { decision });
+    this.#answers.set(key, decision);
     this.#isAwaited = true;
     return decision;
   }
 
-  #meterFor(request: ThroughputClaim, now: number): SharedMeter {
-    const { epoch, identity, rule } = request;
-    const meter = (this.#meter ??= new SharedMeter(rule, now));
-    meter.follow(identity.controllerId, { rule, epoch }, now);
-    return meter;
+  #follow({ epoch, identity, rule }: ThroughputClaim, now: number): void {
+    const { controllerId } = identity;
+    const mayAllowMore = this.#meter.follow(controllerId, { rule, epoch }, now);
+    if (mayAllowMore && this.#isAwaited) this.signal();
   }
 
   #slotsOf(limit: number): number {

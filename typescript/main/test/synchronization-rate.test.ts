@@ -3,6 +3,7 @@ import {
   createInMemorySynchronization,
   milliseconds,
   minutes,
+  seconds,
 } from "../src/index.js";
 import { ScriptedScope } from "./support/scripted-scope.js";
 import { perMinute, setupThroughput } from "./support/synchronized.js";
@@ -152,7 +153,7 @@ describe("a throughput controller with a scope", () => {
   });
 
   // SP-015
-  it("raises the limit once every controller has it, also if one is idle", async () => {
+  it("raises the limit once every controller has claimed with it", async () => {
     const clock = new VirtualClock();
     const provider = createInMemorySynchronization({ clock });
     const [busy, idle] = [1, 2].map(() =>
@@ -174,7 +175,53 @@ describe("a throughput controller with a scope", () => {
 
     await idle.controller.update(perMinute(3)).orThrow();
     await clock.advance(60_000);
-    expect(busy.task.started).toEqual([1, 2, 3, 4]);
+    expect(busy.task.started).toEqual([1, 2]);
+    // The scope learns of an update with the next call.
+    void idle.run(item(10));
+    await settle();
+    const started = () => [...busy.task.started, ...idle.task.started.slice(1)];
+    expect(started()).toHaveLength(1 + 3);
+    await clock.advance(60_000);
+    expect(started()).toHaveLength(1 + 3 + 3);
+  });
+
+  it("asks again at once after an update, and not when the old rule said", async () => {
+    const { clock, controller, run, task } = setupThroughput({ limit: 1 });
+    void run(item(1));
+    void run(item(2));
+    await clock.advance(1_000);
+    await controller.update({ ...perMinute(1), per: seconds(5) }).orThrow();
+    // The scope learns of it with the first claim that the new rule allows here,
+    // and then gives no credit for the time before.
+    await clock.advance(8_999);
+    expect(task.started).toEqual([1]);
+    await clock.advance(1);
+    expect(task.started).toEqual([1, 2]);
+  });
+
+  // SP-015
+  it("keeps its old limit in force until it claims under the new one", async () => {
+    const clock = new VirtualClock();
+    const provider = createInMemorySynchronization({ clock });
+    const connect = (limit: number) =>
+      setupThroughput(
+        { limit },
+        clock,
+        new ScriptedScope(provider.scope("api")),
+      );
+    const [idle, busy] = [connect(5), connect(10)];
+    void idle.run(item(0));
+    await settle();
+    await idle.controller.update(perMinute(3)).orThrow();
+    expect(idle.scope.forgotten).toEqual([]);
+    await clock.advance(60_000);
+    for (let id = 1; id < 30; id++) void busy.run(item(id));
+    await settle();
+    expect(busy.task.started).toHaveLength(5);
+
+    void idle.run(item(30));
+    await clock.advance(60_000);
+    expect(busy.task.started.length + idle.task.started.length).toBe(1 + 5 + 3);
   });
 
   it("finishes closing although the scope cannot forget its rule", async () => {

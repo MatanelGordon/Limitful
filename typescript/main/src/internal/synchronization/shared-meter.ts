@@ -1,114 +1,223 @@
 import type { ThroughputRule } from "../../throughput-rule.js";
 import { maxCostOf, ThroughputMeter } from "../throughput/meter.js";
-import { isStricter } from "./strictness.js";
-
-/** Credits taken from a {@link SharedMeter}, as needed to give them back. */
-export type Spend = Readonly<{ at: number; credits: number }>;
+import { RecentMap } from "./recent-map.js";
 
 type VersionedRule = Readonly<{ rule: ThroughputRule; epoch: number }>;
+
+const REMEMBERED_CONTROLLERS = 1_024;
+const REMEMBERED_SPENDS = 1_024;
 
 /**
  * Spends the credits of one shared time limit, or this process's share of it.
  *
- * A share of 1/n is enforced by charging `weight` n for every credit. That
- * divides limits, bursts and quotas alike, without rounding.
+ * Every controller that takes part has a rule, and a start needs the consent of
+ * all of them. Equal rules count as one, so the usual case has a single meter.
  */
 export class SharedMeter {
-  #meter: ThroughputMeter;
+  readonly #weightOf: (limit: number) => number;
+  /** The rules that decide. The last one stays when its controller leaves. */
+  #rules: EnforcedRule[] = [];
   /** The newest rule of every controller that takes part. */
-  readonly #rules = new Map<string, VersionedRule>();
-  /** Another rule may be the strictest one now. */
-  #isStale = false;
-  /** Later than the meter says, for what a weighted charge adds. */
-  #heldUntil = -Infinity;
+  readonly #controllers = new Map<
+    string,
+    Readonly<{ rule: EnforcedRule; epoch: number }>
+  >();
+  /** Controllers that have left. A claim of theirs may still be under way. */
+  readonly #gone = new RecentMap<true>(REMEMBERED_CONTROLLERS);
 
-  constructor(rule: ThroughputRule, now: number) {
-    this.#meter = new ThroughputMeter(rule, now);
+  /**
+   * A share of 1/n is enforced by charging `weightOf(limit)`, which is n, for
+   * every credit. That divides limits, bursts and quotas alike, without rounding.
+   */
+  constructor(weightOf: (limit: number) => number) {
+    this.#weightOf = weightOf;
   }
 
-  get limit(): number {
-    return this.#meter.rule.limit;
+  /**
+   * Learns the rule of a controller, unless a newer one is known. Returns
+   * whether a rule is gone with it.
+   */
+  follow(
+    controllerId: string,
+    { epoch, rule }: VersionedRule,
+    now: number,
+  ): boolean {
+    const known = this.#controllers.get(controllerId);
+    if (known !== undefined && epoch <= known.epoch) return false;
+    const isGone = this.#gone.get(controllerId) ?? false;
+    if (isGone && this.#rules.length > 0) return false;
+    const next =
+      this.#rules.find((it) => isSame(it.meter.rule, rule)) ??
+      this.#begin(rule, known?.rule, now);
+    if (isGone) return false;
+    next.users++;
+    if (known !== undefined) known.rule.users--;
+    this.#controllers.set(controllerId, { rule: next, epoch });
+    const before = this.#rules.length;
+    this.#rules = this.#rules.filter((it) => it.users > 0);
+    return this.#rules.length < before;
   }
 
-  /** Learns the rule of a controller, then enforces the strictest one of all. */
-  follow(controllerId: string, next: VersionedRule, now: number): void {
-    const known = this.#rules.get(controllerId);
-    if (known === undefined || next.epoch > known.epoch) {
-      this.#rules.set(controllerId, next);
-      this.#isStale = true;
-    }
-    if (!this.#isStale) return;
-    this.#isStale = false;
-    const strictest = this.#strictestRule();
-    if (strictest !== undefined && !isSame(strictest, this.#meter.rule)) {
-      this.#meter = this.#meter.replaceRule(strictest, now);
-    }
-  }
-
-  /** Returns whether a looser rule may apply from now on. */
+  /** Ends the part of a controller for good. Returns whether a rule is gone with it. */
   forget(controllerId: string): boolean {
-    const wasKnown = this.#rules.delete(controllerId);
-    this.#isStale ||= wasKnown;
-    return wasKnown;
+    this.#gone.set(controllerId, true);
+    const known = this.#controllers.get(controllerId);
+    if (known === undefined) return false;
+    this.#controllers.delete(controllerId);
+    known.rule.users--;
+    // Without the last rule, the starts that were made would be forgotten.
+    if (known.rule.users > 0 || this.#rules.length === 1) return false;
+    this.#rules = this.#rules.filter((it) => it !== known.rule);
+    return true;
   }
 
-  /** Among equally strict rules, the one in force stays. */
-  #strictestRule(): ThroughputRule | undefined {
-    let strictest: ThroughputRule | undefined;
-    for (const { rule } of this.#rules.values()) {
-      if (
-        strictest === undefined ||
-        isStricter(rule, strictest) ||
-        (!isStricter(strictest, rule) && isSame(rule, this.#meter.rule))
-      ) {
-        strictest = rule;
+  /**
+   * Spends `cost` under every rule if all of them allow it now. Otherwise it
+   * spends nothing and returns when they will.
+   */
+  reserve(key: string, cost: number, now: number): number {
+    const weights = this.#weights();
+    const at = this.#rules.reduce(
+      (latest, rule, index) =>
+        Math.max(latest, rule.eligibleAt(cost, weights[index] ?? 1, now)),
+      -Infinity,
+    );
+    if (at <= now) {
+      for (const [index, rule] of this.#rules.entries()) {
+        rule.spend(key, cost, weights[index] ?? 1, now);
       }
     }
-    return strictest;
+    return at;
+  }
+
+  /** Counts a start that is already decided. It never goes into debt. */
+  record(key: string, cost: number, now: number): void {
+    const weights = this.#weights();
+    for (const [index, rule] of this.#rules.entries()) {
+      rule.record(key, cost, weights[index] ?? 1, now);
+    }
+  }
+
+  refund(key: string): void {
+    for (const rule of this.#rules) rule.refund(key);
+  }
+
+  /** When a new meter would allow nothing that this one does not. */
+  freshAt(now: number): number {
+    return this.#rules.reduce(
+      (latest, rule) => Math.max(latest, rule.freshAt(now)),
+      -Infinity,
+    );
+  }
+
+  /** Worked out before anything changes, because `share` is user code. */
+  #weights(): number[] {
+    return this.#rules.map(({ meter }) => this.#weightOf(meter.rule.limit));
+  }
+
+  /**
+   * Starts to enforce a rule. Earlier starts count under it, and it allows no
+   * more at once than the rule it follows: the previous one of its controller,
+   * or for a new controller the one that allows the least now.
+   */
+  #begin(
+    rule: ThroughputRule,
+    previous: EnforcedRule | undefined,
+    now: number,
+  ): EnforcedRule {
+    let source = previous;
+    if (source === undefined) {
+      for (const it of this.#rules) {
+        if (source === undefined || it.available(now) < source.available(now)) {
+          source = it;
+        }
+      }
+    }
+    const next =
+      source?.continueAs(rule, now, source === previous ? 1 : 0) ??
+      new EnforcedRule(new ThroughputMeter(rule, now));
+    this.#rules.push(next);
+    return next;
+  }
+}
+
+/** Credits taken under one rule, as needed to give them back. */
+type Spend = Readonly<{ at: number; credits: number }>;
+
+/** One rule and what has been spent under it. */
+class EnforcedRule {
+  readonly meter: ThroughputMeter;
+  /** Controllers that have this rule. */
+  users = 0;
+  /** Later than the meter says, for what a weighted charge adds. */
+  #heldUntil: number;
+  readonly #spends: RecentMap<Spend>;
+
+  constructor(
+    meter: ThroughputMeter,
+    heldUntil = -Infinity,
+    spends = new RecentMap<Spend>(REMEMBERED_SPENDS),
+  ) {
+    this.meter = meter;
+    this.#heldUntil = heldUntil;
+    this.#spends = spends;
+  }
+
+  /**
+   * Enforces another rule as if it had been there for every start of this one.
+   * So many users will leave this one for it.
+   */
+  continueAs(rule: ThroughputRule, now: number, leaving: number): EnforcedRule {
+    const meter =
+      this.users > leaving
+        ? this.meter.branch(rule, now)
+        : this.meter.replaceRule(rule, now);
+    return new EnforcedRule(meter, this.#heldUntil, this.#spends.copy());
+  }
+
+  available(now: number): number {
+    const { quota } = this.meter;
+    return Math.min(this.meter.available(now), quota?.balance(now) ?? Infinity);
   }
 
   eligibleAt(cost: number, weight: number, now: number): number {
     const charge = Math.min(cost * weight, this.#mostAtOnce);
-    return Math.max(this.#heldUntil, this.#meter.eligibleAt(charge, now));
+    return Math.max(this.#heldUntil, this.meter.eligibleAt(charge, now));
   }
 
-  spend(cost: number, weight: number, now: number): Spend {
-    const { rule } = this.#meter;
+  spend(key: string, cost: number, weight: number, now: number): void {
+    const { rule } = this.meter;
     const charge = cost * weight;
     const credits = Math.min(charge, this.#mostAtOnce);
-    this.#meter.spend(credits, now);
+    this.meter.spend(credits, now);
     this.#heldUntil = Math.max(
       this.#heldUntil,
       now + (rule.minimumStartSpacing ?? 0) * weight,
       // What does not fit in the limit at once is paid for with time.
       credits < charge ? now + timeToEarn(charge, rule) : -Infinity,
     );
-    return { at: now, credits };
+    this.#spends.set(key, { at: now, credits });
   }
 
-  /** Counts a start that is already decided. It never goes into debt. */
-  record(cost: number, weight: number, now: number): Spend {
-    const meter = this.#meter;
-    const credits = Math.min(
-      cost * weight,
-      meter.available(now),
-      meter.quota?.balance(now) ?? Infinity,
-    );
-    if (credits > 0) meter.spend(credits, now);
-    return { at: now, credits };
+  record(key: string, cost: number, weight: number, now: number): void {
+    const credits = Math.min(cost * weight, this.available(now));
+    if (credits > 0) this.meter.spend(credits, now);
+    this.#spends.set(key, { at: now, credits });
   }
 
-  refund({ at, credits }: Spend): void {
-    if (credits > 0) this.#meter.refund(credits, at);
+  refund(key: string): void {
+    const spend = this.#spends.get(key);
+    if (spend === undefined) return;
+    this.#spends.delete(key);
+    if (spend.credits > 0) this.meter.refund(spend.credits, spend.at);
   }
 
-  /** When a new meter would allow nothing that this one does not. */
   freshAt(now: number): number {
-    return Math.max(this.#heldUntil, this.#meter.freshAt(now));
+    return Math.max(this.#heldUntil, this.meter.freshAt(now));
   }
 
   get #mostAtOnce(): number {
-    const { rule } = this.#meter;
+    const { rule } = this.meter;
     return Math.min(
       maxCostOf(rule),
       rule.quota?.type === "reset" ? rule.quota.credits : Infinity,
@@ -128,15 +237,13 @@ function timeToEarn(
   );
 }
 
-/** Compares plain data. */
+/** Compares plain data. A property that is undefined counts as left out. */
 function isSame(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
-  const left = Object.entries(a);
-  return (
-    left.length === Object.keys(b).length &&
-    left.every(([key, value]) =>
-      isSame(value, (b as Record<string, unknown>)[key]),
-    )
+  const left = a as Readonly<Record<string, unknown>>;
+  const right = b as Readonly<Record<string, unknown>>;
+  return Object.keys({ ...left, ...right }).every((key) =>
+    isSame(left[key], right[key]),
   );
 }
