@@ -27,6 +27,10 @@ import {
   requireQueueFor,
   type Starter,
 } from "./internal/retry/starter.js";
+import {
+  type AbortCallbacks,
+  createAbortCallbacks,
+} from "./internal/shared-signals.js";
 import { requireFunction } from "./internal/validate.js";
 import {
   fail,
@@ -251,6 +255,7 @@ export function withRetry(
     options.onListenerError,
   );
   const createCallId = createIdSource("call");
+  const aborts = createAbortCallbacks();
 
   const run = (
     input: object,
@@ -269,11 +274,12 @@ export function withRetry(
         options: call,
         policy,
         start,
+        aborts,
         cancelsItself: starter.controlled !== undefined,
         hasQueue,
         sleep: (delay, signal) => {
           onRunning?.(false);
-          return sleep(policy.clock, delay, signal);
+          return sleep(policy.clock, delay, signal, aborts);
         },
         onEvent,
       }),
@@ -385,17 +391,22 @@ function sleep(
   clock: RetryPolicy["clock"],
   delay: Duration,
   signal: AbortSignal | undefined,
+  aborts: AbortCallbacks,
 ): Promise<void> {
-  return new Promise((resolve) => {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve, reject) => {
     const timer = clock.setTimer(() => {
-      signal?.removeEventListener("abort", stop);
+      aborts.remove(signal, stop);
       resolve();
     }, delay);
     const stop = (): void => {
-      timer.cancel();
-      resolve();
+      try {
+        timer.cancel();
+        resolve();
+      } catch (cause) {
+        reject(cause);
+      }
     };
-    signal?.addEventListener("abort", stop, { once: true });
-    if (signal?.aborted) stop();
+    aborts.add(signal, stop);
   });
 }

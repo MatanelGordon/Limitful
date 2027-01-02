@@ -25,6 +25,7 @@ import { EventHub } from "../event-hub.js";
 import { createIdSource } from "../identity.js";
 import { runAttempts } from "../retry/engine.js";
 import type { AttemptResult, Starter } from "../retry/starter.js";
+import { createAbortCallbacks } from "../shared-signals.js";
 import type { TimeEntry } from "../time-queue.js";
 import type { ProbeConfig, Timing } from "./options.js";
 import { type Page, watchPage } from "./page.js";
@@ -67,6 +68,7 @@ export class ProbeCore implements Member {
   readonly #schedule: ProbeSchedule;
   readonly #events: EventHub<AnyEvent>;
   readonly #effects = new Effects();
+  readonly #aborts = createAbortCallbacks();
   readonly #createId = createIdSource("refresh");
   readonly #page: Page;
   readonly #closed = deferResult<void, never>();
@@ -336,6 +338,7 @@ export class ProbeCore implements Member {
           : this.#config.singleAttempt,
       // The first attempt has the place for which the refresh was in line.
       start: (_call, attempt) => this.#attempt(round, attempt === 1),
+      aborts: this.#aborts,
       cancelsItself: false,
       sleep: (delay) => this.#sleep(delay, signal),
       onEvent: ({ type, attempt, elapsedMs, error, nextDelay }) => {

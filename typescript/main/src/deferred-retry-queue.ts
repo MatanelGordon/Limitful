@@ -27,7 +27,10 @@ import {
   createStarter,
   requireQueueFor,
 } from "./internal/retry/starter.js";
-import { SharedSignals } from "./internal/shared-signals.js";
+import {
+  createAbortCallbacks,
+  SharedSignals,
+} from "./internal/shared-signals.js";
 import { type TimeEntry, TimeQueue } from "./internal/time-queue.js";
 import { unfinishedWork } from "./internal/unfinished-work.js";
 import {
@@ -246,6 +249,7 @@ export function createDeferredRetryQueue(
   const signals = new SharedSignals<Entry>((cancelled) => {
     for (const entry of cancelled) cancel(entry, "caller");
   });
+  const aborts = createAbortCallbacks();
   const closed = deferResult<void, never>();
   const totals = {
     accepted: 0,
@@ -307,6 +311,7 @@ export function createDeferredRetryQueue(
       input,
       options: { signal },
       policy,
+      aborts,
       cancelsItself: starter.controlled !== undefined,
       hasQueue: starter.controlled?.hasQueue ?? false,
       cancelReason: () => entry.reason,

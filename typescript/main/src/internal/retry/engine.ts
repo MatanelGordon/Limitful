@@ -10,6 +10,7 @@ import {
 import { fail } from "../../result.js";
 import type { RetryContext, RetryEvent } from "../../retry.js";
 import { cancelled, timedOut } from "../outcomes.js";
+import type { AbortCallbacks } from "../shared-signals.js";
 import { leaveRunning } from "../unfinished-work.js";
 import { isAdmissionRefusal, isTerminal, isVerdict } from "./failures.js";
 import type { RetryPolicy } from "./policy.js";
@@ -28,6 +29,8 @@ export type RetriedCall = Readonly<{
     options: CallOptions & Readonly<{ id: string }>,
     attempt: number,
   ) => Promise<AttemptResult>;
+  /** Shared by all calls of one owner, whose calls may share a signal. */
+  aborts: AbortCallbacks;
   /** True if an attempt reports an aborted signal by itself. */
   cancelsItself: boolean;
   /** True if a refusal means that the function never ran. Without a queue it always does. */
@@ -97,7 +100,7 @@ async function repeat(
     );
     const result = call.cancelsItself
       ? await started
-      : await endedOrAborted(started, signal);
+      : await endedOrAborted(started, signal, call.aborts);
     if (result === "aborted") {
       const error = cancelledError("executing");
       leaveRunning(error, started);
@@ -202,6 +205,7 @@ function withReason(
 function endedOrAborted(
   started: Promise<AttemptResult>,
   signal: AbortSignal | undefined,
+  aborts: AbortCallbacks,
 ): Promise<AttemptResult | "aborted"> {
   if (signal === undefined) return started;
   return new Promise((resolve) => {
@@ -209,11 +213,14 @@ function endedOrAborted(
       leaveRunning(signal, started);
       resolve("aborted");
     };
-    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) {
+      stop();
+      return;
+    }
+    aborts.add(signal, stop);
     void started.then((result) => {
-      signal.removeEventListener("abort", stop);
+      aborts.remove(signal, stop);
       resolve(result);
     });
-    if (signal.aborted) stop();
   });
 }

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   createDeferredRetryQueue,
   createRateController,
+  milliseconds,
+  withRetry,
 } from "../src/index.js";
 import { setupBatches } from "./support/batches.js";
 import { countedSignal } from "./support/counted-signal.js";
@@ -224,5 +226,134 @@ describe("one signal for many jobs of a deferred retry queue", () => {
     task.succeedAll();
     await queue.close().orThrow();
     expect(queue.snapshot().totals.cancelled).toBe(4);
+  });
+});
+
+describe("one signal for many retried calls", () => {
+  const SIX = [0, 1, 2, 3, 4, 5].map(item);
+  const failAll = async (task: ManualTask) => {
+    for (const id of task.started.splice(0)) task.fail(id, new Error("boom"));
+    await settle();
+  };
+  const setupRetries = () => {
+    const clock = new VirtualClock();
+    const task = new ManualTask();
+    return { clock, run: withRetry(task.run, { clock }), task };
+  };
+
+  it("has one listener while they run, which leaves with the last call", async () => {
+    const { run, task } = setupRetries();
+    const shared = countedSignal();
+    const results = run.map(SIX, { signal: shared.signal });
+    await settle();
+    expect(shared.added()).toBe(1);
+    for (const { id } of SIX.slice(1)) task.succeed(id);
+    await settle();
+    expect(shared.removed()).toBe(0);
+    task.succeed(0);
+    expect((await Promise.all(results)).every((it) => it.ok)).toBe(true);
+    expect(shared.removed()).toBe(1);
+
+    void run(item(7), { signal: shared.signal });
+    expect(shared.added()).toBe(2);
+  });
+
+  it("has one listener while they wait for the next attempt", async () => {
+    const { clock, run, task } = setupRetries();
+    const shared = countedSignal();
+    const results = run.map(SIX, { signal: shared.signal });
+    await settle();
+    await failAll(task);
+    expect(clock.pendingTimers).toBe(6);
+    expect(shared.added() - shared.removed()).toBe(1);
+    expect(shared.added()).toBeLessThanOrEqual(2);
+    await clock.advance(100);
+    task.succeedAll();
+    expect((await Promise.all(results)).every((it) => it.ok)).toBe(true);
+    expect(shared.removed()).toBe(shared.added());
+  });
+
+  // D-012
+  it("cancels those that run and those that wait", async () => {
+    const { clock, run, task } = setupRetries();
+    const shared = countedSignal();
+    const { signal } = shared;
+    const waiting = run.map(SIX, { signal });
+    await settle();
+    await failAll(task);
+    const running = [run(item(6), { signal }), run(item(7), { signal })];
+    shared.abort.abort();
+    for (const result of await Promise.all([...waiting, ...running])) {
+      expect(result).toMatchObject({
+        error: { type: "cancelled", reason: "caller", stage: "executing" },
+      });
+    }
+    expect(clock.pendingTimers).toBe(0);
+    expect(shared.removedAfterAbort()).toBe(0);
+    await clock.advance(1_000);
+    expect(task.started).toEqual([6, 7]);
+  });
+
+  it("answers all of them although the clock cannot cancel a timer", async () => {
+    const clock = new VirtualClock();
+    const task = new ManualTask();
+    const broken = new Error("no cancel");
+    const cancel = (): void => {
+      throw broken;
+    };
+    const run = withRetry(task.run, {
+      clock: {
+        now: () => clock.now(),
+        setTimer: (callback, delay) => {
+          clock.setTimer(callback, delay);
+          return { cancel };
+        },
+      },
+    });
+    const abort = new AbortController();
+    const results = run.map(SIX, { signal: abort.signal });
+    await settle();
+    await failAll(task);
+    abort.abort();
+    for (const result of await Promise.all(results)) {
+      expect(result).toMatchObject({
+        error: { type: "retry-policy-threw", cause: broken },
+      });
+    }
+  });
+
+  it("has few listeners while the retries of a `map` wait for queue room", async () => {
+    const clock = new VirtualClock();
+    const controller = createRateController({
+      concurrency: 40,
+      maxQueued: 1,
+      clock,
+    });
+    const task = new ManualTask();
+    const run = withRetry(controller.wrap(task.run), {
+      delay: milliseconds(1),
+      clock,
+    });
+    const shared = countedSignal();
+    const items = Array.from({ length: 40 }, (_, id) => item(id));
+    const results = run.map(items, { signal: shared.signal });
+    await settle();
+    const others = new ManualTask();
+    await failAll(task);
+    const blockers = items
+      .concat(item(40))
+      .map((it) => controller.wrap(others.run)(it));
+    await clock.advance(1);
+    expect(task.started).toEqual([]);
+    // One of the controller and one of its `map`.
+    expect(shared.added() - shared.removed()).toBeLessThanOrEqual(2);
+    for (let turn = 0; turn < 10; turn++) {
+      others.succeedAll();
+      task.succeedAll();
+      await settle();
+    }
+    expect((await Promise.all(blockers)).every((it) => it.ok)).toBe(true);
+    expect((await Promise.all(results)).every((it) => it.ok)).toBe(true);
+    expect(shared.removed()).toBe(shared.added());
   });
 });
