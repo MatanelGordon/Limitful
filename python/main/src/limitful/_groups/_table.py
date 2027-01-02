@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Generic, Literal, Protocol, TypeVar, cast
 
-from .._errors import ControllerClosedError, GroupCapacityReachedError, GroupResolutionError
+from .._errors import (
+    ControllerClosedError,
+    GroupCapacityReachedError,
+    GroupResolutionError,
+    describe,
+)
 from .._events import (
     EventHub,
     GroupCapacityReached,
@@ -351,7 +356,7 @@ class GroupTable(Generic[C]):
             return
         # No key in the context: the default handler logs all of it.
         loop.call_exception_handler(
-            {"message": f"closing a group of {self._source!r} failed", "exception": error}
+            {"message": f"closing a group of {describe(self._source)} failed", "exception": error}
         )
 
     # -- reading ------------------------------------------------------------

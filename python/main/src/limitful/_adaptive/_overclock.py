@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from numbers import Real
 
+from .._errors import describe
 from .._options import require_int
 from .._time import duration_seconds
 from ._values import (
@@ -71,7 +72,9 @@ def _judge(pressure: object) -> str | None:
         or not isinstance(pressure, Real)
         or not 0 <= float(pressure) <= 1
     ):
-        raise ValueError(f"safety must return a number from 0 to 1, or None; got {pressure!r:.40}")
+        raise ValueError(
+            f"safety must return a number from 0 to 1, or None; got {describe(pressure):.40}"
+        )
     return "safety-veto" if float(pressure) > _VETO_ABOVE else None
 
 
@@ -82,8 +85,9 @@ class DefaultOverclockPolicy:
     These numbers are provisional v1 defaults, not options. A sample is
     saturated with work queued and at least 0.9 of the limit in use. A `safety`
     reading above 0.8 vetoes. Samples more than 1.5 intervals apart restart the
-    dwell. An overclock ends at the last sample that fits in `max_duration`, so
-    up to one interval early, and `cooldown` counts from when it ended.
+    dwell. An overclock ends at the last sample that fits in `max_duration`: up
+    to one interval early, and over it at most by the lateness of one sample.
+    `cooldown` counts from when it ended.
 
     `safety` returns 0 to 1, or `None` when stale. Any other value, and `None`
     during an overclock, is reported as a policy failure.
@@ -165,7 +169,7 @@ class DefaultOverclockPolicy:
         ended = doubt
         dwell_since = None
         interval = duration_seconds(self.evaluate_every, "evaluate_every")
-        # Ending at the next sample instead would overrun the longest duration.
+        # Waiting for the next sample would pass the longest duration even if it is on time.
         if ended is None and _lasted(at + interval, entered_at, self.max_duration, past=True):
             ended = "max-duration"
         elif ended is None and sample.utilization <= sample.nominal / sample.effective:

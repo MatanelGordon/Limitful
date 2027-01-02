@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Generic, Protocol, TypeVar
 
+from .._errors import describe
 from .._events import OutcomeClass
 from .._options import require_int
 from .._time import duration_seconds
@@ -99,9 +100,11 @@ def nominal_warnings(nominal: int | None, ceiling: int) -> tuple[str, ...]:
     if nominal is None or nominal < ceiling:
         return ()
     if nominal == ceiling:
-        return (f"nominal={nominal} equals the ceiling {ceiling}: there is no room to overclock",)
+        return (
+            f"nominal={describe(nominal)} equals the ceiling {describe(ceiling)}: there is no room to overclock",
+        )
     return (
-        f"nominal={nominal} is above the ceiling {ceiling}: the ceiling holds, "
+        f"nominal={describe(nominal)} is above the ceiling {describe(ceiling)}: the ceiling holds, "
         "and there is no room to overclock",
     )
 

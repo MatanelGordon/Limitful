@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -182,7 +183,7 @@ async def test_a_raising_listener_is_isolated(loop_errors: list[dict[str, Any]])
 
     assert seen == [event, event]
     assert [context["exception"] for context in loop_errors] == [failure, failure]
-    assert loop_errors[0]["event"] is event
+    assert loop_errors[0]["event"] == "StateChanged"
     assert loop_errors[0]["listener"] is broken
 
 
@@ -398,3 +399,112 @@ def test_an_empty_batch_and_no_listeners_do_nothing() -> None:
     hub.emit_all([])
 
     assert seen == []
+
+
+# A dynamic group key is the caller's secret, and no library message may carry it.
+async def test_the_logged_report_of_a_raising_listener_carries_no_event_field(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    asyncio.get_running_loop().set_exception_handler(None)  # asyncio's own, which logs
+    hub = EventHub()
+
+    def broken(_event: LimitfulEvent) -> None:
+        raise RuntimeError("policy bug")
+
+    hub.subscribe(broken)
+    event = GroupCreated("tenants", 987654.125, "sk-live-SECRET", 31337)
+
+    hub.emit(event)
+
+    for shown in ("GroupCreated", "'tenants'", "broken", "policy bug"):
+        assert shown in caplog.text
+    for hidden in ("sk-live-SECRET", "987654.125", "occurred_at", "group=", "active_groups"):
+        assert hidden not in caplog.text
+
+
+class _RefusesRepr(str):
+    def __repr__(self) -> str:
+        raise RuntimeError("hostile")
+
+
+async def test_a_listener_report_survives_a_hostile_source(
+    loop_errors: list[dict[str, Any]],
+) -> None:
+    hub = EventHub()
+
+    def broken(_event: LimitfulEvent) -> None:
+        raise KeyError("x")
+
+    hub.subscribe(broken)
+
+    hub.emit(_state(_RefusesRepr("s")))
+
+    assert "source _RefusesRepr" in loop_errors[0]["message"]
+
+
+def _one(hub: EventHub, event: LimitfulEvent) -> None:
+    hub.emit(event)
+
+
+def _batch_of_one(hub: EventHub, event: LimitfulEvent) -> None:
+    hub.emit_all((event,))
+
+
+def _every_reentrant_case(emit: Callable[[EventHub, LimitfulEvent], None]) -> list[str]:
+    hub = EventHub()
+    log: list[str] = []
+    subscriptions: list[Subscription] = []
+    emit(hub, _state("unheard"))
+
+    def late(event: LimitfulEvent) -> None:
+        log.append(f"late:{event.source}")
+
+    def first(event: LimitfulEvent) -> None:
+        log.append(f"first:{event.source}")
+        if event.source == "one":
+            emit(hub, _state("nested"))
+            hub.subscribe(late)
+            subscriptions[0]()  # "second" must not hear "one" any more
+            emit(hub, _state("after-joining"))
+        elif event.source == "nested":
+            emit(hub, _state("nested-twice"))
+        elif event.source == "fails":
+            emit(hub, _state("from-a-failing-listener"))
+            raise ValueError("listener")
+        elif event.source == "stop":
+            emit(hub, _state("left-queued"))
+            raise KeyboardInterrupt
+
+    hub.subscribe(first)
+    subscriptions.append(hub.subscribe(lambda event: log.append(f"second:{event.source}")))
+    emit(hub, _state("one"))
+    emit(hub, _state("fails"))
+    with pytest.raises(KeyboardInterrupt):
+        emit(hub, _state("stop"))
+    emit(hub, _state("next"))
+    return log
+
+
+def test_emit_delivers_exactly_as_a_batch_of_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sys.excepthook", lambda _type, _error, _traceback: None)
+
+    one, batch = _every_reentrant_case(_one), _every_reentrant_case(_batch_of_one)
+
+    assert one == batch
+    assert one == [
+        "first:one",
+        "first:nested",
+        "first:after-joining",
+        "late:after-joining",
+        "first:nested-twice",
+        "late:nested-twice",
+        "first:fails",
+        "late:fails",
+        "first:from-a-failing-listener",
+        "late:from-a-failing-listener",
+        "first:stop",
+        "first:left-queued",
+        "late:left-queued",
+        "first:next",
+        "late:next",
+    ]

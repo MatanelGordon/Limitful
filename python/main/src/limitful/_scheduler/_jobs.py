@@ -6,7 +6,7 @@ from collections.abc import Callable
 from enum import Enum, auto
 from typing import Protocol
 
-from .._errors import LimitfulError
+from .._errors import LimitfulError, describe
 from .._outcomes import mark_job_failure, outcome_copy
 from ._gates import Gate
 from ._timers import TimerHandle
@@ -139,7 +139,9 @@ class Job:
 
     def move(self, state: JobState) -> None:
         if state not in _TRANSITIONS[self.state]:
-            raise RuntimeError(f"job {self.id!r} cannot go from {self.state.name} to {state.name}")
+            raise RuntimeError(
+                f"job {describe(self.id)} cannot go from {self.state.name} to {state.name}"
+            )
         self.state = state
 
     def stop_timer(self) -> None:
