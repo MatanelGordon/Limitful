@@ -10,6 +10,10 @@ pub enum CancelStage {
     /// In the queue. The work never started.
     Queued,
     /// Running. The work future was dropped and is never polled again.
+    ///
+    /// From [`Retry`](crate::Retry) it is about the whole operation: some attempt
+    /// may have run, also when the cancellation came during a wait or while a
+    /// later attempt was queued.
     Executing,
 }
 
@@ -87,10 +91,12 @@ pub enum Error<E> {
         /// The batch function's error.
         error: Arc<E>,
     },
-    /// Retrying ended after these failed attempts: no attempt was left, or
-    /// [`Retry`](crate::Retry) declined to repeat the last failure.
+    /// Retrying ended after these failures: no attempt was left,
+    /// [`Retry`](crate::Retry) declined to repeat the last one, or a refusal or a
+    /// deadline ended it after an attempt may have run.
     RetryExhausted {
-        /// One error per attempt, oldest first.
+        /// One error per attempt, oldest first. A deadline that ended retrying
+        /// between two attempts is one more at the end.
         errors: Vec<Error<E>>,
     },
     /// Your work returned an error.
@@ -106,6 +112,11 @@ impl<E> Error<E> {
     ///
     /// A job that timed out or was cancelled while waiting also never started,
     /// but it is not a rejection.
+    ///
+    /// This is about one job. The result of a retried operation is a rejection
+    /// only if no attempt started: once one may have run,
+    /// [`Retry`](crate::Retry) returns [`RetryExhausted`](Self::RetryExhausted)
+    /// or [`Cancelled`](Self::Cancelled) instead, and neither is one.
     #[must_use]
     pub fn is_rejection(&self) -> bool {
         match self {
