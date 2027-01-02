@@ -4,8 +4,9 @@ Run from `rust/` (for example with the repository's `get-the-job-done` checker a
 `CARGO` may name a wrapper script; it defaults to `cargo`. Lints and rustdoc use 1.101.0, the stable
 toolchain CI had when these gates were written; the MSRV of `limitful` is 1.86.
 
-Last run: 2027-01-02 on Linux, commit `060f572`, every CHECK line as written (`cargo2.sh` as `CARGO`): all 14 pass.
-Line coverage was 94.5% when last measured (`b1556d8`).
+Last run: 2027-01-02 on Linux. At `060f572` every CHECK line passed as written. After the inline event delivery
+(D-268), at `4140c71`: fmt, clippy, tests, rustdoc, MSRV, publish dry run (these in their workspace-wide form),
+coverage (94.5% of lines) and the source checks pass again.
 
 - [x] Formatting is clean
       CHECK: cargo +1.101.0 fmt --all --check
