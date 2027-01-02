@@ -6,15 +6,9 @@ import (
 	"time"
 )
 
-const (
-	// heartbeatEvery and staleAfter only matter between instances that share
-	// one InMemorySynchronization through Join.
-	heartbeatEvery = 10 * time.Second
-	staleAfter     = 45 * time.Second
-	// firstSweep is how many scopes, or groups of one scope, may exist before
-	// unused ones are looked for.
-	firstSweep = 64
-)
+// firstSweep is how many scopes, or groups of one scope, may exist before unused
+// ones are looked for.
+const firstSweep = 64
 
 // InMemorySynchronization shares limits by name inside one process. It is a
 // rehearsal of a shared backend, and the part that providers build on to
@@ -25,15 +19,9 @@ const (
 // rehearse several replicas, let further instances [InMemorySynchronization.Join].
 type InMemorySynchronization struct {
 	shared *sharedStore
-	clock  Clock // schedules this instance's own heartbeat
 	events *EventSource
 	done   chan struct{}
-
-	// Guarded by the lock of shared.
-	closed   bool
-	seen     time.Time // the last sign of life, on the shared clock
-	stopBeat func() bool
-	lost     []lostClaim // claims taken away when others thought it dead
+	closed bool // guarded by the lock of shared
 }
 
 var _ SynchronizationProvider = (*InMemorySynchronization)(nil)
@@ -41,18 +29,12 @@ var _ SynchronizationProvider = (*InMemorySynchronization)(nil)
 // sharedStore is what the instances have in common. One lock makes every claim
 // indivisible.
 type sharedStore struct {
-	clock Clock // the one clock that limits and leases go by
+	clock Clock
 
 	mu      sync.Mutex
 	members map[*InMemorySynchronization]struct{}
 	scopes  map[string]*sharedScope
 	sweepAt int
-}
-
-type lostClaim struct {
-	scope string
-	id    string
-	claim SynchronizationClaim
 }
 
 // NewInMemorySynchronization returns a provider with one live instance. The
@@ -70,48 +52,32 @@ func NewInMemorySynchronization(options ...SynchronizationOption) (*InMemorySync
 		scopes:  make(map[string]*sharedScope),
 		sweepAt: firstSweep,
 	}
-	p := newInstance(shared, c.clock)
-	shared.members[p] = struct{}{}
-	return p, nil
+	return shared.join(), nil
 }
 
-func newInstance(shared *sharedStore, clock Clock) *InMemorySynchronization {
-	return &InMemorySynchronization{
-		shared: shared,
-		clock:  clock,
-		events: NewEventSource(nextID("in-memory"), clock),
+// join adds an instance. The lock is held unless nobody else has the store yet.
+func (s *sharedStore) join() *InMemorySynchronization {
+	p := &InMemorySynchronization{
+		shared: s,
+		events: NewEventSource(nextID("in-memory"), s.clock),
 		done:   make(chan struct{}),
-		seen:   shared.clock.Now(),
 	}
+	s.members[p] = struct{}{}
+	return p
 }
 
 // Join returns the provider of one more instance with the same limits, as a
-// second replica would have. Close it by itself.
+// second replica would have. It is live until it is closed, by itself.
 //
-// While there are several, each instance renews its membership every 10 seconds
-// and removes the ones that have not done so for 45 seconds, together with
-// their claims. [WithClock] gives the new instance a clock of its own for that.
-// An instance whose clock stands still is therefore a replica that hangs.
-//
-// The error matches [ErrInvalidConfig] when an option has an invalid value and
-// [ErrClosed] when this provider is closed.
-func (p *InMemorySynchronization) Join(options ...SynchronizationOption) (*InMemorySynchronization, error) {
-	c, err := resolve(options, SynchronizationOption.synchronizationOption)
-	if err != nil {
-		return nil, err
-	}
-	if !c.has("WithClock") {
-		c.clock = p.clock
-	}
+// The error matches [ErrClosed] when this provider is closed.
+func (p *InMemorySynchronization) Join() (*InMemorySynchronization, error) {
 	s := p.shared
 	s.mu.Lock()
 	if p.closed {
 		s.mu.Unlock()
 		return nil, &Error{Kind: ErrClosed}
 	}
-	joined := newInstance(s, c.clock)
-	s.members[joined] = struct{}{}
-	s.beat()
+	joined := s.join()
 	changed := s.everyWatcher()
 	s.mu.Unlock()
 	callAll(changed)
@@ -123,8 +89,8 @@ func (p *InMemorySynchronization) Scope(name string) SynchronizationScope {
 	return &InMemoryScope{provider: p, name: name}
 }
 
-// Capabilities declares everything: one lock and one clock are behind all
-// claims.
+// Capabilities declares everything. One lock and one clock are behind all
+// claims, and no claim outlives its owner, because both are in one process.
 func (p *InMemorySynchronization) Capabilities() Capabilities {
 	return Capabilities{
 		Mode:       "in-memory",
@@ -136,12 +102,12 @@ func (p *InMemorySynchronization) Capabilities() Capabilities {
 }
 
 // Snapshot returns the number of live instances. Limits are never divided:
-// every claim is checked against the whole limit. After Close it is degraded,
-// because nothing is shared any more.
+// every claim is checked against the whole limit. There is no backend to lose,
+// so it is never degraded.
 func (p *InMemorySynchronization) Snapshot() ProviderSnapshot {
 	p.shared.mu.Lock()
 	defer p.shared.mu.Unlock()
-	return ProviderSnapshot{LiveInstances: len(p.shared.members), LimitDivisor: 1, Degraded: p.closed}
+	return ProviderSnapshot{LiveInstances: len(p.shared.members), LimitDivisor: 1}
 }
 
 // Subscribe returns a stream that ends with Close. There is no backend to
@@ -160,89 +126,22 @@ func (p *InMemorySynchronization) Close() {
 		<-p.done
 		return
 	}
-	p.closed, p.lost = true, nil
+	p.closed = true
 	delete(s.members, p)
 	for _, scope := range s.scopes {
 		scope.evict(p)
 	}
-	if p.stopBeat != nil {
-		p.stopBeat()
-		p.stopBeat = nil
-	}
 	changed := s.everyWatcher()
 	s.mu.Unlock()
-	callAll(changed)
-	p.events.Close()
+	// Before the watchers, because one of them may call Close.
 	close(p.done)
+	defer p.events.Close()
+	callAll(changed)
 }
 
 // Done returns a channel that is closed when [InMemorySynchronization.Close]
-// has finished.
+// has given everything back.
 func (p *InMemorySynchronization) Done() <-chan struct{} { return p.done }
-
-// beat arms the heartbeat of every instance that has none. A single instance
-// needs none: nobody is there to miss it. The lock is held.
-func (s *sharedStore) beat() {
-	if len(s.members) < 2 {
-		return
-	}
-	for p := range s.members {
-		if p.stopBeat == nil {
-			p.stopBeat = p.clock.AfterFunc(heartbeatEvery, p.heartbeat)
-		}
-	}
-}
-
-// heartbeat renews the membership and removes the instances that have stopped
-// doing so. Every instance does this, so that no single one is responsible.
-func (p *InMemorySynchronization) heartbeat() {
-	s := p.shared
-	s.mu.Lock()
-	if p.closed {
-		s.mu.Unlock()
-		return
-	}
-	p.stopBeat = nil
-	now := s.clock.Now()
-	membership := p.live(now)
-	for peer := range s.members {
-		if now.Sub(peer.seen) <= staleAfter {
-			continue
-		}
-		delete(s.members, peer)
-		for name, scope := range s.scopes {
-			for _, claim := range scope.evict(peer) {
-				peer.lost = append(peer.lost, lostClaim{scope: name, id: claim.ID, claim: claim})
-			}
-		}
-		membership = true
-	}
-	s.beat()
-	var changed []func()
-	if membership {
-		changed = s.everyWatcher()
-	}
-	s.mu.Unlock()
-	callAll(changed)
-}
-
-// live notes a sign of life of p. An instance that had been removed joins
-// again, and the jobs it still runs count again, before it can get anything
-// new. It reports whether that happened. The lock is held.
-func (p *InMemorySynchronization) live(now time.Time) bool {
-	p.seen = now
-	s := p.shared
-	if _, member := s.members[p]; member {
-		return false
-	}
-	s.members[p] = struct{}{}
-	for _, lost := range p.lost {
-		s.scope(lost.scope).adopt(claimKey{p, lost.id}, lost.claim, 1, now)
-	}
-	p.lost = nil
-	s.beat()
-	return true
-}
 
 // scope returns the state behind a name, creating it if needed. The lock is
 // held.
@@ -264,17 +163,20 @@ func (s *sharedStore) scope(name string) *sharedScope {
 	return scope
 }
 
-func (s *sharedStore) everyWatcher() []func() {
-	var changed []func()
+func (s *sharedStore) everyWatcher() []*watcher {
+	var changed []*watcher
 	for _, scope := range s.scopes {
 		changed = append(changed, scope.signal()...)
 	}
 	return changed
 }
 
-func callAll(functions []func()) {
-	for _, fn := range functions {
-		fn()
+// callAll tells the watchers that are still registered. No lock is held.
+func callAll(watchers []*watcher) {
+	for _, w := range watchers {
+		if !w.stopped.Load() {
+			w.changed()
+		}
 	}
 }
 
@@ -322,8 +224,9 @@ func (s *InMemoryScope) ClaimPart(ctx context.Context, claim SynchronizationClai
 		return ClaimDecision{}, err
 	}
 	var decision ClaimDecision
-	err := s.enter(func(scope *sharedScope, now time.Time) {
-		decision = scope.claim(claimKey{s.provider, claim.ID}, claim, divisor, now)
+	err := s.enter(func(scope *sharedScope, now time.Time) (changed []*watcher) {
+		decision, changed = scope.claim(claimKey{s.provider, claim.ID}, claim, divisor, now)
+		return changed
 	})
 	return decision, err
 }
@@ -340,8 +243,8 @@ func (s *InMemoryScope) Adopt(claim SynchronizationClaim, divisor int) error {
 	if err := s.check(claim, divisor); err != nil {
 		return err
 	}
-	return s.enter(func(scope *sharedScope, now time.Time) {
-		scope.adopt(claimKey{s.provider, claim.ID}, claim, divisor, now)
+	return s.enter(func(scope *sharedScope, now time.Time) []*watcher {
+		return scope.adopt(claimKey{s.provider, claim.ID}, claim, divisor, now)
 	})
 }
 
@@ -355,21 +258,16 @@ func (s *InMemoryScope) check(claim SynchronizationClaim, divisor int) error {
 	return claim.Validate()
 }
 
-// enter runs decide under the lock, for a live instance.
-func (s *InMemoryScope) enter(decide func(*sharedScope, time.Time)) error {
+// enter runs decide under the lock of an open instance, and then tells the
+// watchers that decide returns.
+func (s *InMemoryScope) enter(decide func(*sharedScope, time.Time) []*watcher) error {
 	shared := s.provider.shared
 	shared.mu.Lock()
 	if s.provider.closed {
 		shared.mu.Unlock()
 		return &Error{Kind: ErrClosed}
 	}
-	now := shared.clock.Now()
-	rejoined := s.provider.live(now)
-	decide(shared.scope(s.name), now)
-	var changed []func()
-	if rejoined {
-		changed = shared.everyWatcher()
-	}
+	changed := decide(shared.scope(s.name), shared.clock.Now())
 	shared.mu.Unlock()
 	callAll(changed)
 	return nil
@@ -382,7 +280,8 @@ func (s *InMemoryScope) Release(_ context.Context, grant GrantedClaim) error {
 }
 
 // Withdraw gives back the slot and the credits of a job that never started. It
-// never fails, and works after ctx has ended.
+// never fails, and works after ctx has ended. The scope remembers what the last
+// 1024 granted rate claims have spent. The credits of an older one stay spent.
 func (s *InMemoryScope) Withdraw(_ context.Context, grant GrantedClaim) error {
 	s.giveBack(grant.Claim.ID, true)
 	return nil
@@ -391,13 +290,7 @@ func (s *InMemoryScope) Withdraw(_ context.Context, grant GrantedClaim) error {
 func (s *InMemoryScope) giveBack(id string, unused bool) {
 	p := s.provider
 	p.shared.mu.Lock()
-	for i, lost := range p.lost {
-		if lost.scope == s.name && lost.id == id {
-			p.lost = append(p.lost[:i], p.lost[i+1:]...)
-			break
-		}
-	}
-	var changed []func()
+	var changed []*watcher
 	if scope := p.shared.scopes[s.name]; scope != nil {
 		changed = scope.giveBack(claimKey{p, id}, unused, p.shared.clock.Now())
 	}
@@ -405,8 +298,8 @@ func (s *InMemoryScope) giveBack(id string, unused bool) {
 	callAll(changed)
 }
 
-// Notify calls changed when a claim is given back after another was denied,
-// and when an instance joins, leaves or is removed.
+// Notify calls changed when a claim is given back or a newer configuration
+// arrives after another claim was denied, and when an instance joins or leaves.
 func (s *InMemoryScope) Notify(changed func()) (stop func()) {
 	shared := s.provider.shared
 	shared.mu.Lock()
@@ -415,6 +308,7 @@ func (s *InMemoryScope) Notify(changed func()) (stop func()) {
 	w := &watcher{changed: changed}
 	scope.watchers = append(scope.watchers, w)
 	return func() {
+		w.stopped.Store(true)
 		shared.mu.Lock()
 		defer shared.mu.Unlock()
 		scope.unwatch(w)

@@ -22,8 +22,9 @@ type Subject struct {
 	Advance func(d time.Duration)
 
 	// Join returns one more live instance on the same backend, once Provider
-	// knows of it. The test closes it. Without Join, the cases with several
-	// instances are skipped.
+	// knows of it. While an Outage lasts, it returns an instance that has not
+	// reached the backend yet. The test closes it. Without Join, the cases with
+	// several instances are skipped.
 	Join func() limitful.SynchronizationProvider
 	// Crash makes an instance returned by Join stop without leaving, and
 	// returns once the time has passed after which Provider must have removed
@@ -66,6 +67,7 @@ var cases = []struct {
 	{"refuses what it can never grant", refusesTheImpossible},
 	{"releases exactly one claim", releasesExactlyOneClaim},
 	{"wakes or names a time after a denial", wakesAfterADenial},
+	{"ends notifications", endsNotifications},
 	{"separates scopes", separatesScopes},
 	{"checks group and ceiling together", checksGroupAndCeilingTogether},
 	{"meters a rate", metersARate},
@@ -79,6 +81,8 @@ var cases = []struct {
 	{"gives back the claims of a closed instance", freesAClosedInstance},
 	{"gives back the claims of a dead instance", freesADeadInstance},
 	{"goes on with a part during an outage", goesOnDuringAnOutage},
+	{"takes no larger part during an outage", keepsItsPartDuringAnOutage},
+	{"starts during an outage", startsDuringAnOutage},
 }
 
 // world is a subject with shorthands for the cases.
@@ -87,6 +91,14 @@ type world struct {
 	t *testing.T
 }
 
+// period is that of every rate. A subject on real time has to wait for it a few
+// times, and must not take as long between two claims.
+const period = 4 * time.Second
+
+// patience is how long the test waits in real time for what a provider does in
+// the background.
+const patience = 10 * time.Second
+
 var lastID atomic.Uint64
 
 // slot returns a new concurrency claim.
@@ -94,10 +106,10 @@ func slot(limit int) limitful.SynchronizationClaim {
 	return limitful.SynchronizationClaim{ID: strconv.FormatUint(lastID.Add(1), 10), Limit: limit, Cost: 1}
 }
 
-// credits returns a new claim on a rate per minute.
+// credits returns a new claim on a rate per period.
 func credits(cost, limit int) limitful.SynchronizationClaim {
 	claim := slot(limit)
-	claim.Cost, claim.Per, claim.Strategy = cost, time.Minute, limitful.SlidingWindow()
+	claim.Cost, claim.Per, claim.Strategy = cost, period, limitful.SlidingWindow()
 	return claim
 }
 
@@ -182,12 +194,37 @@ func (w *world) watch(scope limitful.SynchronizationScope) <-chan struct{} {
 	return notified
 }
 
-// await waits for a notification. Backends may need real time to deliver one.
+// await waits for a notification.
 func (w *world) await(notified <-chan struct{}) {
 	w.t.Helper()
 	select {
 	case <-notified:
-	case <-time.After(10 * time.Second):
+	case <-time.After(patience):
 		w.t.Fatal("no notification")
 	}
+}
+
+// expect waits for events of these kinds, and passes over failures, which a
+// provider may report at any time.
+func (w *world) expect(stream *limitful.Subscription, kinds ...limitful.EventKind) {
+	w.t.Helper()
+	for _, want := range kinds {
+		e, ok := w.event(stream)
+		for ok && e.Kind == limitful.Failed {
+			e, ok = w.event(stream)
+		}
+		if !ok || e.Kind != want {
+			w.t.Fatalf("got the event %v (stream open: %v), want %v", e.Kind, ok, want)
+		}
+	}
+}
+
+func (w *world) event(stream *limitful.Subscription) (e limitful.Event, ok bool) {
+	w.t.Helper()
+	select {
+	case e, ok = <-stream.Events:
+	case <-time.After(patience):
+		w.t.Fatal("no event, and the stream has not ended")
+	}
+	return e, ok
 }

@@ -290,7 +290,8 @@ func TestHealthOfTheScopeIsAnnounced(t *testing.T) {
 	})
 }
 
-// A denied job asks again after the time the scope names, or when the scope
+// SP-027: no job starts before the scope has let it, and a denied one stays queued.
+// It asks again after the time the scope names, or when the scope
 // says so, and a notification that overtakes the denial is not lost.
 func TestDeniedJobAsksAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
