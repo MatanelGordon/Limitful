@@ -62,7 +62,7 @@ export class Lane {
   /** The ones a scope is deciding on. They have a slot already, so the limit bounds them. */
   claiming = 0;
   #inFlight = 0;
-  /** Starts of this lane since its oldest job last had its turn. */
+  /** Starts by priority since the oldest job had its turn. Negative after a turn that came early. */
   startsSinceFair = 0;
   readonly #bands: (JobList | undefined)[] = Array.from({ length: BANDS });
 

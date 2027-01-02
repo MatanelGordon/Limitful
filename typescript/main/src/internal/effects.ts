@@ -12,15 +12,18 @@ export class Effects {
     this.#pending.push(effect);
   }
 
-  /** Runs a state change. No effect runs before the outermost change has returned. */
+  /**
+   * Runs a state change. No effect runs before the outermost change has
+   * returned. What a change committed before it threw still runs.
+   */
   change(apply: () => void): void {
     this.#changes++;
     try {
       apply();
     } finally {
       this.#changes--;
+      this.flush();
     }
-    this.flush();
   }
 
   /** Runs all effects, also after one that throws, which only a broken clock makes it do. */

@@ -5,8 +5,8 @@ import type { Lane } from "../lane.js";
 import type { Scheduler } from "../scheduler.js";
 import type { GateTrial } from "../start-order.js";
 
-/** Every eighth slot goes to the group with the oldest job, so none starves. */
-const FAIR_TURN_INTERVAL = 8;
+/** So many slots go by priority before one goes to the group with the oldest job. */
+const TURNS_BY_PRIORITY = 7;
 
 /** A group in line for a slot, ranked by one of its queued jobs. */
 type Candidate = HeapEntry & {
@@ -32,6 +32,7 @@ export class GlobalLimit {
   #running = 0;
   /** The group that may take a slot now. */
   #turn: Member | undefined;
+  /** Turns by priority since the last fair one. A start that did not happen is taken back. */
   #turnsSinceFair = 0;
   #scheduled = false;
 
@@ -42,6 +43,10 @@ export class GlobalLimit {
   /** Whether a new job may start without overtaking a queued one. */
   get isOpen(): boolean {
     return this.#hasSlot && this.#byAge.size === 0;
+  }
+
+  get #isFairTurn(): boolean {
+    return this.#turnsSinceFair >= TURNS_BY_PRIORITY;
   }
 
   get #hasSlot(): boolean {
@@ -68,15 +73,19 @@ export class GlobalLimit {
     this.#byAge.remove(member.oldest);
   }
 
-  take(member: Member): void {
+  /** Returns how this changed the count of turns, for `undo`. */
+  take(member: Member): number {
     this.#running++;
-    if (this.#turn !== member) return;
+    if (this.#turn !== member) return 0;
     this.#turn = undefined;
-    this.#turnsSinceFair = (this.#turnsSinceFair + 1) % FAIR_TURN_INTERVAL;
+    const step = this.#isFairTurn ? -TURNS_BY_PRIORITY : 1;
+    this.#turnsSinceFair += step;
+    return step;
   }
 
   /** A start that did not happen, because a synchronization scope took its time and said no. */
-  undo(member: Member): void {
+  undo(member: Member, step: number): void {
+    this.#turnsSinceFair -= step;
     // A slow scope held a slot for nothing, so everyone who waits by now goes first.
     member.notBefore = nextSequence();
     this.giveBack(member);
@@ -105,10 +114,7 @@ export class GlobalLimit {
 
   /** The next group in line. Jobs may have left since it was ranked. */
   #next(): Member | undefined {
-    const line =
-      this.#turnsSinceFair + 1 >= FAIR_TURN_INTERVAL
-        ? this.#byAge
-        : this.#byPriority;
+    const line = this.#isFairTurn ? this.#byAge : this.#byPriority;
     for (;;) {
       const first = line.first;
       if (first === undefined) return undefined;
@@ -163,6 +169,8 @@ export class Member implements Gate {
   #scheduler: Scheduler | undefined;
   /** The place in line after a denial, which even older jobs of this group do not get ahead of. */
   notBefore = 0;
+  /** What each start that is not certain yet did to the count of turns. */
+  readonly #unconfirmed: { readonly at: number; readonly step: number }[] = [];
 
   constructor(limit: GlobalLimit, policy: Gate) {
     this.#limit = limit;
@@ -217,17 +225,25 @@ export class Member implements Gate {
 
   reserve(lane: number, cost: number, now: number): void {
     this.#policy.reserve(lane, cost, now);
-    this.#limit.take(this);
+    this.#unconfirmed.push({ at: now, step: this.#limit.take(this) });
   }
 
   confirm(lane: number, cost: number, reservedAt: number): void {
     this.#policy.confirm(lane, cost, reservedAt);
+    this.#stepAt(reservedAt);
     this.notBefore = 0;
   }
 
   rollback(lane: number, cost: number, reservedAt: number): void {
     this.#policy.rollback(lane, cost, reservedAt);
-    this.#limit.undo(this);
+    this.#limit.undo(this, this.#stepAt(reservedAt));
+  }
+
+  /** Forgets a start that is decided. Answers mostly come in the order of the claims. */
+  #stepAt(reservedAt: number): number {
+    const index = this.#unconfirmed.findIndex(({ at }) => at === reservedAt);
+    const [start] = index < 0 ? [] : this.#unconfirmed.splice(index, 1);
+    return start?.step ?? 0;
   }
 
   release(lane: number, cost: number): void {
