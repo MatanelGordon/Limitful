@@ -92,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
                 fetched += 1;
                 println!("page {page}: {} bytes", body.len());
             }
-            Err(Error::RetryExhausted { errors }) => {
+            Err(Error::RetryExhausted { errors, .. }) => {
                 failed.push((page, format!("gave up after {} attempts", errors.len())));
             }
             Err(error) => failed.push((page, error.to_string())),

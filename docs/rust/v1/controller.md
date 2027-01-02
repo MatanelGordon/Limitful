@@ -574,7 +574,7 @@ impl Crm {
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
-| `RetryExhausted { errors }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, a failure that `Retry` declined to repeat followed earlier failures, or a refusal or a deadline ended it after an attempt may have run | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
+| `RetryExhausted { errors, ended_by }` | Only from [`Retry`](./retry-decorator.md): no attempt was left, a failure that `Retry` declined to repeat followed earlier failures, or a refusal or a deadline ended it after an attempt may have run (`ended_by`) | Inspect `errors` — every attempt may have been refused | `false` | No: the policy already did |
 | `Task(E)` | Your future returned `Err(E)` | Yes | `false` | Your call: classify `E` |
 
 `is_rejection()` is `true` exactly for the variants the controller refused at
@@ -582,22 +582,28 @@ admission — the job was never queued — which are also the reasons a
 `JobRejected` event carries. A job that timed out or was cancelled while
 waiting also never started, but it is not a rejection.
 
-`RetryExhausted { errors }` keeps every attempt's error, oldest first, so you
-can tell "the service failed three times" from "we never got a slot":
+`RetryExhausted { errors, ended_by }` keeps every attempt's error, oldest
+first, one per attempt, so you can tell "the service failed three times" from
+"we never got a slot". A deadline or a closed controller that ended retrying
+early is not an attempt: it is in `ended_by`.
 
 ```rust
 use limitful::Error;
 
 pub fn describe(error: &Error<PaymentError>) -> String {
     match error {
-        Error::RetryExhausted { errors } => {
+        Error::RetryExhausted { errors, ended_by } => {
             let started = errors
                 .iter()
                 .filter(|e| matches!(e, Error::Task(_)))
                 .count();
             let refused = errors.iter().filter(|e| e.is_rejection()).count();
+            let ending = match ended_by {
+                Some(ending) => format!("; then: {ending}"),
+                None => String::new(),
+            };
             format!(
-                "{} attempts: {started} reached the gateway, {refused} were refused at admission",
+                "{} attempts: {started} reached the gateway, {refused} were refused at admission{ending}",
                 errors.len()
             )
         }

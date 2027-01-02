@@ -81,6 +81,7 @@ fn every_category_can_be_told_apart() {
         (
             Error::RetryExhausted {
                 errors: vec![Error::QueueFull],
+                ended_by: None,
             },
             false,
         ),
@@ -168,6 +169,11 @@ fn flatten_keeps_the_cause_of_a_shared_batch_error() {
         },
         Error::RetryExhausted {
             errors: vec![Error::QueueFull, Error::Closed],
+            ended_by: None,
+        },
+        Error::RetryExhausted {
+            errors: vec![Error::QueueFull],
+            ended_by: Some(Box::new(Error::DeadlineUnreachable)),
         },
     ];
     for cause in kept {

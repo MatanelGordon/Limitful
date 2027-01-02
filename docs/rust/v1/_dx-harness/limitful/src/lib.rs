@@ -140,7 +140,7 @@ pub enum Error<E> {
     InvalidGroupConfiguration { group: String, reason: String },
     /// Accumulators only: the whole batch failed; every caller in it gets the same error.
     BatchFailed { batch_id: String, error: Arc<E> },
-    RetryExhausted { errors: Vec<Error<E>> },
+    RetryExhausted { errors: Vec<Error<E>>, ended_by: Option<Box<Error<E>>> },
     Task(E),
 }
 impl<E> Error<E> {

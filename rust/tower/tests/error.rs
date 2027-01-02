@@ -100,11 +100,15 @@ fn its_source_is_the_inner_service_s_error() {
     // The last attempt is the cause, as it is for `limitful::Error` itself.
     let exhausted = Error::RetryExhausted {
         errors: vec![task("first"), task("last")],
+        ended_by: None,
     };
     assert_eq!(
         cause(&ControllerError::from(exhausted)),
         Some(&GeoError("last"))
     );
-    let nothing_tried = Error::RetryExhausted { errors: Vec::new() };
+    let nothing_tried = Error::RetryExhausted {
+        errors: Vec::new(),
+        ended_by: Some(Box::new(Error::Closed)),
+    };
     assert!(ControllerError::from(nothing_tried).source().is_none());
 }
