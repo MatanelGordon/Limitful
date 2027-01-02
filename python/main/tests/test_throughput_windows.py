@@ -235,20 +235,23 @@ def test_earliest_start_is_unknown_behind_a_job_that_can_never_start() -> None:
     assert gate.earliest_start(Job(1), [Job(3)], 0.0) is None
 
 
-def test_no_aligned_window_ever_holds_more_than_the_limit() -> None:
-    for seed in range(30):
+def test_fixed_windows_grant_exactly_what_counting_per_window_allows() -> None:
+    """Periods and steps are exact binary fractions, so the oracle needs no tolerance."""
+    for seed in range(100):
         rng = random.Random(seed)
-        limit, per = rng.randint(1, 20), rng.choice([0.1, 0.3, 1.0, 7.0])
+        limit, per = rng.randint(1, 20), rng.choice([0.25, 1.0, 8.0])
         gate = FixedWindowGate(limit, per, now=0.0)
-        spent: dict[int, int] = {}
+        spent: dict[int, int] = {}  # window number to credits started in it
         now = 0.0
         for _ in range(200):
-            now += rng.choice([0.0, per / 7, per / 2, per, 2 * per])
+            now += rng.choice([0.0, per / 8, per / 2, per - per / 8, per, 2 * per])
             cost = rng.randint(1, limit)
-            if start(gate, now, cost) is None:
-                window = (round(now * 1e9) + 1) // round(per * 1e9)
+            window = math.floor(now / per)
+            fits = spent.get(window, 0) + cost <= limit
+            blocked = start(gate, now, cost)
+            assert blocked == (None if fits else Blocked((window + 1) * per)), (seed, now)
+            if fits:
                 spent[window] = spent.get(window, 0) + cost
-        assert max(spent.values()) <= limit, seed
 
 
 def test_no_moving_window_ever_holds_more_than_the_limit() -> None:

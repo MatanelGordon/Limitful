@@ -1,6 +1,8 @@
 """The token bucket at gate level."""
 
+import math
 import random
+from fractions import Fraction
 
 from _throughput_helpers import Job, commit, greedy_starts, start
 
@@ -93,21 +95,27 @@ def test_earliest_start_follows_the_queue_ahead() -> None:
     assert gate.available(0.5) == 5
 
 
-def test_the_bucket_is_never_above_capacity_or_below_zero() -> None:
-    for seed in range(30):
+def test_the_bucket_matches_a_model_kept_in_exact_fractions() -> None:
+    """Periods and steps are exact binary fractions; the model never rounds."""
+    for seed in range(60):
         rng = random.Random(seed)
         limit, capacity = rng.randint(1, 20), rng.randint(1, 20)
-        per = rng.choice([0.1, 0.3, 1.0, 7.0])
+        per = rng.choice([0.25, 1.0, 8.0])
         gate = TokenBucketGate(limit, per, capacity=capacity, initial_tokens=None, now=0.0)
-        now, spent = 0.0, 0
+        rate = Fraction(limit) / Fraction(per)
+        now, tokens = 0.0, Fraction(capacity)
         for _ in range(200):
-            now += rng.choice([0.0, per / 11, per / 3, per, 3 * per])
+            step = rng.choice([0.0, per / 8, per / 2, per, 3 * per])
+            now += step
+            tokens = min(Fraction(capacity), tokens + Fraction(step) * rate)
+            assert gate.available(now) == math.floor(tokens), (seed, now)
             cost = rng.randint(1, capacity)
             blocked = start(gate, now, cost)
-            if blocked is None:
-                spent += cost
+            if cost <= tokens:
+                assert blocked is None, (seed, now)
+                tokens -= cost
             else:
-                assert blocked.until is not None and blocked.until > now
-            assert 0 <= gate.available(now) <= capacity, seed
-            # Nothing is ever minted: the burst plus what the rate has produced.
-            assert spent <= capacity + now * limit / per + 1e-6, seed
+                ready = Fraction(now) + (cost - tokens) / rate
+                assert blocked is not None and blocked.until is not None, (seed, now)
+                late = Fraction(blocked.until) - ready  # a float cannot hold every ns
+                assert Fraction(-1, 10**12) < late < Fraction(2, 10**9), (seed, now)
