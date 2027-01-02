@@ -316,7 +316,7 @@ func buildProbe(t *testing.T, s *tape) {
 	}
 }
 
-// QA-022: whatever numbers and combinations a caller configures, a constructor
+// RC-015, PW-029, PB-014: whatever numbers and combinations a caller configures, a constructor
 // does not panic. It returns ErrInvalidConfig, or something that takes work and
 // closes, leaving no goroutine behind.
 func FuzzConstructorOptions(f *testing.F) {

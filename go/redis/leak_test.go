@@ -20,7 +20,7 @@ func follow(s *limitful.Subscription) {
 	}()
 }
 
-// RDS-001, LC-007: closing the controllers, the synchronizer and then the
+// LC-007: closing the controllers, the synchronizer and then the
 // healthcheck leaves no goroutine, which inBubble checks, and no timer, which
 // the injected clock counts. So it does while Redis is away.
 func TestClosedRedisUtilitiesLeaveNothing(t *testing.T) {

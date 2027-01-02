@@ -261,7 +261,7 @@ func TestCancelledAccumulatorLeavesNothing(t *testing.T) {
 	}
 }
 
-// PW-022: Close ends a pool that is in the middle of a sample.
+// PW-013: Close returns once every worker has ended, also during a sample.
 func TestClosedPoolLeavesNothing(t *testing.T) {
 	leakFree(t, func(t *testing.T, clock *limitfultest.ManualClock) {
 		held := make(chan struct{})
@@ -294,7 +294,7 @@ func TestClosedPoolLeavesNothing(t *testing.T) {
 	})
 }
 
-// PRB-010: a factory closes while a read runs under its refresh timeout and
+// PB-018: a factory closes while a read runs under its refresh timeout and
 // another probe waits for its turn.
 func TestFactoryClosedWhileReadingLeavesNothing(t *testing.T) {
 	leakFree(t, func(t *testing.T, clock *limitfultest.ManualClock) {
@@ -344,7 +344,7 @@ func TestCancelledDeferredQueueLeavesNothing(t *testing.T) {
 	})
 }
 
-// SP-009: controllers on an in-memory provider, one of them waiting for the
+// LC-007: controllers on an in-memory provider, one of them waiting for the
 // shared rate, and then the provider and its second instance.
 func TestInMemorySynchronizationLeavesNothing(t *testing.T) {
 	leakFree(t, func(t *testing.T, clock *limitfultest.ManualClock) {

@@ -52,7 +52,7 @@ func weightFrom(s *tape, limit int) int {
 	return 1 + s.next(6)
 }
 
-// WAA-002, WAA-004, WAA-005, WAA-010, AA-003: for any weights and bounds, no
+// WAA-003, WAA-004, WAA-005, WAA-007: for any weights and bounds, no
 // batch is over them, except one item that runs alone, and every admitted item
 // is in exactly one batch, in the order of submission.
 func FuzzBatchBounds(f *testing.F) {
