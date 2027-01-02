@@ -29,6 +29,7 @@ import {
   requireQueueFor,
 } from "./internal/retry/starter.js";
 import { type TimeEntry, TimeQueue } from "./internal/time-queue.js";
+import { unfinishedWork } from "./internal/unfinished-work.js";
 import {
   optionalDuration,
   requireFunction,
@@ -256,15 +257,19 @@ export function createDeferredRetryQueue(
 
   const track = async (
     attempt: Promise<AttemptResult>,
+    signal: AbortSignal,
   ): Promise<AttemptResult> => {
     active++;
-    try {
-      return await attempt;
-    } finally {
+    const result = await attempt;
+    const end = (): void => {
       active--;
       // The job goes on first, so that it is settled before the queue closes.
       queueMicrotask(finishClosing);
-    }
+    };
+    const work = unfinishedWork(result, signal);
+    if (work === undefined) end();
+    else void work.then(end);
+    return result;
   };
 
   const run = (
@@ -288,7 +293,7 @@ export function createDeferredRetryQueue(
         entry.status = "running";
         entry.attempts = attempt;
         totals.attempts++;
-        return track(starter.start(input, call));
+        return track(starter.start(input, call), signal);
       },
       beforeRetry: refuseRetry,
       sleep: (delay) => {

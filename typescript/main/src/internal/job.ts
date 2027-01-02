@@ -114,6 +114,11 @@ export class Job {
     return this.#abortController().signal;
   }
 
+  /** The signal, if the task or an abort has asked for it. */
+  get usedSignal(): AbortSignal | undefined {
+    return this.#controller?.signal;
+  }
+
   abort(reason: unknown): void {
     this.#abortController().abort(reason);
   }

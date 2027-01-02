@@ -1,5 +1,5 @@
 import { isLibraryError } from "../../errors.js";
-import { LimitfulException } from "../../result.js";
+import { rootOf } from "../unfinished-work.js";
 
 /** The call ended before a task started. Another attempt may still be the first start. */
 export const isAdmissionRefusal = (error: object): boolean => {
@@ -24,19 +24,6 @@ export const isAdmissionRefusal = (error: object): boolean => {
       return false;
   }
 };
-
-/**
- * What first went wrong. It looks through the layers that a controller and
- * `orThrow()` add when they are used inside a task.
- */
-function rootOf(error: unknown): unknown {
-  if (error instanceof LimitfulException) return rootOf(error.error);
-  return isLibraryError(error) &&
-    (error.type === "task-threw" || error.type === "task-failed") &&
-    "cause" in error
-    ? rootOf(error.cause)
-    : error;
-}
 
 /** No policy can turn these into another attempt (D-012, D-250). */
 export const isTerminal = (error: object): boolean => {

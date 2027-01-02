@@ -46,6 +46,7 @@ import {
   type Permission,
 } from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
+import { unfinishedWork } from "./unfinished-work.js";
 
 // Shared by all schedulers, so that age can be compared between them.
 let lastSequence = 0;
@@ -549,9 +550,23 @@ export class Scheduler {
     Promise.resolve(returned)
       .then((value) => job.request.interpret(value))
       .then(
-        (outcome) => this.#finish(job, outcome),
-        (cause: unknown) => this.#finish(job, threw(job, cause)),
+        (outcome) => this.#end(job, outcome),
+        (cause: unknown) => this.#end(job, threw(job, cause)),
       );
+  }
+
+  /** The task has settled, but a retried function in it may have left work running. */
+  #end(job: Job, outcome: JobOutcome): void {
+    const work = unfinishedWork(
+      outcome.ok ? outcome.value : outcome.error,
+      job.usedSignal,
+    );
+    if (work === undefined) {
+      this.#finish(job, outcome);
+      return;
+    }
+    this.#effects.change(() => this.#settle(job, outcome));
+    void work.then(() => this.#finish(job, outcome));
   }
 
   /** The task has really ended, so its capacity is free again. */

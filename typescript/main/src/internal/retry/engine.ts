@@ -10,6 +10,7 @@ import {
 import { fail } from "../../result.js";
 import type { RetryContext, RetryEvent } from "../../retry.js";
 import { cancelled, timedOut } from "../outcomes.js";
+import { leaveRunning } from "../unfinished-work.js";
 import { isAdmissionRefusal, isTerminal } from "./failures.js";
 import type { RetryPolicy } from "./policy.js";
 import type { AttemptResult } from "./starter.js";
@@ -72,8 +73,10 @@ async function repeat(
   let hasStarted = false;
 
   const isCancelled = (): boolean => signal?.aborted ?? false;
+  const cancelledError = (stage: "pre-admission" | "executing") =>
+    cancelled(callId, stage, call.cancelReason?.() ?? "caller");
   const cancelledAt = (stage: "pre-admission" | "executing") =>
-    fail(cancelled(callId, stage, call.cancelReason?.() ?? "caller"));
+    fail(cancelledError(stage));
   /** Between attempts, `stage` tells whether the task ever ran. */
   const cancelledBetween = () =>
     cancelledAt(hasStarted ? "executing" : "pre-admission");
@@ -93,7 +96,11 @@ async function repeat(
     const result = call.cancelsItself
       ? await started
       : await endedOrAborted(started, signal);
-    if (result === "aborted") return cancelledAt("executing");
+    if (result === "aborted") {
+      const error = cancelledError("executing");
+      leaveRunning(error, started);
+      return fail(error);
+    }
     if (result.ok) return result;
 
     const { error } = result;
@@ -183,14 +190,20 @@ function withReason(
     : result;
 }
 
-/** Stops waiting for a task when the signal aborts. The task may go on. */
+/**
+ * Stops waiting for a task when the signal aborts. The task may go on, which is
+ * noted at once: whoever gave the signal may react to it before the caller does.
+ */
 function endedOrAborted(
   started: Promise<AttemptResult>,
   signal: AbortSignal | undefined,
 ): Promise<AttemptResult | "aborted"> {
   if (signal === undefined) return started;
   return new Promise((resolve) => {
-    const stop = (): void => resolve("aborted");
+    const stop = (): void => {
+      leaveRunning(signal, started);
+      resolve("aborted");
+    };
     signal.addEventListener("abort", stop, { once: true });
     void started.then((result) => {
       signal.removeEventListener("abort", stop);

@@ -9,6 +9,7 @@ import { libraryError } from "../../errors.js";
 import { fail, LimitfulException, succeed } from "../../result.js";
 import type { Effects } from "../effects.js";
 import type { TimeQueue } from "../time-queue.js";
+import { unfinishedWork } from "../unfinished-work.js";
 import { type Correlated, correlate } from "./correlate.js";
 import type { Batch, Item, ItemOutcome } from "./items.js";
 import type { AccumulatorSettings } from "./options.js";
@@ -239,15 +240,19 @@ export class BatchRunner {
     this.#host.reporter.batchCalled();
     const inputs = Object.freeze(batch.items.map((item) => item.input));
     let ending: Correlated;
+    let work: Promise<unknown> | undefined;
     try {
       const returned = await this.#call(
         inputs,
         Object.freeze({ batchId: batch.id, signal }),
       );
+      work = unfinishedWork(returned, signal);
       ending = correlate(inputs, returned, this.#settings.correlation);
     } catch (cause) {
+      work ??= unfinishedWork(cause, signal);
       ending = { type: "failed", cause };
     }
+    if (work !== undefined) await work;
     const error = batchErrorOf(batch, ending);
     this.#host.change(() => this.#end(batch, ending, error));
     if (error !== undefined) throw new LimitfulException(error);

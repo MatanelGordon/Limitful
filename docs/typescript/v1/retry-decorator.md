@@ -40,6 +40,20 @@ It holds **one slot** for all attempts and the waits between them. Choose it onl
 if the whole sequence must count as one running job. A throughput limit then
 counts only the first attempt.
 
+If such a call is cancelled or runs out of time, its caller hears at once. The slot
+stays taken until your function has really ended, so the limit holds. In a function
+of your own around the retried one, pass the `signal` of the task on:
+
+```ts
+const controller = createRateController({ concurrency: 8 });
+const loadUser = withRetry(fetchUser);
+
+const loadName = controller.wrap(
+  async (input: Readonly<{ userId: string }>, { signal }) =>
+    (await loadUser(input, { signal }).orThrow()).name,
+);
+```
+
 ## Choose the attempts and the waits
 
 ```ts
