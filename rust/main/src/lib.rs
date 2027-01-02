@@ -153,8 +153,9 @@ mod typestate;
 mod wrap;
 
 pub use accumulator::{
-    AccumulatorBuilder, AccumulatorEvent, AccumulatorSnapshot, AsyncAccumulator, Batch,
-    BatchReason, Correlation, OverMaxPolicy,
+    AccumulatorBuilder, AccumulatorEvent, AccumulatorSnapshot, Affected, AsyncAccumulator, Batch,
+    BatchReason, Compensation, CompensationError, CompensationReason, Correlation, ItemOutcome,
+    OverMaxPolicy, Submit,
 };
 pub use clock::{BoxFuture, Clock, ManualClock, TokioClock};
 pub use controller::Controller;
