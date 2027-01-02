@@ -94,7 +94,7 @@ struct Config<I, T, E> {
     batch_execution_timeout: Option<Duration>,
     clock: Option<Arc<dyn Clock>>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<AccumulatorEvent>>,
+    listeners: Vec<Listener<AccumulatorEvent>>,
 }
 
 impl<I, T, E> AccumulatorBuilder<I, T, E>
@@ -128,7 +128,7 @@ where
                 batch_execution_timeout: None,
                 clock: None,
                 name: None,
-                listener: None,
+                listeners: Vec::new(),
             },
             required: PhantomData,
         }
@@ -281,9 +281,10 @@ impl<I, T, E, Bound, Interval> AccumulatorBuilder<I, T, E, Bound, Interval> {
     /// Attaches a listener for the accumulator's whole life.
     ///
     /// Listeners run one at a time, in commit order, with no lock held, on the
-    /// task that caused the event: keep them cheap.
+    /// task that caused the event: keep them cheap. Call it once per listener:
+    /// each call adds one, and they are called in the order they were added.
     pub fn on_event(self, listener: impl Fn(&AccumulatorEvent) + Send + Sync + 'static) -> Self {
-        self.with(|config| config.listener = Some(Arc::new(listener)))
+        self.with(|config| config.listeners.push(Arc::new(listener)))
     }
 }
 
@@ -434,7 +435,7 @@ where
             batch_execution_timeout: config.batch_execution_timeout,
         };
         let clock = config.clock.unwrap_or_else(|| Arc::new(TokioClock));
-        let hub = Hub::new(config.listener);
+        let hub = Hub::new(config.listeners);
         Ok(AsyncAccumulator::from_inner(Inner::new(
             limits,
             config.parts,

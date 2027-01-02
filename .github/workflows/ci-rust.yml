@@ -17,6 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The stable toolchain that lints, tests and rustdoc run on. It is pinned because `-D warnings` with
+  # whatever stable is that day fails the build when a new lint arrives. Raise it here and in
+  # rust/GATES.md together.
+  RUST_STABLE: "1.101.0"
 
 defaults:
   run:
@@ -28,7 +32,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy,rustfmt && rustup default "$RUST_STABLE"
       - run: cargo fmt --all --check
       # The workspace is `limitful` and its adapters: limitful-tower, limitful-telemetry, limitful-opentelemetry.
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -89,12 +93,25 @@ jobs:
             echo "::endgroup::"
           done
 
+  minimal-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUST_STABLE" --profile minimal && rustup default "$RUST_STABLE"
+      - run: rustup toolchain install nightly --profile minimal
+      # Every manifest states the oldest version of each direct dependency that its crate builds with.
+      # Cargo accepts any newer one, so a user with an older lock file gets exactly these. Only nightly
+      # Cargo can select them; the build itself runs on the pinned stable toolchain.
+      - run: cargo +nightly update -Z direct-minimal-versions
+      - run: cargo check --workspace --all-targets --all-features --locked
+
   docs-examples:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - run: rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt && rustup default "$RUST_STABLE"
       # The harness's own tests: what it extracts, and that a bad example or a failing page test fails it.
       - run: python3 -m unittest -v test_check
         working-directory: docs/rust/v1/_dx-harness

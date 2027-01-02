@@ -142,7 +142,11 @@ where
             self.progress.notify_waiters();
         }
         if let Some(closer) = effects.closed {
-            let _ = closer.complete(());
+            // Behind the last event, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers.
+            self.hub.push_then(move || {
+                let _ = closer.complete(());
+            });
         }
         self.hub.deliver();
     }

@@ -71,9 +71,10 @@ fn it_displays_as_the_error_it_holds() {
             error().to_string()
         );
     }
+    // A task error shows its own message, as it does in `limitful::Error`.
     assert_eq!(
         ControllerError::from(task("down")).to_string(),
-        "the task failed: geocoder: down"
+        "geocoder: down"
     );
 }
 

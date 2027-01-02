@@ -11,7 +11,10 @@ use crate::{
     Clock, ConfigError, Controller, ControllerEvent, ControllerState, JobOptions, Shutdown,
     Subscription, TokioClock, Totals,
     builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
-    controller::{admission_methods, sealed::Sealed},
+    controller::{
+        admission_methods,
+        sealed::{Sealed, Token},
+    },
     engine::{Admission, Balance, Change, Credits, Engine, Gate, GateReading, Rate, Rule, Spacing},
     events::{Hub, Listener},
 };
@@ -344,7 +347,7 @@ impl ThroughputController {
             queue: QueueOptions::new(DEFAULT_MAX_QUEUED),
             clock: Arc::new(TokioClock),
             name: None,
-            listener: None,
+            listeners: Vec::new(),
         }
     }
 
@@ -544,6 +547,11 @@ impl ThroughputController {
     /// Attaches a listener until the returned [`Subscription`] is dropped.
     ///
     /// Listeners run one at a time, in commit order, with no lock held.
+    ///
+    /// A listener that owns a handle to this controller keeps it alive, and the
+    /// controller keeps the listener, also after `close`. Drop the
+    /// [`Subscription`] when you are done, or let the listener own a `Weak` or
+    /// a channel instead of the handle.
     pub fn subscribe(
         &self,
         listener: impl Fn(&ControllerEvent) + Send + Sync + 'static,
@@ -602,7 +610,12 @@ impl ThroughputController {
         self.engine.close(mode);
     }
 
-    /// Resolves once shutdown has finished. It does not start one.
+    /// Resolves once shutdown has finished and every listener has been called
+    /// for every event up to the `Closed` state change. It does not start a
+    /// shutdown.
+    ///
+    /// A listener must not wait for it: the listener is one of the calls it
+    /// waits for.
     ///
     /// # Cancel safety
     ///
@@ -614,11 +627,11 @@ impl ThroughputController {
 
 impl Sealed for ThroughputController {
     #[allow(private_interfaces)]
-    fn admission(&self) -> Arc<dyn Admission> {
+    fn admission(&self, _: Token) -> Arc<dyn Admission> {
         Arc::clone(&self.engine) as Arc<dyn Admission>
     }
 
-    fn estimate(&self, options: &JobOptions) -> Option<Duration> {
+    fn estimate(&self, options: &JobOptions, _: Token) -> Option<Duration> {
         self.engine.estimate(options)
     }
 }
@@ -640,7 +653,7 @@ pub struct ThroughputBuilder {
     queue: QueueOptions,
     clock: Arc<dyn Clock>,
     name: Option<Arc<str>>,
-    listener: Option<Listener<ControllerEvent>>,
+    listeners: Vec<Listener<ControllerEvent>>,
 }
 
 impl ThroughputBuilder {
@@ -667,8 +680,12 @@ impl ThroughputBuilder {
     }
 
     /// Attaches a listener that sees every event from the first one.
+    ///
+    /// Call it once per listener: each call adds one, and they are called in
+    /// the order they were added. A listener that owns a handle to this
+    /// controller keeps it alive; see [`Subscription`].
     pub fn on_event(mut self, listener: impl Fn(&ControllerEvent) + Send + Sync + 'static) -> Self {
-        self.listener = Some(Arc::new(listener));
+        self.listeners.push(Arc::new(listener));
         self
     }
 
@@ -695,7 +712,7 @@ impl ThroughputBuilder {
             .queue
             .settings(name_or_generated(self.name, "throughput"), None);
         let gate = self.credits.open(self.clock.now());
-        let hub = Hub::new(self.listener);
+        let hub = Hub::new(self.listeners);
         Ok(ThroughputController {
             engine: Engine::new(settings, gate, self.clock, hub, None, None),
         })

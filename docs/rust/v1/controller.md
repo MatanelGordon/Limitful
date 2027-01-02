@@ -117,6 +117,15 @@ submission — it is never silently ignored. `cost` is the sharpest case
 | `.cost(0)` | `InvalidJobOptions` | `InvalidJobOptions` |
 | `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds the most the strategy can hold (`limit`, or a token bucket's `capacity`) or the quota's capacity, because it could never start | `InvalidJobOptions` |
 
+The same rule covers time. A job that something must time (a deadline, any
+timeout of its controller, a grace period, a sampler, and every job of a
+throughput limit) is refused with `InvalidJobOptions` when it is submitted
+where nothing can time it: outside a tokio runtime, or on a runtime built
+without `enable_time`. `#[tokio::main]` and `#[tokio::test]` enable time. A
+`Clock` of your own that needs none of tokio's timers, such as `ManualClock`,
+works on a runtime without them. A call that shares a job follows the rule
+for its own deadline, whether it starts the job or joins one.
+
 `StartDeadline::at` takes a `tokio::time::Instant`, the clock every Limitful
 timer reads ([RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested)).
 To give two gates or several attempts one budget, compute the instant once:
@@ -171,13 +180,24 @@ impl Db {
   The wrapped function takes exactly one input `I`; several arguments become a
   tuple or a struct ([RS-003](./decisions.md#rs-003-how-does-work-receive-its-input)).
 - `call(input)` and `call_with(input, JobOptions)` return the same `Run`
-  future as `run`. `spawn(input)` and `spawn_with` detach.
+  future as `run`, here a `Run<Call<I, F, Fut>>`. `spawn(input)` and
+  `spawn_with` detach; they run the function in the job's task, so they need
+  `I: Send + 'static` and `F: Send + Sync + 'static`.
+- The function is called **when the job starts**, not when you call `call`.
+  A job that is refused, that times out in the queue or that is cancelled
+  there drops its input and runs nothing of yours. So a plain function that
+  returns a future (`client.post(..).send()`, `tokio::spawn`) is as safe to
+  wrap as an `async fn`. With `run` you get the same by building the operation
+  inside `async { .. }`.
 - `deduplicate_by` covers **queued** work only. A duplicate is rejected, never
   attached to the first call's result ([D-184](../../decisions.md#d-184-optional-queued-job-deduplication-rejects-duplicates)).
   To attach it instead, [coalesce](#coalesce-concurrent-identical-calls).
-  Keys are namespaced by wrapper name, so two wrappers with equal keys do not
-  collide. Send the same idempotency key downstream: queue deduplication cannot
-  prove a request did not already reach the service.
+  Keys belong to a wrapper, so two wrappers with equal keys do not collide.
+  Wrappers with the same `name` on one controller share their keys. A wrapper
+  without a name shares them with its clones only, so a wrapper that you make
+  anew for every call needs a name to find its duplicates. Send the same
+  idempotency key downstream: queue deduplication cannot prove a request did
+  not already reach the service.
 
 ### Storing a wrapper
 
@@ -185,11 +205,12 @@ impl Db {
 cannot write in a struct field. Pick one of three shapes:
 
 ```rust
-use limitful::{Controlled, Error, RateController, Run};
+use limitful::{Call, Controlled, Error, RateController, Run};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 // 1. Keep the controller handle; wrap where you call. Wrappers are cheap, and
-//    two wrappers with the same name share one deduplication namespace.
+//    two wrappers with the same name share one deduplication namespace. The
+//    name is what joins them: without one, each new wrapper has its own keys.
 pub struct Ledger {
     db: Arc<Db>,
     db_limit: RateController,
@@ -220,7 +241,7 @@ where
     F: Fn(Entry) -> Fut,
     Fut: Future<Output = Result<EntryId, DbError>>,
 {
-    pub fn post(&self, entry: Entry) -> Run<Fut> {
+    pub fn post(&self, entry: Entry) -> Run<Call<Entry, F, Fut>> {
         self.post.call(entry)
     }
 }
@@ -556,7 +577,7 @@ impl Crm {
 | `WaitingRoomFull` | `Overflow::Wait` and its `max_waiting` is also full | No | `true` | Yes, after backoff |
 | `DeadlineUnreachable` | The start deadline is provably unreachable | No | `true` | Only with a later deadline |
 | `AlreadyQueued { key }` | `deduplicate_by` found the key queued | No | `true` | No: the queued twin will run |
-| `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`) | No | `true` | No: a bug in the call |
+| `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`), or a timed job submitted where no tokio timer runs | No | `true` | No: a bug in the call |
 | `UnmatchedGroup { group }` | `DynamicGroupController`: `configure_group` returned `GroupPolicy::reject()` for the key | No | `true` | No: a routing bug |
 | `InvalidGroupConfiguration { group, reason }` | The group's policy could not build its controller | No | `true` | No: a bug in the group policy |
 | `GroupCapacityReached { .. }` | `DynamicGroupController` at `max_active_groups` | No | `true` | Yes, after idle groups expire |
@@ -611,8 +632,13 @@ pub fn describe(error: &Error<PaymentError>) -> String {
 pub struct PaymentError;
 ```
 
-`Error<E>` implements `std::error::Error` (with `source()` = your error) when
-`E` does, so `?` converts it into `anyhow::Error` or `Box<dyn Error>`.
+`Error<E>` implements `std::error::Error` when `E` does, so `?` converts it
+into `anyhow::Error` or `Box<dyn Error>`. A message never repeats what
+`source()` returns, so a report of the whole chain (`{:#}` with `anyhow`)
+names each cause once: `Error::Task(e)` prints `e`'s own message and passes on
+`e`'s source, while `BatchFailed` prints only what it adds ("batch b1 failed")
+and returns the batch error from `source()`. Your own error stays typed in
+`Error::Task(e)`; match it there rather than searching the chain for it.
 Configuration mistakes are a separate `ConfigError`, returned from `build()`.
 A panic in inline work unwinds through `run` into your task, exactly as it
 would without Limitful; the controller still releases the slot and reports
@@ -758,6 +784,11 @@ built the controller (usually `main` or the service's startup) owns shutdown,
 and code that receives a handle only submits work. Keep `close` out of request
 handlers and libraries.
 
+`closed()` resolves once shutdown has finished **and** every listener has been
+called for every event up to the `Closed` state change, so code that returns
+after it has seen every outcome
+([observability.md](./observability.md#delivery-guarantees)).
+
 `close` is synchronous. From the first call every new submission fails with
 `Error::Closed` — the terminal shutdown refusal of INV-10, not a task failure
 and not worth retrying on this controller. Callers waiting for queue room when
@@ -870,7 +901,13 @@ every queued or running job holds a handle ([RS-008](./decisions.md#rs-008-how-d
 ## Compose two controllers
 
 Nesting is composition, and the nesting order is the admission order. Each
-layer adds one `Error` level; `Error::flatten` removes it.
+layer adds one `Error` level; `Error::flatten` removes it, and the inner error
+wins. A whole-batch failure whose own error is an `Error` (a batch function
+that called a controller) flattens to the same cause for every caller of the
+batch. The one exception is your own `E` held by value inside it, which cannot
+be copied: the last caller to hold the batch error gets it, and a caller that
+flattens earlier gets a `ContractViolation` naming the batch. Match
+`BatchFailed` before flattening when you need that cause.
 
 ```rust
 use limitful::{ConfigError, Error, RateController, ThroughputController, ThroughputStrategy};

@@ -47,6 +47,14 @@ macro_rules! controller_events {
         pub enum ControllerEvent {
             $($variant { controller_id: Arc<str>, occurred_at: Instant, $($field: $ty),* }),*
         }
+        impl ControllerEvent {
+            pub fn controller_id(&self) -> &str {
+                todo!()
+            }
+            pub fn occurred_at(&self) -> Instant {
+                todo!()
+            }
+        }
     };
 }
 controller_events! {
