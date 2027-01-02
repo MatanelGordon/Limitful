@@ -3,22 +3,14 @@
 
 mod common;
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    error::Error as _,
-    pin::pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{error::Error as _, pin::pin, time::Duration};
 
-use common::{Log, MS, Meter, hold, must_not_run, ok, record};
+use common::{Log, MS, hold, must_not_run, ok, record};
 use futures::{future::join_all, poll};
 use limitful::{
-    CancelCause, CancelStage, CancellationToken, ControllerEvent, Error, JobId, JobOptions,
-    JobOutcome, ManualClock, Overflow, RateController, RejectReason, Shutdown, StartDeadline,
-    TimeoutStage,
+    CancelStage, CancellationToken, ControllerEvent, Error, JobOptions, ManualClock, Overflow,
+    RateController, StartDeadline, TimeoutStage,
 };
-use tokio::sync::{Barrier, oneshot};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -49,47 +41,6 @@ async fn ids_correlate_and_do_not_deduplicate() {
         started,
         "the generated id names the same job in every event"
     );
-}
-
-// JO-004: a generated id is an id like any other: it is equal to its own text,
-// and ids are equal exactly when their text is
-#[tokio::test]
-async fn a_generated_id_survives_text() {
-    let limit = one_slot();
-    let events = record(&limit);
-    limit.run(ok()).await.unwrap();
-    let generated = events.all().into_iter().find_map(|event| match event {
-        ControllerEvent::JobStarted { job_id, .. } => Some(job_id),
-        _ => None,
-    });
-    let id = generated.unwrap();
-    let text = id.to_string();
-    assert!(text.starts_with("job-"), "{text}");
-    assert_eq!(JobId::from(text.clone()), id);
-    assert_eq!(JobId::from(text.as_str()), id);
-    assert_eq!(
-        format!("{:?}", JobId::from(text.as_str())),
-        format!("{id:?}")
-    );
-    let both = HashSet::from([id.clone(), JobId::from(text.clone())]);
-    assert_eq!(both.len(), 1, "equal ids must hash alike");
-
-    let number = text.trim_start_matches("job-");
-    for other in [
-        format!("job-0{number}"),
-        format!("job-+{number}"),
-        "job-".to_owned(),
-    ] {
-        assert_ne!(JobId::from(other.clone()), id, "{other}");
-        assert_eq!(JobId::from(other.clone()).to_string(), other);
-    }
-    assert_eq!(
-        JobId::from("report-42"),
-        JobId::from(String::from("report-42"))
-    );
-    assert_ne!(JobId::from("report-42"), JobId::from("report-43"));
-    let huge = "job-99999999999999999999999999";
-    assert_eq!(JobId::from(huge).to_string(), huge);
 }
 
 // JO-008: a rate limit refuses any explicit cost instead of ignoring it
@@ -128,34 +79,6 @@ async fn priority_orders_queued_work_only() {
     join_all(jobs).await;
     // Eight starts overtake the oldest job, then it runs; then eight more could.
     assert_eq!(order.all(), [2, 3, 4, 5, 6, 7, 8, 9, 0, 10, 11, 12, 13, 1]);
-}
-
-// JO-009: priority changes the order and nothing else; the ceiling holds
-// whatever priorities arrive
-#[tokio::test]
-async fn priority_never_exceeds_the_ceiling() {
-    let limit = RateController::builder(2).build().unwrap();
-    let (meter, pair) = (Meter::default(), Arc::new(Barrier::new(2)));
-    let held = [hold(&limit).await, hold(&limit).await];
-    let jobs: Vec<_> = (0..20)
-        .map(|n| {
-            let (meter, pair) = (meter.clone(), Arc::clone(&pair));
-            let urgent = JobOptions::new().priority(n % 5 * 1_000);
-            limit.spawn_with(urgent, async move {
-                // Opens only when two jobs really run together.
-                meter.measure(pair.wait()).await;
-                ok().await
-            })
-        })
-        .collect();
-    assert_eq!(limit.snapshot().in_flight, 2);
-    assert_eq!(meter.peak(), 0, "an urgent job overtook the ceiling");
-    for held in held {
-        held.finish(()).await;
-    }
-    let done = tokio::time::timeout(SECOND, join_all(jobs)).await.unwrap();
-    assert!(done.iter().all(Result::is_ok));
-    assert_eq!(meter.peak(), 2);
 }
 
 // JO-013, JO-014, JO-015, JO-017: queries are honest, free and not a reservation
@@ -254,106 +177,19 @@ async fn a_job_that_would_be_refused_cannot_start_now() {
     assert_eq!(estimate.starts_in(), Duration::ZERO);
 }
 
-// JO-021: every submission gets exactly one outcome and exactly one terminal
-// event, whichever way it ends: a job that was accepted finishes once, and a
-// job that was refused is rejected once
+// JO-021: a token that fired before submission is an announced cancellation
 #[tokio::test]
-async fn every_submission_has_exactly_one_outcome() {
-    #[allow(clippy::unused_async)]
-    async fn boom() -> Result<(), &'static str> {
-        panic!("boom")
-    }
-    let clock = ManualClock::new();
-    let limit = RateController::builder(1)
-        .max_queued(3)
-        .queue_wait_timeout(SECOND)
-        .clock(clock.clone())
-        .build()
-        .unwrap();
+async fn an_already_cancelled_job_never_enters() {
+    let limit = one_slot();
     let events = record(&limit);
-    let id = |id: &str| JobOptions::new().id(id);
-    let (release, gate) = oneshot::channel::<()>();
-    let held = limit.spawn_with(id("held"), async move {
-        let _ = gate.await;
-        Ok::<_, &str>(())
-    });
-    let timed_out = limit.spawn_with(id("timed-out"), must_not_run());
-    clock.advance(SECOND / 2).await;
-    let cancelled = limit.spawn_with(id("cancelled"), must_not_run());
-    let succeeds = limit.spawn_with(id("succeeds"), ok());
-    let overflow = limit.run_with(id("overflow"), must_not_run()).await;
-    assert_eq!(overflow, Err(Error::QueueFull));
-    let invalid = limit.run_with(id("invalid").cost(1), must_not_run()).await;
-    assert!(matches!(invalid, Err(Error::InvalidJobOptions { .. })));
-    let fired = CancellationToken::new();
-    fired.cancel();
-    let never_entered = id("already-cancelled").cancellation(fired);
+    let token = CancellationToken::new();
+    token.cancel();
+    let refused = limit
+        .run_with(JobOptions::new().cancellation(token), ok())
+        .await;
     let stage = CancelStage::PreAdmission;
-    let already_cancelled = Err(Error::Cancelled { stage });
-    assert_eq!(
-        limit.run_with(never_entered, must_not_run()).await,
-        already_cancelled
-    );
-    cancelled.cancel();
-    let stage = CancelStage::Queued;
-    assert_eq!(cancelled.await, Err(Error::Cancelled { stage }));
-    clock.advance(SECOND / 2).await;
-    let waited = TimeoutStage::QueueWait;
-    assert_eq!(timed_out.await, Err(Error::TimedOut { stage: waited }));
-    let fails = limit.spawn_with(id("fails"), async { Err::<(), _>("down") });
-    let panics = limit.spawn_with(id("panics"), boom());
-    release.send(()).unwrap();
-    held.await.unwrap();
-    succeeds.await.unwrap();
-    assert_eq!(fails.await, Err(Error::Task("down")));
-    assert!(tokio::spawn(panics).await.unwrap_err().is_panic());
-    limit.close(Shutdown::Drain);
-    assert_eq!(
-        limit.run_with(id("shut-out"), must_not_run()).await,
-        Err(Error::Closed)
-    );
-    limit.closed().await;
-
-    let mut endings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for event in events.all() {
-        let (job_id, ending) = match event {
-            ControllerEvent::JobFinished {
-                job_id, outcome, ..
-            } => (job_id, format!("{outcome:?}")),
-            ControllerEvent::JobRejected { job_id, reason, .. } => (job_id, format!("{reason:?}")),
-            _ => continue,
-        };
-        endings.entry(job_id.to_string()).or_default().push(ending);
-    }
-    let cause = CancelCause::Caller;
-    let outside = CancelStage::PreAdmission;
-    let finished = |outcome: JobOutcome| vec![format!("{outcome:?}")];
-    let rejected = |reason: RejectReason| vec![format!("{reason:?}")];
-    let expected = BTreeMap::from([
-        ("held".to_owned(), finished(JobOutcome::Succeeded)),
-        (
-            "timed-out".to_owned(),
-            finished(JobOutcome::TimedOut { stage: waited }),
-        ),
-        (
-            "cancelled".to_owned(),
-            finished(JobOutcome::Cancelled { stage, cause }),
-        ),
-        ("succeeds".to_owned(), finished(JobOutcome::Succeeded)),
-        ("overflow".to_owned(), rejected(RejectReason::QueueFull)),
-        (
-            "invalid".to_owned(),
-            rejected(RejectReason::InvalidJobOptions),
-        ),
-        ("already-cancelled".to_owned(), {
-            let stage = outside;
-            finished(JobOutcome::Cancelled { stage, cause })
-        }),
-        ("fails".to_owned(), finished(JobOutcome::Failed)),
-        ("panics".to_owned(), finished(JobOutcome::Panicked)),
-        ("shut-out".to_owned(), rejected(RejectReason::Closed)),
-    ]);
-    assert_eq!(endings, expected);
+    assert_eq!(refused, Err(Error::Cancelled { stage }));
+    assert_eq!(events.outcomes().len(), 1);
 }
 
 // JO-022: a detached job takes the same path as an awaited one

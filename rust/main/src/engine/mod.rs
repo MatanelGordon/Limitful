@@ -91,9 +91,6 @@ pub struct SampleContext {
 
 pub(crate) struct Engine {
     me: Weak<Engine>,
-    /// Whether every job needs the timer, whatever its options: keep it in
-    /// step with what `check` refuses without a runtime.
-    timed: bool,
     settings: Settings,
     clock: Arc<dyn Clock>,
     hub: Arc<Hub<ControllerEvent>>,
@@ -220,15 +217,8 @@ impl Engine {
         let max_queued = settings.max_queued;
         let (closer, closed) = asyncband::completion::new();
         let now = clock.now();
-        let timed = gate.is_timed()
-            || sampler.is_some()
-            || settings.pre_admission_timeout.is_some()
-            || settings.queue_wait_timeout.is_some()
-            || settings.execution_timeout.is_some()
-            || settings.graceful_shutdown_period.is_some();
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
-            timed,
             settings,
             clock,
             hub,
@@ -270,13 +260,7 @@ impl Engine {
     /// Accepts a job or says why not. The outcome is announced either way.
     pub(crate) fn submit(&self, request: Request) -> Result<Arc<Ticket>, Refusal> {
         self.first_sample();
-        // The clock is the caller's code, so it is asked before the lock is taken.
-        let timed = self.timed || request.options.deadline.is_some();
-        let sleeps = timed && timer::can_sleep(&*self.clock);
-        self.commit(|engine, state, effects| {
-            state.timer.found(sleeps);
-            engine.admit(state, effects, request)
-        })
+        self.commit(|engine, state, effects| engine.admit(state, effects, request))
     }
 
     /// The caller left, or dropped work the engine had told it to stop.
@@ -390,15 +374,15 @@ impl Engine {
     }
 
     pub(crate) fn read(&self) -> Reading {
-        self.lock().reading()
-    }
-
-    /// The counters with the slot gate's ceiling and effective value, all of
-    /// one moment.
-    pub(crate) fn read_slots(&self) -> (Reading, usize, usize) {
         let state = self.lock();
-        let (limit, effective) = state.slots();
-        (state.reading(), limit, effective)
+        Reading {
+            state: state.phase,
+            in_flight: state.in_flight,
+            queued: state.queue.len(),
+            waiting: state.waiting.len(),
+            rejected: state.rejected,
+            sampler_panics: state.sampling.panics,
+        }
     }
 
     pub(crate) fn with_gate<R>(&self, read: impl FnOnce(&mut Gate, Instant) -> R) -> R {
@@ -523,28 +507,11 @@ impl Drop for Engine {
 }
 
 impl State {
-    fn reading(&self) -> Reading {
-        Reading {
-            state: self.phase,
-            in_flight: self.in_flight,
-            queued: self.queue.len(),
-            waiting: self.waiting.len(),
-            rejected: self.rejected,
-            sampler_panics: self.sampling.panics,
-        }
-    }
-
-    /// The ceiling and the effective value of a slot gate. Credits do not
-    /// limit how many jobs run.
-    fn slots(&self) -> (usize, usize) {
-        match self.gate {
+    fn sample_context(&mut self) -> SampleContext {
+        let (concurrency, effective_concurrency) = match self.gate {
             Gate::Slots { limit, effective } => (limit, effective),
             Gate::Credits(_) => (usize::MAX, usize::MAX),
-        }
-    }
-
-    fn sample_context(&mut self) -> SampleContext {
-        let (concurrency, effective_concurrency) = self.slots();
+        };
         SampleContext {
             concurrency,
             effective_concurrency,
@@ -673,12 +640,6 @@ impl Watch {
     pub(crate) fn starts_now(&self) -> bool {
         self.engine.resume();
         self.started().is_some()
-    }
-
-    /// What the caller gets once the job's future is gone: the engine's verdict,
-    /// with the stage the job was in when it was taken out.
-    pub(crate) fn left(&self) -> Refusal {
-        self.ticket.refusal()
     }
 
     /// The stage that a caller leaving now is in.

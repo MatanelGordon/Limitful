@@ -67,10 +67,6 @@ impl<F> Run<F> {
         }
     }
 
-    pub(crate) fn watch(&self) -> Option<crate::engine::Watch> {
-        None
-    }
-
     /// Submits the job now instead of at the first poll.
     pub(crate) fn submit(self: Pin<&mut Self>) -> Result<(), Refusal> {
         let this = self.project();

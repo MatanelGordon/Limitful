@@ -64,7 +64,7 @@ impl Engine {
             expiry: None,
             cancellation: options.cancellation,
             dedupe,
-            runtime: state.timer.here(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         if job.is_cancelled() {
             self.announce_finished(state, &job, cancelled(CancelStage::PreAdmission));
@@ -122,7 +122,7 @@ impl Engine {
             || self.settings.graceful_shutdown_period.is_some();
         if timed && !has_runtime {
             return Err(Error::InvalidJobOptions {
-                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime with time enabled; submit from inside one"
+                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime; submit from inside one"
                     .into(),
             });
         }

@@ -6,10 +6,7 @@ use crate::{
     Clock, ConfigError, Controller, ControllerEvent, ControllerState, JobOptions, Shutdown,
     Subscription, TokioClock, Totals,
     builder::{DEFAULT_MAX_QUEUED, QueueOptions, name_or_generated, positive, queue_methods},
-    controller::{
-        admission_methods,
-        sealed::{Sealed, Token},
-    },
+    controller::{admission_methods, sealed::Sealed},
     engine::{Admission, Balance, Change, Credits, Engine, Gate, Rate, Rule, Spacing},
     events::{Hub, Listener},
 };
@@ -645,11 +642,11 @@ impl ThroughputController {
 
 impl Sealed for ThroughputController {
     #[allow(private_interfaces)]
-    fn admission(&self, _: Token) -> Arc<dyn Admission> {
+    fn admission(&self) -> Arc<dyn Admission> {
         Arc::clone(&self.engine) as Arc<dyn Admission>
     }
 
-    fn estimate(&self, options: &JobOptions, _: Token) -> Option<Duration> {
+    fn estimate(&self, options: &JobOptions) -> Option<Duration> {
         self.engine.estimate(options)
     }
 }
