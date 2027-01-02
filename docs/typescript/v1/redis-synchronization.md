@@ -190,6 +190,8 @@ does not know, so it needs the option `RESP: 2` there.
   adapter cannot be told when another process releases a claim.
 - A throughput denial names the exact wait. Waiting jobs also ask again once per
   heartbeat, because another process may have refunded credits by then.
+- A period, spacing or quota interval longer than 1e12 ms, about 30 years, counts
+  as that long.
 - Every key expires once no process needs it.
 
 ## What "exact" needs

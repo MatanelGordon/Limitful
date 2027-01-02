@@ -248,6 +248,136 @@ describe.skipIf(REDIS_URL === undefined)("the throughput script", () => {
     },
   );
 
+  // SP-015, SP-029: starts of long ago are kept merged, in memory and in Redis
+  it.each([
+    ["a sliding window becomes a bucket", "sliding-window", "a", 100, 100],
+    ["a fixed window becomes a bucket", "fixed-window", "a", 100, 100],
+    ["a sliding window becomes a slower bucket", "sliding-window", "a", 50, 20],
+    ["a bucket joins a sliding window", "sliding-window", "b", 100, 100],
+    ["a bucket joins a fixed window", "fixed-window", "b", 100, 100],
+  ] as const)(
+    "decides like the in-memory limit after a long history: %s",
+    async (_, type, changing, limit, capacity) => {
+      const random = randomFrom(11);
+      const clock = new VirtualClock();
+      const run = scriptAt(clock, redis.prefix());
+      const model = createInMemorySynchronization({ clock }).scope("model");
+      let claims = 0;
+      const both = async (
+        id: string,
+        epoch: number,
+        rule: ThroughputRule,
+        cost: number,
+      ) => {
+        const reservation = claims++;
+        const expected = valueOf(
+          await model.claim(
+            {
+              type: "throughput",
+              identity: { controllerId: id, jobId: "j", reservation },
+              cost,
+              rule,
+              epoch,
+            },
+            { signal },
+          ),
+        );
+        return {
+          script: await run(
+            "claim",
+            id,
+            epoch,
+            encodeRule(rule),
+            reservation,
+            cost,
+          ),
+          memory: [expected.type === "granted" ? 1 : 0, waitOf(expected)],
+        };
+      };
+      const before: ThroughputRule = {
+        limit: 100,
+        per: ms(1_000),
+        strategy: { type },
+      };
+      // Far more than either side keeps one by one.
+      for (let second = 0; second < 300; second++) {
+        const { script, memory } = await both("a", 1, before, 100);
+        expect([script, memory]).toEqual([
+          [1, 0],
+          [1, 0],
+        ]);
+        clock.skip(1_000);
+      }
+      const bucket: ThroughputRule = {
+        limit,
+        per: ms(1_000),
+        strategy: { type: "token-bucket", capacity },
+      };
+      const epoch = changing === "a" ? 2 : 1;
+      const first = await both(changing, epoch, bucket, 1);
+      expect(first.memory).toEqual([0, Math.ceil(1_000 / limit)]);
+      expect(first.script).toEqual(first.memory);
+      // The controller that stays with the old rule goes on as well.
+      for (let step = 0; step < 60; step++) {
+        clock.skip(1 + random(120));
+        const isOld = changing === "b" && random(2) === 0;
+        const { script, memory } = await both(
+          isOld ? "a" : changing,
+          isOld ? 1 : epoch,
+          isOld ? before : bucket,
+          1 + random(30),
+        );
+        expect(script, `step ${step}`).toEqual(memory);
+      }
+    },
+  );
+
+  // A time in microseconds overflows, and no number made of it decides anything
+  it.each([
+    ["fixed window", { ...fixed, per: ms(1e306) }],
+    ["sliding window", { ...sliding, per: ms(1e306) }],
+    [
+      "token bucket",
+      {
+        limit: 5,
+        per: ms(Number.MAX_VALUE),
+        strategy: { type: "token-bucket", capacity: 5 },
+      },
+    ],
+    ["spacing", { ...sliding, minimumStartSpacing: ms(1e306) }],
+    [
+      "refill quota",
+      {
+        ...sliding,
+        quota: {
+          type: "refill",
+          capacity: 5,
+          initialCredits: 5,
+          credits: 5,
+          every: ms(1e306),
+        },
+      },
+    ],
+  ] as const satisfies [string, ThroughputRule][])(
+    "stays closed with a duration too long to count: %s",
+    async (name, rule) => {
+      // A real server time. At time 0, the script would be before its first start.
+      const clock = new VirtualClock(1_800_000_000_000);
+      const run = scriptAt(clock, redis.prefix());
+      const wire = encodeRule(rule);
+      const burst = name === "spacing" ? 1 : 5;
+      for (let i = 0; i < burst; i++) {
+        expect(await run("claim", "a", 1, wire, i, 1)).toEqual([1, 0]);
+      }
+      // A year later.
+      clock.skip(31_536_000_000);
+      const [granted, wait] = await run("claim", "a", 1, wire, "next", 1);
+      expect(granted).toBe(0);
+      expect(wait).toBeGreaterThan(31_536_000_000);
+      expect(Number.isSafeInteger(wait)).toBe(true);
+    },
+  );
+
   const bucket: ThroughputRule = {
     limit: 10,
     per: ms(1_000),
