@@ -47,17 +47,24 @@ func (s *telemetry) observer(name string) *lfotel.Observer {
 // collect returns every metric recorded so far, by name.
 func (s *telemetry) collect() map[string]metricdata.Metrics {
 	s.t.Helper()
-	var all metricdata.ResourceMetrics
-	if err := s.reader.Collect(context.Background(), &all); err != nil {
+	found, err := s.read()
+	if err != nil {
 		s.t.Error(err)
 	}
+	return found
+}
+
+// read is collect for a collection that may fail.
+func (s *telemetry) read() (map[string]metricdata.Metrics, error) {
+	var all metricdata.ResourceMetrics
+	err := s.reader.Collect(s.t.Context(), &all)
 	found := map[string]metricdata.Metrics{}
 	for _, scope := range all.ScopeMetrics {
 		for _, m := range scope.Metrics {
 			found[m.Name] = m
 		}
 	}
-	return found
+	return found, err
 }
 
 // counts returns the value of each series of a metric: the sum of a counter or

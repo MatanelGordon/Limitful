@@ -2,6 +2,7 @@ package opentelemetry_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -29,13 +30,22 @@ func ExampleNewObserver() {
 		return
 	}
 
+	// Export the depth of its queue too.
+	if err := observer.ObserveQueue(func() limitful.QueueSnapshot {
+		return checkout.Snapshot().QueueSnapshot
+	}); err != nil {
+		fmt.Println(err)
+		return
+	}
+
 	// Do is checkout.Do with a span for the wait.
 	err = observer.Do(context.Background(), checkout, func(context.Context) error { return nil })
 	fmt.Println("outcome:", err)
 
-	// Close the controller first, so that the last events are recorded.
+	// Close in this order. The providers are yours to flush and shut down.
 	checkout.Close(limitful.Drain)
-	if err := observer.Close(); err != nil {
+	ctx := context.Background()
+	if err := errors.Join(observer.Close(), meters.Shutdown(ctx), traces.Shutdown(ctx)); err != nil {
 		fmt.Println(err)
 	}
 	fmt.Println("span:", spans.Ended()[0].Name())
