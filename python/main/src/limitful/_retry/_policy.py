@@ -29,10 +29,18 @@ _DEFAULT_ATTEMPTS = 3
 _DEFAULT_DELAY = _DefaultDelay(0.1)  # D-249
 
 
+def _is_async(hook: object) -> bool:
+    while isinstance(hook, functools.partial):
+        hook = cast("functools.partial[object]", hook).func
+    # An object is as async as its class's `__call__`.
+    call = getattr(type(hook), "__call__", None)  # noqa: B004  # not a test of callability
+    return inspect.iscoroutinefunction(hook) or inspect.iscoroutinefunction(call)
+
+
 def _require_hook(value: object, name: str) -> None:
     if value is None:
         return
-    if not callable(value) or inspect.iscoroutinefunction(value):
+    if not callable(value) or _is_async(value):
         raise TypeError(f"{name} must be a plain (not async) function, got {value!r:.60}")
 
 

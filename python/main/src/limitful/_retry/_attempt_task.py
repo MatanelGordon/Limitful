@@ -3,6 +3,10 @@
 CPython 3.11 and 3.12 can leave a task marked as cancelling after a `TaskGroup` in it
 fails while exiting. Giving each attempt its own task keeps that mark off the
 caller, whose counter then moves only when somebody really asks it to stop.
+
+At event loop teardown an attempt may be cancelled twice (by the loop, then by its
+cancelled caller), so cleanup inside a retried function must tolerate a second
+cancellation, as under a `TaskGroup`.
 """
 
 import asyncio
@@ -34,7 +38,13 @@ class _Interrupt:
     error: BaseException
 
 
-async def _carry(call: Callable[[], Awaitable[T]]) -> T | _Interrupt:
+async def _carry(
+    call: Callable[[], Awaitable[T]], caller: "asyncio.Task[object] | None", baseline: int
+) -> T | _Interrupt:
+    # This task starts a tick after it was made. A cancellation of the caller that
+    # landed in between has not reached it yet, and nothing may start after one.
+    if caller is not None and caller.cancelling() > baseline:
+        raise asyncio.CancelledError
     try:
         return await call()
     except (KeyboardInterrupt, SystemExit) as error:
@@ -68,15 +78,21 @@ async def in_own_task(call: Callable[[], Awaitable[T]], name: str) -> T:
 
     The task gets a copy of the context, so variables set inside do not come back.
     """
-    attempt = asyncio.get_running_loop().create_task(_carry(call), name=name)
+    caller = asyncio.current_task()
+    baseline = 0 if caller is None else caller.cancelling()
+    attempt = asyncio.get_running_loop().create_task(_carry(call, caller, baseline), name=name)
     try:
-        await asyncio.wait((attempt,))
-    except asyncio.CancelledError as cancelled:
-        error = await _stop(attempt)
-        if error is not None:
-            raise cancelled from error
-        raise
-    result = attempt.result()
-    if isinstance(result, _Interrupt):
-        raise result.error
-    return result
+        try:
+            await asyncio.wait((attempt,))
+        except asyncio.CancelledError as cancelled:
+            error = await _stop(attempt)
+            if error is not None:
+                raise cancelled from error
+            raise
+        result = attempt.result()
+        if isinstance(result, _Interrupt):
+            raise result.error
+        return result
+    finally:
+        # What the task raised holds this frame in its traceback: do not close the cycle.
+        del attempt
