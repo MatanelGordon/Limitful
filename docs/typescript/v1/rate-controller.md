@@ -70,6 +70,7 @@ Four uploads run at a time. See [`map`](./controller.md#call-a-function-for-many
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `concurrency` | **required** | The most tasks that may run at the same time. A whole number of at least 1 |
+| `adaptive` | none | A policy that [moves the limit with the load](./adaptive-capacity-policy.md), never above `concurrency` |
 
 Plus the [queue options](./controller.md#queue-and-admission) and the
 [options every controller takes](./controller.md#options-every-controller-takes).
@@ -97,6 +98,10 @@ const controller = createRateController({ concurrency: 8 });
 const { concurrency, inFlight, queued, waitingForQueue } =
   controller.snapshot();
 ```
+
+With an [adaptive policy](./adaptive-capacity-policy.md#see-what-it-does),
+`effectiveConcurrency` is the limit in force now, and `adaptive` says why. Without
+one, `effectiveConcurrency` equals `concurrency`.
 
 `slot-acquired` and `slot-released` come in addition to the
 [common events](./observability.md#controller-events). They follow the task, not

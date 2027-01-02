@@ -33,10 +33,30 @@ export interface StrategyMeter {
   confirm?(cost: number, spentAt: number): void;
   usage(now: number): Usage;
   setLimit(limit: number, now: number): void;
+  /** A copy to try starts on, which is cheap. It is valid until this meter changes. */
   clone(): StrategyMeter;
+  /**
+   * Every start ever made, in order of time, also those that no longer count.
+   * Older ones may be merged.
+   */
+  history(): readonly Entry[];
 }
 
+/** Credits that were spent at one time, or held back since then. */
+type Entry = Readonly<{ at: number; cost: number; held: boolean }>;
+
 const ALREADY = -Infinity;
+const NO_STARTS: Entry = { at: -Infinity, cost: 0, held: false };
+
+/**
+ * Many starts as one, at the time of the last. A limit that counts them this
+ * way counts them for too long, but never misses one.
+ */
+const merge = (entries: readonly Entry[]): Entry =>
+  entries.reduce(
+    (sum, { at, cost }) => ({ at, cost: sum.cost + cost, held: false }),
+    NO_STARTS,
+  );
 
 /**
  * Starts a meter. With `previous`, earlier starts keep counting, and no credit
@@ -53,15 +73,15 @@ export function createStrategyMeter(
     case "fixed-window": {
       const meter =
         previous instanceof FixedWindow
-          ? previous.withRule(limit, per)
-          : new FixedWindow(limit, per, now);
+          ? previous.withRule(limit, per, now)
+          : FixedWindow.after(previous?.history() ?? [], limit, per, now, now);
       return holdBack(meter, limit, before, now);
     }
     case "sliding-window": {
       const meter =
         previous instanceof SlidingWindow
           ? previous.withRule(limit, per)
-          : new SlidingWindow(limit, per);
+          : new SlidingWindow(limit, per, previous?.history());
       return holdBack(meter, limit, before, now);
     }
     case "token-bucket": {
@@ -74,7 +94,8 @@ export function createStrategyMeter(
         return previous;
       }
       const tokens = Math.min(before?.available ?? initialTokens, capacity);
-      return new TokenBucket(limit, per, capacity, now, tokens);
+      const past = merge(previous?.history() ?? []);
+      return new TokenBucket(limit, per, capacity, now, tokens, past);
     }
   }
 }
@@ -86,7 +107,7 @@ function holdBack(
   now: number,
 ): StrategyMeter {
   if (before === undefined) return meter;
-  // A meter of another kind knows only how much was used, so all of that is held.
+  // A bucket may have used more than the starts of this period add up to.
   const known = meter.spentCredits(now);
   const spent = Math.max(known, before.used - before.held);
   const available = Math.max(0, Math.min(before.available, limit - spent));
@@ -104,12 +125,32 @@ class FixedWindow implements StrategyMeter {
   #start: number;
   #spent = 0;
   #held = 0;
+  #lastSpendAt = -Infinity;
+  /** The starts of earlier windows. */
+  #past = NO_STARTS;
 
   constructor(limit: number, per: number, start: number) {
     this.maxCost = limit;
     this.#limit = limit;
     this.#per = per;
     this.#start = start;
+  }
+
+  /** A window from `start` on, which counts every start of the last period. */
+  static after(
+    history: readonly Entry[],
+    limit: number,
+    per: number,
+    start: number,
+    now: number,
+  ): FixedWindow {
+    const window = new FixedWindow(limit, per, start);
+    const counts = ({ at }: Entry): boolean => at + per > now;
+    const recent = merge(history.filter(counts));
+    window.#spent = recent.cost;
+    window.#lastSpendAt = recent.at;
+    window.#past = merge(history.filter((entry) => !counts(entry)));
+    return window;
   }
 
   eligibleAt(cost: number, now: number): number {
@@ -121,6 +162,7 @@ class FixedWindow implements StrategyMeter {
   spend(cost: number, now: number): void {
     this.#roll(now);
     this.#spent += cost;
+    this.#lastSpendAt = now;
   }
 
   refund(cost: number, spentAt: number): void {
@@ -142,17 +184,38 @@ class FixedWindow implements StrategyMeter {
   }
 
   clone(): FixedWindow {
-    const copy = this.withRule(this.maxCost, this.#per);
+    const copy = this.#copy(this.maxCost, this.#per);
     copy.#limit = this.#limit;
     return copy;
   }
 
-  /** The same window under another rule. */
-  withRule(limit: number, per: number): FixedWindow {
-    const next = new FixedWindow(limit, per, this.#start);
-    next.#spent = this.#spent;
+  history(): readonly Entry[] {
+    const current = { at: this.#lastSpendAt, cost: this.#spent, held: false };
+    return [this.#past, current].filter(({ cost }) => cost > 0);
+  }
+
+  /** The same window under another rule. A longer one also counts starts of earlier windows. */
+  withRule(limit: number, per: number, now: number): FixedWindow {
+    if (per <= this.#per) return this.#copy(limit, per);
+    this.#roll(now);
+    const next = FixedWindow.after(
+      this.history(),
+      limit,
+      per,
+      this.#start,
+      now,
+    );
     next.#held = this.#held;
     return next;
+  }
+
+  #copy(limit: number, per: number): FixedWindow {
+    const copy = new FixedWindow(limit, per, this.#start);
+    copy.#spent = this.#spent;
+    copy.#held = this.#held;
+    copy.#lastSpendAt = this.#lastSpendAt;
+    copy.#past = this.#past;
+    return copy;
   }
 
   /** Credits of real starts in the current window. */
@@ -168,6 +231,8 @@ class FixedWindow implements StrategyMeter {
 
   /** Moves to the window that holds `now`. Skipped windows leave nothing behind. */
   #roll(now: number): void {
+    if (now < this.#start + this.#per) return;
+    this.#past = merge(this.history());
     // Rounding can leave one more boundary behind `now` after a large step.
     while (now >= this.#start + this.#per) {
       const windows = Math.floor((now - this.#start) / this.#per);
@@ -178,7 +243,8 @@ class FixedWindow implements StrategyMeter {
   }
 }
 
-type Entry = Readonly<{ at: number; cost: number; held: boolean }>;
+/** Expired entries that stay exact, for an update with a longer period. */
+const KEPT_EXPIRED = 64;
 
 const isSpend = (entry: Entry | undefined, at: number): boolean =>
   entry !== undefined && entry.at === at && !entry.held;
@@ -188,28 +254,30 @@ class SlidingWindow implements StrategyMeter {
   readonly maxCost: number;
   #limit: number;
   readonly #per: number;
-  /** In order of time. */
+  /** Entries that a copy shares with its original, and never changes. */
+  #shared: readonly Entry[] = [];
+  /** The entries after those. All of them are in order of time. */
   #entries: Entry[] = [];
-  /** Entries before this index have expired. They are dropped in bulk. */
+  /** Entries before this index have expired. Most are dropped in bulk. */
   #first = 0;
   #used = 0;
+  /** The part of `#used` that is not held. */
+  #spent = 0;
 
-  constructor(limit: number, per: number) {
+  constructor(limit: number, per: number, history: readonly Entry[] = []) {
     this.maxCost = limit;
     this.#limit = limit;
     this.#per = per;
+    for (const entry of history) this.#append(entry);
   }
 
   eligibleAt(cost: number, now: number): number {
     this.#expire(now);
     let used = this.#used;
     let at = ALREADY;
-    for (
-      let index = this.#first;
-      !fits(cost, used, this.#limit) && index < this.#entries.length;
-      index++
-    ) {
-      const entry = this.#entries[index] as Entry;
+    for (let index = this.#first; !fits(cost, used, this.#limit); index++) {
+      const entry = this.#entryAt(index);
+      if (entry === undefined) break;
       used -= entry.cost;
       at = entry.at + this.#per;
     }
@@ -230,6 +298,7 @@ class SlidingWindow implements StrategyMeter {
     // An expired entry no longer counts, so there is nothing to give back.
     if (entry === undefined || index < this.#first) return;
     this.#used -= cost;
+    this.#spent -= cost;
     if (entry.cost > cost) {
       this.#entries[index] = { ...entry, cost: entry.cost - cost };
     } else {
@@ -241,7 +310,7 @@ class SlidingWindow implements StrategyMeter {
     this.#expire(now);
     return {
       used: this.#used,
-      held: this.#used - this.#countSpent(),
+      held: this.#used - this.#spent,
       available: Math.max(0, this.#limit - this.#used),
     };
   }
@@ -251,32 +320,31 @@ class SlidingWindow implements StrategyMeter {
   }
 
   clone(): SlidingWindow {
-    const copy = this.withRule(this.maxCost, this.#per);
+    const copy = new SlidingWindow(this.maxCost, this.#per);
     copy.#limit = this.#limit;
+    copy.#shared =
+      this.#shared.length === 0
+        ? this.#entries
+        : [...this.#shared, ...this.#entries];
+    copy.#first = this.#first;
+    copy.#used = this.#used;
+    copy.#spent = this.#spent;
     return copy;
   }
 
-  /** The same starts under another rule. */
+  history(): readonly Entry[] {
+    return this.#entries.filter(({ held }) => !held);
+  }
+
+  /** The same entries under another rule. A longer period counts expired ones again. */
   withRule(limit: number, per: number): SlidingWindow {
-    const next = new SlidingWindow(limit, per);
-    next.#entries = this.#entries.slice(this.#first);
-    next.#used = this.#used;
-    return next;
+    return new SlidingWindow(limit, per, this.#entries);
   }
 
   /** Credits of real starts that still count. */
   spentCredits(now: number): number {
     this.#expire(now);
-    return this.#countSpent();
-  }
-
-  #countSpent(): number {
-    let spent = 0;
-    for (let index = this.#first; index < this.#entries.length; index++) {
-      const entry = this.#entries[index] as Entry;
-      if (!entry.held) spent += entry.cost;
-    }
-    return spent;
+    return this.#spent;
   }
 
   /**
@@ -284,10 +352,9 @@ class SlidingWindow implements StrategyMeter {
    * change keep their time, so repeated changes cannot hold them forever.
    */
   hold(credits: number, now: number): void {
-    const entries = this.#entries.slice(this.#first);
-    this.#entries = [];
-    this.#first = 0;
+    const entries = this.#entries.splice(this.#first);
     this.#used = 0;
+    this.#spent = 0;
     let missing = credits;
     for (const entry of entries) {
       const cost = entry.held ? Math.min(entry.cost, missing) : entry.cost;
@@ -299,6 +366,7 @@ class SlidingWindow implements StrategyMeter {
 
   #append(entry: Entry): void {
     this.#used += entry.cost;
+    if (!entry.held) this.#spent += entry.cost;
     const last = this.#entries.at(-1);
     if (
       last !== undefined &&
@@ -316,15 +384,27 @@ class SlidingWindow implements StrategyMeter {
 
   #expire(now: number): void {
     for (;;) {
-      const oldest = this.#entries[this.#first];
+      const oldest = this.#entryAt(this.#first);
       if (oldest === undefined || oldest.at + this.#per > now) break;
       this.#used -= oldest.cost;
+      if (!oldest.held) this.#spent -= oldest.cost;
       this.#first++;
     }
-    if (this.#first > 64 && this.#first * 2 > this.#entries.length) {
-      this.#entries = this.#entries.slice(this.#first);
-      this.#first = 0;
+    if (
+      this.#first > KEPT_EXPIRED * 2 &&
+      this.#first * 2 > this.#entries.length &&
+      this.#shared.length === 0
+    ) {
+      const dropped = this.#entries.slice(0, this.#first - KEPT_EXPIRED);
+      const kept = this.#entries.slice(this.#first - KEPT_EXPIRED);
+      this.#entries = [merge(dropped.filter(({ held }) => !held)), ...kept];
+      this.#first = KEPT_EXPIRED + 1;
     }
+  }
+
+  #entryAt(index: number): Entry | undefined {
+    const own = index - this.#shared.length;
+    return own < 0 ? this.#shared[index] : this.#entries[own];
   }
 }
 
@@ -342,6 +422,7 @@ class TokenBucket implements StrategyMeter {
   /** Times are relative to this, because small numbers are more precise. */
   readonly #origin: number;
   #fullAt: number;
+  #past: Entry;
   readonly #log = new SpendLog<number>(
     (fullAt, cost, at) => Math.max(fullAt, at) + cost * this.#msPerToken,
   );
@@ -352,12 +433,14 @@ class TokenBucket implements StrategyMeter {
     capacity: number,
     now: number,
     tokens: number,
+    past = NO_STARTS,
   ) {
     this.maxCost = capacity;
     this.#per = per;
     this.#msPerToken = per / limit;
     this.#origin = now;
     this.#fullAt = (capacity - tokens) * this.#msPerToken;
+    this.#past = past;
   }
 
   eligibleAt(cost: number, now: number): number {
@@ -371,6 +454,7 @@ class TokenBucket implements StrategyMeter {
     if (this.#fullAt <= at) this.#log.clear();
     this.#log.add(this.#fullAt, cost, at);
     this.#fullAt = Math.max(this.#fullAt, at) + cost * this.#msPerToken;
+    this.#past = { at: now, cost: this.#past.cost + cost, held: false };
   }
 
   confirm(cost: number, spentAt: number): void {
@@ -404,10 +488,15 @@ class TokenBucket implements StrategyMeter {
     this.#log.clear();
   }
 
+  history(): readonly Entry[] {
+    return this.#past.cost > 0 ? [this.#past] : [];
+  }
+
   clone(): StrategyMeter {
     const copy = new TokenBucket(1, this.#per, this.maxCost, this.#origin, 0);
     copy.#msPerToken = this.#msPerToken;
     copy.#fullAt = this.#fullAt;
+    copy.#past = this.#past;
     return copy;
   }
 }

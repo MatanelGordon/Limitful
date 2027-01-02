@@ -1,12 +1,10 @@
 import type { Clock, ClockTimer } from "../../clock.js";
 import type { Duration } from "../../duration.js";
-import { createInMemorySynchronization } from "../../synchronization/in-memory.js";
 import type {
   ClaimDecision,
   ClaimIdentity,
   CoordinatedSnapshot,
   GrantedClaim,
-  InMemoryScope,
   SynchronizationClaim,
   SynchronizationScope,
 } from "../../synchronization/types.js";
@@ -14,6 +12,7 @@ import type { Effects } from "../effects.js";
 import type { Job } from "../job.js";
 import type { EventBody } from "../reporter.js";
 import { ClaimReturns } from "./claim-returns.js";
+import { LocalLimit } from "./local-limit.js";
 import { readDecision, readRelease, SHORTEST_DELAY } from "./read-answer.js";
 
 /** Connects a scheduler to a synchronization scope. */
@@ -22,6 +21,8 @@ export type ClaimSource = Readonly<{
   clock: Clock;
   /** A concurrency claim ends with its task. A spent rate credit never comes back. */
   heldWhileRunning: boolean;
+  /** The `controllerId` of every claim. No other scheduler may have the same one. */
+  claimantId: string;
   describe: (
     identity: ClaimIdentity,
     job: Readonly<{ cost: number }>,
@@ -82,10 +83,9 @@ export class ClaimDesk {
   /** Jobs the scope is deciding on, also if their caller has left. */
   readonly deciding = new Set<Job>();
   readonly #source: ClaimSource;
-  readonly #controllerId: string;
   readonly #effects: Effects;
   readonly #hooks: Hooks;
-  readonly #local: InMemoryScope;
+  readonly #local: LocalLimit;
   readonly #returns: ClaimReturns;
   readonly #stopping = new AbortController();
   /** Claims without an answer. */
@@ -105,15 +105,9 @@ export class ClaimDesk {
   #lastSeen: CoordinatedSnapshot;
   #announcedHealth: CoordinatedSnapshot["health"];
 
-  constructor(
-    source: ClaimSource,
-    controllerId: string,
-    effects: Effects,
-    hooks: Hooks,
-  ) {
+  constructor(source: ClaimSource, effects: Effects, hooks: Hooks) {
     const { clock, scope } = source;
     this.#source = source;
-    this.#controllerId = controllerId;
     this.#effects = effects;
     this.#hooks = hooks;
     this.#lastSeen = {
@@ -122,10 +116,9 @@ export class ClaimDesk {
       health: "healthy",
       instances: undefined,
     };
-    this.#local = createInMemorySynchronization({
-      clock,
-      share: (limit) => limit / (this.#look().instances ?? 1),
-    }).scope("local share");
+    this.#local = new LocalLimit(
+      (limit) => limit / (this.#look().instances ?? 1),
+    );
     this.#returns = new ClaimReturns({
       clock,
       release: async (claim) => {
@@ -145,6 +138,18 @@ export class ClaimDesk {
     };
     this.#local.onChange(onSignal);
     this.#stopListening = scope.onChange(onSignal);
+  }
+
+  /** True while the scope owes an answer, or has refused to take a claim back. */
+  get isBusy(): boolean {
+    return (
+      this.deciding.size > 0 || this.#unsent > 0 || !this.#returns.isSettled
+    );
+  }
+
+  /** When a new local share would allow nothing that this one does not. */
+  freshAt(now: number): number {
+    return this.#local.freshAt(now);
   }
 
   highestPendingCost(lane: number): number {
@@ -235,7 +240,7 @@ export class ClaimDesk {
   forgetRule(): void {
     this.#effects.push(() => {
       try {
-        this.#source.scope.forgetRule(this.#controllerId);
+        this.#source.scope.forgetRule(this.#source.claimantId);
       } catch (error) {
         this.#fail("forget-rule", error);
       }
@@ -255,7 +260,7 @@ export class ClaimDesk {
 
   #describe(job: Job): SynchronizationClaim {
     const identity = {
-      controllerId: this.#controllerId,
+      controllerId: this.#source.claimantId,
       jobId: job.id,
       reservation: ++this.#reservations,
     };
@@ -279,7 +284,8 @@ export class ClaimDesk {
       this.#look();
       if (answer.value.type === "denied") return answer.value;
       const { claim } = answer.value;
-      this.#local.adopt({ request, coordinated: claim.coordinated });
+      const { coordinated } = claim;
+      this.#local.adopt({ request, coordinated }, this.#source.clock.now());
       return { type: "granted", grant: { request, claim } };
     }
     // The scope may have granted the claim before it failed.
@@ -293,12 +299,11 @@ export class ClaimDesk {
     return this.#decideLocally(request, claim);
   }
 
-  async #decideLocally(
+  #decideLocally(
     request: SynchronizationClaim,
     claim: GrantedClaim | undefined,
-  ): Promise<Permission> {
-    const { signal } = this.#stopping;
-    const local = readDecision(await this.#local.claim(request, { signal }));
+  ): Permission {
+    const local = this.#local.claim(request, this.#source.clock.now());
     if (local.type === "granted") {
       return { type: "granted", grant: { request, claim } };
     }
@@ -307,9 +312,8 @@ export class ClaimDesk {
   }
 
   #release({ claim, request }: Grant): void {
-    const { signal } = new AbortController();
     // Releasing what is not held is harmless, so nobody has to know who granted it.
-    void this.#local.release({ request, coordinated: false }, { signal });
+    this.#local.release({ request, coordinated: false });
     if (claim === undefined) this.#hooks.onAnswer();
     else void this.#returns.giveBack(claim);
   }

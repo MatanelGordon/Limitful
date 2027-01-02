@@ -19,10 +19,12 @@ changed case IDs must be updated in the same change.
 
 ## Implementation status
 
-C# has a local `RateController` and `RateLimiter` implementation. TypeScript,
-Rust, Go, and Python have development scaffolds. The matrix below remains the
-portability contract. A successful scaffold build does not establish business
-coverage.
+C# has a local `RateController` and `RateLimiter` implementation. TypeScript has
+every utility of this matrix except `ParallelWorkers` and the Redis provider. Rust,
+Go, and Python have development scaffolds. The matrix below remains the portability
+contract. A successful scaffold build does not establish business coverage.
+
+### C#
 
 The local C# suite exercises these matrix cases through the public API. Case IDs
 are recorded next to the tests in
@@ -40,6 +42,41 @@ The C# choice to cancel pre-admission waiters on shutdown also has a test.
 QA-019 remains open as a portability decision. See
 [local implementation scope](./csharp/v1/rate-controller.md#implementation-status)
 for outstanding C# features.
+
+### TypeScript
+
+The suite in [`typescript/main/test`](../typescript/main/test) exercises these cases
+through the public API. Each test has its case IDs in a comment above it.
+
+| Contract | Cases exercised |
+| --- | --- |
+| Rate control | RC-001, RC-002, RC-005 through RC-015 |
+| Throughput control | TC-001 through TC-024 |
+| Grouped rate control | GRC-001 through GRC-012 |
+| Dynamic groups | DGC-001 through DGC-026, DGC-030 through DGC-035 |
+| Accumulators | AA-001 through AA-025, AA-027 through AA-041, WAA-001 through WAA-015 |
+| Retry | RD-001 through RD-017, RD-020 through RD-022 |
+| Queue and admission | QA-001 through QA-005, QA-007 through QA-017, QA-020 through QA-023 |
+| Lifecycle | LC-001 through LC-004, LC-006, LC-007, LC-010, LC-011 |
+| Synchronization | SP-001 through SP-011, SP-013 through SP-021, SP-024 through SP-030, RDS-026 |
+| Adaptive capacity | AC-001 through AC-018, AC-022 through AC-026 |
+| Probe | PB-001 through PB-018 |
+| Observability | OB-001 through OB-006, OB-008 |
+| Job options | JO-001 through JO-023, JO-027 through JO-037 |
+| Errors | ER-001 through ER-005 |
+
+Some of these rows are marked Blocked. Their tests check the behavior the package has
+now. They do not decide the row.
+
+These Ready cases have no TypeScript test:
+
+- RC-003, RC-004 and LC-005 are about workers, which TypeScript does not have.
+- QA-024 is about deadlines that Go keeps apart from cancellation.
+- SP-012, SP-022, SP-023, SP-031 through SP-034 and the other RDS cases need a provider with
+  a backend.
+- LC-012 needs `@limitful/node`, which is not available yet. LC-013 has no test.
+- OB-007 and OB-012: the package has no sample event and no queued subscription.
+- OB-009, OB-011, ER-006, QA-006 and WAA-016 have no test that names them.
 
 **Full TDD is expected for every binding**: write the failing test for the case ID
 first, implement, then refactor.
@@ -501,17 +538,19 @@ Every queue-owning utility must pass this suite against its own surface.
 
 | ID | Case | Source | Status |
 | --- | --- | --- | --- |
-| LC-001 | Drain mode: queued jobs all complete, then disposal returns | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | Ready |
+| LC-001 | Drain mode: queued and running jobs all complete, however long they take without a `gracefulShutdownPeriod`, then disposal returns | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-002 | Cancel-pending mode: queued-but-not-started jobs complete as cancelled | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | Ready |
-| LC-003 | Cancel-pending mode: already-executing jobs are not cancelled and may finish normally | [D-070](./decisions.md#d-070-shutdown-is-either-drain-or-cancel-pending) | Ready |
+| LC-003 | Cancel-pending mode: running jobs have their signal aborted, at once or when the `gracefulShutdownPeriod` ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-004 | Both modes refuse new enqueues immediately with cancellation | [D-071](./decisions.md#d-071-enqueues-stop-immediately-once-shutdown-begins) | Ready |
 | LC-005 | Disposal returns only after every worker has drained to dead | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
-| LC-006 | No worker is cancelled mid-task by either shutdown mode | [D-022](./decisions.md#d-022-workers-drain-gracefully-and-are-never-revived) | Ready |
+| LC-006 | A drain without a `gracefulShutdownPeriod` never aborts running work | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-007 | With coordination enabled, disposal releases provider claims and removes membership before completing | [D-163](./decisions.md#d-163-synchronizationprovider-is-the-backend-neutral-public-contract) | Ready |
 | LC-008 | Whether disposal is idempotent, and what a second disposal does | — | **Blocked** — not decided |
 | LC-009 | Durable persistence across process exit | [D-072](./decisions.md#d-072-job-persistence-across-restarts-is-out-of-scope) | Not applicable — out of scope by decision |
-| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation; running jobs finish normally | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
+| LC-010 | Cancel-pending requested during a drain cancels every job still queued as a shutdown cancellation, and stops running jobs as cancel-pending does | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 | LC-011 | A drain requested after cancel-pending restores nothing: cancelled jobs stay cancelled | [D-241](./decisions.md#d-241-a-drain-may-escalate-to-cancel-pending-never-the-reverse) | Ready |
+| LC-012 | TypeScript, `@limitful/node`: SIGTERM drains with a grace period; SIGINT drains, and a second one is cancel-pending; the process then ends | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
+| LC-013 | Core installs no process signal handler and has no check for its runtime | [D-267](./decisions.md#d-267-a-drain-waits-for-running-work-and-the-application-handles-process-signals) | Ready |
 
 ### SynchronizationProvider (SP)
 
@@ -789,12 +828,12 @@ All timing and timeout cases use a virtual monotonic clock and manual scheduler.
 ## Per-binding commands
 
 These commands run each binding's current suite. See
-[implementation status](#implementation-status) for verified C# behavior.
+[implementation status](#implementation-status) for verified behavior.
 
 | Binding | Runner | Command | Status |
 | --- | --- | --- | --- |
 | C# | xUnit v3 (`xunit.v3` 4.0.2) | `make test-csharp` | Local rate-control behavior tests |
-| TypeScript | Vitest 5.0.3 | `make test-typescript` | Scaffold only; no behavior tests |
+| TypeScript | Vitest 5.0.3 | `make test-typescript` | Behavior tests for every implemented utility |
 | Rust | Built-in Rust test harness | `make test-rust` | Scaffold only; no behavior tests |
 | Go | Built-in `go test` harness | `make test-go` | Scaffold only; no behavior tests |
 | Python | pytest 9.1.1 | `make test-python` | Packaging/import smoke test only |

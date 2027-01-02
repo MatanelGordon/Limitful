@@ -62,7 +62,12 @@ describe("jobs", () => {
 
   // RD-016, D-257: the failed outcome is delivered, nothing is stored
   it("reports a job that used all its attempts", async () => {
-    const { clock, fail, submit } = setup({ attempts: 2 });
+    const finished: unknown[] = [];
+    const { clock, fail, queue, submit } = setup({
+      attempts: 2,
+      onFinished: (outcome) => finished.push(outcome),
+    });
+    const { events } = recordEvents(queue);
     const job = await submit(1);
     await fail(1);
     await clock.advance(100);
@@ -71,6 +76,16 @@ describe("jobs", () => {
       error: { type: "retry-exhausted", attempts: 2 },
     });
     expect(job.status).toBe("failed");
+    const outcome = {
+      jobId: job.id,
+      input: item(1),
+      attempts: 2,
+      result: { ok: false, error: { type: "retry-exhausted", attempts: 2 } },
+    };
+    expect(events.filter((it) => it.type === "retry-finished")).toMatchObject([
+      { outcome },
+    ]);
+    expect(finished).toMatchObject([outcome]);
   });
 
   // D-257

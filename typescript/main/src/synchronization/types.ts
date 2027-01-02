@@ -46,6 +46,10 @@ export type SynchronizationHealth = "healthy" | "degraded";
  * across processes and restarts.
  */
 export type ClaimIdentity = Readonly<{
+  /**
+   * The `id` of the controller. Each group of a dynamic group controller counts
+   * as a controller of its own, so the number of the group follows the `id`.
+   */
   controllerId: string;
   /** For correlation only. Callers choose it, so two jobs may have the same one. */
   jobId: string;
