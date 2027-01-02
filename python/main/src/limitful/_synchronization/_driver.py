@@ -28,6 +28,7 @@ from .._scheduler import Blocked, Dispatcher, Request, Scheduler
 from .._scheduler._jobs import Job, JobState
 from .._scheduler._timers import TimerHandle
 from .._snapshots import SyncStatus
+from ._share import reported_share
 from ._types import (
     ClaimIdentity,
     DeniedClaim,
@@ -40,6 +41,22 @@ from ._types import (
 _TURNS_AFTER_RELEASE = 3
 # Between attempts while nothing will signal: an outage, or a failing `wait_changed`.
 _BACKOFF = 1.0
+# Claims waiting to be given back: re-sent after `_BACKOFF`, doubling up to this,
+_LONGEST_RESEND = 60.0
+# so many at a time, and no more than this kept. Their leases end the oldest.
+_RESENT_AT_ONCE = 8
+_KEPT = 100
+
+
+class Siblings:
+    """What the drivers of one controller share: each other, and the releases still out.
+
+    A slot that any of them gives back may be the one another waits for.
+    """
+
+    def __init__(self) -> None:
+        self.drivers: list[ClaimDriver] = []
+        self.releasing: set[asyncio.Task[object]] = set()
 
 
 class ClaimDriver:
@@ -57,7 +74,9 @@ class ClaimDriver:
         group: str | None = None,
         global_limit: int | None = None,
         running: Callable[[], int] | None = None,
+        siblings: Siblings | None = None,
     ) -> None:
+        self._siblings = Siblings() if siblings is None else siblings
         self._scope = scope
         self._limit = limit
         self._group = group
@@ -75,9 +94,13 @@ class ClaimDriver:
         # Jobs whose claim never answered, and such claims waiting for the backend.
         self._uncertain: set[Request] = set()
         self._unreconciled: list[GrantedClaim] = []
+        # The next look at them, so that an idle controller gives them back too.
+        self._resend: TimerHandle | None = None
+        self._delay = _BACKOFF
+        self._closing = False
         # Claims and releases. Nothing here cancels them.
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._releasing: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Task[object]] = set()
+        self._releasing = self._siblings.releasing  # awaited before any sibling claims
         self._released = False
         self._watcher: asyncio.Task[None] | None = None
         self._degraded_since: float | None = None
@@ -91,6 +114,7 @@ class ClaimDriver:
         self._clock = dispatcher.clock
         self._hub = hub
         self._source = source
+        self._siblings.drivers.append(self)
         queue.starter = self._start
 
     # -- the gate ---------------------------------------------------------------
@@ -103,8 +127,13 @@ class ClaimDriver:
 
     def release(self, request: Request) -> None:
         self._give_back(request)
-        if self._blocked and self._locally:
-            self._open()  # the local share has room again; the caller pumps
+        # A local share has room again, maybe the ceiling's, which the siblings
+        # wait for too. All are looked at by the caller's pump, so the one that
+        # waited longest goes first and not the one that has just ended a job.
+        for driver in self._siblings.drivers:
+            if driver._blocked and driver._locally:
+                driver._open()
+                self._dispatcher.touch(driver._queue)
 
     def cancel(self, request: Request) -> None:
         self._give_back(request)
@@ -120,12 +149,19 @@ class ClaimDriver:
         """The scope's status, with the share enforced here out of `limit`."""
         status = self._scope.status()
         state = status.state if self._degraded_since is None else "degraded"
-        exact = state == "healthy" and status.mode != "loose"
-        share = limit if exact else min(limit, self._share(status.live_instances))
+        own = reported_share(self._scope, self._limit) if status.mode == "loose" else None
+        if own is not None:
+            share = min(limit, own)  # the scope's split, which may give this one nothing
+        elif state == "healthy" and status.mode != "loose":
+            share = limit
+        else:
+            share = min(limit, self._share(status.live_instances))
         return SyncStatus(status.mode, state, status.live_instances, share)
 
     async def aclose(self) -> None:
         """Wait for every claim and release, then stop watching. Never closes the provider."""
+        self._closing = True
+        self._disarm()
         await self._drain()
         if self._unreconciled and self._scope.status().state == "healthy":
             self._reconcile()
@@ -174,17 +210,20 @@ class ClaimDriver:
                     global_limit=self._global_limit,
                 )
             )
-        except (ControllerClosedError, ValueError) as error:
-            # A closed provider or a wiring mistake: running on would ignore the limit.
-            self._claiming = False
-            self._queue.fail_reserved(job, error)
         except asyncio.CancelledError as error:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise
             self._outage(job, identity, error)
         except Exception as error:
-            self._outage(job, identity, error)
+            # A closed provider or a wiring mistake: running on would ignore the limit.
+            # Only `ValueError` itself says so: a subclass, as a decode error is, means
+            # the reply could not be read.
+            if isinstance(error, ControllerClosedError) or type(error) is ValueError:
+                self._claiming = False
+                self._queue.fail_reserved(job, error)
+            else:
+                self._outage(job, identity, error)
         else:
             self._recover()
             if isinstance(answer, DeniedClaim):
@@ -217,7 +256,7 @@ class ClaimDriver:
             self._uncertain.add(job)
             self._queue.launch(job)
             return
-        self._unreconciled.append(uncertain)
+        self._park(uncertain)
         if job.state is JobState.RESERVED:
             self._block(_BACKOFF, locally=True)
             self._queue.unreserve(job)
@@ -262,27 +301,62 @@ class ClaimDriver:
         if request in self._uncertain:
             self._uncertain.discard(request)
             if self._degraded_since is not None or self._scope.status().state != "healthy":
-                self._unreconciled.append(claim)
+                self._park(claim)
                 return
         self._send(claim)
 
     def _send(self, claim: GrantedClaim) -> None:
         self._spawn(self._release(claim), self._tasks, self._releasing)
 
-    async def _release(self, claim: GrantedClaim) -> None:
+    async def _release(self, claim: GrantedClaim) -> bool:
         await asyncio.sleep(0)
         try:
             await self._scope.release(claim)
         except Exception as error:  # never the caller's problem (D-199); sent again later
             self._degrade(error)
-            self._unreconciled.append(claim)
-        else:
-            self._released = True
+            self._park(claim)
+            return False
+        self._released = True
+        self._delay = _BACKOFF
+        return True
+
+    def _park(self, claim: GrantedClaim) -> None:
+        self._unreconciled.append(claim)
+        del self._unreconciled[:-_KEPT]
+        self._arm()
+
+    def _arm(self) -> None:
+        if self._resend is None and self._unreconciled and not self._closing:
+            self._resend = self._dispatcher.timers.call_at(
+                self._clock.now() + self._delay, self._resend_due
+            )
+
+    def _disarm(self) -> None:
+        if self._resend is not None:
+            self._resend.cancel()
+            self._resend = None
+
+    def _resend_due(self) -> None:
+        self._resend = None
+        self._delay = min(2 * self._delay, _LONGEST_RESEND)
+        if self._scope.status().state == "healthy":
+            self._reconcile()
+        self._arm()
 
     def _reconcile(self) -> None:
         pending, self._unreconciled = self._unreconciled, []
-        for claim in pending:
-            self._send(claim)
+        self._disarm()
+        if pending:
+            self._spawn(self._send_all(pending), self._tasks, self._releasing)
+
+    async def _send_all(self, claims: list[GrantedClaim]) -> None:
+        """Give `claims` back a few at a time; after a failure the rest wait."""
+        for first in range(0, len(claims), _RESENT_AT_ONCE):
+            batch = claims[first : first + _RESENT_AT_ONCE]
+            if not all(await asyncio.gather(*map(self._release, batch))):
+                for claim in claims[first + _RESENT_AT_ONCE :]:
+                    self._park(claim)
+                return
 
     # -- health and changes -------------------------------------------------------
 
@@ -319,7 +393,9 @@ class ClaimDriver:
 
     # -- tasks ------------------------------------------------------------------
 
-    def _spawn(self, work: Coroutine[Any, Any, None], *owners: "set[asyncio.Task[None]]") -> None:
+    def _spawn(
+        self, work: Coroutine[Any, Any, object], *owners: "set[asyncio.Task[object]]"
+    ) -> None:
         task = asyncio.get_running_loop().create_task(work, context=context_without_job())
         for owned in owners:
             owned.add(task)

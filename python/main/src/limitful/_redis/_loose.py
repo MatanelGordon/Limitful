@@ -27,6 +27,18 @@ class _LooseScope(RedisScope):
     def capabilities(self) -> frozenset[Capability]:
         return LOOSE_CAPABILITIES
 
+    def local_share(self, limit: int) -> int:
+        """This instance's part of `limit`: the parts add up to it, so some may be zero."""
+        return self._provider.share(limit)
+
+    def is_ready(self) -> bool:
+        """Whether the first heartbeat has been answered or given up on."""
+        return self._provider.membership.is_ready
+
+    async def ready(self) -> None:
+        """Wait for the first heartbeat, no longer than `backend_timeout`."""
+        await self._provider.first_sample()
+
     async def claim(self, request: SynchronizationClaim, /) -> ClaimDecision:
         """Answer in memory against this instance's share."""
         provider = self._provider

@@ -158,10 +158,18 @@ separate limits.
 
 **A throughput limit shared exactly is not built.** `ThroughputController` takes
 a loose scope only, and an accurate one raises `ValueError` at construction. Each
-process holds `limit` divided by the live instances, never below one, so the
-total can briefly exceed `limit` while membership changes, and does exceed it
-when there are more instances than `limit`. With a scope it also refuses
-`TokenBucket`, `quota` and `minimum_start_spacing`.
+process holds its part of `limit`, so the total can briefly exceed `limit` while
+membership changes. When there are more Redis instances than `limit`, some of
+them get no share and start nothing until the membership changes, as with
+`RateController`. With a scope it also refuses `TokenBucket`, `quota` and
+`minimum_start_spacing`.
+
+A loose scope of your own may add three methods. `local_share(limit) -> int` says
+which part of `limit` is this instance's, zero included. Without it a controller
+takes `limit // live_instances`, and with more instances than `limit` starts one
+job per `per * live / limit`; every instance may then start its first job at
+once. `is_ready() -> bool` and `async ready()` are for a count that is not known
+yet: nothing starts until `ready()` returns, and the scope bounds that wait.
 
 ### Per-tenant scopes without leaking tenant ids
 

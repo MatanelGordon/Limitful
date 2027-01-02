@@ -67,12 +67,17 @@ Errors from `claim`
 - `ControllerClosedError`: the application closed the provider before the
   controller. Fail the job and stop the watcher. This is not an outage:
   continuing on a local share would let every controller run the full limit.
-- `ValueError`: a wiring mistake. Fail the job.
-- Any other exception except `CancelledError`: an outage. Continue on the local
+- `ValueError` itself: a wiring mistake. Fail the job.
+- Any other exception except `CancelledError`, a subclass of `ValueError` such as
+  a decode error included: an outage. Continue on the local
   share, about `limit / max(1, status().live_instances)` and never below one,
   and count the jobs already running against it. The claim is uncertain: release
   or reconcile its identity only after recovery (`status().state == "healthy"`),
   never straight away.
+
+A loose scope may also offer `local_share(limit)`, its split of a limit with
+zero for an instance that gets none, and `is_ready()` with `async ready()`, which
+holds a rate controller's first start until the count is known.
 
 A backend error from `claim` or `release` never reaches a job's caller (D-199).
 
