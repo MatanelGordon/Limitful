@@ -12,12 +12,7 @@ import {
   type LimitfulError,
   libraryError,
 } from "../errors.js";
-import {
-  deferResult,
-  LimitfulException,
-  type LimitfulPromise,
-  succeed,
-} from "../result.js";
+import { deferResult, type LimitfulPromise, succeed } from "../result.js";
 import { readCloseMode, waitUnlessAborted } from "./closing.js";
 import { Effects } from "./effects.js";
 import type { EventHub } from "./event-hub.js";
@@ -29,8 +24,9 @@ import {
   type JobOutcome,
   type JobRequest,
 } from "./job.js";
+import { identityOf, JobRunner } from "./job-runner.js";
 import { Lane, type LaneOptions } from "./lane.js";
-import { cancelled, threw, timedOut, waitingStageOf } from "./outcomes.js";
+import { cancelled, timedOut, waitingStageOf } from "./outcomes.js";
 import {
   type CallIdentity,
   type EventBody,
@@ -45,7 +41,6 @@ import {
   type Permission,
 } from "./synchronization/claim-desk.js";
 import { type TimeEntry, TimeQueue } from "./time-queue.js";
-import { unfinishedWork } from "./unfinished-work.js";
 
 // Shared by all schedulers, so that age can be compared between them.
 let lastSequence = 0;
@@ -86,8 +81,8 @@ export class Scheduler {
   readonly #options: SchedulerOptions;
   readonly #effects: Effects;
   readonly #order = new StartOrder();
-  readonly #running = new Set<Job>();
   readonly #reporter: Reporter;
+  readonly #runner: JobRunner;
   readonly #closed = deferResult<void, never>();
   readonly #closingListeners = new Set<() => void>();
   readonly #signals = new SharedSignals<Job>((jobs, reason) =>
@@ -122,6 +117,18 @@ export class Scheduler {
     );
     this.lanes = options.lanes.map((lane, index) => new Lane(lane, index));
     this.timers = new TimeQueue(options.clock, () => this.wake());
+    this.#runner = new JobRunner(options, {
+      now: () => options.clock.now(),
+      lanes: this.lanes,
+      timers: this.timers,
+      effects: this.#effects,
+      reporter: this.#reporter,
+      signals: this.#signals,
+      onFreed: (job) => {
+        if (options.claims?.heldWhileRunning) this.#returnClaim(job);
+        this.#scheduleDrain();
+      },
+    });
     this.#claims =
       options.claims &&
       new ClaimDesk(options.claims, this.#effects, {
@@ -137,7 +144,7 @@ export class Scheduler {
   }
 
   get inFlight(): number {
-    return this.#running.size;
+    return this.#runner.running.size;
   }
 
   get now(): number {
@@ -151,7 +158,7 @@ export class Scheduler {
 
   get #hasJobs(): boolean {
     return (
-      this.#running.size > 0 ||
+      this.#runner.running.size > 0 ||
       this.lanes.some((it) => it.queued > 0 || it.waiting.length > 0)
     );
   }
@@ -217,7 +224,7 @@ export class Scheduler {
   #admit(job: Job, lane: Lane): void {
     const refusal = this.#refusal(job, lane);
     if (refusal !== undefined) {
-      this.#settle(job, { ok: false, error: refusal });
+      this.#runner.settle(job, { ok: false, error: refusal });
       return;
     }
     this.#hasWorked = true;
@@ -226,7 +233,7 @@ export class Scheduler {
     if (this.#claims === undefined && canStart) {
       this.#reporter.countAccepted();
       this.#reserve(job, lane, this.now);
-      this.#launch(job);
+      this.#runner.launch(job);
     } else if (lane.hasRoom) {
       this.#enqueue(job, lane);
       if (canStart && (job.timer?.at ?? Infinity) <= this.now) {
@@ -330,7 +337,7 @@ export class Scheduler {
     }
     return {
       state: this.#state,
-      inFlight: this.#running.size,
+      inFlight: this.#runner.running.size,
       queued,
       waitingForQueue,
       totals: this.#reporter.totals(),
@@ -419,7 +426,10 @@ export class Scheduler {
     lane.append(job);
     if (job.request.key !== undefined) lane.keys.add(job.request.key.unique);
     this.#armPendingTimer(job, lane.options.queueWaitTimeout);
-    this.#emitJob(job, () => ({ type: "job-queued", queueDepth: lane.queued }));
+    this.#reporter.emitFor(identityOf(job, lane), () => ({
+      type: "job-queued",
+      queueDepth: lane.queued,
+    }));
     this.#options.onQueued?.();
   }
 
@@ -485,7 +495,7 @@ export class Scheduler {
     }
     this.#reserve(job, lane, now);
     this.#leaveQueue(job, lane);
-    this.#launch(job);
+    this.#runner.launch(job);
   }
 
   #reserve(job: Job, lane: Lane, now: number): void {
@@ -508,127 +518,14 @@ export class Scheduler {
     }
   }
 
-  /** Commits the start. The task itself runs as an effect. */
-  #launch(job: Job): void {
-    const lane = this.#laneOf(job);
-    const now = this.now;
-    this.#options.gate.confirm(lane.index, job.cost, job.reservedAt);
-    job.stage = "executing";
-    job.startedAt = now;
-    this.#running.add(job);
-    lane.inFlight++;
-    this.#reporter.countStarted();
-    const timeout = lane.options.executionTimeout;
-    if (timeout !== undefined) {
-      job.timer = this.timers.add(now + timeout, () =>
-        this.#stopExecuting(job, timedOut(job.id, "execution")),
-      );
-    }
-    this.#emitJob(job, () => ({
-      type: "job-started",
-      queuedForMs: now - job.submittedAt,
-    }));
-    if (this.#options.announces === "slots") {
-      this.#reportSlot(job, "slot-acquired");
-    } else if (this.#options.announces === "credits") {
-      this.#emitJob(job, () => ({ type: "credits-spent", cost: job.cost }));
-    }
-    this.#effects.push(() => job.request.enter(() => this.#invoke(job)));
-    job.request.onStart?.();
-  }
-
-  #invoke(job: Job): void {
-    if (job.settled) {
-      // An event listener cancelled the job before its task was called.
-      this.#finish(job, { ok: true, value: undefined });
-      return;
-    }
-    let returned: unknown;
-    try {
-      returned = job.request.run({
-        jobId: job.id,
-        get signal() {
-          return job.signal;
-        },
-      });
-    } catch (cause) {
-      this.#finish(job, threw(job, cause));
-      return;
-    }
-    Promise.resolve(returned)
-      .then((value) => job.request.interpret(value))
-      .then(
-        (outcome) => this.#end(job, outcome),
-        (cause: unknown) => this.#end(job, threw(job, cause)),
-      );
-  }
-
-  /** The task has settled, but a retried function in it may have left work running. */
-  #end(job: Job, outcome: JobOutcome): void {
-    const work = unfinishedWork(
-      outcome.ok ? outcome.value : outcome.error,
-      job.usedSignal,
-    );
-    if (work === undefined) {
-      this.#finish(job, outcome);
-      return;
-    }
-    this.#effects.change(() => this.#settle(job, outcome));
-    void work.then(() => this.#finish(job, outcome));
-  }
-
-  /** The task has really ended, so its capacity is free again. */
-  #finish(job: Job, outcome: JobOutcome): void {
-    const lane = this.#laneOf(job);
-    this.#effects.change(() => {
-      this.#settle(job, outcome);
-      this.#running.delete(job);
-      lane.inFlight--;
-      this.#options.gate.release(lane.index, job.cost);
-      if (this.#options.claims?.heldWhileRunning) this.#returnClaim(job);
-      if (this.#options.announces === "slots") {
-        this.#reportSlot(job, "slot-released");
-      }
-      this.#scheduleDrain();
-    });
-  }
-
-  /** Gives the caller its outcome, exactly once, and lets go of its signal and timer. */
-  #settle(job: Job, outcome: JobOutcome): void {
-    if (job.settled) return;
-    job.settled = true;
-    this.timers.remove(job.timer);
-    job.timer = undefined;
-    this.#signals.remove(job.request.signal, job);
-    const { startedAt } = job;
-    this.#reporter.finished(
-      this.#identify(job),
-      startedAt === undefined ? 0 : this.now - startedAt,
-      outcome,
-    );
-    job.request.onSettle(outcome);
-    const { onOutcome } = this.#options;
-    if (startedAt !== undefined && onOutcome !== undefined) {
-      this.#effects.push(() => onOutcome(outcome));
-    }
-  }
-
   #cancel(job: Job, reason: CancellationReason, abortReason?: unknown): void {
     if (job.stage === "executing") {
       const error = cancelled(job.id, "executing", reason);
-      this.#stopExecuting(job, error, abortReason);
+      this.#runner.stop(job, error, abortReason);
       return;
     }
     const stage = job.stage === "waiting" ? "pre-admission" : "queued";
     this.#abandon(job, cancelled(job.id, stage, reason));
-  }
-
-  /** Releases the caller and asks the task to stop. The task keeps its slot until it does. */
-  #stopExecuting(job: Job, error: LimitfulError, abortReason?: unknown): void {
-    this.#settle(job, { ok: false, error });
-    this.#effects.push(() =>
-      job.abort(abortReason ?? new LimitfulException(error)),
-    );
   }
 
   /** Ends a job that has not started. It can never start afterwards. */
@@ -637,7 +534,7 @@ export class Scheduler {
     if (job.stage === "queued" || job.stage === "claiming") {
       this.#leaveQueue(job, this.#laneOf(job));
     }
-    this.#settle(job, { ok: false, error });
+    this.#runner.settle(job, { ok: false, error });
   }
 
   #leaveQueue(job: Job, lane: Lane): void {
@@ -667,7 +564,7 @@ export class Scheduler {
           ? cancelled(job.id, "pre-admission", "caller")
           : lane.refuseDuplicate(job);
         if (error === undefined) this.#enqueue(job, lane);
-        else this.#settle(job, { ok: false, error });
+        else this.#runner.settle(job, { ok: false, error });
       }
       lane.offerRoom();
     }
@@ -700,7 +597,7 @@ export class Scheduler {
       this.#returnClaim(job);
     } else {
       this.#leaveQueue(job, lane);
-      this.#launch(job);
+      this.#runner.launch(job);
     }
   }
 
@@ -756,7 +653,7 @@ export class Scheduler {
   }
 
   #stopRunning(): void {
-    for (const job of this.#running) {
+    for (const job of this.#runner.running) {
       if (!job.settled) this.#cancel(job, "shutdown");
     }
   }
@@ -785,23 +682,6 @@ export class Scheduler {
       this.#drainScheduled = false;
       this.wake();
     });
-  }
-
-  #emitJob(job: Job, body: () => JobEventBody): void {
-    this.#reporter.emitFor(this.#identify(job), body);
-  }
-
-  #reportSlot(job: Job, type: "slot-acquired" | "slot-released"): void {
-    const inFlight = this.#running.size;
-    this.#emitJob(job, () => ({ type, inFlight }));
-  }
-
-  #identify(job: Job): CallIdentity {
-    return {
-      id: job.id,
-      name: job.request.name,
-      group: this.#laneOf(job).options.group,
-    };
   }
 
   #laneOf(job: Job): Lane {
