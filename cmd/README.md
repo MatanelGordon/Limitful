@@ -77,21 +77,63 @@ limitful each --from urls.txt --rate 10/s -- curl -fsS {}
 | `--timeout <dur>` | off | Kill a command that runs longer (`30s`, `2m`) |
 | `--keep-going` | off | Do not stop launching after the first failure (`keep-going`) |
 | `--from <file>` | stdin | Read inputs, one per line, from a file |
+| `--sep <text>` | none | Split each input into fields at this text, for `{1}`, `{2}`, … (`,` `\t` `:`) |
+| `-p, --param <name>=<value>` | none | Set a [parameter](#passing-parameters) for this run (repeatable) |
 | `--dry-run` | off | Print the commands that would run, and run nothing |
 
-Placeholders, replaced per input (use them as often as you like):
+### Passing parameters
 
-| Placeholder | For input `videos/a.mov` |
-| --- | --- |
-| `{}` | `videos/a.mov` |
-| `{name}` | `a` (last path segment, extension removed) |
+The input is what changes from run to run. Everything else the command needs
+comes from three places, and all of them can be used together:
 
-Without any placeholder, the input is appended as the last argument. `@@` and
-`@@name` are accepted everywhere as synonyms, so PowerShell needs no quoting.
+| Source | What it is | Example |
+| --- | --- | --- |
+| **Input** | The value each run iterates over | `{}`, `{name}` |
+| **Input fields** | One input with several values, split by `--sep` | `{1}`, `{2}` |
+| **Parameters** | Named values that are the same for every run | `{crf}`, `{out}` |
+| **Extra arguments** | Plain arguments appended after the `command` from config | `-- --verbose` |
+
+Placeholders, replaced per run (use them as often as you like):
+
+| Placeholder | For input `videos/a.mov` | Notes |
+| --- | --- | --- |
+| `{}` | `videos/a.mov` | The whole input |
+| `{name}` | `a` | Last path segment, extension removed |
+| `{1}` … `{9}` | | Fields of the input after splitting with `--sep`; an unset field is an error |
+| `{<param>}` | | A named [parameter](#params), for example `{crf}` |
+| `{{` and `}}` | `{` and `}` | Literal braces |
+
+`@@` is a synonym for `{}`, and `@@name`, `@@1`, `@@crf` for the others, so
+PowerShell needs no quoting. `name` and `1`-`9` are reserved and cannot be
+parameter names.
 
 ```sh
-limitful each -- ffmpeg -i {} out/{name}.mkv ::: videos/a.mov videos/b.mov
+# parameters: same for every input
+limitful each -p crf=23 -p out=encoded -- ffmpeg -i {} -crf {crf} {out}/{name}.mkv ::: a.mov b.mov
+
+# fields: each line of the file is "file,quality"
+limitful each --sep , -- ffmpeg -i {1} -crf {2} out/{name}.mkv --from jobs.csv
+
+# extra arguments: the command is in limitful.toml, these are appended
+limitful each --profile encode -- -loglevel error ::: a.mov b.mov
 ```
+
+Rules:
+
+- Without any placeholder, the input is appended as the last argument, **after**
+  any extra arguments.
+- **`command` in config plus `--` on the command line:** the tokens after `--`
+  are **appended** to the config's `command` as extra arguments. They never
+  replace it. With no `command` in config, the tokens after `--` are the command.
+- A parameter is a string. Values can use `${ENV}` injection, and
+  `--param` on the command line wins over the config (see [params](#params)).
+- Every placeholder in the command must resolve before anything starts. A missing
+  parameter or field is an error (exit `2`, nothing runs) that names it; with
+  `--dry-run` you see it without running anything.
+- Arguments are never joined into one string, so a value with spaces, quotes or `$`
+  is still one argument (unless you chose a `shell`).
+- Inputs and parameters are also in the environment of the command:
+  `LIMITFUL_INPUT`, and `LIMITFUL_PARAM_<NAME>` for each parameter.
 
 Add `--dry-run` to print the exact commands that would run, one per line, and
 run nothing. The profile, env injection, and placeholders are all applied, and
@@ -329,6 +371,7 @@ These sit at the top level of the file (or of a profile) and apply to every comm
 | `shell` | `"none"`, `"auto"`, `"bash"`, `"sh"`, `"pwsh"`, `"powershell"`, `"cmd"` | `"none"` |
 | `env-file` | string or array of paths | unset |
 | `env` | table of strings | unset |
+| `params` | table of strings, see [params](#params) | unset |
 | `machine` | string; how this PC appears in `limitful status`, unique per PC | hostname |
 | `extends` | profile name (profiles only) | unset |
 
@@ -337,10 +380,37 @@ Rules:
 - **Unknown keys are errors**, with the file, line, and a nearest-match
   suggestion. A typo such as `concurency` must not be silently ignored.
 - `command` is an **array**, not a string, so it carries no shell quoting.
-  On the command line, `--` always wins over `command`.
+  Tokens after `--` on the command line are appended to it as extra arguments,
+  see [Passing parameters](#passing-parameters).
 - Durations are a number plus `ms`, `s`, `m`, or `h`.
 - Relative paths resolve from the directory containing the `limitful.toml` file.
 - The file is read-only configuration. It never executes anything by itself.
+
+### `params`
+
+Named values for the command, available as `{name}` placeholders. Top-level (or in
+a profile), next to `env`:
+
+```toml
+[params]
+crf = "23"
+out = "encoded"
+
+[profiles.hq.params]
+crf = "18"                        # same name: overrides, key by key
+
+[rate-controller]
+command = ["ffmpeg", "-i", "{}", "-crf", "{crf}", "{out}/{name}.mkv"]
+```
+
+```sh
+limitful each --profile hq --from files.txt           # crf=18
+limitful each --profile hq -p crf=12 --from files.txt  # crf=12, from the flag
+```
+
+Order, highest first: `--param`, then `LIMITFUL_PARAM_<NAME>`, then the profile's
+`params`, then the top-level `params`. Use a profile when a set of parameters
+belongs together; use `--param` for one-off values.
 
 ### Inspecting what will run
 
@@ -361,7 +431,7 @@ fast they start, and optionally per kind of input.
 | --- | --- | --- |
 | `concurrency` | `4` | Hard ceiling on commands running at once |
 | `rate` | unset | `"<n>/s"` or `"<n>/m"`: how many may *start* per second or minute |
-| `command` | unset | Command array, used when no `--` command is given |
+| `command` | unset | Command array. Tokens after `--` are appended to it |
 | `keep-going` | `false` | Keep launching after the first failure |
 | `stream` | `false` | Print output live with an `[input]` prefix instead of buffered |
 | `retry-id` | unset | Retry every job with this `[[retry]]` entry |
@@ -407,7 +477,7 @@ Used by `limitful batch`: collect inputs, wait for quiet, run one command.
 | `watch` | unset | Globs of changed files to collect. Without it, inputs are stdin lines |
 | `window` | `"200ms"` | Quiet time after the last input; when it passes, the batch runs |
 | `max` | `1000` | Run as soon as this many distinct inputs are waiting |
-| `command` | unset | Command array, used when no `--` command is given |
+| `command` | unset | Command array. Tokens after `--` are appended to it |
 | `retry-id` | unset | Retry a failed batch with this `[[retry]]` entry |
 | `sync-id` | unset | At most one PC runs a batch at a time across this sync |
 
@@ -695,5 +765,6 @@ Anything here can be added later without breaking the v1 surface.
 | 7 | `limitful status` needs each claim to carry the `machine` name and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
 | 8 | Should `LIMITFUL_SYNC_LAN_URL` alone (no `[[sync]]` entry) be enough to create that sync, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
 | 9 | `sync-id` on `[async-accumulator]` means "one PC runs a batch at a time". Is that the behavior wanted, and does the library spec define it enough? | Yes; needs a line in the library spec |
-| 10 | Should a group also set its own `command` and `timeout`? | Not in v1 |
-| 11 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
+| 10 | Should a group also set its own `command`, `timeout` and `params`? `params` per group would let one command cover videos and images with different values | Not in v1 |
+| 11 | `--sep` splits by exact text. Do we also need CSV quoting (`"a,b",c`)? | No; use a different separator |
+| 12 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
