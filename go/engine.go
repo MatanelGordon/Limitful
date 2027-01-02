@@ -370,6 +370,12 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 			e.settle(j, jobFinished, &Error{Kind: ErrTimedOut, Stage: QueueWait}, now, fx)
 			continue
 		}
+		// Nor a job whose caller has left but has not said so yet.
+		if j.ctx.Err() != nil {
+			e.withdraw(j)
+			e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: Queued, Cause: causeOf(j.ctx)}, now, fx)
+			continue
+		}
 		answer := e.check(now, j.cost)
 		if !answer.ready {
 			// Without a time, a job only waits for the scope's answer to others.

@@ -375,3 +375,50 @@ func TestSimultaneousEndsResolveOnce(t *testing.T) {
 		})
 	}
 }
+
+// QA-012, JO-021: a job whose context has ended is not started, even when the
+// slot frees before its caller has noticed. The function that ends the context
+// returns at once, so the queue moves while the callers are still asleep.
+func TestEndedContextNeverStartsAQueuedJob(t *testing.T) {
+	for name, options := range map[string]func(t *testing.T) []limitful.RateOption{
+		"local": func(*testing.T) []limitful.RateOption { return nil },
+		"on a scope": func(t *testing.T) []limitful.RateOption {
+			provider, err := limitful.NewInMemorySynchronization()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(provider.Close)
+			return []limitful.RateOption{limitful.WithSynchronization(provider.Scope("work"))}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for range 100 {
+				synctest.Test(t, func(t *testing.T) {
+					c := newRate(t, 1, options(t)...)
+					defer c.Close(limitful.Drain)
+					ctx, cancel := context.WithCancel(t.Context())
+					release := make(chan struct{})
+					running := submit(t.Context(), c, func(context.Context) error {
+						<-release
+						cancel()
+						return nil
+					})
+					synctest.Wait()
+					var queued []<-chan error
+					for range 5 {
+						queued = append(queued, submit(ctx, c, mustNotRun(t)))
+					}
+					synctest.Wait()
+					close(release)
+					wantNil(t, <-running)
+					for _, outcome := range queued {
+						wantRefusal(t, <-outcome, limitful.ErrCancelled, limitful.Queued)
+					}
+				})
+				if t.Failed() {
+					return
+				}
+			}
+		})
+	}
+}

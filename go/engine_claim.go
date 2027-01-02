@@ -88,6 +88,11 @@ func (e *engine) answer(j *job, decision ClaimDecision, err error) {
 		e.withdraw(j)
 		e.settle(j, jobFinished, &Error{Kind: ErrTimedOut, Stage: QueueWait}, now, &fx)
 	}
+	// Nor may a job whose caller has left but has not said so yet.
+	if j.state == jobClaiming && j.ctx.Err() != nil {
+		e.withdraw(j)
+		e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: Queued, Cause: causeOf(j.ctx)}, now, &fx)
+	}
 	late, alone := j.state != jobClaiming, false
 	unused := late && err == nil && decision.Granted != nil
 	if !unused {
