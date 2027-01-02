@@ -100,6 +100,8 @@ class _AccurateScope(RedisScope):
         self._faulty_since = 0.0
         # Claims of cancelled callers that are still being taken back, by claim id.
         self._undoing: dict[str, asyncio.Task[None]] = {}
+        # Claims on their way to Redis, from the wait for a call turn to the reply.
+        self._asking: dict[str, asyncio.Future[None]] = {}
         # Removals not yet sent, by the keys they are removed from.
         self._batches: dict[tuple[str, ...], _Batch] = {}
         # What ran here at the last recovery that capped it, by group.
@@ -167,20 +169,31 @@ class _AccurateScope(RedisScope):
         keys = claim_keys(membership.key_prefix, self.name, request.group)
         held = Held(request.group, 1, member, keys)
         answer: Answer = "unsent"
-        if membership.health == "healthy" and await provider.calls.take():
-            # Things may have changed while this claim waited for its turn.
-            decided = None if provider.is_closed else self._decided(request, claim_id)
-            if decided is not None or provider.is_closed or membership.health != "healthy":
-                provider.calls.give_back()
-                provider.require_open()
-                if decided is not None:
-                    return decided
-            else:
-                answer = await self._ask(request, claim_id, held)
-                if answer == "full":
-                    return self._deny_for_now(claim_id)
-                # Without an answer, Redis may or may not have taken it.
-                held.written = answer != "unsent"
+        if membership.health == "healthy":
+            # Registered before the wait for a turn, so that the undoing of an earlier,
+            # cancelled claim of this identity does not remove what this one is granted.
+            # Whoever waits on it wakes only after what follows has decided, with no await.
+            asking = self._asking[claim_id] = asyncio.get_running_loop().create_future()
+            try:
+                if await provider.calls.take():
+                    # Things may have changed while this claim waited for its turn.
+                    decided = None if provider.is_closed else self._decided(request, claim_id)
+                    healthy = membership.health == "healthy"
+                    if decided is not None or provider.is_closed or not healthy:
+                        provider.calls.give_back()
+                        provider.require_open()
+                        if decided is not None:
+                            return decided
+                    else:
+                        answer = await self._ask(request, claim_id, held)
+                        if answer == "full":
+                            return self._deny_for_now(claim_id)
+                        # Without an answer, Redis may or may not have taken it.
+                        held.written = answer != "unsent"
+            finally:
+                asking.set_result(None)
+                if self._asking.get(claim_id) is asking:
+                    del self._asking[claim_id]
         # A closing provider refuses the calls that wait, and grants nothing itself.
         provider.require_open()
         # The same identity, asked twice at once, may have been answered already.
@@ -368,6 +381,10 @@ class _AccurateScope(RedisScope):
         """Take back what a cancelled caller's claim may still get."""
         try:
             await asyncio.wait((call,))
+            # A retry made before this cancellation was seen is on its way already. Its
+            # answer decides: removing now could take back what it is granted.
+            while (retry := self._asking.get(claim_id)) is not None:
+                await asyncio.wait((retry,))
             removal = self._discard(claim_id, held)
             if removal is not None:
                 await asyncio.wait((removal,))

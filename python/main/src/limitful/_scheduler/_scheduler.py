@@ -422,6 +422,10 @@ class Scheduler:
         elif reason is CancelReason.SHUTDOWN:
             job.resolve(error=JobCancelledError("executing", source=self.source, job_id=job.id))
 
+    def stop_accepting(self) -> None:
+        """Refuse every submission from now on; `close` does the rest."""
+        self._accepting = False
+
     def close(self) -> None:
         """Accept no more work and turn away the callers still outside the queue.
 

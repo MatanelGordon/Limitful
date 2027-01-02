@@ -1,9 +1,10 @@
 """The pump: the only place a job is selected and its capacity committed."""
 
 import asyncio
+import contextlib
 import heapq
 import itertools
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from typing import Protocol
 
 from .._time import Clock
@@ -151,6 +152,19 @@ class Dispatcher:
         """
         self._dirty.update(self._queued)
         self.pump_changed()
+
+    @contextlib.contextmanager
+    def held(self) -> Generator[None, None, None]:
+        """Start and admit nothing inside the block; call `pump` after it.
+
+        For a change that announces job after job, as a shutdown does: a listener
+        that pumps would move the jobs the change has not reached yet.
+        """
+        pumping, self._pumping = self._pumping, True
+        try:
+            yield
+        finally:
+            self._pumping = pumping
 
     def pump_changed(self) -> None:
         """Start everything that may start, given what members and gates reported.

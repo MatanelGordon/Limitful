@@ -1,14 +1,14 @@
 """The random controller worlds again, now acted on from inside an event listener.
 
-At random events the listener submits, cancels a caller, releases a job or
-starts a shutdown, so that these land in the middle of a pump. With an eager
-task factory (Python 3.12+) they reach the controller before the listener
-returns. The same checks apply.
+At random events the listener submits, cancels a caller, releases a job, starts
+a shutdown or (throughput) calls `update` or `adjust_quota`, so that these land
+in the middle of a pump. With an eager task factory (Python 3.12+) they reach
+the controller before the listener returns. The same checks apply.
 """
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 import pytest
@@ -16,7 +16,14 @@ from _harden_core_helpers import World, run_seeds, seeds
 from test_harden_rate_random import RateWorld
 from test_harden_throughput_random import ThroughputWorld
 
-from limitful import JobFinished, JobQueued, JobRejected, JobStarted, LimitfulEvent
+from limitful import (
+    ControllerClosedError,
+    JobFinished,
+    JobQueued,
+    JobRejected,
+    JobStarted,
+    LimitfulEvent,
+)
 
 EAGER = (False, True) if sys.version_info >= (3, 12) else (False,)
 
@@ -28,6 +35,7 @@ class Meddler:
         self.world = world
         self.depth = 0
         self.done = 0
+        self.nudges: list[asyncio.Future[int]] = []
 
     def __call__(self, event: LimitfulEvent) -> None:
         world = self.world
@@ -59,13 +67,31 @@ class Meddler:
                     call.task.cancel()
                     world.cancelled.add(call.key)
                     world.note(f"meddle: cancel {call.key}")
-        elif choice < 0.93:
+        elif choice < 0.89:
             world.release_one()
-        elif not world.controller.snapshot().waiting_for_queue:
-            # Left out while callers wait outside the queue: escalating then, in the
-            # middle of `close`, is a reported defect (HC-4).
+        elif choice < 0.93:
+            if isinstance(world, ThroughputWorld):
+                self.nudge(world)
+        else:
             world.note("meddle: close")
             world.close_some()
+
+    def nudge(self, world: ThroughputWorld) -> None:
+        """Change nothing, by a call that pumps: the limits the world checks stand."""
+        controller = world.controller
+        call: Coroutine[Any, Any, int]
+        if world.quota is not None and world.rng.random() < 0.5:
+            world.note("meddle: adjust_quota")
+            call = controller.adjust_quota(0)
+        else:
+            world.note("meddle: update")
+            call = controller.update(max_queued=controller.snapshot().max_queued)
+        self.nudges.append(asyncio.ensure_future(call))
+
+    async def settle_nudges(self) -> None:
+        for outcome in await asyncio.gather(*self.nudges, return_exceptions=True):
+            if isinstance(outcome, BaseException):
+                assert isinstance(outcome, ControllerClosedError), outcome
 
 
 def _world(build: Callable[[int], Any], eager: bool) -> Callable[[int], Awaitable[World]]:
@@ -74,10 +100,12 @@ def _world(build: Callable[[int], Any], eager: bool) -> Callable[[int], Awaitabl
             asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
         world: Any = build(seed)
         # Last, so that the checking listeners see each event before the meddling.
-        world.controller.subscribe(Meddler(world))
+        meddler = Meddler(world)
+        world.controller.subscribe(meddler)
         for _ in range(world.rng.randint(10, 60)):
             await world.step()
         await world.finish()
+        await meddler.settle_nudges()
         world.check_end()
         return world  # type: ignore[no-any-return]  # one of the two worlds
 
