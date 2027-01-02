@@ -221,10 +221,16 @@ keeps what it has confirmed:
   failover to a server that is behind, nothing that was counted is free again. A step
   of up to `staleAfter` pauses throughput starts for that long. After a longer one
   they continue at once, from where they were. A clock that jumps forward counts as
-  time that has passed. Setting right a clock that was set back is different for
-  throughput: a jump forward of more than `staleAfter` first makes up for it, so no
-  window or quota opens early. Concurrency claims still end with their leases, and
-  running tasks are recorded again at the next heartbeat.
+  time that has passed. So a jump of more than `staleAfter`, also by a failover to a
+  server that is ahead, ends concurrency claims although their tasks still run: more
+  tasks than the limit can then run until those end.
+- **Setting a clock right is handled only in part.** After a set-back, a jump forward
+  of more than `staleAfter` first makes up for the step in throughput. That keeps a
+  window or quota from opening more than about `staleAfter` early, as long as the
+  scope was called when the clock went back and then at least every `staleAfter`.
+  After a longer quiet gap (every process stopped, or Redis unreachable) a window can
+  still open early. Such a gap is also not counted as time, up to the size of the
+  step, so a limit can wait longer than it needs to.
 
 - **Leases in time.** Extending takes one call per busy group or scope. At most 32
   scopes are worked on at once, and for each at most 32 calls are on their way. A

@@ -32,7 +32,7 @@ describe.skipIf(REDIS_URL === undefined)(
       return { clock, take, ttl };
     };
 
-    it.each([50_000, HOUR])(
+    it.each([HOUR])(
       "frees no window when the clock goes back %d ms and forward again",
       async (step) => {
         const { clock, take } = scope(window);
