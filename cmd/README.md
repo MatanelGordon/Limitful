@@ -14,6 +14,7 @@ npx @limitful/cmd batch --watch "src/**/*.ts" -- tsc -p .
 - [Scope](#scope)
 - [Install](#install)
 - [Commands](#commands)
+- [Groups](#groups)
 - [Retries](#retries)
 - [Shell-neutral by design](#shell-neutral-by-design)
 - [The `limitful.toml` file](#the-limitfultoml-file)
@@ -32,7 +33,7 @@ Three commands that run things, plus two read-only ones that inspect
 
 | Command | Job | Limitful utility behind it |
 | --- | --- | --- |
-| `each` | Run one command per input, never more than `N` at once | [RateController](../docs/utilities/rate-controller.md) (+ optional [ThroughputController](../docs/utilities/throughput-controller.md)) |
+| `each` | Run one command per input, never more than `N` at once | [RateController](../docs/utilities/rate-controller.md) (+ optional [ThroughputController](../docs/utilities/throughput-controller.md) and [GroupedRateController](../docs/utilities/grouped-rate-controller.md)) |
 | `batch` | Collect inputs (changed files or lines), then run **one** command for the whole batch | A deliberately simple [AsyncAccumulator](../docs/utilities/async-accumulator.md) |
 | `retry` | Run **one** command again when it fails | [RetryDecorator](../docs/utilities/retry-decorator.md) |
 
@@ -166,6 +167,57 @@ That is the whole surface. It is intentionally stupid:
 - Local to this PC: `batch` does not use `[sync]`.
 - No `--keep-going`, `--stream`, or ignore lists. A retried batch re-runs the
   same batch; inputs that arrive meanwhile wait for the next one.
+
+## Groups
+
+Give different kinds of input different limits, under one overall ceiling. This is
+the library's [GroupedRateController](../docs/utilities/grouped-rate-controller.md).
+It is configured in `limitful.toml` only; there are no flags for it.
+
+```toml
+concurrency   = 6                    # the overall ceiling, across all groups
+default_group = "other"              # inputs that match nothing go here
+
+[[groups]]
+name        = "github"
+match       = ["https://api.github.com/**"]
+concurrency = 2
+
+[[groups]]
+name        = "internal"
+match       = ["https://*.corp.example/**"]
+concurrency = 5
+
+[[groups]]
+name        = "other"
+concurrency = 3
+```
+
+```sh
+limitful each --from urls.txt -- curl -fsS {}
+# at most 2 github + 5 internal + 3 other, and never more than 6 in total
+```
+
+Rules:
+
+- A group's `concurrency` is a **maximum**, not a reservation. If `github` is idle,
+  its share is not held back; the others may use it, up to the overall ceiling.
+- **Matching** is on the input text (`{}`), with `*` (anything except `/`) and `**`
+  (anything). The **first** matching group in file order wins, which is why groups
+  are an array, not named tables.
+- **No match:** the input goes to `default_group` if set. Otherwise it is an
+  error: with inputs known up front (`:::`, `--from`) nothing runs and the tool
+  exits `2`, naming the input; with stdin, that one input fails and is not run.
+- Without any `[[groups]]`, there is just the overall `concurrency`, as before.
+  To make groups fully independent, set `concurrency` to at least their sum.
+- An array in a profile **replaces** the whole list; it does not merge with the
+  top-level groups.
+- With `[sync]`, every group limit and the overall ceiling are shared across PCs
+  under the same `key`, in the same `accurate` or `loose` mode. `loose` divides
+  each group's limit by the number of live machines.
+- `--dry-run` shows the group each command would run in, and `status` lists each
+  group separately.
+- `retry` and `batch` do not use groups.
 
 ## Retries
 
@@ -311,6 +363,8 @@ limitful batch --profile build          # everything comes from the profile
 | `command` | array of strings | all | unset |
 | `env_file` | string or array of paths | all | unset |
 | `env` | table of strings | all | unset |
+| `groups` | array of tables (`name`, `match`, `concurrency`) | `each` | unset |
+| `default_group` | group name | `each` | unset (no match is an error) |
 | `sync` | table, see [below](#several-machines-one-limit) | `each` | unset (no coordination) |
 | `extends` | profile name | profiles only | unset |
 
@@ -444,6 +498,9 @@ limitful status --profile lan
 
 ```text
 key: team/nightly-build   mode: accurate   limit: 6   in use: 5
+  group github    2 of 2
+  group internal  3 of 5
+  group other     0 of 3
   pc-studio   3 running   oldest 4m12s
   pc-laptop   2 running   oldest 0m41s
   pc-nas      0 running   (live, last seen 2s ago)
@@ -488,6 +545,7 @@ already-running ones finish.
  CLI (TypeScript)                       Engine (Rust → WebAssembly)
  ───────────────                        ───────────────────────────
  parse flags + limitful.toml ──────────►   RateController, ThroughputController,
+                                        GroupedRateController,
  resolve profile                        AsyncAccumulator (simple),
                                         RetryDecorator
  spawn processes   ◄──── "start job 7" ─  decides WHEN each job may start
@@ -524,7 +582,8 @@ To keep the first version small, these are **not** in v1:
 - A JavaScript API. It is a CLI; use the `limitful` library package from code.
 - Any coordination backend besides Redis (Postgres etc. follow the library's provider model later).
 - Global queue order or priority across machines; only the limit is shared.
-- Adaptive concurrency, probes, or grouped/keyed limits.
+- Adaptive concurrency, probes, or keyed (dynamic) limits. Groups are static.
+- Reserved group shares and group priorities (the library defers them too).
 - Job dependencies, pipelines, DAGs, or task-runner features.
 - Persistent queues or resuming an interrupted run.
 - JSON, TAP, or other output formats.
@@ -541,6 +600,7 @@ Anything here can be added later without breaking the v1 surface.
 | 2 | Is `:::` for inline inputs worth keeping, or should inputs only come from stdin and `--from`? | Keep; it is the easiest thing to type |
 | 3 | Watcher backend: Node `fs.watch` (recursive on all three OSes) or a Rust watcher compiled into the wasm? | `fs.watch`; wasm cannot watch files |
 | 4 | `limitful.toml` merge: should the per-user file's profiles be visible from a project file, or only top-level keys? | Profiles too, project wins on name clash |
-| 5 | `limitful status` needs each claim to carry the machine `name` and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
-| 6 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
-| 7 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
+| 5 | Should a group match on something other than the raw input text, such as the host of a URL (`host = "api.github.com"`)? Globs on the text work but are clumsy for URLs | Keep globs in v1 |
+| 6 | `limitful status` needs each claim to carry the machine `name` and a start time. The library's claim format does not define that yet; does the Redis spec gain an optional claim label? | Yes, as an optional field |
+| 7 | Should `LIMITFUL_SYNC_URL` alone (no `sync` table) be enough to enable Redis coordination, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
+| 8 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
