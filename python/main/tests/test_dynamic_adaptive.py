@@ -13,6 +13,7 @@ from limitful import (
     LimitfulWarning,
     RateControllerSnapshot,
     ThroughputControllerSnapshot,
+    TokenBucket,
 )
 from limitful.testing import ManualClock, settle
 
@@ -125,3 +126,28 @@ async def test_a_throughput_group_adapts_its_rate(clock: ManualClock) -> None:
 def test_something_that_is_not_a_policy_is_refused_by_the_config() -> None:
     with pytest.raises(TypeError, match="adaptive"):
         GroupConfig.rate(2, max_queued=10, adaptive=object())  # type: ignore[arg-type]  # the point
+
+
+# A bucket that adapts may refill at one credit per period, so the group is kept that long:
+# evicted on the configured rate, a returning key would get a full bucket early.
+async def test_an_adaptive_token_bucket_group_is_kept_for_its_slowest_refill(
+    clock: ManualClock,
+) -> None:
+    def configure(key: str) -> GroupConfig:
+        return GroupConfig.throughput(
+            4,
+            10.0,
+            strategy=TokenBucket(capacity=4),
+            max_queued=10,
+            adaptive=backing_off(),
+            classify=classify,
+        )
+
+    async with build(configure, clock=clock) as controller:
+        await controller.run(asyncio.sleep, 0, group="a", cost=4)
+        await clock.advance(39.999)  # long past the TTL and the refill at the configured rate
+        assert controller.snapshot().active_groups == 1
+        await clock.advance(0.001)
+        await settle()
+        assert controller.snapshot().active_groups == 0
+        assert clock.pending_timers == 0
