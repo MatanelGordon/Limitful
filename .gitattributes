@@ -1,0 +1,3 @@
+# The lock and its scripts run under sh on Windows too.
+/Makefile text eol=lf
+/scripts/** text eol=lf
