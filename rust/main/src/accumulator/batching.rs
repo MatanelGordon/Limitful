@@ -204,7 +204,7 @@ where
             // been polled since: a cancelled item joins no batch.
             let members = self.queue.iter().take(planned.count);
             let cancelled: Vec<u64> = members
-                .filter_map(|(seq, entry)| fired(entry).then_some(*seq))
+                .filter_map(|(seq, entry)| fired(entry.cancellation.as_ref()).then_some(*seq))
                 .collect();
             if cancelled.is_empty() {
                 return self.start_batch(limits, planned, reason, effects);

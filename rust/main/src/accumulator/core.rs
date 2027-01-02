@@ -19,13 +19,13 @@ use super::{
     batch_task::{self, Ran},
     compensation::Compensator,
     correlate::Correlation,
-    state::{Admission, Arrival, Effects, Limits, State},
+    state::{Admission, Arrival, Effects, Limits, State, announce},
     submit::{Entered, Home, Slot},
     undo::CatchUnwind,
 };
 use crate::{
-    BoxFuture, Clock, Controller, Error, JobId, JobOptions, RejectReason, Shutdown, error::Refusal,
-    events::Hub,
+    BoxFuture, CancelCause, Clock, Controller, Error, JobId, JobOptions, RejectReason, Shutdown,
+    error::Refusal, events::Hub,
 };
 
 pub(super) type BatchFn<I, T, E> =
@@ -282,7 +282,10 @@ where
             match &admission {
                 // This caller waits from now on, on a runtime that is driven.
                 Admission::Accepted(_) => effects.polled_on = polled_on,
-                Admission::Refused(refusal, _) => self.hub.push(|| rejected(job_id, refusal)),
+                // A token that had fired is an end of the item, not a rejection.
+                Admission::Refused(refusal, _) => self
+                    .hub
+                    .push(|| announce(job_id, refusal, CancelCause::Caller)),
             }
             admission
         });

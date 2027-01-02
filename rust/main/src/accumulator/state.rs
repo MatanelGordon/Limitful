@@ -223,6 +223,10 @@ where
                 reason: "an accumulator runs its batches as tokio tasks; submit from inside a tokio runtime"
                     .to_owned(),
             }
+        } else if fired(arrival.cancellation.as_ref()) {
+            Refusal::Cancelled {
+                stage: CancelStage::PreAdmission,
+            }
         } else if arrival.start_by.is_some_and(|start_by| start_by < self.now) {
             Refusal::DeadlineUnreachable
         } else if self.waiting.is_empty() && self.queue.len() < limits.max_queued {
@@ -351,7 +355,7 @@ where
                 return;
             };
             self.forget_timer(seq, &entry);
-            if fired(&entry) {
+            if fired(entry.cancellation.as_ref()) {
                 let refusal = Refusal::Cancelled {
                     stage: CancelStage::PreAdmission,
                 };
@@ -505,9 +509,8 @@ where
     }
 }
 
-/// Whether the item's own token has fired.
-pub(super) fn fired<I, T, E>(entry: &Entry<I, T, E>) -> bool {
-    let token = entry.cancellation.as_ref();
+/// Whether an item's own token has fired.
+pub(super) fn fired(token: Option<&CancellationToken>) -> bool {
     token.is_some_and(CancellationToken::is_cancelled)
 }
 

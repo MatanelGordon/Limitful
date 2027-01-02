@@ -538,11 +538,34 @@ async fn a_token_that_already_fired_cancels_at_submission() {
     let token = CancellationToken::new();
     token.cancel();
     let gone = acc.submit_with(1, JobOptions::new().cancellation(token));
-    assert_eq!(gone.await, cancelled(CancelStage::Queued));
+    assert_eq!(gone.await, cancelled(CancelStage::PreAdmission));
     assert_eq!(acc.snapshot().queued, 0);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(probe.seen.all().len(), 0);
-    assert_eq!(events.terminal(), 1);
+    let stopped = by(CancelStage::PreAdmission, CancelCause::Caller);
+    assert_eq!(events.finished().len(), 1);
+    assert_eq!(events.finished()[0].1, stopped);
+}
+
+// R11-4, AA-013: a token that had fired is what the caller hears, also on a full queue, where the item takes no room
+#[tokio::test(start_paused = true)]
+async fn a_token_that_already_fired_is_not_reported_as_a_full_queue() {
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(MS)
+        .max_queued(1)
+        .build()
+        .unwrap();
+    let pending = hand_over(&acc, [1, 2]).await;
+    assert_eq!(acc.snapshot().queued, 1, "the queue is full");
+    let token = CancellationToken::new();
+    token.cancel();
+    let gone = acc.submit_with(3, JobOptions::new().cancellation(token));
+    assert_eq!(gone.await, cancelled(CancelStage::PreAdmission));
+    probe.release(2);
+    assert_eq!(all(pending).await, doubled([1, 2]));
 }
 
 // AA-024: an item execution timeout answers the caller; the batch runs on and its value is discarded. (It counts from the batch's start for every caller, so it cannot show a sibling that is left alone: AA-035 is shown by cancellation and by a dropped `Submit`.)
