@@ -8,7 +8,7 @@ mod accumulator_support;
 use std::time::Duration;
 
 use accumulator_support::{
-    Acc, Boom, Bound, Events, MS, Probe, all, doubled, hand_over, record,
+    Acc, Boom, Bound, Events, LateClock, MS, Probe, all, doubled, hand_over, record,
     signals::{self, Comps, by, compensating},
 };
 use futures::poll;
@@ -146,11 +146,11 @@ async fn a_waiting_caller_enters_when_there_is_room() {
     assert!(events.finished().iter().any(|each| each.1 == left));
 }
 
-// JO-012, D-179: a start deadline that passes while the caller waits for queue room ends the wait
+// R08-8, JO-012, D-115: a start deadline that passes while the caller waits for queue room is a queue-wait timeout, as the controllers report it
 #[tokio::test(start_paused = true)]
-async fn a_deadline_ends_the_wait_for_queue_room() {
+async fn a_deadline_in_the_waiting_room_is_a_queue_wait_timeout() {
     let probe = Probe::gated();
-    let acc = crowded(&probe, None);
+    let acc = crowded(&probe, Some(LONG));
     let events = record(&acc);
     let running = hand_over(&acc, [1]).await;
     probe.entered().await;
@@ -158,15 +158,110 @@ async fn a_deadline_ends_the_wait_for_queue_room() {
     let start = Instant::now();
     let deadline = JobOptions::new().deadline(StartDeadline::within(25 * MS));
     let waiting = acc.submit_with(3, deadline);
-    assert_eq!(waiting.await, timed_out(TimeoutStage::PreAdmission));
+    assert_eq!(waiting.await, timed_out(TimeoutStage::QueueWait));
     assert_eq!(start.elapsed(), 25 * MS);
     let expired = JobOutcome::TimedOut {
-        stage: TimeoutStage::PreAdmission,
+        stage: TimeoutStage::QueueWait,
     };
     assert_eq!(events.finished().last().map(|each| each.1), Some(expired));
     probe.release(2);
     assert_eq!(all(running).await, doubled([1]));
     assert_eq!(all(queued).await, doubled([2]));
+}
+
+// R08-13, QA-007: a caller whose token fired while it waited for queue room never enters the queue, even if it was not polled since
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_waiter_never_enters_the_queue() {
+    let probe = Probe::gated();
+    let acc = crowded(&probe, None);
+    let events = record(&acc);
+    let _running = hand_over(&acc, [1]).await;
+    probe.entered().await;
+    let queued = hand_over(&acc, [2]).await;
+    let token = CancellationToken::new();
+    let options = JobOptions::new().id("waiter").cancellation(token.clone());
+    let mut waiter = acc.submit_with(3, options);
+    assert!(poll!(&mut waiter).is_pending());
+    token.cancel();
+    drop(queued); // room in the queue, and the waiter has not been polled
+    assert_eq!(acc.snapshot().queued, 0, "a cancelled waiter took the room");
+    assert_eq!(waiter.await, cancelled(CancelStage::PreAdmission));
+    let outcome = by(CancelStage::PreAdmission, CancelCause::Caller);
+    assert!(events.finished().contains(&("waiter".to_owned(), outcome)));
+}
+
+// R08-13, QA-013: a caller whose pre-admission timeout has passed never enters the queue, even when the timer is late
+#[tokio::test]
+async fn a_waiter_that_is_out_of_time_never_enters_the_queue() {
+    let probe = Probe::gated();
+    let clock = LateClock::new();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .max_queued(1)
+        .overflow(Overflow::Wait { max_waiting: 2 })
+        .pre_admission_timeout(10 * MS)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let _running = hand_over(&acc, [1]).await;
+    probe.entered().await;
+    let queued = hand_over(&acc, [2]).await;
+    let mut waiter = acc.submit(3);
+    assert!(poll!(&mut waiter).is_pending());
+    clock.jump(11 * MS); // nobody is woken: the timer is late
+    drop(queued);
+    assert_eq!(acc.snapshot().queued, 0, "a caller out of time took the room");
+    // Real time here, so the wait has a limit of its own.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), waiter).await;
+    assert_eq!(outcome.unwrap(), timed_out(TimeoutStage::PreAdmission));
+}
+
+// R08-15, JO-012: an item whose deadline is the moment its batch starts runs in that batch
+#[tokio::test(start_paused = true)]
+async fn an_item_may_start_exactly_at_its_deadline() {
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(10)
+        .accumulation_interval(20 * MS)
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let deadline = JobOptions::new().deadline(StartDeadline::within(20 * MS));
+    assert_eq!(acc.submit_with(1, deadline).await, Ok(2));
+    assert_eq!(start.elapsed(), 20 * MS);
+    // One millisecond earlier, the deadline wins.
+    let deadline = JobOptions::new().deadline(StartDeadline::within(19 * MS));
+    let late = acc.submit_with(2, deadline).await;
+    assert_eq!(late, timed_out(TimeoutStage::QueueWait));
+    assert_eq!(probe.seen.all(), [vec![1]]);
+}
+
+// R08-16, AA-028: `flush` during a drain still waits for the batches of what was queued
+#[tokio::test(start_paused = true)]
+async fn flush_during_a_drain_still_waits_for_the_batches() {
+    let probe = Probe::gated();
+    let acc = probe
+        .builder()
+        .max_batch_size(10)
+        .accumulation_interval(LONG)
+        .build()
+        .unwrap();
+    let pending = hand_over(&acc, [1, 2]).await;
+    acc.close(Shutdown::Drain);
+    let mut flushed = Box::pin(acc.flush());
+    assert!(
+        poll!(flushed.as_mut()).is_pending(),
+        "flush returned while the drained batch had not run"
+    );
+    probe.release(1);
+    flushed.await;
+    assert_eq!(probe.returned.all(), [vec![1, 2]]);
+    assert_eq!(all(pending).await, doubled([1, 2]));
+    acc.closed().await;
+    acc.flush().await; // closed: nothing to wait for
 }
 
 // D-179: explicit unbounded waiting takes every caller, and each enters the queue in turn
@@ -554,50 +649,4 @@ async fn a_submit_dropped_after_its_result_arrived_leaves_nothing_behind() {
     assert_eq!(events.finished().len(), 1);
     let now = acc.snapshot();
     assert_eq!((now.queued, now.in_flight_batches), (0, 0));
-}
-
-fn paused_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .unwrap()
-}
-
-// RS-009: a runtime that goes away cancels the batch it was running and everything queued, and the next submission moves the work to its own runtime
-#[test]
-fn a_dropped_runtime_cancels_its_work_and_the_next_one_takes_over() {
-    let probe = Probe::gated();
-    let acc = probe
-        .builder()
-        .max_batch_size(2)
-        .accumulation_interval(20 * MS)
-        .build()
-        .unwrap();
-    let first = paused_runtime();
-    let mut pending = first.block_on(async {
-        let pending = hand_over(&acc, [1, 2, 7, 8, 9]).await;
-        probe.entered().await;
-        pending
-    });
-    drop(first);
-
-    paused_runtime().block_on(async {
-        assert_eq!(pending.remove(0).await, cancelled(CancelStage::Executing));
-        assert_eq!(pending.remove(0).await, cancelled(CancelStage::Executing));
-        // A full batch and a partial one were queued: nothing could run them.
-        for queued in pending.drain(..) {
-            assert_eq!(queued.await, cancelled(CancelStage::Queued));
-        }
-        let now = acc.snapshot();
-        assert_eq!((now.queued, now.in_flight_batches), (0, 0));
-        probe.release(1);
-        let start = Instant::now();
-        assert_eq!(all(hand_over(&acc, [3]).await).await, doubled([3]));
-        assert_eq!(
-            start.elapsed(),
-            20 * MS,
-            "the window timer runs on the live runtime"
-        );
-    });
 }

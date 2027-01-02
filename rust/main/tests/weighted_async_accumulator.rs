@@ -13,7 +13,8 @@ use std::{
 };
 
 use accumulator_support::{
-    Acc, Boom, Bound, Builder, Events, Log, MS, Probe, all, doubled, hand_over, record, signals,
+    Acc, Boom, Bound, Builder, Events, Log, MS, Meter, Probe, all, doubled, hand_over, limited,
+    record, signals,
 };
 use futures::poll;
 use limitful::{
@@ -102,8 +103,8 @@ async fn a_batch_fills_up_to_the_budget_and_carries_the_rest_over() {
     assert_eq!(all(pending).await, doubled([4, 4, 4, 6, 2]));
     assert_eq!(
         start.elapsed(),
-        5 * MS,
-        "the last, partial batch waited for its window"
+        Duration::ZERO,
+        "D-046: what is left of a backlog does not wait for a window"
     );
     assert_eq!(
         batches.all(),
@@ -113,14 +114,8 @@ async fn a_batch_fills_up_to_the_budget_and_carries_the_rest_over() {
             (vec![2], Some(2))
         ]
     );
-    assert_eq!(
-        events.started(),
-        [
-            (2, BatchReason::Weight),
-            (2, BatchReason::Weight),
-            (1, BatchReason::Interval)
-        ]
-    );
+    let started: Vec<_> = events.started().into_iter().map(|each| format!("{each:?}")).collect();
+    assert_eq!(started, ["(2, Weight)", "(2, Weight)", "(1, Backlog)"]);
     let bounds: Vec<String> = events
         .all()
         .into_iter()
@@ -231,63 +226,75 @@ async fn unit_weights_drain_a_partial_batch() {
     accumulator_support::drain_flushes_the_partial_batch(Bound::UnitWeight).await;
 }
 
-// WAA-009: batches formed at the same time never share an item, and each one's weight is the weight of what it holds
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn contending_batches_never_share_an_item() {
+// WAA-009: on four threads, batches formed at the same time never share an item, each one's weight is the weight of what it holds, and no more than four run at once
+#[test]
+fn contending_batches_never_share_an_item() {
     const PRODUCERS: u32 = 8;
     const EACH: u32 = 250;
     let weight = |n: &u32| n % 7 + 1;
-    let batches: Log<(Vec<u32>, Option<u32>)> = Log::default();
-    let sink = batches.clone();
-    let acc: AsyncAccumulator<u32, u32, Boom> =
-        AsyncAccumulator::builder(move |batch: Batch<u32>| {
-            sink.push((batch.to_vec(), batch.total_weight()));
-            async move {
-                tokio::task::yield_now().await;
-                Ok(batch.iter().map(|n| Ok(*n)).collect())
-            }
-        })
-        .weigh_by(weight, 20, OverMaxPolicy::Reject)
-        .accumulation_interval(Duration::from_secs(3600))
-        .max_queued(4096)
-        .max_concurrent_batches(4)
-        .build()
-        .unwrap();
-
-    let producers: Vec<_> = (0..PRODUCERS)
-        .map(|producer| {
-            let acc = acc.clone();
-            tokio::spawn(async move {
-                let items = (0..EACH).map(|item| producer * 1000 + item);
-                let submitted = futures::future::join_all(items.clone().map(|n| acc.submit(n)));
-                // `join` polls `submitted` first, so this producer's items are in before its flush.
-                let (results, ()) = futures::future::join(submitted, acc.flush()).await;
-                assert!(
-                    results.into_iter().eq(items.map(Ok)),
-                    "each caller gets its own item"
-                );
+    let contend = async move {
+        let batches: Log<(Vec<u32>, Option<u32>)> = Log::default();
+        let meter = Meter::default();
+        let (sink, inside) = (batches.clone(), meter.clone());
+        let acc: AsyncAccumulator<u32, u32, Boom> =
+            AsyncAccumulator::builder(move |batch: Batch<u32>| {
+                sink.push((batch.to_vec(), batch.total_weight()));
+                let inside = inside.clone();
+                async move {
+                    inside.measure(tokio::task::yield_now()).await;
+                    Ok(batch.iter().map(|n| Ok(*n)).collect())
+                }
             })
-        })
-        .collect();
-    for producer in producers {
-        producer.await.unwrap();
-    }
+            .weigh_by(weight, 20, OverMaxPolicy::Reject)
+            .accumulation_interval(Duration::from_secs(3600))
+            .max_queued(4096)
+            .max_concurrent_batches(4)
+            .build()
+            .unwrap();
 
-    let mut seen = HashSet::new();
-    for (items, total) in batches.all() {
-        let held: u32 = items.iter().map(weight).sum();
-        assert_eq!(
-            total,
-            Some(held),
-            "the committed weight is what was removed"
-        );
-        assert!(held <= 20, "no batch is over the budget");
-        for item in items {
-            assert!(seen.insert(item), "item {item} was claimed twice");
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|producer| {
+                let acc = acc.clone();
+                tokio::spawn(async move {
+                    let items = (0..EACH).map(|item| producer * 1000 + item);
+                    let submitted = futures::future::join_all(items.clone().map(|n| acc.submit(n)));
+                    // `join` polls `submitted` first, so this producer's items are in before its flush.
+                    let (results, ()) = futures::future::join(submitted, acc.flush()).await;
+                    assert!(
+                        results.into_iter().eq(items.map(Ok)),
+                        "each caller gets its own item"
+                    );
+                })
+            })
+            .collect();
+        for producer in producers {
+            producer.await.unwrap();
         }
-    }
-    assert_eq!(seen.len(), (PRODUCERS * EACH) as usize);
-    assert_eq!(acc.snapshot().queued, 0);
+
+        let mut seen = HashSet::new();
+        for (items, total) in batches.all() {
+            let held: u32 = items.iter().map(weight).sum();
+            assert_eq!(
+                total,
+                Some(held),
+                "the committed weight is what was removed"
+            );
+            assert!(held <= 20, "no batch is over the budget");
+            for item in items {
+                assert!(seen.insert(item), "item {item} was claimed twice");
+            }
+        }
+        assert_eq!(seen.len(), (PRODUCERS * EACH) as usize);
+        assert_eq!(acc.snapshot().queued, 0);
+        assert!(meter.peak() <= 4, "{} batches ran at once", meter.peak());
+    };
+    limited(60, move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .build()
+            .unwrap()
+            .block_on(contend);
+    });
 }
 
 // WAA-010: a carried-over item is still queued: its queue-wait timeout and its cancellation still remove it

@@ -6,7 +6,9 @@ mod accumulator_support;
 
 use std::{cell::Cell, time::Duration};
 
-use accumulator_support::{Acc, Boom, Events, MS, Probe, all, doubled, hand_over, record};
+use accumulator_support::{
+    Acc, Boom, Events, Log, MS, Probe, all, doubled, hand_over, limited, record, runtime,
+};
 use futures::poll;
 use limitful::{
     AccumulatorBuilder, AccumulatorEvent, AsyncAccumulator, Batch, ConfigError, Correlation, Error,
@@ -53,6 +55,86 @@ async fn a_full_queue_rejects_by_default() {
     assert_eq!(all(running).await, doubled([1, 2]));
     assert_eq!(all(queued).await, doubled([3, 4]));
     assert_eq!(probe.seen.all(), [vec![1, 2], vec![3, 4]]);
+}
+
+// R08-14: a queue that cannot hold one full batch is a configuration error that says what to change
+#[test]
+fn a_queue_smaller_than_a_batch_is_refused_at_build() {
+    let probe = Probe::open();
+    let sized = |size, queued| {
+        let builder = probe.builder().max_batch_size(size);
+        builder.accumulation_interval(MS).max_queued(queued).build()
+    };
+    match sized(10, 4) {
+        Err(ConfigError::Invalid { option, reason }) => {
+            assert_eq!(option, "max_queued");
+            assert!(reason.contains("max_batch_size") && reason.contains("10"), "{reason}");
+        }
+        other => panic!("accepted: {other:?}"),
+    }
+    assert!(sized(10, 10).is_ok(), "one full batch fits");
+    // The default queue of 1,024 is too small for a larger batch as well.
+    let defaulted = probe.builder().max_batch_size(2000).accumulation_interval(MS);
+    assert_eq!(invalid(defaulted.build()), "max_queued");
+    // A weight budget alone puts no number of items on a batch.
+    let weighted = probe
+        .builder()
+        .weigh_by(|_| 1, 5000, limitful::OverMaxPolicy::Reject);
+    assert!(weighted.accumulation_interval(MS).max_queued(4).build().is_ok());
+}
+
+// R02-5: a second `on_event` adds a listener; the first one stays
+#[tokio::test(start_paused = true)]
+async fn every_listener_given_to_the_builder_is_kept() {
+    let probe = Probe::open();
+    let (first, second) = (Log::default(), Log::default());
+    let (one, two) = (first.clone(), second.clone());
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .on_event(move |event: &AccumulatorEvent| one.push(event.clone()))
+        .on_event(move |event: &AccumulatorEvent| two.push(event.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(acc.submit(1).await, Ok(2));
+    assert_eq!(first.started().len(), 1);
+    assert_eq!(second.started().len(), 1);
+    assert_eq!(first.all().len(), second.all().len());
+}
+
+// R08-9: handing over and withdrawing weighted items costs the same however many are queued; with a walk of the open batch per item this does not end within the limit
+#[test]
+fn weighted_items_are_not_walked_per_submission() {
+    const ITEMS: usize = 64_000;
+    limited(20, || {
+        runtime(true).block_on(async {
+            let probe = Probe::open();
+            let acc = probe
+                .builder()
+                .weigh_by(|_| 1, u32::MAX, limitful::OverMaxPolicy::Reject)
+                .accumulation_interval(LONG)
+                .max_queued(ITEMS)
+                .build()
+                .unwrap();
+            let mut pending = Vec::with_capacity(ITEMS);
+            for _ in 0..ITEMS {
+                let mut submit = acc.submit(1);
+                assert!(poll!(&mut submit).is_pending());
+                pending.push(submit);
+            }
+            let now = acc.snapshot();
+            assert_eq!((now.queued, now.queued_weight), (ITEMS, Some(ITEMS as u64)));
+            assert_eq!(now.current_batch_size, ITEMS);
+            assert_eq!(now.current_batch_weight, Some(64_000));
+            // Newest first, so that each withdrawal leaves the head where it is.
+            while let Some(submit) = pending.pop() {
+                drop(submit);
+            }
+            let now = acc.snapshot();
+            assert_eq!((now.queued, now.current_batch_size), (0, 0));
+        });
+    });
 }
 
 // D-254: invalid values still fail at `build`, naming the option
