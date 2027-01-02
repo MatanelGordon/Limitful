@@ -229,9 +229,23 @@ A failed background refresh is recorded in `snapshot()` and emitted as
   resource is closed" on every Limitful resource.
 - Cancelling a caller awaiting `refresh()` stops that caller's wait; the shared
   refresh continues for the probe's sake.
-- `refresh_timeout` bounds each read.
+- `refresh_timeout` bounds each read, and every `refresh()` that waits for it.
+  At the deadline the read is cancelled, each waiting caller gets its own
+  `TimedOutError(stage="execution")` and the failure is recorded, whether or not
+  the read has stopped. A later `refresh()` gets the error at once until it has.
+- A `refresh()` that arrives while the read is running waits only for what is
+  left of that read's time. One whose read waits for the scheduler's cap waits at
+  most `refresh_timeout` from the call; the read stays queued and still runs.
 - Do not call `aclose()` from inside `read`: closing cancels the running read,
   which is the code that asked for it.
+- `read` must not await its own probe's `refresh()`, directly, through another
+  task, or through another probe's read: it would wait for itself, so it gets a
+  `RuntimeError`. Use `current()` inside a read.
+- `read` must let `asyncio.CancelledError` through. A read that swallows it, or
+  that never finishes cleaning up, cannot be stopped: `refresh()` still times
+  out, but this probe reads nothing more, `aclose()` (the probe's, or its
+  scheduler's) does not return, and under `max_concurrent_refreshes` it keeps its
+  slot. Closing a scheduler still closes its other probes.
 
 ```python
 import asyncio

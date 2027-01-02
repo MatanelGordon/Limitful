@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Generic, TypeVar
@@ -20,6 +21,18 @@ T = TypeVar("T")
 
 # In intervals: one slow or failed read must not make a healthy value stale (D-264).
 _FRESH_FACTOR = 3.0
+
+
+@dataclass(slots=True)
+class _Reading:
+    """One call of a probe's read function, while it runs."""
+
+    probe: object
+    running: bool = True
+
+
+# The reads the current code is part of, through every task and read they started.
+_reading: ContextVar[tuple[_Reading, ...]] = ContextVar("limitful_probe_reading", default=())
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +114,11 @@ class Probe(Resource, Generic[T]):
         """
         self._bind_loop()
         self._require_open()
+        if any(r.probe is self and r.running for r in _reading.get()):
+            raise RuntimeError(
+                f"probe {self.name!r}: refresh() was called from its own read, which would "
+                "wait for itself; use current() inside a read"
+            )
         flight = self._core.request(self._slot)
         self._core.pump()
         if self._slot.task is None:
@@ -181,7 +199,7 @@ class Probe(Resource, Generic[T]):
         # the scheduler has recorded this one before the read can act on the probe.
         await asyncio.sleep(0)
         result = await bounded_read(
-            self._read,
+            self._marked_read,
             self._clock,
             started + self._timeout,
             source=self.name,
@@ -189,6 +207,15 @@ class Probe(Resource, Generic[T]):
             abandoned=self._record_failure,
         )
         return _Ended(started, result)
+
+    async def _marked_read(self) -> T:
+        # Runs in the read's own task, so the mark reaches only what the read starts.
+        reading = _Reading(self)
+        _reading.set((*(r for r in _reading.get() if r.running), reading))
+        try:
+            return await self._read()
+        finally:
+            reading.running = False
 
     def _read_overran(self, error: TimedOutError) -> None:
         # The callers are answered now. The flight stays, so that no second read
