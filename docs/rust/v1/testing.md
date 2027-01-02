@@ -86,10 +86,23 @@ async fn queue_wait_expires_exactly_at_two_seconds() -> anyhow::Result<()> {
 }
 ```
 
-`advance(..).await` moves the clock, then yields so the tasks it woke can run
-before it returns. Submission is explicit: polling the `Run` once submits it,
+`advance(..).await` moves the clock from timer to timer. At each one it yields
+for as long as tasks keep using the clock, and a Limitful utility reads its
+clock at every change of its state, so work that a timer sets off — a freed
+slot starting the next job, and that one the next — runs at that timer's
+instant, however long the chain is. Time moves on once 32 yields in a row
+have passed with the clock unused; work that never uses the clock gets those
+32 yields and no more. That is exact on a `current_thread` runtime, which
+`#[tokio::test]` uses. On a multi-threaded runtime another worker may still
+be in the middle of something, so assert exact instants on `current_thread`
+only. An `advance` too large for the clock to represent panics.
+
+Submission is explicit: polling the `Run` once submits it,
 so the test knows the job is queued before time moves. A `yield_now()` is not
 a barrier — tokio does not promise which task runs next.
+
+`impl Clock for Arc<C>` lets a service that picks its clock at run time hand
+one `Arc<dyn Clock>` to every builder.
 
 A job's timeout is timed by the job's own future. A `spawn`ed job reacts to
 the clock by itself, because its task is woken. A pinned `Run` that the test

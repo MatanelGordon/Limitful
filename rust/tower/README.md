@@ -47,7 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   the queue reserves nothing in the inner service.
 - **The error is `limitful::Error<S::Error>`.** The inner service's error
   arrives unchanged in `Error::Task`; every other variant is the controller's
-  own outcome. In axum, turn it into a response with `HandleErrorLayer`.
+  own outcome. In axum, turn it into a response with `HandleErrorLayer`. As a
+  layer of a tonic server, add `.map_err(..)` to a `tonic::Status` directly
+  outside the `ControllerLayer`: tonic resets the stream for any other error.
 - **Under tower's `timeout`, `buffer` or `load_shed`.** These need an error that
   converts into a `BoxError`. That holds while the inner error is an error type
   of yours. When it is itself a `BoxError`, because one of those layers is also
@@ -58,6 +60,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   removed and never runs; a running one is dropped and its slot is released.
 - **Clones share one budget.** Every service made by one layer, and every clone
   of it, is behind the same controller.
+- **Any `Controller` fits.** A `RateController`, a `ThroughputController`, or
+  the handle of one group, `tenants.group(key)`. A `DynamicGroupController`
+  itself does not: a layer has no key to name the group with. Choose the group
+  from each request in a middleware of your own.
 
 ## Minimum Rust version
 

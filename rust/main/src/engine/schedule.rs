@@ -23,6 +23,7 @@ impl Engine {
         state: &mut State,
         effects: &mut Effects,
         request: Request,
+        can_time: bool,
     ) -> Result<Arc<Ticket>, Refusal> {
         let Request {
             options,
@@ -40,7 +41,6 @@ impl Engine {
         let start_by = options
             .deadline
             .and_then(|deadline| deadline.resolve(state.now));
-        let dedupe = dedupe.map(|key| (task_name.clone(), key));
         // A twin that was cancelled or ran out of time will never run, though its
         // caller may not have taken it out yet: it does not hold the key.
         if let Some(&twin) = dedupe.as_ref().and_then(|key| state.keys.get(key)) {
@@ -49,7 +49,7 @@ impl Engine {
                 self.pump(state, effects);
             }
         }
-        let accepted = self.check(state, &options, dedupe.as_ref(), start_by);
+        let accepted = self.check(state, &options, dedupe.as_ref(), start_by, can_time);
         let cost = match accepted {
             Ok(cost) => cost,
             Err(refusal) => return Err(self.reject(state, job_id, task_name, refusal)),
@@ -135,6 +135,7 @@ impl Engine {
         options: &crate::JobOptions,
         dedupe: Option<&super::DedupeKey>,
         start_by: Option<Instant>,
+        can_time: bool,
     ) -> Result<u32, Refusal> {
         if state.phase != ControllerState::Running {
             return Err(Error::Closed);
@@ -149,9 +150,10 @@ impl Engine {
             || self.settings.graceful_shutdown_period.is_some();
         // The timers of this job run on the runtime of this call, and no other
         // runtime is relied on: one seen before may be idle or gone by now.
-        if timed && tokio::runtime::Handle::try_current().is_err() {
+        // `can_time` is false where that runtime has no timer to wait with.
+        if timed && (tokio::runtime::Handle::try_current().is_err() || !can_time) {
             return Err(Error::InvalidJobOptions {
-                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime; submit from inside one"
+                reason: "throughput limits, deadlines, timeouts, samplers and grace periods need a tokio runtime with time enabled; submit from inside one"
                     .into(),
             });
         }

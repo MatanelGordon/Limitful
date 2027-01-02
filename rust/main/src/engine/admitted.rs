@@ -153,6 +153,12 @@ impl Watch {
             .commit(|engine, state, effects| engine.review(state, effects, seq));
     }
 
+    /// What the caller gets once the job's future is gone: the engine's verdict,
+    /// with the stage the job was in when it was taken out.
+    pub(crate) fn left(&self) -> Refusal {
+        self.ticket.refusal()
+    }
+
     /// The stage that a caller leaving now is in.
     pub(crate) fn stage(&self) -> CancelStage {
         let state = self.engine.lock();

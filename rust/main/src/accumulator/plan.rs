@@ -29,57 +29,151 @@ pub(super) struct Planned {
     pub(super) exceeded: bool,
 }
 
-impl Bounds {
-    /// Walks the queue from its head and stops at the first bound.
-    ///
-    /// A batch never holds more than `max_size` items or more weight than the
-    /// budget. The one exception is an item that is over the budget alone: it is
-    /// taken only as the first item, and then nothing joins it.
-    pub(super) fn plan(&self, weights: impl IntoIterator<Item = u32>) -> Planned {
-        let mut planned = Planned {
-            count: 0,
-            weight: 0,
+/// The batch at the head of the queue, kept current as items come and go, so
+/// that no decision has to walk the queue.
+///
+/// It always holds as many items as the bounds allow: either it is full, or it
+/// holds the whole queue. A batch never holds more than `max_size` items or
+/// more weight than the budget. The one exception is an item that is over the
+/// budget alone: it is taken only as the first item, and then nothing joins it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Open {
+    count: usize,
+    weight: u32,
+    /// The number of the last item in it.
+    last: Option<u64>,
+    full: Option<BatchReason>,
+    exceeded: bool,
+    /// How much of it was handed over before the latest flush: items and weight.
+    flushed: (usize, u32),
+}
+
+impl Open {
+    /// The whole batch.
+    pub(super) fn planned(&self) -> Planned {
+        Planned {
+            count: self.count,
+            weight: self.weight,
+            full: self.full,
+            exceeded: self.exceeded,
+        }
+    }
+
+    /// The part of a batch that is not full which a flush takes: what was
+    /// handed over before it, and no more.
+    pub(super) fn flushed(&self) -> Planned {
+        Planned {
+            count: self.flushed.0,
+            weight: self.flushed.1,
             full: None,
             exceeded: false,
-        };
-        for weight in weights {
-            if planned.full.is_some() {
-                planned.exceeded = true;
+        }
+    }
+
+    /// The number of the last item in the batch.
+    pub(super) fn last(&self) -> Option<u64> {
+        self.last
+    }
+
+    /// An item joined the end of the queue.
+    pub(super) fn arrive(&mut self, bounds: &Bounds, seq: u64, weight: u32) {
+        if self.full.is_some() {
+            self.exceeded = true;
+        } else {
+            self.take(bounds, seq, weight);
+        }
+    }
+
+    /// Adds the next item of the queue, unless it does not fit.
+    fn take(&mut self, bounds: &Bounds, seq: u64, weight: u32) -> bool {
+        if let Some(bound) = bounds.weight {
+            let sum = u64::from(self.weight) + u64::from(weight);
+            if self.count > 0 && sum > u64::from(bound.max) {
+                self.full = Some(BatchReason::Weight);
+                self.exceeded = true;
+                return false;
+            }
+            self.weight = self.weight.saturating_add(weight);
+        }
+        self.count += 1;
+        self.last = Some(seq);
+        self.full = self.reached(bounds);
+        true
+    }
+
+    /// The bound that what is in the batch reaches, if any.
+    fn reached(&self, bounds: &Bounds) -> Option<BatchReason> {
+        if bounds.max_size == Some(self.count) {
+            Some(BatchReason::Size)
+        } else if bounds
+            .weight
+            .is_some_and(|bound| self.count > 0 && self.weight >= bound.max)
+        {
+            Some(BatchReason::Weight)
+        } else {
+            None
+        }
+    }
+
+    /// The item `seq` left the queue. Returns whether the batch has to be
+    /// filled up again: with [`refill`](Self::refill), after
+    /// [`ends_at`](Self::ends_at) if the item was the last one in it.
+    pub(super) fn depart(&mut self, bounds: &Bounds, seq: u64, weight: u32, flushed: bool) -> bool {
+        match self.last {
+            Some(last) if seq <= last => {
+                self.count = self.count.saturating_sub(1);
+                if bounds.weight.is_some() {
+                    self.weight = self.weight.saturating_sub(weight);
+                }
+                if flushed {
+                    self.flushed.0 = self.flushed.0.saturating_sub(1);
+                    if bounds.weight.is_some() {
+                        self.flushed.1 = self.flushed.1.saturating_sub(weight);
+                    }
+                }
+                true
+            }
+            // It may be the item that did not fit.
+            _ => self.exceeded,
+        }
+    }
+
+    /// Corrects the number of the last item in the batch.
+    pub(super) fn ends_at(&mut self, last: Option<u64>) {
+        self.last = last;
+    }
+
+    /// Fills the batch up from `rest`, the queued items behind it in order.
+    /// Items up to `flush_upto` were handed over before the latest flush.
+    pub(super) fn refill(
+        &mut self,
+        bounds: &Bounds,
+        rest: impl IntoIterator<Item = (u64, u32)>,
+        flush_upto: Option<u64>,
+    ) {
+        self.full = self.reached(bounds);
+        self.exceeded = false;
+        for (seq, weight) in rest {
+            if self.full.is_some() {
+                self.exceeded = true;
                 break;
             }
-            if let Some(bound) = self.weight {
-                let sum = u64::from(planned.weight) + u64::from(weight);
-                if planned.count > 0 && sum > u64::from(bound.max) {
-                    planned.full = Some(BatchReason::Weight);
-                    planned.exceeded = true;
-                    break;
-                }
-                planned.weight = planned.weight.saturating_add(weight);
+            if !self.take(bounds, seq, weight) {
+                break;
             }
-            planned.count += 1;
-            if self.max_size == Some(planned.count) {
-                planned.full = Some(BatchReason::Size);
-            } else if self.weight.is_some_and(|bound| planned.weight >= bound.max) {
-                planned.full = Some(BatchReason::Weight);
+            if flush_upto.is_some_and(|upto| seq <= upto) {
+                self.flushed = (self.count, self.weight);
             }
         }
-        planned
     }
 
-    /// The same plan for a queue of `len` items when only the size is bounded,
-    /// without walking the queue.
-    pub(super) fn plan_sized(&self, len: usize) -> Option<Planned> {
-        let (None, Some(max)) = (self.weight, self.max_size) else {
-            return None;
-        };
-        Some(Planned {
-            count: len.min(max),
-            weight: 0,
-            full: (len >= max).then_some(BatchReason::Size),
-            exceeded: len > max,
-        })
+    /// A flush was requested: everything in the batch was handed over before it.
+    pub(super) fn seal(&mut self) {
+        self.flushed = (self.count, self.weight);
     }
+}
 
+impl Bounds {
     /// Why an item of this weight can never be batched, if it cannot.
     pub(super) fn refuses(&self, weight: u32) -> Option<String> {
         let bound = self.weight?;
@@ -100,6 +194,18 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    impl Bounds {
+        /// The batch at the head of a queue with these weights, by walking it.
+        /// [`Open`] has to agree with it after every change.
+        fn plan(&self, weights: impl IntoIterator<Item = u32>) -> Planned {
+            let mut open = Open::default();
+            let rest = (0_u64..).zip(weights);
+            open.refill(self, rest, None);
+            open.planned()
+        }
+    }
 
     fn weighted(max: u32, max_size: Option<usize>) -> Bounds {
         Bounds {
@@ -160,9 +266,9 @@ mod tests {
         };
         for len in 0..6 {
             let walked = sized.plan(std::iter::repeat_n(1, len));
-            assert_eq!(sized.plan_sized(len), Some(walked), "{len} items");
+            let full = (len >= 3).then_some(BatchReason::Size);
+            assert_eq!(walked, planned(len.min(3), 0, full, len > 3), "{len} items");
         }
-        assert_eq!(both.plan_sized(3), None);
     }
 
     // WAA-005: only `Reject` refuses an over-max item; zero is refused under both policies
@@ -183,5 +289,134 @@ mod tests {
             weight: None,
         };
         assert_eq!(unweighted.refuses(0), None);
+    }
+
+    /// A queue that keeps its open batch the way the accumulator does.
+    struct Model {
+        bounds: Bounds,
+        queue: BTreeMap<u64, u32>,
+        open: Open,
+        flush_upto: Option<u64>,
+        next: u64,
+    }
+
+    impl Model {
+        fn new(bounds: Bounds) -> Self {
+            Self {
+                bounds,
+                queue: BTreeMap::new(),
+                open: Open::default(),
+                flush_upto: None,
+                next: 0,
+            }
+        }
+
+        fn push(&mut self, weight: u32) {
+            self.next += 1;
+            self.queue.insert(self.next, weight);
+            self.open.arrive(&self.bounds, self.next, weight);
+        }
+
+        fn remove(&mut self, seq: u64) {
+            let Some(weight) = self.queue.remove(&seq) else {
+                return;
+            };
+            let flushed = self.flush_upto.is_some_and(|upto| seq <= upto);
+            if self.open.depart(&self.bounds, seq, weight, flushed) {
+                if self.open.last() == Some(seq) {
+                    let before = self.queue.range(..seq).next_back();
+                    self.open.ends_at(before.map(|(seq, _)| *seq));
+                }
+                self.refill();
+            }
+        }
+
+        fn refill(&mut self) {
+            let from = self.open.last().map_or(0, |last| last + 1);
+            let rest = self
+                .queue
+                .range(from..)
+                .map(|(seq, weight)| (*seq, *weight));
+            self.open.refill(&self.bounds, rest, self.flush_upto);
+        }
+
+        /// Takes the open batch out of the queue, as forming a batch does.
+        fn form(&mut self) {
+            for _ in 0..self.open.planned().count {
+                self.queue.pop_first();
+            }
+            self.open = Open::default();
+            self.refill();
+        }
+
+        fn flush(&mut self) {
+            self.flush_upto = self.queue.keys().next_back().copied();
+            self.open.seal();
+        }
+
+        fn check(&self, step: usize) {
+            let walked = self.bounds.plan(self.queue.values().copied());
+            assert_eq!(self.open.planned(), walked, "step {step}: {:?}", self.queue);
+            let upto = self.flush_upto.unwrap_or(0);
+            let before = self.queue.range(..=upto).take(walked.count);
+            let (count, weight) = before.fold((0, 0_u32), |(count, weight), (_, each)| {
+                (count + 1, weight.saturating_add(*each))
+            });
+            let weight = if self.bounds.weight.is_some() {
+                weight
+            } else {
+                0
+            };
+            if count > 0 {
+                let flushed = self.open.flushed();
+                assert_eq!(
+                    (flushed.count, flushed.weight),
+                    (count, weight),
+                    "step {step}"
+                );
+            }
+        }
+    }
+
+    // R08-9, WAA-003, WAA-009: the batch kept while items come and go is the batch a walk of the queue finds
+    #[test]
+    fn the_kept_batch_is_the_walked_batch() {
+        let all_bounds = [
+            weighted(10, None),
+            weighted(10, Some(3)),
+            weighted(1, None),
+            Bounds {
+                max_size: Some(4),
+                weight: None,
+            },
+        ];
+        for (which, bounds) in all_bounds.into_iter().enumerate() {
+            let mut model = Model::new(bounds);
+            // A small generator of its own: the same steps on every run.
+            let mut seed = 0x9E37_79B9_u64 + which as u64;
+            let mut random = move |below: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % below
+            };
+            for step in 0..4000 {
+                match random(10) {
+                    0..=4 => {
+                        let heavy = random(12) == 0;
+                        let weight = if heavy { 15 } else { 1 + random(6) };
+                        model.push(u32::try_from(weight).unwrap_or(1));
+                    }
+                    5..=7 => {
+                        let span = model.next.max(1);
+                        let first = model.queue.keys().next().copied().unwrap_or(0);
+                        model.remove(first + random(span.min(8)));
+                    }
+                    8 => model.form(),
+                    _ => model.flush(),
+                }
+                model.check(step);
+            }
+        }
     }
 }

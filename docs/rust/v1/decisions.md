@@ -454,6 +454,17 @@ without the rule:
 `run` cannot deduplicate (there is no typed input); deduplication is a
 `wrap` feature, as it is in TypeScript.
 
+A wrapper holds the function, so it decides when the function is called: when
+the job starts, at the first poll after admission, as a shared call does. A
+job that is refused or that leaves the queue without starting drops its input
+and runs nothing of the caller's. `call` therefore returns
+`Run<Call<I, F, Fut>>`, whose work is the function and its input until the job
+starts, and `spawn` needs `I: Send + 'static` and `F: Send + Sync + 'static`,
+because the function is called in the job's task. (Changed after the docs
+review, R10-6: `call` used to call the function while it built the `Run`, so a
+plain function that returns a future had already run its body when the job
+was refused.)
+
 ### What would change this decision
 
 If the owner wants deduplication available on `run`, a
@@ -958,8 +969,13 @@ variants a `JobRejected` event reports (`QueueFull`, `WaitingRoomFull`,
 timed out or was cancelled before it started is not a rejection, and
 [controller.md](./controller.md#errors-and-outcomes) tabulates which variants
 mean the work started and which are worth retrying. It implements `Display`, `Clone`
-when `E: Clone`, and `std::error::Error` (with `source()` = the task error)
-when `E: std::error::Error`. Of the two contract spellings, `Closed` and
+when `E: Clone`, and `std::error::Error` when `E: std::error::Error`. A
+message never repeats what `source()` returns: `Task(E)` shows the task
+error's own message and passes on the task error's `source()`, while
+`BatchFailed` shows only its own message and returns its cause from
+`source()` (changed after the foundations review, R02-16;
+before it `Task` printed "the task failed: " plus the cause and also returned
+the cause from `source()`, so a chain report named it twice). Of the two contract spellings, `Closed` and
 `Task(E)` are used. Configuration errors are the separate `ConfigError`
 ([RS-004](#rs-004-how-are-utilities-constructed-and-validated)). A panic in
 inline work unwinds into the caller as it would without Limitful — taking
@@ -970,8 +986,9 @@ work is resumed only in the task that awaits its `JobHandle`.
 ### Why
 
 - **Your error stays typed and reachable.** `Error::Task(E)` holds the value
-  your future returned, so `match` reaches `GatewayError::Declined` directly and
-  `source()` points at it — exactly the "wrapped cause" D-185 requires.
+  your future returned, so `match` reaches `GatewayError::Declined` directly —
+  exactly the "wrapped cause" D-185 requires. Its message and `source()` are
+  the task error's own.
   Database pools (`PoolError<E>`) and other Rust libraries that run your work
   report errors the same way.
 - **One vocabulary everywhere.** Every utility and adapter returns the same
@@ -1828,7 +1845,8 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static { /* run, r
 
 ### Decision
 
-v1 targets **tokio 1.x** only, **edition 2024**, **MSRV 1.86**: 1.85 is the
+v1 targets **tokio 1.x** only (1.49 or newer; CI checks the stated minimum of every direct
+dependency), **edition 2024**, **MSRV 1.86**: 1.85 is the
 first release with edition 2024, and [RS-020](#rs-020-is-asyncband-limitfuls-building-block) raises it one release to
 Asyncband's minimum (current stable is 1.100). The
 admission core is written without runtime calls so a `smol` feature can be

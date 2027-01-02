@@ -28,6 +28,8 @@ pub struct JobHandle<T, E> {
     cancellation: CancellationToken,
     /// Absent if the job was refused.
     watch: Option<Watch>,
+    /// Why the job was refused at submission, if it was.
+    refused: Option<Refusal>,
 }
 
 impl<T, E> JobHandle<T, E> {
@@ -53,6 +55,17 @@ impl<T, E> JobHandle<T, E> {
     pub fn is_finished(&self) -> bool {
         self.task.is_finished()
     }
+
+    /// What became of a job whose task went away with its runtime.
+    fn lost(&self) -> Refusal {
+        match (&self.refused, &self.watch) {
+            (Some(refusal), _) => refusal.clone(),
+            (None, Some(watch)) => watch.left(),
+            (None, None) => Refusal::Cancelled {
+                stage: CancelStage::Executing,
+            },
+        }
+    }
 }
 
 impl<T, E> Future for JobHandle<T, E> {
@@ -65,10 +78,10 @@ impl<T, E> Future for JobHandle<T, E> {
             Ok(Err(refusal)) => Poll::Ready(Err(refusal.widen())),
             Err(error) => match error.try_into_panic() {
                 Ok(panic) => resume_unwind(panic),
-                // Only a runtime shutting down stops the task from outside.
-                Err(_) => Poll::Ready(Err(Error::Cancelled {
-                    stage: CancelStage::Executing,
-                })),
+                // Only a runtime shutting down stops the task from outside. The
+                // job was cancelled where it stood: a queued one never ran, and
+                // one that was refused at submission stays refused.
+                Err(_) => Poll::Ready(Err(self.lost().widen())),
             },
         }
     }
@@ -102,6 +115,7 @@ where
     let mut run = Box::pin(Run::new(admission, request, work));
     let submitted = run.as_mut().submit();
     let watch = run.watch();
+    let refused = submitted.as_ref().err().cloned();
     let task = runtime.spawn(async move {
         match submitted {
             Ok(()) => poll_fn(|cx| run.as_mut().poll_outcome(cx)).await,
@@ -112,5 +126,6 @@ where
         task,
         cancellation,
         watch,
+        refused,
     }
 }

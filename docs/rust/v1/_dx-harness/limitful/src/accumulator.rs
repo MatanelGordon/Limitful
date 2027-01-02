@@ -150,6 +150,7 @@ pub enum BatchReason {
     Size,
     Weight,
     Interval,
+    Backlog,
     Flush,
     Shutdown,
 }
@@ -187,11 +188,9 @@ pub enum AccumulatorEvent {
         job_ids: Vec<JobId>,
         error: String,
     },
-    Sample {
-        queued: usize,
-    },
 }
 pub struct AccumulatorSnapshot {
+    pub waiting: usize,
     pub queued: usize,
     pub queued_weight: Option<u64>,
     pub current_batch_size: usize,

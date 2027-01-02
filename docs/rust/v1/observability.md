@@ -38,6 +38,10 @@ pub fn later(limit: &RateController) {
 }
 ```
 
+`on_event` may be called several times: every listener stays attached, and
+they are called in the order they were added. The same holds for
+`Retry::on_event`.
+
 ## Delivery guarantees
 
 - **Commit order, one listener call at a time, per utility.** Each state
@@ -65,9 +69,22 @@ pub fn later(limit: &RateController) {
   ([retry-decorator.md](./retry-decorator.md#observability)).
 - **Panics.** Each listener call runs under `catch_unwind`: with the default
   `panic = "unwind"`, a panicking listener never affects the job, the utility,
-  or other listeners, and is counted in `snapshot().listener_panics`. With
-  `panic = "abort"` in your profile, a listener panic aborts the process, as
-  any panic does.
+  or other listeners, and is counted in `snapshot().listener_panics`. That
+  also holds when the value it panicked with panics again while it is dropped.
+  With `panic = "abort"` in your profile, a listener panic aborts the process,
+  as any panic does.
+- **Detaching.** Once its `Subscription` is dropped a listener is not called
+  again, also not for events committed earlier that are still waiting for
+  delivery. Only a call that another thread has already begun, or is just
+  beginning, still completes.
+- **Shutdown.** `closed()` resolves after every listener has been called for
+  every event up to the `Closed` state change, whichever thread delivers
+  them, so a `main` that returns after `closed().await` has lost nothing. A
+  listener must therefore never block on `closed()` itself.
+- **Ownership.** A listener that owns a handle to its own utility keeps that
+  utility alive, and the utility keeps the listener, also after `close`: the
+  two are never freed. Drop the `Subscription` when you are done, or let the
+  listener own a channel or a `Weak` of your own state instead of the handle.
 - Keep listeners cheap and non-blocking: a slow listener delays every later
   event of that utility. Hand slow work to a channel
   ([below](#forward-events-to-an-async-consumer)).
@@ -78,7 +95,9 @@ pub fn later(limit: &RateController) {
 
 All three controllers, and a dynamic group's children, emit `ControllerEvent` (`#[non_exhaustive]`). Every
 `ControllerEvent` variant carries `controller_id` (the builder `name`) and
-`occurred_at` (the controller clock's `tokio::time::Instant`); `ProbeEvent`
+`occurred_at` (the controller clock's `tokio::time::Instant`), and the methods
+`event.controller_id()` and `event.occurred_at()` read them from any variant,
+also from one a later version adds; `ProbeEvent`
 carries `probe_id` and `occurred_at` too, while accumulator and
 synchronization events carry only their own fields. `occurred_at` is
 monotonic and follows paused test time; an exporter that needs wall-clock time
@@ -135,7 +154,7 @@ pub fn readiness(limit: &RateController) -> bool {
 | `ThroughputSnapshot` | `state`, `limit`, `per`, `strategy`, `credits_available`, `quota_balance: Option<u32>`, `next_eligible_in: Option<Duration>`, `in_flight`, `queued`, `waiting_for_queue`, `generation`, `totals`, `listener_panics` |
 | `DynamicSnapshot` | `state`, `active_groups`, `rate_groups`, `throughput_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure`, `listener_panics` — never a list of keys |
 | `GroupSnapshot` | `concurrency: Option<usize>` (`None` for a throughput group or a key with no group), `in_flight`, `queued`, `waiting_for_queue`, `listener_panics` (of the whole controller) |
-| `AccumulatorSnapshot` | `queued`, `queued_weight: Option<u64>`, `current_batch_size`, `current_batch_weight: Option<u32>` (both weights are `None` without `weigh_by`), `in_flight_batches`, `listener_panics` |
+| `AccumulatorSnapshot` | `waiting` (callers waiting for queue room), `queued`, `queued_weight: Option<u64>`, `current_batch_size`, `current_batch_weight: Option<u32>` (both weights are `None` without `weigh_by`), `in_flight_batches`, `listener_panics` |
 | `ProbeSnapshot<T>` (after v1) | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
 
 ## tracing
@@ -241,7 +260,7 @@ pub fn export(limit: RateController) -> tokio::task::JoinHandle<()> {
         tokio::pin!(closed);
         loop {
             tokio::select! {
-                () = &mut closed => break, // the loop never keeps a closed controller alive
+                () = &mut closed => break, // the loop ends once the controller has closed
                 _ = every.tick() => limitful_telemetry::metrics::record_rate_snapshot("payments", &limit.snapshot()),
             }
         }
@@ -271,7 +290,19 @@ controllers (events) and `RateSnapshot` (gauges) only. A `metrics` gauge keeps
 the value it was last set to, which is why the loop above records once more
 after the controller has closed: `limitful_in_flight` and `limitful_queued` end
 at 0, and `limitful_effective_concurrency` keeps the capacity the controller
-had. Hand-written listeners
+had.
+
+The loop owns a handle, and a handle keeps a controller alive. It ends when the
+controller has closed, not when you drop your own handles: a controller that
+is dropped and never closed lives on in the loop, which goes on recording it.
+Close the controller, or abort the returned `JoinHandle`.
+
+A gauge holds one value for each `component`, so the last snapshot recorded
+under a `component` wins. Two controllers that share one would overwrite each
+other's gauges, while their counters and histograms, which come from events,
+add up. Give each controller a `component` of its own.
+
+Hand-written listeners
 on these pages use your application's own names (`payments.queue_wait_seconds`);
 the `metrics` Prometheus exporter renders the dots as underscores. Portable
 naming conventions are an [open item](../../subsystems/observability.md#open-items).
@@ -287,7 +318,11 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 | `ControllerMetrics::listener()` | `(&self) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Records counters and histograms; captures the meter, attributes, and allow-list |
 | `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Adds the controller to observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` takes it out again |
 
-Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`.
+Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`;
+both adapters can be attached to one controller. An adapter of your own that
+registers something besides a listener returns `Subscription::new(on_drop)`:
+`on_drop` runs once when the `Subscription` is dropped, and never after
+`detach()`.
 
 ## OpenTelemetry
 
@@ -303,13 +338,22 @@ pub fn instrument(limit: &RateController) {
         .allow_task_names(["charge", "refund"]); // only these wrapper names become attribute values
 
     limit.subscribe(metrics.listener()).detach(); // counters and histograms
-    // Observable gauges read snapshot() on collection. Detached, they hold `limit` until it has closed.
+    // Observable gauges read snapshot() on collection. Detached, they keep `limit` alive at least until it
+    // has closed.
     metrics.observe_rate(limit).detach();
 }
 ```
 
 You configure the OpenTelemetry SDK and exporter; the adapter only records.
-Removing it changes no queue, timer, cancellation, or retry behavior.
+Removing it changes no queue, timer, cancellation, or retry behavior, with one
+exception: an observation holds its controller, so a controller that you drop
+without closing it lives on while it is observed, and a concurrency sampler
+that it has keeps being called.
+
+In Rust v1 the crate records metrics only. The targeted library spans of
+[D-092](../../decisions.md#d-092-user-traces-pass-through-cleanly-library-spans-are-targeted)
+(admission wait, batch, backoff wait) are not shipped: to see the admission
+wait in a trace, create the span yourself, as under [tracing](#tracing).
 
 - **One set, several controllers.** Counters and histograms add up, and each
   gauge reports the sum over the controllers the set observes. Each gauge is
@@ -317,12 +361,29 @@ Removing it changes no queue, timer, cancellation, or retry behavior.
   To tell controllers apart, give each its own set with its own
   `attributes`. Sets made by separate `ControllerMetrics::new` calls with equal
   attributes are not added up: clone one set instead.
+- **Observe each controller once through a set.** A set cannot tell two handles
+  of one controller apart: a controller observed twice through one set or its
+  clones is in every gauge twice, for as long as both observations last.
 - **An observation holds its controller.** `observe_rate` keeps a handle, and a
   handle keeps a controller alive, so dropping your own handles does not end a
   controller that is observed. Dropping the `Subscription` ends the
   observation. A detached observation ends at the first collection after the
   controller has closed; for a controller that you end by dropping it instead
   of closing it, keep the `Subscription` and drop it too.
+- **A collection never drops a controller.** The SDK collects under a lock of
+  its own, and a controller's last handle drops what your listeners and
+  sampler captured. So the collection that finds a controller closed only
+  takes it out of the gauges. Its handle is dropped by the next of these calls
+  of yours, on your thread: `observe_rate` on that set or a clone of it, the
+  drop of a `Subscription` of that set, or the drop of the set or a clone. A
+  panic in a `Drop` of yours is caught there. Nothing runs in the background:
+  if no such call comes, as for a set that was dropped before its controller
+  closed (`instrument` above makes such a set), the handle stays until the SDK
+  drops the gauges' callbacks, which is not before the meter provider is gone.
+  To choose the moment, keep the `Subscription` and drop it after the close.
+- **Several readers.** With more than one reader on the meter provider, the
+  SDK hands a gauge's value to every reader whenever one collects, so a reader
+  can export, once, the last values of a controller that has closed since.
 - **Histograms** record seconds, with bucket boundaries from a millisecond to
   ten minutes; a view on your meter provider replaces them.
 

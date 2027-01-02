@@ -5,7 +5,7 @@
 //! them after unlocking.
 
 mod admitted;
-mod alarm;
+pub(crate) mod alarm;
 mod callers;
 mod ceiling;
 mod credits;
@@ -45,7 +45,7 @@ pub(crate) use window::Rule;
 
 use crate::{
     Clock, ControllerEvent, ControllerState, JobOptions, JobOutcome, Overflow, Shutdown,
-    error::Refusal, events::Hub,
+    clock::SleepCheck, error::Refusal, events::Hub,
 };
 use queue::{Queue, Room};
 use sampling::Sampling;
@@ -69,8 +69,9 @@ pub(crate) struct Settings {
 pub(crate) struct Request {
     pub(crate) options: JobOptions,
     pub(crate) task_name: Option<Arc<str>>,
-    /// A queued job with the same name and key makes this one a duplicate.
-    pub(crate) dedupe: Option<String>,
+    /// A queued job with the same key in the same namespace makes this one a
+    /// duplicate.
+    pub(crate) dedupe: Option<DedupeKey>,
     /// The callers of a job that several share. The deadline in `options` may then
     /// refuse the job, but the deadlines and tokens that stop it are theirs.
     pub(crate) callers: Option<Arc<Callers>>,
@@ -103,6 +104,10 @@ pub struct SampleContext {
 
 pub(crate) struct Engine {
     me: Weak<Engine>,
+    /// Whether every job needs a timer, whatever its options.
+    timed: bool,
+    /// Whether the clock can wait on the caller's runtime.
+    sleeps: SleepCheck,
     settings: Settings,
     clock: Arc<dyn Clock>,
     hub: Arc<Hub<ControllerEvent>>,
@@ -126,8 +131,8 @@ struct State {
     /// When each job's current stage times out. The job's own future waits for
     /// that moment; the engine applies whatever is overdue at every change.
     expiries: BTreeSet<(Instant, u64)>,
-    /// Names and keys of jobs that have not started, for deduplication, and
-    /// which job holds each.
+    /// Namespaces and keys of jobs that have not started, for deduplication,
+    /// and which job holds each.
     keys: HashMap<DedupeKey, u64>,
     /// When time alone lets the queue's head start.
     eligible_at: Option<Instant>,
@@ -147,7 +152,7 @@ struct State {
     retired: bool,
 }
 
-type DedupeKey = (Option<Arc<str>>, String);
+pub(crate) type DedupeKey = (crate::wrap::Namespace, String);
 
 struct Job {
     ticket: Arc<Ticket>,
@@ -238,8 +243,16 @@ impl Engine {
         let max_queued = settings.max_queued;
         let (closer, closed) = asyncband::completion::new();
         let now = clock.now();
+        let timed = gate.is_timed()
+            || sampler.is_some()
+            || settings.pre_admission_timeout.is_some()
+            || settings.queue_wait_timeout.is_some()
+            || settings.execution_timeout.is_some()
+            || settings.graceful_shutdown_period.is_some();
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
+            timed,
+            sleeps: SleepCheck::default(),
             settings,
             clock,
             hub,
@@ -282,7 +295,21 @@ impl Engine {
     /// Accepts a job or says why not. The outcome is announced either way.
     pub(crate) fn submit(&self, request: Request) -> Result<Arc<Ticket>, Refusal> {
         self.first_sample();
-        self.commit(|engine, state, effects| engine.admit(state, effects, request))
+        let can_time = self.can_time(&request);
+        self.commit(|engine, state, effects| engine.admit(state, effects, request, can_time))
+    }
+
+    /// False if the job needs a timer and the caller's runtime cannot keep
+    /// one: a runtime built without `enable_time` cannot wait by tokio's
+    /// clock. Outside a runtime it is true, and `admit` refuses the job.
+    ///
+    /// Call it before the lock is taken: it may ask the clock, which is the
+    /// caller's code.
+    pub(super) fn can_time(&self, request: &Request) -> bool {
+        let timed = self.timed || request.options.deadline.is_some();
+        !timed
+            || tokio::runtime::Handle::try_current().is_err()
+            || self.sleeps.can_sleep(&*self.clock)
     }
 
     /// The caller left, or dropped work the engine had told it to stop.
@@ -474,7 +501,11 @@ impl Engine {
             waker.wake();
         }
         if let Some(closer) = effects.closed {
-            let _ = closer.complete(());
+            // Behind the last event, so that `closed` resolves only once the
+            // listeners have seen everything, whichever thread delivers.
+            self.hub.push_then(move || {
+                let _ = closer.complete(());
+            });
             self.tell_parent_closed();
         }
         if let (true, Some(ceiling)) = (effects.wake_ceiling, &self.ceiling) {

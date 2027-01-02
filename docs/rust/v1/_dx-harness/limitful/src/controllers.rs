@@ -4,7 +4,19 @@ use std::hash::Hash;
 /// What a `concurrency_sampler` sees at each sample.
 pub struct SampleContext {
     pub concurrency: usize,
+    pub effective_concurrency: usize,
+    pub in_flight: usize,
+    pub queued: usize,
     pub completed_since_last_sample: u64,
+}
+
+/// The work of one call of a wrapped function.
+pub struct Call<I, F, Fut>(PhantomData<(I, F, Fut)>);
+impl<I, F: Fn(I) -> Fut, Fut: Future> Future for Call<I, F, Fut> {
+    type Output = Fut::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        todo!()
+    }
 }
 
 #[must_use]
@@ -71,14 +83,16 @@ where
 {
     options!(name: impl Into<Arc<str>>,
         classify: impl Fn(&Result<T, E>) -> OutcomeClass + Send + Sync + 'static);
-    pub fn call(&self, input: I) -> Run<Fut> {
+    pub fn call(&self, input: I) -> Run<Call<I, F, Fut>> {
         todo!()
     }
-    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Fut> {
+    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Call<I, F, Fut>> {
         todo!()
     }
     pub fn spawn(&self, input: I) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
@@ -87,6 +101,8 @@ where
     }
     pub fn spawn_with(&self, input: I, options: JobOptions) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,

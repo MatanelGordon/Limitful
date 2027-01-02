@@ -1,14 +1,43 @@
 //! Functions bound to a controller's budget.
 
-use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
+use std::{
+    fmt,
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use pin_project_lite::pin_project;
 
 use crate::{
     Coalesced, JobHandle, JobOptions, Run,
     engine::{Admission, Request},
+    run::polled_after_completion,
     spawn::spawn,
 };
 
 pub(crate) type KeyFn<I> = Arc<dyn Fn(&I) -> String + Send + Sync>;
+
+/// Whose deduplication keys a key belongs to. Equal keys in different
+/// namespaces are different jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Namespace {
+    /// Every wrapper of this name on the controller.
+    Named(Arc<str>),
+    /// One wrapper without a name, and its clones.
+    Own(u64),
+}
+
+/// A number no other wrapper in this process has.
+fn own_namespace() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Marks a wrapper without a duplicate policy.
 #[derive(Debug, Clone, Copy)]
@@ -18,14 +47,99 @@ pub enum Plain {}
 #[derive(Debug, Clone, Copy)]
 pub enum Deduplicating {}
 
+pin_project! {
+    /// The work of one call of a [`Controlled`] function: the function, its
+    /// input, and then the future the function returned.
+    ///
+    /// The function is called when the job starts, at the first poll after
+    /// admission. A call that is refused, that times out in the queue or that is
+    /// cancelled there drops the input and never calls the function.
+    ///
+    /// You meet this type only in the return type of
+    /// [`Controlled::call`], as `Run<Call<I, F, Fut>>`.
+    #[must_use = "futures do nothing unless polled"]
+    pub struct Call<I, F, Fut> {
+        start: Option<(Arc<F>, I)>,
+        #[pin]
+        work: Option<Fut>,
+    }
+}
+
+impl<I, F, Fut> Call<I, F, Fut> {
+    fn new(f: Arc<F>, input: I) -> Self {
+        Self {
+            start: Some((f, input)),
+            work: None,
+        }
+    }
+}
+
+impl<I, F, Fut> Future for Call<I, F, Fut>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future,
+{
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        if let Some((f, input)) = this.start.take() {
+            this.work.set(Some(f(input)));
+        }
+        let Some(work) = this.work.as_mut().as_pin_mut() else {
+            return polled_after_completion();
+        };
+        let output = std::task::ready!(work.poll(cx));
+        this.work.set(None);
+        Poll::Ready(output)
+    }
+}
+
+impl<I, F, Fut> fmt::Debug for Call<I, F, Fut> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Call")
+            .field("started", &self.start.is_none())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A function that runs under a controller's limits.
 ///
 /// Made by a controller's `wrap`. Clones share the function.
+///
+/// The function is called when a job starts, not when the call is made: a
+/// job that is refused, or that leaves the queue without starting, has run
+/// none of it. A plain function that returns a future (one that sends a
+/// request or spawns a task when it is called) is therefore as safe to wrap
+/// as an `async fn`.
+///
+/// ```
+/// use limitful::{Error, RateController};
+/// use std::sync::atomic::{AtomicU32, Ordering};
+///
+/// static SENT: AtomicU32 = AtomicU32::new(0);
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), limitful::ConfigError> {
+/// let limit = RateController::builder(1).max_queued(0).build()?;
+/// let send = limit.wrap(|message: &'static str| {
+///     SENT.fetch_add(1, Ordering::Relaxed); // runs when the function is called
+///     async move { Ok::<_, std::io::Error>(message.len()) }
+/// });
+///
+/// let _busy = limit.spawn(std::future::pending::<Result<(), std::io::Error>>());
+/// assert!(matches!(send.call("hello").await, Err(Error::QueueFull)));
+/// assert_eq!(SENT.load(Ordering::Relaxed), 0); // refused: nothing of it ran
+/// # Ok(())
+/// # }
+/// ```
 pub struct Controlled<I, F, D = Plain> {
     pub(crate) admission: Arc<dyn Admission>,
     pub(crate) name: Option<Arc<str>>,
     pub(crate) f: Arc<F>,
-    key: Option<KeyFn<I>>,
+    /// The key function, and the namespace of its keys while the wrapper has
+    /// no name. Clones share both.
+    key: Option<(KeyFn<I>, u64)>,
     policy: PhantomData<fn() -> D>,
 }
 
@@ -43,7 +157,33 @@ impl<I, F> Controlled<I, F> {
     /// Refuses a call with [`Error::AlreadyQueued`](crate::Error::AlreadyQueued)
     /// while a job with the same key is queued. A running job does not count.
     ///
-    /// Wrappers with the same [`name`](Self::name) on one controller share their keys.
+    /// Keys belong to the wrapper. Wrappers with the same [`name`](Self::name)
+    /// on one controller share their keys, so a wrapper that is made anew for
+    /// every call needs a name to find its duplicates. A wrapper without a
+    /// name shares its keys with its clones only: two unnamed wrappers never
+    /// refuse each other's jobs, whatever their keys.
+    ///
+    /// ```
+    /// use limitful::{Error, RateController};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), limitful::ConfigError> {
+    /// let limit = RateController::builder(1).build()?;
+    /// let _busy = limit.spawn(std::future::pending::<Result<(), std::io::Error>>());
+    /// let charge = limit
+    ///     .wrap(|order: u32| async move { Ok::<_, std::io::Error>(order) })
+    ///     .deduplicate_by(|order| order.to_string());
+    /// let refund = limit
+    ///     .wrap(|order: u32| async move { Ok::<_, std::io::Error>(order) })
+    ///     .deduplicate_by(|order| order.to_string());
+    ///
+    /// let _queued = charge.spawn(7);
+    /// let again = charge.call(7).await; // the same wrapper, the same key
+    /// assert!(matches!(again, Err(Error::AlreadyQueued { .. })));
+    /// let _other = refund.spawn(7); // another wrapper: not a duplicate
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// A wrapper has one duplicate policy. The wrapper returned here has no
     /// [`share_job_by`](Self::share_job_by), so refusing duplicates and answering
@@ -68,7 +208,7 @@ impl<I, F> Controlled<I, F> {
             admission: self.admission,
             name: self.name,
             f: self.f,
-            key: Some(Arc::new(key)),
+            key: Some((Arc::new(key), own_namespace())),
             policy: PhantomData,
         }
     }
@@ -117,7 +257,9 @@ where
 }
 
 impl<I, F, D> Controlled<I, F, D> {
-    /// Names the operation in events.
+    /// Names the operation in events. The name is also the namespace of the
+    /// wrapper's [`deduplicate_by`](Controlled::deduplicate_by) keys, whether
+    /// it is given before the key function or after it.
     #[must_use]
     pub fn name(mut self, name: impl Into<Arc<str>>) -> Self {
         self.name = Some(name.into());
@@ -128,7 +270,13 @@ impl<I, F, D> Controlled<I, F, D> {
         Request {
             options,
             task_name: self.name.clone(),
-            dedupe: self.key.as_ref().map(|key| key(input)),
+            dedupe: self.key.as_ref().map(|(key, own)| {
+                let namespace = match &self.name {
+                    Some(name) => Namespace::Named(Arc::clone(name)),
+                    None => Namespace::Own(*own),
+                };
+                (namespace, key(input))
+            }),
             callers: None,
         }
     }
@@ -139,7 +287,12 @@ where
     F: Fn(I) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    /// Calls the function as one job. See [`RateController::run`](crate::RateController::run).
+    /// Calls the function as one job, run by the task that awaits the returned
+    /// future. See [`RateController::run`](crate::RateController::run).
+    ///
+    /// Nothing happens before the first poll, which submits the job. The
+    /// function is called with `input` when the job starts. If the job never
+    /// starts, `input` is dropped and the function is not called.
     ///
     /// # Errors
     ///
@@ -147,7 +300,7 @@ where
     /// [`deduplicate_by`](Self::deduplicate_by) it also resolves to
     /// [`Error::AlreadyQueued`](crate::Error::AlreadyQueued) while a job with
     /// the same key is queued.
-    pub fn call(&self, input: I) -> Run<Fut> {
+    pub fn call(&self, input: I) -> Run<Call<I, F, Fut>> {
         self.call_with(input, JobOptions::new())
     }
 
@@ -159,12 +312,15 @@ where
     /// to [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions), and a
     /// deadline that cannot be met to
     /// [`Error::DeadlineUnreachable`](crate::Error::DeadlineUnreachable).
-    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Fut> {
+    pub fn call_with(&self, input: I, options: JobOptions) -> Run<Call<I, F, Fut>> {
         let request = self.request(&input, options);
-        Run::new(Arc::clone(&self.admission), request, (self.f)(input))
+        let work = Call::new(Arc::clone(&self.f), input);
+        Run::new(Arc::clone(&self.admission), request, work)
     }
 
-    /// Calls the function as a task of its own.
+    /// Calls the function as a task of its own. The job is submitted before
+    /// this returns, and the function is called in that task when the job
+    /// starts, so the function and its input must be `Send + 'static`.
     ///
     /// # Errors
     ///
@@ -175,6 +331,8 @@ where
     /// Outside a tokio runtime, like `tokio::spawn`.
     pub fn spawn(&self, input: I) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
@@ -194,12 +352,15 @@ where
     /// Outside a tokio runtime, like `tokio::spawn`.
     pub fn spawn_with(&self, input: I, options: JobOptions) -> JobHandle<T, E>
     where
+        I: Send + 'static,
+        F: Send + Sync + 'static,
         Fut: Send + 'static,
         T: Send + 'static,
         E: Send + 'static,
     {
         let request = self.request(&input, options);
-        spawn(Arc::clone(&self.admission), request, (self.f)(input))
+        let work = Call::new(Arc::clone(&self.f), input);
+        spawn(Arc::clone(&self.admission), request, work)
     }
 }
 

@@ -1,13 +1,14 @@
 //! What a utility reports while it works, and how listeners receive it.
 
 use std::{
+    any::Any,
     cell::Cell,
     collections::VecDeque,
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -162,6 +163,26 @@ macro_rules! controller_events {
                 }
             ),*
         }
+
+        impl ControllerEvent {
+            /// The name of the controller that reported the event. Every variant
+            /// has it, also the ones added later.
+            #[must_use]
+            pub fn controller_id(&self) -> &str {
+                match self {
+                    $(Self::$variant { controller_id, .. } => controller_id,)*
+                }
+            }
+
+            /// When it happened, by the controller's clock. Every variant has it,
+            /// also the ones added later.
+            #[must_use]
+            pub fn occurred_at(&self) -> Instant {
+                match self {
+                    $(Self::$variant { occurred_at, .. } => *occurred_at,)*
+                }
+            }
+        }
     };
 }
 
@@ -307,6 +328,15 @@ controller_events! {
 /// should be called, or [`detach`](Self::detach) it to keep the listener for
 /// the utility's life.
 ///
+/// Once it is dropped the listener is not called again, also not for events
+/// that were committed before and are still waiting for delivery. One exception: a call
+/// that another thread has already begun, or is just beginning, still completes.
+///
+/// A listener that owns a handle to its own utility keeps it alive, and the
+/// utility keeps the listener: neither is freed while the other lives. Drop
+/// the `Subscription` to break that circle, or capture a `Weak` or a channel
+/// instead of the handle.
+///
 /// ```
 /// use limitful::RateController;
 ///
@@ -396,19 +426,55 @@ pub(crate) struct Hub<V> {
 
 struct HubState<V> {
     next_id: u64,
-    listeners: Vec<(u64, Listener<V>)>,
-    pending: VecDeque<V>,
+    listeners: Vec<Attached<V>>,
+    pending: VecDeque<Pending<V>>,
     delivering: bool,
 }
 
+struct Attached<V> {
+    id: u64,
+    /// Cleared when the subscription is dropped, so a delivery that copied the
+    /// list earlier does not call the listener any more.
+    live: Arc<AtomicBool>,
+    listener: Listener<V>,
+}
+
+impl<V> Clone for Attached<V> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            live: Arc::clone(&self.live),
+            listener: Arc::clone(&self.listener),
+        }
+    }
+}
+
+enum Pending<V> {
+    Event(V),
+    /// Runs once everything queued before it has been delivered.
+    Then(Box<dyn FnOnce() + Send>),
+}
+
 impl<V: Send + 'static> Hub<V> {
-    pub(crate) fn new(first: Option<Listener<V>>) -> Arc<Self> {
-        let listeners: Vec<_> = first.into_iter().map(|listener| (0, listener)).collect();
+    /// A hub with the listeners that a builder collected, in the order given.
+    pub(crate) fn new(listeners: impl IntoIterator<Item = Listener<V>>) -> Arc<Self> {
+        let mut next_id = 0;
+        let listeners: Vec<_> = listeners
+            .into_iter()
+            .map(|listener| {
+                next_id += 1;
+                Attached {
+                    id: next_id - 1,
+                    live: Arc::new(AtomicBool::new(true)),
+                    listener,
+                }
+            })
+            .collect();
         Arc::new(Self {
             listening: AtomicUsize::new(listeners.len()),
             panics: AtomicU64::new(0),
             state: Mutex::new(HubState {
-                next_id: 1,
+                next_id,
                 listeners,
                 pending: VecDeque::new(),
                 delivering: false,
@@ -424,7 +490,11 @@ impl<V: Send + 'static> Hub<V> {
             let mut state = self.lock();
             let id = state.next_id;
             state.next_id += 1;
-            state.listeners.push((id, Arc::new(listener)));
+            state.listeners.push(Attached {
+                id,
+                live: Arc::new(AtomicBool::new(true)),
+                listener: Arc::new(listener),
+            });
             self.listening
                 .store(state.listeners.len(), Ordering::Release);
             id
@@ -441,8 +511,11 @@ impl<V: Send + 'static> Hub<V> {
         // The listener is dropped after the lock: it is the caller's code.
         let _removed = {
             let mut state = self.lock();
-            let at = state.listeners.iter().position(|(each, _)| *each == id);
+            let at = state.listeners.iter().position(|each| each.id == id);
             let removed = at.map(|at| state.listeners.remove(at));
+            if let Some(removed) = &removed {
+                removed.live.store(false, Ordering::Release);
+            }
             self.listening
                 .store(state.listeners.len(), Ordering::Release);
             removed
@@ -453,7 +526,7 @@ impl<V: Send + 'static> Hub<V> {
     pub(crate) fn push(&self, event: impl FnOnce() -> V) {
         if self.listening.load(Ordering::Acquire) > 0 {
             let event = event();
-            self.lock().pending.push_back(event);
+            self.lock().pending.push_back(Pending::Event(event));
         }
     }
 
@@ -470,6 +543,12 @@ impl<V: Send + 'static> Hub<V> {
         HELD.try_with(|held| held.get() == mine).unwrap_or(false)
     }
 
+    /// Queues `then` behind every event queued so far. It runs, with no lock
+    /// held, on whichever thread delivers those events, after the last of them.
+    pub(crate) fn push_then(&self, then: impl FnOnce() + Send + 'static) {
+        self.lock().pending.push_back(Pending::Then(Box::new(then)));
+    }
+
     /// Calls the listeners for everything queued. Call it with no lock held.
     pub(crate) fn deliver(&self) {
         if self.is_held() {
@@ -482,21 +561,32 @@ impl<V: Send + 'static> Hub<V> {
             }
             state.delivering = true;
         }
+        // Nothing below should unwind, but a hub left busy would never deliver
+        // again: whatever is still queued then waits for the next call.
+        let busy = Busy(self);
         loop {
             let (event, listeners) = {
                 let mut state = self.lock();
-                let Some(event) = state.pending.pop_front() else {
-                    state.delivering = false;
-                    return;
-                };
-                let listeners: Vec<_> = state
-                    .listeners
-                    .iter()
-                    .map(|(_, listener)| Arc::clone(listener))
-                    .collect();
-                (event, listeners)
+                match state.pending.pop_front() {
+                    Some(Pending::Event(event)) => (event, state.listeners.clone()),
+                    Some(Pending::Then(then)) => {
+                        drop(state);
+                        then();
+                        continue;
+                    }
+                    None => {
+                        state.delivering = false;
+                        std::mem::forget(busy);
+                        return;
+                    }
+                }
             };
-            for listener in listeners {
+            for Attached { live, listener, .. } in listeners {
+                // Detached since the list was copied, perhaps by a listener
+                // called for this very event.
+                if !live.load(Ordering::Acquire) {
+                    continue;
+                }
                 let event = &event;
                 // A listener that detached itself is dropped here, and what it
                 // captured is the caller's code too: that may panic as well.
@@ -504,8 +594,9 @@ impl<V: Send + 'static> Hub<V> {
                     listener(event);
                     drop(listener);
                 }));
-                if called.is_err() {
+                if let Err(payload) = called {
                     self.panics.fetch_add(1, Ordering::Relaxed);
+                    drop_quietly(payload);
                 }
             }
         }
@@ -518,6 +609,24 @@ impl<V: Send + 'static> Hub<V> {
 
     fn lock(&self) -> MutexGuard<'_, HubState<V>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Marks the hub idle again when a delivery unwinds.
+struct Busy<'a, V: Send + 'static>(&'a Hub<V>);
+
+impl<V: Send + 'static> Drop for Busy<'_, V> {
+    fn drop(&mut self) {
+        self.0.lock().delivering = false;
+    }
+}
+
+/// Drops what a panic carried. The value is the caller's, so dropping it may
+/// panic again: that second panic must not leave the place that caught the first.
+pub(crate) fn drop_quietly(payload: Box<dyn Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        // Dropping this one could panic as well, and so on without an end.
+        std::mem::forget(second);
     }
 }
 
@@ -586,5 +695,124 @@ mod tests {
         hub.push(|| 1);
         hub.deliver();
         assert_eq!(*seen.lock().unwrap(), [1, 2]);
+    }
+
+    // OB-003: the value a listener panicked with is the caller's too, and may
+    // panic when it is dropped
+    #[test]
+    fn a_panic_payload_that_panics_when_dropped_is_isolated() {
+        struct Explodes;
+        impl Drop for Explodes {
+            fn drop(&mut self) {
+                assert!(std::thread::panicking(), "the payload's destructor");
+            }
+        }
+        #[allow(clippy::trivially_copy_pass_by_ref)]
+        fn explode(_: &u32) {
+            std::panic::panic_any(Explodes);
+        }
+        let hub = Hub::new(Some(Arc::new(explode) as Listener<u32>));
+        let (seen, listener) = recorder();
+        hub.subscribe(listener).detach();
+        hub.push(|| 1);
+        hub.deliver();
+        hub.push(|| 2);
+        hub.deliver();
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+        assert_eq!(hub.panics(), 2);
+    }
+
+    // OB-003: whatever unwinds out of a delivery, the hub delivers again
+    #[test]
+    fn a_delivery_that_unwinds_leaves_the_hub_usable() {
+        struct Fragile(bool);
+        impl Drop for Fragile {
+            fn drop(&mut self) {
+                assert!(
+                    !self.0 || std::thread::panicking(),
+                    "the event's destructor"
+                );
+            }
+        }
+        let hub = Hub::<Fragile>::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        hub.subscribe(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .detach();
+        hub.push(|| Fragile(true));
+        hub.push(|| Fragile(false));
+        assert!(catch_unwind(AssertUnwindSafe(|| hub.deliver())).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        hub.deliver();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the hub stayed busy");
+    }
+
+    // OB-001: a listener detached during an event is not called for that event
+    #[test]
+    fn a_listener_detached_by_another_is_not_called_for_the_same_event() {
+        let hub = Hub::new(None);
+        let victim: Arc<Mutex<Option<Subscription>>> = Arc::default();
+        let slot = Arc::clone(&victim);
+        hub.subscribe(move |_: &u32| drop(slot.lock().unwrap().take()))
+            .detach();
+        let (late, listener) = recorder();
+        *victim.lock().unwrap() = Some(hub.subscribe(listener));
+        hub.push(|| 1);
+        hub.push(|| 2);
+        hub.deliver();
+        assert!(late.lock().unwrap().is_empty());
+    }
+
+    // OB-001: builder listeners are all attached, in the order given
+    #[test]
+    fn every_listener_given_at_creation_is_attached() {
+        let (first, a) = recorder();
+        let (second, b) = recorder();
+        let listeners: Vec<Listener<u32>> = vec![Arc::new(a), Arc::new(b)];
+        let hub = Hub::new(listeners);
+        let (third, c) = recorder();
+        let subscription = hub.subscribe(c);
+        hub.push(|| 1);
+        hub.deliver();
+        drop(subscription);
+        hub.push(|| 2);
+        hub.deliver();
+        assert_eq!(*first.lock().unwrap(), [1, 2]);
+        assert_eq!(*second.lock().unwrap(), [1, 2]);
+        assert_eq!(*third.lock().unwrap(), [1]);
+    }
+
+    // LC-005: what follows the last event runs after every listener saw it,
+    // also when a listener caused it, and also when nobody listens
+    #[test]
+    fn a_then_runs_behind_the_events_queued_before_it() {
+        let hub = Hub::new(None);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (seen, inner) = (Arc::clone(&order), Arc::downgrade(&hub));
+        hub.subscribe(move |event: &u32| {
+            if *event == 1 {
+                let hub = inner.upgrade().unwrap();
+                hub.push(|| 2);
+                let then = Arc::clone(&seen);
+                hub.push_then(move || then.lock().unwrap().push("then"));
+                hub.deliver();
+            }
+            seen.lock()
+                .unwrap()
+                .push(if *event == 1 { "one" } else { "two" });
+        })
+        .detach();
+        hub.push(|| 1);
+        hub.deliver();
+        assert_eq!(*order.lock().unwrap(), ["one", "two", "then"]);
+
+        let silent = Hub::<u32>::new(None);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        silent.push_then(move || flag.store(true, Ordering::SeqCst));
+        silent.deliver();
+        assert!(ran.load(Ordering::SeqCst));
     }
 }

@@ -217,10 +217,51 @@ impl Store {
 ```
 
 Limiting inside the method keeps errors typed and lets you map each category
-to the right gRPC code. A whole-server limit uses
-`Server::builder().layer(ControllerLayer::new(..))`; tonic then converts the
-error into `Status::internal`, which is why the method-level form is
-preferred.
+to the right gRPC code, which is why the method-level form is preferred.
+
+A whole-server limit is a layer, given to `Server::builder().layer(..)`. tonic
+turns a layer's error into a gRPC status only when the error is a `Status`, or
+has one as a source. The error of a bare `ControllerLayer`, `Error<Infallible>`,
+is neither: tonic then resets the HTTP/2 stream, and the client sees no status
+and no message. So map the error to a `Status` directly outside the
+`ControllerLayer`:
+
+```rust
+use limitful::{Error, RateController};
+use limitful_tower::ControllerLayer;
+use std::convert::Infallible;
+use tonic::Status;
+use tower::{Service, ServiceBuilder};
+
+/// Puts every method of a server behind one controller. `routes` stands for
+/// what tonic serves, which cannot fail: every error is the controller's.
+pub fn limited<S, R>(
+    limit: RateController,
+    routes: S,
+) -> impl Service<R, Response = S::Response, Error = Status>
+where
+    S: Service<R, Error = Infallible> + Clone,
+{
+    ServiceBuilder::new()
+        .map_err(refused) // outside the controller: the client gets this status
+        .layer(ControllerLayer::new(limit))
+        .service(routes)
+}
+
+fn refused(error: Error<Infallible>) -> Status {
+    match error {
+        Error::QueueFull | Error::WaitingRoomFull | Error::DeadlineUnreachable => {
+            Status::resource_exhausted("server busy")
+        }
+        Error::TimedOut { .. } => Status::deadline_exceeded("timed out"),
+        Error::Cancelled { .. } => Status::cancelled("cancelled"),
+        other => Status::unavailable(other.to_string()),
+    }
+}
+```
+
+For tonic's server, the same two layers are one argument:
+`Server::builder().layer(ServiceBuilder::new().map_err(refused).layer(ControllerLayer::new(limit)).into_inner())`.
 
 ## tower
 

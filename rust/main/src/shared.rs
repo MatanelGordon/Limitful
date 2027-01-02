@@ -17,6 +17,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{
     BoxFuture, CancelStage, Clock, Error, JobId, JobOptions, Run, StartDeadline, TimeoutStage,
+    clock::SleepCheck,
     engine::{Admission, Callers, Request, Watch},
     error::Refusal,
     wrap::KeyFn,
@@ -33,6 +34,8 @@ pub struct Coalesced<I, F> {
     key: KeyFn<I>,
     /// A `Jobs<T, E>`. The outcome types follow from `F`, but cannot be named here.
     jobs: Arc<dyn Any + Send + Sync>,
+    /// Whether the clock can wait on a caller's runtime, for a caller's deadline.
+    sleeps: Arc<SleepCheck>,
 }
 
 /// What everyone attached to a job receives.
@@ -75,6 +78,7 @@ impl<I, F> Coalesced<I, F> {
             f,
             key,
             jobs: Arc::new(Jobs::<T, E>(Mutex::default())),
+            sleeps: Arc::default(),
         }
     }
 
@@ -125,7 +129,9 @@ where
     /// job stays for the others:
     ///
     /// - [`Error::InvalidJobOptions`] for a priority or a cost: one job cannot
-    ///   have two of either.
+    ///   have two of either. Also for a deadline where nothing can time it: on
+    ///   a runtime built without `enable_time`, unless the controller's clock
+    ///   is one of your own that needs no tokio timer.
     /// - [`Error::DeadlineUnreachable`] if the job provably starts after this
     ///   caller's deadline. A job that has already started meets every deadline.
     /// - [`Error::TimedOut`] if the deadline passes before the job starts.
@@ -179,6 +185,17 @@ where
             Some(_) => Some(self.admission.timeline(&caller_id, self.name.as_ref())?),
             None => None,
         };
+        // Each caller waits for its own deadline, so each one's runtime must be
+        // able to: the engine sees only the call that starts the job.
+        if clock
+            .as_ref()
+            .is_some_and(|clock| !self.sleeps.can_sleep(&**clock))
+        {
+            return refuse(Error::InvalidJobOptions {
+                reason: "a deadline needs a tokio runtime with time enabled; call from inside one"
+                    .into(),
+            });
+        }
         let mut start_by = deadline
             .zip(clock.as_ref())
             .and_then(|(deadline, clock)| deadline.resolve(clock.now()));
@@ -652,6 +669,7 @@ impl<I, F> Clone for Coalesced<I, F> {
             f: Arc::clone(&self.f),
             key: self.key.clone(),
             jobs: Arc::clone(&self.jobs),
+            sleeps: Arc::clone(&self.sleeps),
         }
     }
 }

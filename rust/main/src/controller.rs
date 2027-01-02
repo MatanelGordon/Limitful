@@ -11,12 +11,19 @@ use crate::{
 pub(crate) mod sealed {
     use super::{Admission, Arc, Duration, JobOptions};
 
+    /// The half of a controller that only Limitful may use. Its methods take a
+    /// [`Token`], which no other crate can name, so they cannot be called from
+    /// outside even though a supertrait's methods are in scope there.
     pub trait Sealed {
         #[allow(private_interfaces)]
-        fn admission(&self) -> Arc<dyn Admission>;
+        fn admission(&self, _: Token) -> Arc<dyn Admission>;
         /// How long a job with these options would wait, if that is known.
-        fn estimate(&self, options: &JobOptions) -> Option<Duration>;
+        fn estimate(&self, options: &JobOptions, _: Token) -> Option<Duration>;
     }
+
+    /// Proof that the caller is Limitful.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Token;
 }
 
 pub(crate) fn request(options: JobOptions) -> Request {
@@ -52,6 +59,22 @@ pub(crate) fn request(options: JobOptions) -> Request {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// What the trait does not document is not there to be called:
+///
+/// ```compile_fail,E0061
+/// # // RS-018: the sealed half of a controller is out of reach
+/// use limitful::{Controller, JobOptions};
+///
+/// fn private_half<C: Controller>(limit: &C) {
+///     let _ = limit.estimate(&JobOptions::new());
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a Limitful controller",
+    label = "pass a `RateController`, a `ThroughputController` or a `DynamicGroup`",
+    note = "`Controller` is sealed: only Limitful's own controllers implement it"
+)]
 pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
     /// Runs one job inline. See [`RateController::run`](crate::RateController::run).
     fn run<F, T, E>(&self, work: F) -> Run<F>
@@ -67,7 +90,7 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
     where
         F: Future<Output = Result<T, E>>,
     {
-        Run::new(self.admission(), request(options), work)
+        Run::new(self.admission(sealed::Token), request(options), work)
     }
 
     /// Runs one job as a task of its own. See
@@ -96,7 +119,7 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
         T: Send + 'static,
         E: Send + 'static,
     {
-        spawn(self.admission(), request(options), work)
+        spawn(self.admission(sealed::Token), request(options), work)
     }
 
     /// Binds a function to this controller's budget. See
@@ -106,7 +129,7 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
         F: Fn(I) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        Controlled::new(self.admission(), f)
+        Controlled::new(self.admission(sealed::Token), f)
     }
 
     /// Whether a job with these options would start at once. Reserves nothing.
@@ -116,14 +139,15 @@ pub trait Controller: sealed::Sealed + Clone + Send + Sync + 'static {
         // the clock asked for.
         let cancelled = options.cancellation.as_ref();
         let moment = options.deadline.and_then(crate::StartDeadline::instant);
-        self.estimate(options) == Some(Duration::ZERO)
+        self.estimate(options, sealed::Token) == Some(Duration::ZERO)
             && !cancelled.is_some_and(crate::CancellationToken::is_cancelled)
-            && moment.is_none_or(|moment| moment >= self.admission().clock().now())
+            && moment.is_none_or(|by| by >= self.admission(sealed::Token).clock().now())
     }
 
     /// When a job with these options would start, if that can be said honestly.
     fn estimated_start_at(&self, options: &JobOptions) -> Option<StartEstimate> {
-        self.estimate(options).map(StartEstimate::computed)
+        self.estimate(options, sealed::Token)
+            .map(StartEstimate::computed)
     }
 }
 
