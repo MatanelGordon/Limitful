@@ -72,10 +72,11 @@ const MARK = Symbol.for("@limitful/node");
  *   a third one ends the process at once, without `cleanup`. So does a press
  *   after the drain. Signals within half a second count as one press.
  *
- * The resources close one after the other, so list each one after everything
- * that uses it: an accumulator, then its controller, then its synchronization
- * provider. Put all that nothing else uses in an inner list at the start. They
- * close at the same time, so that none takes new calls while another one drains.
+ * The resources close one after the other, so list each one before everything
+ * it needs to finish its work: an accumulator, then its controller, then its
+ * synchronization provider, and a Redis healthcheck always last. Put all that
+ * nothing else needs in an inner list at the start. They close at the same time,
+ * so that none takes new calls while another one drains.
  *
  * Call it once, in the main thread, with everything. It returns a function that
  * removes the signal handlers. That function does nothing once a signal has

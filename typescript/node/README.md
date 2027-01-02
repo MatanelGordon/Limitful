@@ -57,16 +57,18 @@ closeOnSignals([[emails, paymentLimit], emailLimit, redisLimits, redisHealth], {
 
 - **Call it once, with everything.** The process ends after one call is done, so
   a second call throws.
-- **List each thing after everything that uses it.** They close one after the
-  other, so each can finish its work through the next:
-  1. What nothing else uses: accumulators, retry queues, and controllers that you
+- **Order the list by need.** An accumulator needs its controller to finish its
+  work, a controller needs its synchronization provider, and a provider needs the
+  healthcheck. List each thing before everything it needs, and as early as that
+  allows. They close one after the other:
+  1. What nothing else needs: accumulators, retry queues, and controllers that you
      only call yourself
-  2. The controllers that the accumulators and retry queues use
+  2. The controllers that the accumulators and retry queues need
   3. Synchronization providers
   4. The Redis healthcheck, always last
-- **Put things of the same step in an inner list**, as above. They close at the
-  same time. In a plain list, the second one takes new calls until the first one
-  has closed, and has less time left to finish its own.
+- **Put what does not need each other in an inner list**, as above. They close at
+  the same time. In a plain list, the second one takes new calls until the first
+  one has closed, and has less time left to finish its own.
 - **Not every mistake in the order is noticed.** A provider before something that
   uses it throws, and so does one in the same inner list. But if a controller comes
   before its accumulator, or shares an inner list with it, the last batches fail

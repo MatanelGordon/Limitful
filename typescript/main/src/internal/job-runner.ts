@@ -73,7 +73,7 @@ export class JobRunner {
     reporter.countStarted();
     const timeout = lane.options.executionTimeout;
     if (timeout !== undefined) {
-      effects.attempt(() => {
+      effects.insist(() => {
         job.timer = timers.add(now + timeout, () =>
           this.stop(job, timedOut(job.id, "execution")),
         );
