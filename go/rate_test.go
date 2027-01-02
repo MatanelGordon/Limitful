@@ -140,7 +140,7 @@ func TestFailureIsAnnounced(t *testing.T) {
 	}
 }
 
-// RC-011: a snapshot agrees with what is running, queued and waiting.
+// RC-011, OB-004: a snapshot agrees with what is running, queued and waiting.
 func TestSnapshotCountsEveryStage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newRate(t, 2, limitful.WithMaxQueued(3),
