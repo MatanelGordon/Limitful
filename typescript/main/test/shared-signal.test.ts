@@ -229,18 +229,18 @@ describe("one signal for many jobs of a deferred retry queue", () => {
   });
 });
 
+const failAll = async (task: ManualTask) => {
+  for (const id of task.started.splice(0)) task.fail(id, new Error("boom"));
+  await settle();
+};
+const setupRetries = () => {
+  const clock = new VirtualClock();
+  const task = new ManualTask();
+  return { clock, run: withRetry(task.run, { clock }), task };
+};
+
 describe("one signal for many retried calls", () => {
   const SIX = [0, 1, 2, 3, 4, 5].map(item);
-  const failAll = async (task: ManualTask) => {
-    for (const id of task.started.splice(0)) task.fail(id, new Error("boom"));
-    await settle();
-  };
-  const setupRetries = () => {
-    const clock = new VirtualClock();
-    const task = new ManualTask();
-    return { clock, run: withRetry(task.run, { clock }), task };
-  };
-
   it("has one listener while they run, which leaves with the last call", async () => {
     const { run, task } = setupRetries();
     const shared = countedSignal();
