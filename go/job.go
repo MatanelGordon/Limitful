@@ -90,6 +90,35 @@ func (o Overflow) String() string {
 	return "overflow(" + strconv.Itoa(int(o)) + ")"
 }
 
+// EstimateKind says how far a [StartEstimate] can be trusted.
+type EstimateKind int
+
+const (
+	// EstimateComputed follows from the limit alone, with no guess about how
+	// long running work takes.
+	EstimateComputed EstimateKind = iota
+	// EstimateStatistical is derived from past behavior and may be wrong.
+	EstimateStatistical
+)
+
+// String returns the kind's stable lower-case name.
+func (k EstimateKind) String() string {
+	switch k {
+	case EstimateComputed:
+		return "computed"
+	case EstimateStatistical:
+		return "statistical"
+	}
+	return "estimate-kind(" + strconv.Itoa(int(k)) + ")"
+}
+
+// StartEstimate is when a job submitted now is expected to start. It is advice
+// and reserves nothing.
+type StartEstimate struct {
+	At   time.Time
+	Kind EstimateKind
+}
+
 var lastID atomic.Uint64
 
 // nextID returns a process-unique correlation ID such as "job-42".
