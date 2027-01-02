@@ -380,7 +380,8 @@ export class ThroughputGate implements Gate {
     this.meter.spend(cost, now);
   }
 
-  confirm(_lane: number, cost: number): void {
+  confirm(_lane: number, cost: number, reservedAt: number): void {
+    this.meter.confirm(cost, reservedAt);
     this.spentCredits += cost;
   }
 

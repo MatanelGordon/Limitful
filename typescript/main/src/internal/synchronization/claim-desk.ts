@@ -171,12 +171,26 @@ export class ClaimDesk {
     this.#stopping.abort();
   }
 
+  /** Tells the scope that the rule of this controller has changed or is gone. */
+  forgetRule(): void {
+    this.#effects.push(() => {
+      try {
+        this.#source.scope.forgetRule(this.#controllerId);
+      } catch (error) {
+        this.#fail("forget-rule", error);
+      }
+    });
+  }
+
   disconnect(): void {
-    try {
-      this.#stopListening();
-    } catch (error) {
-      this.#fail("disconnect", error);
-    }
+    this.forgetRule();
+    this.#effects.push(() => {
+      try {
+        this.#stopListening();
+      } catch (error) {
+        this.#fail("disconnect", error);
+      }
+    });
   }
 
   #describe(job: Job): SynchronizationClaim {
@@ -205,7 +219,7 @@ export class ClaimDesk {
     if (!signal.aborted) {
       this.#fail("claim", answer.error);
       this.#setBroken(true);
-      const local = (await this.#local.claim(request, { signal })).orThrow();
+      const local = readDecision(await this.#local.claim(request, { signal }));
       if (local.type === "granted") {
         return { type: "granted", grant };
       }
@@ -247,7 +261,10 @@ export class ClaimDesk {
     });
   }
 
-  #fail(operation: "claim" | "release" | "disconnect", error: unknown): void {
+  #fail(
+    operation: "claim" | "release" | "forget-rule" | "disconnect",
+    error: unknown,
+  ): void {
     this.#hooks.announce({ type: "synchronization-failed", operation, error });
   }
 

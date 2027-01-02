@@ -15,7 +15,8 @@ export interface Gate {
    */
   eligibleAt(lane: number, cost: number, now: number): number;
   reserve(lane: number, cost: number, now: number): void;
-  confirm(lane: number, cost: number): void;
+  /** The start reserved at `reservedAt` happens. */
+  confirm(lane: number, cost: number, reservedAt: number): void;
   /** Undoes a `reserve` made at `reservedAt`. */
   rollback(lane: number, cost: number, reservedAt: number): void;
   /** The task's promise has settled. */

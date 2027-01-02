@@ -11,6 +11,7 @@ import {
 import {
   claimOf,
   describeSynchronizationProvider,
+  valueOf,
 } from "./support/synchronization-conformance.js";
 import { VirtualClock } from "./support/virtual-clock.js";
 
@@ -28,7 +29,7 @@ async function isGranted(
   scope: SynchronizationScope,
   request: SynchronizationClaim,
 ): Promise<boolean> {
-  const decision = await scope.claim(request, { signal }).orThrow();
+  const decision = valueOf(await scope.claim(request, { signal }));
   return decision.type === "granted";
 }
 
@@ -55,7 +56,7 @@ async function spendGreedily(
   let spent = 0;
   for (;;) {
     const request = claimOf({ type: "throughput", cost, rule, epoch: 1 });
-    const decision = await scope.claim(request, { signal }).orThrow();
+    const decision = valueOf(await scope.claim(request, { signal }));
     if (decision.type === "granted") {
       spent += cost;
     } else {
@@ -66,6 +67,18 @@ async function spendGreedily(
     }
   }
 }
+
+const perMinute = (limit: number): ThroughputRule => ({
+  limit,
+  per: minutes(1),
+  strategy: { type: "sliding-window" },
+});
+
+const creditFor = (controllerId: string, limit: number) =>
+  claimOf(
+    { type: "throughput", cost: 1, rule: perMinute(limit), epoch: 1 },
+    controllerId,
+  );
 
 const quarter = (limit: number): number => limit / 4;
 
@@ -274,6 +287,31 @@ describe("InMemorySynchronization", () => {
     expect(await isGranted(scope, claimOf(body))).toBe(true);
   });
 
+  it("returns no more of a released rate claim than is still missing", async () => {
+    const clock = new VirtualClock();
+    const scope = createInMemorySynchronization({ clock }).scope("s");
+    const body = {
+      type: "throughput",
+      cost: 1,
+      rule: {
+        limit: 2,
+        per: seconds(1),
+        strategy: { type: "token-bucket", capacity: 2 },
+      },
+      epoch: 1,
+    } as const;
+    const first = valueOf(await scope.claim(claimOf(body), { signal }));
+    if (first.type !== "granted") throw new Error("Not granted.");
+    clock.skip(400);
+    expect(await isGranted(scope, claimOf(body))).toBe(true);
+    clock.skip(200);
+    expect(await isGranted(scope, claimOf(body))).toBe(true);
+    valueOf(await scope.release(first.claim, { signal }));
+    expect(await isGranted(scope, claimOf(body))).toBe(false);
+    clock.skip(300);
+    expect(await isGranted(scope, claimOf(body))).toBe(true);
+  });
+
   it("forgets unused scopes, but never one that still limits something", async () => {
     const clock = new VirtualClock();
     let asked = 0;
@@ -295,7 +333,7 @@ describe("InMemorySynchronization", () => {
     for (let i = 0; i < 1_000; i++) {
       const scope = provider.scope(`tenant:${i}`);
       const request = claimOf({ type: "concurrency", limit: 1 });
-      const decision = await scope.claim(request, { signal }).orThrow();
+      const decision = valueOf(await scope.claim(request, { signal }));
       if (decision.type === "granted") {
         await scope.release(decision.claim, { signal });
       }
@@ -310,6 +348,37 @@ describe("InMemorySynchronization", () => {
         claimOf({ type: "concurrency", limit: 1 }),
       ),
     ).toBe(false);
+  });
+
+  it("lets waiting jobs ask again when their share has grown", async () => {
+    let instances = 2;
+    const provider = createInMemorySynchronization({
+      share: (limit) => limit / instances,
+    });
+    const scope = provider.scope("x");
+    let signals = 0;
+    scope.onChange(() => signals++);
+    const tasks = { type: "concurrency", limit: 2 } as const;
+    expect(await countGranted(scope, tasks)).toBe(1);
+    instances = 1;
+    expect(signals).toBe(0);
+    provider.shareChanged();
+    expect(signals).toBe(1);
+    expect(await countGranted(scope, tasks)).toBe(1);
+  });
+
+  it("signals waiting claims when a strict rule is forgotten", async () => {
+    const clock = new VirtualClock();
+    const scope = createInMemorySynchronization({ clock }).scope("x");
+    let signals = 0;
+    scope.onChange(() => signals++);
+    await isGranted(scope, creditFor("a", 1));
+    scope.forgetRule("unknown");
+    expect(await isGranted(scope, creditFor("b", 5))).toBe(false);
+    scope.forgetRule("unknown");
+    expect(signals).toBe(0);
+    scope.forgetRule("a");
+    expect(signals).toBe(1);
   });
 
   it("lets listeners take turns at being told first", async () => {

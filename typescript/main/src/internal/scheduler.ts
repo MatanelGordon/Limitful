@@ -154,6 +154,7 @@ export class Scheduler {
   reconfigure(apply: () => void, event: () => EventBody): void {
     this.#change(() => {
       apply();
+      this.#claims?.forgetRule();
       this.#reporter.emit(event);
     });
   }
@@ -492,7 +493,7 @@ export class Scheduler {
   #launch(job: Job): void {
     const lane = this.#laneOf(job);
     const now = this.now;
-    this.#options.gate.confirm(lane.index, job.cost);
+    this.#options.gate.confirm(lane.index, job.cost, job.reservedAt);
     job.stage = "executing";
     job.startedAt = now;
     this.#running.add(job);

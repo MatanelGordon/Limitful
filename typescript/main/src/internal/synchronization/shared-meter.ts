@@ -1,8 +1,11 @@
 import type { Quota, ThroughputRule } from "../../throughput-rule.js";
 import { maxCostOf, ThroughputMeter } from "../throughput/meter.js";
+import { isStricter } from "./strictness.js";
 
 /** Credits taken from a {@link SharedMeter}, as needed to give them back. */
 export type Spend = Readonly<{ at: number; credits: number }>;
+
+type VersionedRule = Readonly<{ rule: ThroughputRule; epoch: number }>;
 
 /**
  * Spends the credits of one shared time limit, or this process's share of it.
@@ -12,29 +15,56 @@ export type Spend = Readonly<{ at: number; credits: number }>;
  */
 export class SharedMeter {
   #meter: ThroughputMeter;
-  #epoch: number;
+  /** The newest rule of every controller that takes part. */
+  readonly #rules = new Map<string, VersionedRule>();
+  /** Another rule may be the strictest one now. */
+  #isStale = false;
   /** Later than the meter says, for what a weighted charge adds. */
   #heldUntil = -Infinity;
 
-  constructor(rule: ThroughputRule, epoch: number, now: number) {
+  constructor(rule: ThroughputRule, now: number) {
     this.#meter = new ThroughputMeter(rule, now);
-    this.#epoch = epoch;
   }
 
   get limit(): number {
     return this.#meter.rule.limit;
   }
 
-  /**
-   * Switches to a changed rule, unless it is older than the one in force. A
-   * claimer with an older but stricter rule is held back by its own controller.
-   */
-  follow(rule: ThroughputRule, epoch: number, now: number): void {
-    if (epoch < this.#epoch) return;
-    this.#epoch = epoch;
-    if (!isSame(rule, this.#meter.rule)) {
-      this.#meter = this.#meter.replaceRule(rule, now);
+  /** Learns the rule of a controller, then enforces the strictest one of all. */
+  follow(controllerId: string, next: VersionedRule, now: number): void {
+    const known = this.#rules.get(controllerId);
+    if (known === undefined || next.epoch > known.epoch) {
+      this.#rules.set(controllerId, next);
+      this.#isStale = true;
     }
+    if (!this.#isStale) return;
+    this.#isStale = false;
+    const strictest = this.#strictestRule();
+    if (strictest !== undefined && !isSame(strictest, this.#meter.rule)) {
+      this.#meter = this.#meter.replaceRule(strictest, now);
+    }
+  }
+
+  /** Returns whether a looser rule may apply from now on. */
+  forget(controllerId: string): boolean {
+    const wasKnown = this.#rules.delete(controllerId);
+    this.#isStale ||= wasKnown;
+    return wasKnown;
+  }
+
+  /** Among equally strict rules, the one in force stays. */
+  #strictestRule(): ThroughputRule | undefined {
+    let strictest: ThroughputRule | undefined;
+    for (const { rule } of this.#rules.values()) {
+      if (
+        strictest === undefined ||
+        isStricter(rule, strictest) ||
+        (!isStricter(strictest, rule) && isSame(rule, this.#meter.rule))
+      ) {
+        strictest = rule;
+      }
+    }
+    return strictest;
   }
 
   eligibleAt(cost: number, weight: number, now: number): number {

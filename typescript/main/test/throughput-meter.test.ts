@@ -1,10 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { milliseconds, type ThroughputStrategy } from "../src/index.js";
+import {
+  milliseconds,
+  type Quota,
+  type ThroughputStrategy,
+} from "../src/index.js";
 import { ThroughputMeter } from "../src/internal/throughput/meter.js";
 import { SpendRate } from "../src/internal/throughput/spend-rate.js";
 
 const meterOf = (strategy: ThroughputStrategy, limit = 2) =>
   new ThroughputMeter({ limit, per: milliseconds(1_000), strategy }, 0);
+
+/** Whole numbers below a bound, the same ones for the same seed. */
+const randomFrom = (seed: number) => {
+  let state = seed;
+  return (below: number): number => {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return Math.floor((state / 2_147_483_648) * below);
+  };
+};
 
 /** The clock reading of a real process, where doubles are coarse. */
 const EPOCH = 1_800_000_000_000;
@@ -45,6 +58,138 @@ describe("refunding a start that did not happen", () => {
       meter.refund(1, 10);
       expect(meter.available(10)).toBe(1);
     }
+  });
+});
+
+describe("refunding when the allowance was full in between", () => {
+  const bucket = { type: "token-bucket", capacity: 2 } as const;
+
+  it("keeps tokens lost that would have overflowed", () => {
+    const meter = meterOf(bucket);
+    meter.spend(1, 0);
+    meter.spend(1, 400);
+    meter.spend(1, 600);
+    meter.refund(1, 0);
+    // Without the first start: full at 400, and two starts since then.
+    expect(meter.eligibleAt(1, 600)).toBe(900);
+  });
+
+  it("keeps quota credits lost that would have overflowed", () => {
+    const quota: Quota = {
+      type: "refill",
+      capacity: 2,
+      initialCredits: 2,
+      credits: 1,
+      every: milliseconds(1_000),
+    };
+    const meter = new ThroughputMeter(
+      { limit: 9, per: milliseconds(1), strategy: bucket, quota },
+      0,
+    );
+    meter.spend(1, 0);
+    meter.spend(1, 1_100);
+    meter.refund(1, 0);
+    expect(meter.quota?.balance(1_100)).toBe(1);
+  });
+
+  it("gives nothing back for a start that is confirmed", () => {
+    const meter = meterOf(bucket);
+    meter.spend(1, 0);
+    meter.spend(1, 1);
+    meter.confirm(1, 0);
+    meter.refund(1, 0);
+    expect(meter.available(1)).toBe(0);
+    meter.refund(1, 1);
+    expect(meter.available(1)).toBe(1);
+  });
+
+  it("keeps the starts that an unchanged rule still has to refund", () => {
+    const quota: Quota = {
+      type: "manual",
+      capacity: 5,
+      initialCredits: 5,
+    };
+    const rule = {
+      limit: 2,
+      per: milliseconds(1_000),
+      strategy: bucket,
+      quota,
+    };
+    const old = new ThroughputMeter(rule, 0);
+    old.spend(2, 0);
+    const meter = old.replaceRule({ ...rule, quota: { ...quota } }, 10);
+    meter.refund(2, 0);
+    expect(meter.available(10)).toBe(2);
+    expect(meter.quota?.balance(10)).toBe(5);
+  });
+
+  // A model that forgets refunded starts and plays the rest from the beginning
+  it.each<[string, ThroughputStrategy, Quota?]>([
+    ["sliding window", { type: "sliding-window" }],
+    ["fixed window", { type: "fixed-window" }],
+    ["token bucket", { type: "token-bucket", capacity: 5 }],
+    [
+      "refilling quota",
+      { type: "token-bucket", capacity: 5 },
+      {
+        type: "refill",
+        capacity: 4,
+        initialCredits: 2,
+        credits: 1,
+        every: milliseconds(150),
+      },
+    ],
+    [
+      "resetting quota",
+      { type: "token-bucket", capacity: 5 },
+      {
+        type: "reset",
+        capacity: 4,
+        credits: 3,
+        every: milliseconds(700),
+      },
+    ],
+  ])("acts as if the start never was: %s", (_, strategy, quota) => {
+    const rule = { limit: 4, per: milliseconds(1_000), strategy, quota };
+    for (let seed = 1; seed <= 300; seed++) {
+      const random = randomFrom(seed);
+      const meter = new ThroughputMeter(rule, 0);
+      let spends: { at: number; cost: number; isOpen: boolean }[] = [];
+      let now = 0;
+      for (let step = 0; step < 40; step++) {
+        now += random(4) === 0 ? random(900) : random(120);
+        const model = new ThroughputMeter(rule, 0);
+        for (const { at, cost } of spends) model.spend(cost, at);
+        for (const cost of [1, 2, 3]) {
+          const expected = Math.max(now, model.eligibleAt(cost, now));
+          const actual = Math.max(now, meter.eligibleAt(cost, now));
+          expect(actual, `seed ${seed}, step ${step}`).toBeCloseTo(expected, 5);
+        }
+        const open = spends.filter((it) => it.isOpen);
+        const one = open[random(Math.max(1, open.length))];
+        const action = random(4);
+        const cost = 1 + random(2);
+        if (one !== undefined && action === 0) {
+          meter.refund(one.cost, one.at);
+          spends = spends.filter((it) => it !== one);
+        } else if (one !== undefined && action === 1) {
+          meter.confirm(one.cost, one.at);
+          one.isOpen = false;
+        } else if (meter.eligibleAt(cost, now) <= now) {
+          meter.spend(cost, now);
+          spends.push({ at: now, cost, isOpen: true });
+        }
+      }
+    }
+  });
+
+  it("remembers a bounded number of starts", () => {
+    const meter = meterOf({ type: "token-bucket", capacity: 5_000 }, 1);
+    for (let at = 0; at < 3_000; at++) meter.spend(1, at);
+    meter.refund(1, 0);
+    expect(meter.available(3_000)).toBe(2_003);
+    meter.refund(1, 2_999);
+    expect(meter.available(3_000)).toBe(2_004);
   });
 });
 

@@ -24,9 +24,9 @@ export function limitClaims(gate: Gate, lanes: number): Gate {
       unanswered[lane] = (unanswered[lane] ?? 0) + 1;
       gate.reserve(lane, cost, now);
     },
-    confirm: (lane, cost) => {
+    confirm: (lane, cost, reservedAt) => {
       answer(lane, (allowed[lane] ?? 0) * 2);
-      gate.confirm(lane, cost);
+      gate.confirm(lane, cost, reservedAt);
     },
     rollback: (lane, cost, reservedAt) => {
       answer(lane, 1);
