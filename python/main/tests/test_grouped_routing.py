@@ -157,7 +157,7 @@ async def test_wrap_refuses_a_group_by_that_cannot_give_a_name() -> None:
         with pytest.raises(TypeError, match="synchronous"):
             limits.wrap(_echo, group_by=later)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="group_by"):
-            limits.wrap(_echo, group_by="free")  # type: ignore[call-overload]
+            limits.wrap(_echo, group_by="free")  # type: ignore[arg-type]
 
 
 async def test_an_enum_group_name_is_its_value(recorder: EventRecorder) -> None:
@@ -216,7 +216,7 @@ async def test_submission_mistakes_are_named() -> None:
         with pytest.raises(TypeError, match="group"):
             await limits.run(_echo, "x")  # type: ignore[call-arg]
         with pytest.raises(TypeError, match="takes a function"):
-            limits.wrap(3, group_by=lambda: "free")  # type: ignore[call-overload]
+            limits.wrap(3, group_by=lambda: "free")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="name"):
             limits.wrap(_echo, group_by=_by_value, name="")
         assert limits.snapshot().groups["free"].totals.accepted == 0

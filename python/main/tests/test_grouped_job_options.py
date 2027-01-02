@@ -1,9 +1,10 @@
 """Job options, advisory queries and errors through a grouped controller."""
 
 import asyncio
+import itertools
 
 import pytest
-from _core_helpers import clean_loop  # noqa: F401
+from _core_helpers import clean_loop, spawn  # noqa: F401
 from _grouped_helpers import GroupBench, opened, submit
 
 from limitful import (
@@ -198,12 +199,35 @@ async def test_a_deadline_expires_in_the_group_queue(clock: ManualClock) -> None
     assert bench.started == ["a1"]
 
 
-async def test_a_deadline_of_zero_means_now_or_never() -> None:
-    async def work() -> str:
-        return "ran"
+class CreepingClock:
+    """The habit of a real clock that a manual one lacks: no two readings are equal."""
 
-    async with GroupedRateController(groups=TWO, global_concurrency=1) as limits:
-        assert await limits.run(work, group="a", deadline=0) == "ran"
+    def __init__(self) -> None:
+        self._readings = itertools.count()
+
+    def now(self) -> float:
+        return next(self._readings) * 1e-6
+
+    async def sleep_until(self, deadline: float, /) -> None:
+        while self.now() < deadline:
+            await asyncio.sleep(0)
+
+
+# JO-019: a deadline of zero starts a job that need not wait, although time has passed
+# between the submission and the start, and expires one that would have to queue.
+async def test_a_deadline_of_zero_means_now_or_never() -> None:
+    bench = GroupBench()
+    limits = GroupedRateController(groups=TWO, global_concurrency=1, clock=CreepingClock())
+    async with opened(bench, limits):
+        holder = spawn(limits.run(bench.job, "a1", group="a", deadline=0))
+        await settle()
+        assert bench.started == ["a1"]
+        with pytest.raises(TimedOutError) as expired:
+            await limits.run(bench.job, "b1", group="b", deadline=0)
+        assert expired.value.stage == "queue-wait"
+        bench.release("a1")
+        assert await holder == "a1"
+    assert bench.started == ["a1"]
 
 
 # JO-021: every submission has one terminal outcome, announced refusals included.

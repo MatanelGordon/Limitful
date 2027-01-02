@@ -88,6 +88,8 @@ class Scheduler:
         self._ready = ReadyQueue()
         self._waiting: OrderedDict[Job, None] = OrderedDict()
         self._reserved: dict[Job, None] = {}
+        # The job whose submission is pumping: no time has passed for its deadline.
+        self._arriving: Job | None = None
         self._running: dict[Job, None] = {}
         self._accepted = 0
         self._started = 0
@@ -214,7 +216,13 @@ class Scheduler:
             self._enqueue(job, now)
         else:
             self._park(job, now)
-        self._dispatcher.pump()
+        # Until this pump is over it is still "now" for the newcomer, although a real
+        # clock has moved on: without this, `deadline=0` could never start.
+        self._arriving = job
+        try:
+            self._dispatcher.pump()
+        finally:
+            self._arriving = None
         # A parked job that got in meanwhile has been announced by the pump.
         if direct:
             self.announce_queued(job)
@@ -434,7 +442,7 @@ class Scheduler:
         if limit is not None and now >= limit:
             return stage
         # A deadline is the latest acceptable start, so exactly then is still fine.
-        if job.deadline_at is not None and now > job.deadline_at:
+        if job.deadline_at is not None and job is not self._arriving and now > job.deadline_at:
             return "queue-wait"
         return None
 
