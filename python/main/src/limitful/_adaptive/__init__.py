@@ -7,6 +7,9 @@ task, and never emits: every call that may move the limit returns an
 
 How a controller uses this
 --------------------------
+`_driver.AdaptiveDriver` does steps 2 to 6; a controller plugs into that and
+does not call the engine's methods itself.
+
 Only when `adaptive=` is given; without it there is no engine and `classify` is
 never called.
 
