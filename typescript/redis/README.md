@@ -8,7 +8,8 @@ npm install limitful @limitful/redis
 ```
 
 It needs Redis 5 or later, or a compatible server such as Valkey. Redis Cluster
-works too.
+works too. Version 6 of the `redis` package needs the option `RESP: 2` to connect to
+Redis 5.
 
 ## Share one limit
 
@@ -83,7 +84,8 @@ export const createAdapter = () =>
 Jobs never fail because of Redis. A call that fails or takes longer than
 `backendTimeout` means that Redis is down. Each process then continues on its
 share: the limit divided by the last known number of processes. When Redis is
-back, it first learns what is running, and then the full limit applies again.
+back, it first learns what is running, and then the full limit applies again. It is
+exact as soon as every process is back and work from the outage has ended.
 
 `synchronization.subscribe()` reports `degraded`, `recovered` and
 `peer-evicted`. A process that dies frees its claims after `staleAfter`.
@@ -123,4 +125,13 @@ docker run --rm -d -p 127.0.0.1:6379:6379 --name limitful-redis redis:7.4-alpine
 LIMITFUL_REDIS_URL=redis://127.0.0.1:6379 npm test
 ```
 
-If the variable is set and there is no Redis, the tests fail.
+If the variable is set and there is no Redis, the tests fail. The tests of cluster
+clients need a Redis in cluster mode. One that owns all slots is enough, and it can run
+all other tests too:
+
+```sh
+docker run --rm -d -p 127.0.0.1:6380:6380 --name limitful-cluster redis:7.4-alpine \
+  redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+docker exec limitful-cluster redis-cli -p 6380 cluster addslotsrange 0 16383
+LIMITFUL_REDIS_URL=redis://127.0.0.1:6380 npm test
+```

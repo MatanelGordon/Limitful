@@ -39,8 +39,8 @@ await redisClient.close();
 ```
 
 This is accurate mode: every start obtains an atomic Redis claim while Redis is
-healthy. See [what "exact" needs](#what-exact-needs). The synchronizer owns a healthcheck of its own. Nothing is sent before
-the first claim.
+healthy. See [what "exact" needs](#what-exact-needs). The synchronizer owns a
+healthcheck of its own. Nothing is sent before the first claim.
 
 A throughput controller takes the same kind of scope. Reservations use Redis
 time, so the clocks of the machines are never compared.
@@ -151,7 +151,8 @@ export interface RedisAdapter {
 They describe the client structurally, so the package depends on neither.
 `createRedisAdapter` sends `EVALSHA` and falls back to `EVAL` when Redis does not
 know the script. Redis 5 or later is required, because the scripts read the
-server time and then write.
+server time and then write. Version 6 of `redis` starts with a command that Redis 5
+does not know, so it needs the option `RESP: 2` there.
 
 ## Redis representation
 
@@ -162,7 +163,7 @@ server time and then write.
 | `P:{P:S}:group:G` | Sorted set | Claims of group `G` in scope `S` |
 | `P:{P:S}:groups` | Sorted set | Claims of all groups of the scope |
 | `P:{P:S}:rate` | Hash | Throughput state |
-| `P:{P:S}:rate:log` | Sorted set | Its reservations by time |
+| `P:{P:S}:rate:log` | Sorted set | Its reservations and held back credits by time |
 | `P:{P:S}:rate:rules` | Hash | The rule of every live controller |
 
 `P` is the key prefix. Keys that one script uses together share the hash tag
@@ -174,7 +175,8 @@ server time and then write.
   A dead process therefore frees its claims although nobody knows its keys.
 - Repeating an operation has no further effect, because its identity is already
   a member. A reservation is remembered for as long as it counts, and for at
-  least 10 seconds.
+  least 10 seconds. After that, only their number and the time of the last one are
+  kept, for an `update()` to a longer period.
 - Every live controller has one throughput rule in the scope, and the strictest one
   decides. An `update()` replaces the rule of that controller only. A rule goes when
   its controller closes or a dynamic group is evicted. After a crash it goes with its
@@ -217,8 +219,12 @@ the application:
 3. Redis is tried once per second. The first heartbeat that succeeds starts the
    recovery: the process removes finished claims, records running ones and reports
    starts that still count. Only then is the limit shared again.
-4. Work that started without Redis may still run then, so the limit is exact again
-   once it has ended.
+4. Work that started without Redis may still run then, and other processes may need
+   longer to come back. The limit is exact again once all of them are back and that
+   work has ended.
+5. Right after a recovery, other processes may not have joined again. So a lower
+   number of processes than before the outage counts from the next heartbeat on, and
+   for a loose synchronizer from its next sample.
 
 Claims wait for a recovery, but no longer than `backendTimeout`. After that, the local
 share decides. A claim can therefore take twice that time: once for the recovery and
