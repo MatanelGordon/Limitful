@@ -84,14 +84,26 @@ export class ThroughputMeter {
 
   /**
    * Whether a job of this cost waits for the limit, and not for the quota or
-   * minimum spacing. `used` is what was spent during the last period: pacing
-   * and small buckets also spread out short bursts, far below the limit.
+   * minimum spacing. `rate` is what came back lately, in credits per period:
+   * pacing and small buckets also spread out short bursts, far below the limit.
    */
-  isLimiting(cost: number, used: number, now: number): boolean {
+  isLimiting(cost: number, rate: number, now: number): boolean {
     const at = Math.max(this.#strategy.eligibleAt(cost, now), this.#pacedUntil);
     if (at <= now || at < this.eligibleAt(cost, now)) return false;
-    const counted = Math.max(used, this.#strategy.usage(now).used);
-    return counted + cost >= this.#limit * MOST;
+    const counted = this.#strategy.usage(now).used + cost;
+    return Math.max(counted, rate) >= this.#limit * MOST;
+  }
+
+  /**
+   * Credits that come back bit by bit at the speed of the limit: what a bucket
+   * lacks, or else what is left of the pace after the last start.
+   */
+  owed(now: number): number {
+    if (this.rule.strategy.type === "token-bucket") {
+      return this.#strategy.usage(now).used;
+    }
+    const left = Math.max(0, this.#pacedUntil - now);
+    return (left * this.#limit) / this.rule.per;
   }
 
   /** The start at `spentAt` happened, so its credits are never taken back. */
