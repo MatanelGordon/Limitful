@@ -1,4 +1,4 @@
-"""Cross-instance coordination: the provider contract and what controllers need of it.
+"""Cross-instance coordination: the provider contract, and the in-process provider.
 
 How a controller uses this
 --------------------------
@@ -11,7 +11,8 @@ For each job:
 1. Build one `ClaimIdentity`. `instance_incarnation` is a fresh random value per
    controller object, and `reservation` is a number the controller never reuses:
    names and job ids can repeat, and a repeated identity is answered with the
-   earlier grant without being counted.
+   earlier grant without being counted. A grouped controller sends the group in
+   `group`, its limit in `limit` and the ceiling in `global_limit`.
 2. Take `changed = scope.wait_changed()` as a task *before* claiming, so that a
    release between the denial and the wait is not lost. Cancel it on a grant.
 3. `await scope.claim(...)` before launching the reserved job.
@@ -32,6 +33,9 @@ on the local share and release the identity after recovery (D-199, D-208).
 `ControllerClosedError` is different: the application closed the provider before
 the controller, so fail the job with it instead of running unlimited.
 
+A scope does not queue its waiters: a release wakes all of them and the first to
+claim wins, so a controller that claims again at once can keep a busy scope.
+
 On `aclose`, release every claim still held, cancel pending `wait_changed`
 tasks, and never close the provider: it is borrowed.
 """
@@ -43,6 +47,7 @@ from ._capabilities import (
     THROUGHPUT_CAPABILITIES,
     require_capabilities,
 )
+from ._memory import InMemorySynchronization
 from ._types import (
     Capability,
     ClaimDecision,
@@ -66,6 +71,7 @@ __all__ = [
     "ClaimIdentity",
     "DeniedClaim",
     "GrantedClaim",
+    "InMemorySynchronization",
     "ProviderSnapshot",
     "ScopeStatus",
     "SynchronizationClaim",
