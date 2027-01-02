@@ -14,7 +14,6 @@ from limitful import (
     ControllerClosedError,
     Group,
     GroupedRateController,
-    InMemorySynchronization,
     InvalidJobOptionsError,
     JobInfo,
     JobRejected,
@@ -256,12 +255,7 @@ def test_the_configuration_is_validated_at_construction(
         GroupedRateController(**arguments)
 
 
-def test_coordination_is_refused_and_adaptation_absent_until_they_are_wired() -> None:
-    scope = InMemorySynchronization().scope("s")
-    with pytest.raises(
-        ValueError, match="synchronization= is not supported for grouped controllers yet"
-    ):
-        GroupedRateController(groups=GROUPS, synchronization=scope)
+def test_adaptation_is_absent_until_it_is_wired() -> None:
     with pytest.raises(TypeError, match="adaptive"):
         GroupedRateController(groups=GROUPS, adaptive=object())  # type: ignore[call-arg]
 

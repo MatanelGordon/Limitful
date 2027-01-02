@@ -260,7 +260,12 @@ asyncio.run(main())
 | Queue scope (one queue per group or a partitioned shared queue) | — | `Undecided` ([open item](../../utilities/grouped-rate-controller.md#open-items)) | Internal |
 | Reserved shares | — | Deferred ([D-132](../../decisions.md#d-132-reserved-group-shares-are-accepted-in-direction-and-deferred-in-scope)) | Not available |
 
-**Not wired yet:** `synchronization=` is refused with `ValueError`.
+With `synchronization=`, every controller given the scope shares each group's
+limit and the global ceiling. A job waits in its group's queue until the scope
+grants its claim, and a group the scope refuses does not stall the others. An
+accurate scope must declare the atomic grouped claim, or construction raises
+`ValueError`. While the backend fails, this instance runs on its share of each
+group limit and of the ceiling, never below one per group (D-199).
 
 `wrap(fn, *, group_by, name=None, deduplicate_by=None, share_job_by=None)` and
 `run(fn, *args, group, **job_options)`. `cost` is rejected as on `RateController`.

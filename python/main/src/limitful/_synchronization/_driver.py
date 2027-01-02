@@ -18,7 +18,7 @@ Not imported by the package, which the scheduler itself imports through.
 import asyncio
 import itertools
 import uuid
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from typing import Any
 
 from .._errors import ControllerClosedError
@@ -43,11 +43,26 @@ _BACKOFF = 1.0
 
 
 class ClaimDriver:
-    """Claim before each launch, release once, and run on a local share in an outage."""
+    """Claim before each launch, release once, and run on a local share in an outage.
 
-    def __init__(self, scope: SynchronizationScope, *, limit: int) -> None:
+    A grouped controller has one per group: the claim then names `group` and
+    `global_limit`, and `running` counts what runs under that ceiling in all groups.
+    """
+
+    def __init__(
+        self,
+        scope: SynchronizationScope,
+        *,
+        limit: int,
+        group: str | None = None,
+        global_limit: int | None = None,
+        running: Callable[[], int] | None = None,
+    ) -> None:
         self._scope = scope
         self._limit = limit
+        self._group = group
+        self._global_limit = global_limit
+        self._running = running
         self._incarnation = uuid.uuid4().hex
         self._reservations = itertools.count(1)
         self._claiming = False
@@ -152,7 +167,12 @@ class ClaimDriver:
         self._signalled = False
         try:
             answer = await self._scope.claim(
-                SynchronizationClaim(identity=identity, limit=self._limit)
+                SynchronizationClaim(
+                    identity=identity,
+                    limit=self._limit,
+                    group=self._group,
+                    global_limit=self._global_limit,
+                )
             )
         except (ControllerClosedError, ValueError) as error:
             # A closed provider or a wiring mistake: running on would ignore the limit.
@@ -192,8 +212,7 @@ class ClaimDriver:
         self._claiming = False
         self._degrade(error)
         uncertain = GrantedClaim(identity=identity)
-        share = self._share(self._scope.status().live_instances)
-        if job.state is JobState.RESERVED and self._queue.in_flight < share:
+        if job.state is JobState.RESERVED and self._fits_locally():
             self._held[job] = uncertain
             self._uncertain.add(job)
             self._queue.launch(job)
@@ -202,6 +221,15 @@ class ClaimDriver:
         if job.state is JobState.RESERVED:
             self._block(_BACKOFF, locally=True)
             self._queue.unreserve(job)
+
+    def _fits_locally(self) -> bool:
+        """Whether one more job stays within this instance's share, without the backend."""
+        live = max(1, self._scope.status().live_instances)
+        if self._queue.in_flight >= self._share(live):
+            return False
+        if self._global_limit is None or self._running is None:
+            return True
+        return self._running() < max(1, self._global_limit // live)
 
     def _share(self, live_instances: int) -> int:
         return max(1, self._limit // max(1, live_instances))
