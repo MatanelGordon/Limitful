@@ -242,9 +242,6 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 		{"safety", 1, []limitful.RateOption{
 			limitful.WithSafety(func() (bool, bool) { return true, true }),
 		}, "WithSafety: is not supported yet"},
-		{"synchronization", 1, []limitful.RateOption{
-			limitful.WithSynchronization(unusedScope{}),
-		}, "WithSynchronization: is not supported yet"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c, err := limitful.NewRateController(test.concurrency, test.options...)

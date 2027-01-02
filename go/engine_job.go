@@ -11,7 +11,8 @@ import (
 //
 //	jobNew       -> jobWaiting, jobQueued, jobRunning, jobFinished (refused)
 //	jobWaiting   -> jobQueued, jobFinished (never admitted)
-//	jobQueued    -> jobRunning, jobFinished (never ran)
+//	jobQueued    -> jobClaiming, jobRunning, jobFinished (never ran)
+//	jobClaiming  -> jobQueued (denied), jobRunning, jobFinished (never ran)
 //	jobRunning   -> jobFinished, jobAbandoned
 //	jobAbandoned -> jobFinished
 type jobState int
@@ -22,6 +23,9 @@ const (
 	jobWaiting
 	// jobQueued is admitted and has not started.
 	jobQueued
+	// jobClaiming is queued, and a synchronization scope is asked whether it may
+	// start. To everyone else it is a queued job.
+	jobClaiming
 	// jobRunning holds capacity; its caller waits for the function. From here on
 	// the function is certain to be called, exactly once.
 	jobRunning
@@ -70,6 +74,9 @@ type job struct {
 	delayed bool
 	delay   time.Duration // until the job was going to be eligible, or zero
 	left    int           // credits after this job's start
+
+	// permit is the latest request to a scope, or nil.
+	permit *permit
 
 	// work is the function's context. Only the goroutine that runs it uses it.
 	work context.Context

@@ -13,8 +13,9 @@ import (
 // for concurrent use.
 type RateController struct {
 	engine  *engine
-	slots   *slots   // the engine's gate, guarded by its lock
-	sampler *sampler // nil without WithSample
+	slots   *slots        // the engine's gate, guarded by its lock
+	sampler *sampler      // nil without WithSample
+	shared  *coordination // nil without WithSynchronization
 	hub     *eventHub
 	closing atomic.Bool
 	done    chan struct{}
@@ -25,8 +26,16 @@ var _ JobController = (*RateController)(nil)
 // NewRateController returns a controller that runs at most concurrency jobs at
 // once. Nothing runs in the background before the first submission.
 //
+// With [WithSynchronization], all controllers on the same scope run at most
+// concurrency jobs together. Every start then waits for the scope's answer, and
+// meanwhile its job counts as queued. While the scope is degraded, the
+// controller goes on with its own part of the limit. If the scope fails
+// altogether, for example because its provider was closed first, the controller
+// goes on with its own limit and reports a [Failed] event for each such start.
+//
 // The error matches [ErrInvalidConfig] when concurrency is not positive, an
-// option has an invalid value, or options contradict each other.
+// option has an invalid value, options contradict each other, or the scope
+// lacks a capability that the limit needs.
 func NewRateController(concurrency int, options ...RateOption) (*RateController, error) {
 	if concurrency <= 0 {
 		return nil, invalid("concurrency", "must be positive, got %d", concurrency)
@@ -35,12 +44,12 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"WithSynchronization", "WithAdaptive", "WithClassify", "WithSafety"} {
+	for _, name := range []string{"WithAdaptive", "WithClassify", "WithSafety"} {
 		if c.has(name) {
 			return nil, invalid(name, "is not supported yet")
 		}
 	}
-	if err := errors.Join(c.checkOverflow(), c.checkSampling()); err != nil {
+	if err := errors.Join(c.checkOverflow(), c.checkSampling(), c.checkCoordination("RateController", rateNeeds)); err != nil {
 		return nil, err
 	}
 	hub := newEventHub(nextID("rate"), c.clock, c.observer)
@@ -53,6 +62,9 @@ func NewRateController(concurrency int, options ...RateOption) (*RateController,
 	}
 	if c.sample != nil {
 		controller.sampler = newSampler(controller.engine, gate)
+	}
+	if c.scope != nil {
+		controller.shared = controller.engine.coordinate(c.scope, SynchronizationClaim{Limit: concurrency})
 	}
 	return controller, nil
 }
@@ -115,6 +127,9 @@ func (c *RateController) submit(ctx context.Context, s submission) error {
 	if c.sampler != nil {
 		c.sampler.begin()
 	}
+	if c.shared != nil {
+		c.shared.begin()
+	}
 	return c.engine.do(ctx, s)
 }
 
@@ -122,7 +137,8 @@ func (c *RateController) emit(e Event) { c.hub.emit(e) }
 
 // CanStartNow reports whether a job with these options would start at once. It
 // reserves nothing: the answer may be stale when it arrives, and two callers
-// may both hear yes.
+// may both hear yes. With [WithSynchronization] it knows only this controller's
+// side, and the scope may still deny the job.
 func (c *RateController) CanStartNow(job JobOptions) bool {
 	_, ok := c.engine.canStart(job)
 	return ok
@@ -130,10 +146,11 @@ func (c *RateController) CanStartNow(job JobOptions) bool {
 
 // EstimatedStartAt returns the current time, as a computed estimate, when the
 // job would start at once. Otherwise it reports false: a slot frees when
-// running work finishes, which the controller cannot know.
+// running work finishes, which the controller cannot know. It always reports
+// false with [WithSynchronization], because others may take the slot.
 func (c *RateController) EstimatedStartAt(job JobOptions) (StartEstimate, bool) {
 	now, ok := c.engine.canStart(job)
-	if !ok {
+	if !ok || c.shared != nil {
 		return StartEstimate{}, false
 	}
 	return StartEstimate{At: now, Kind: EstimateComputed}, true
@@ -172,6 +189,9 @@ func (c *RateController) Close(mode ShutdownMode) {
 			c.sampler.stop()
 		}
 		c.engine.wait()
+		if c.shared != nil {
+			c.shared.stop()
+		}
 		c.hub.close()
 		close(c.done)
 	}

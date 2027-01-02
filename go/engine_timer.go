@@ -35,7 +35,7 @@ func (e *engine) expire(j *job, state jobState) {
 		// may do so at this very moment.
 		e.pump(now, &fx)
 	}
-	if j.state == state {
+	if j.state == state || state == jobQueued && j.state == jobClaiming {
 		stage := QueueWait
 		if state == jobWaiting {
 			stage = PreAdmission

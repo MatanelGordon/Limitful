@@ -53,13 +53,17 @@ func (e *engine) finish(j *job, err error) {
 	now := e.config.clock.Now()
 	ran := now.Sub(j.since)
 	e.running.remove(j)
-	e.gate.release(now, j.cost)
 	if j.state == jobAbandoned {
 		j.state, discarded = jobFinished, true
 	} else {
 		e.settle(j, jobFinished, outcome, now, &fx)
 	}
-	e.pump(now, &fx)
+	if j.permit != nil && j.permit.grant != nil {
+		defer e.release(j) // the caller need not wait for it
+	} else {
+		e.gate.release(now, j.cost)
+		e.pump(now, &fx)
+	}
 	e.Unlock()
 	fx.apply()
 

@@ -65,9 +65,8 @@ type domain struct {
 // Starting is split in two: next says which job should go or when it can, and
 // start commits. Whatever else has to agree first belongs between them in
 // pump. Engines under one ceiling compare the place of their next jobs there.
-// An answer that takes a network call cannot be awaited under the lock, so its
-// job needs a state of its own in between, in which it keeps its room and its
-// place in the queue and can still be withdrawn.
+// The answer of a synchronization scope cannot be awaited under the lock, so its
+// job is in a state of its own in between; see ask and claim.
 type engine struct {
 	*domain
 	gate    gate
@@ -75,6 +74,7 @@ type engine struct {
 	hub     *eventHub
 	group   string
 	config  *config
+	desk    *claimDesk // nil without a synchronization scope
 
 	queue   jobQueue
 	waiting jobList // callers outside a full queue
@@ -101,6 +101,7 @@ func newEngine(d *domain, g gate, c *config, hub *eventHub, group string) *engin
 // effects is what a state change leaves to be done without the lock.
 type effects struct {
 	started jobBatch // functions to run
+	asked   jobBatch // jobs to ask the scope about
 	delayed jobBatch // queued jobs that the rate holds back
 	stopped jobBatch // work contexts to end
 	settled jobBatch // outcomes to deliver
@@ -110,6 +111,7 @@ type effects struct {
 // code and may be slow.
 func (fx *effects) apply() {
 	fx.started.each(func(j *job) { go j.engine.run(j) })
+	fx.asked.each(func(j *job) { go j.engine.claim(j) })
 	fx.stopped.each((*job).stop)
 	fx.delayed.each(func(j *job) {
 		j.engine.hub.emit(Event{
@@ -198,7 +200,7 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 		e.settle(j, jobFinished, refusal, now, &fx)
 		return fx, true
 	}
-	if e.queue.len == 0 && e.gate.check(now, j.cost).ready {
+	if e.desk == nil && e.queue.len == 0 && e.gate.check(now, j.cost).ready {
 		e.start(j, now, &fx)
 		return fx, true
 	}
@@ -208,7 +210,7 @@ func (e *engine) admit(j *job, refusal *Error) (fx effects, open bool) {
 		}
 		e.keys[j.key] = struct{}{}
 	}
-	if e.queue.len < e.config.maxQueued {
+	if e.hasRoom(now, j.cost) {
 		e.enqueue(j, now)
 		e.pump(now, &fx)
 		return fx, true
@@ -230,7 +232,7 @@ func (e *engine) refuse(j *job, now time.Time) *Error {
 	if !j.deadline.IsZero() && e.credits != nil && e.credits.earliest(now, j.cost).After(j.deadline) {
 		return &Error{Kind: ErrDeadlineUnreachable}
 	}
-	if e.queue.len < e.config.maxQueued || e.config.overflow == UnboundedWait {
+	if e.hasRoom(now, j.cost) || e.config.overflow == UnboundedWait {
 		return nil
 	}
 	if e.config.overflow == Reject {
@@ -257,6 +259,9 @@ func (e *engine) withdraw(j *job) {
 	} else {
 		e.queue.remove(j)
 	}
+	if j.permit != nil {
+		j.permit.cancel()
+	}
 	delete(e.keys, j.key)
 	e.disarmExpiry(j)
 }
@@ -275,7 +280,7 @@ func (e *engine) next(now time.Time, fx *effects) (*job, time.Time) {
 			e.settle(j, jobFinished, &Error{Kind: ErrTimedOut, Stage: QueueWait}, now, fx)
 			continue
 		}
-		answer := e.gate.check(now, j.cost)
+		answer := e.check(now, j.cost)
 		if !answer.ready {
 			if e.credits != nil && !j.delayed {
 				j.delayed = true
@@ -302,6 +307,17 @@ func (e *engine) start(j *job, now time.Time, fx *effects) {
 	fx.started.add(j)
 }
 
+// startFront starts j, which next has just returned, or asks the scope about it.
+func (e *engine) startFront(j *job, now time.Time, fx *effects) {
+	if e.desk != nil {
+		e.ask(j, now, fx)
+		return
+	}
+	e.withdraw(j)
+	e.queue.countStart()
+	e.start(j, now, fx)
+}
+
 // pump starts every queued job that may start and fills the room this makes in
 // the queue. Every change that frees capacity, room or the front of the queue
 // ends with it.
@@ -309,9 +325,7 @@ func (e *engine) pump(now time.Time, fx *effects) {
 	for {
 		j, at := e.next(now, fx)
 		if j != nil {
-			e.withdraw(j)
-			e.queue.countStart()
-			e.start(j, now, fx)
+			e.startFront(j, now, fx)
 			continue
 		}
 		w := e.waiting.first
@@ -341,7 +355,7 @@ func (e *engine) cancel(j *job, cause error) {
 	case jobWaiting:
 		e.withdraw(j)
 		e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: PreAdmission, Cause: cause}, now, &fx)
-	case jobQueued:
+	case jobQueued, jobClaiming:
 		e.withdraw(j)
 		e.settle(j, jobFinished, &Error{Kind: ErrCancelled, Stage: Queued, Cause: cause}, now, &fx)
 		e.pump(now, &fx)
@@ -374,7 +388,7 @@ func (e *engine) canStart(options JobOptions) (time.Time, bool) {
 	defer e.Unlock()
 	now := e.config.clock.Now()
 	late := !options.Deadline.IsZero() && now.After(options.Deadline)
-	return now, !e.closing && !late && e.queue.len == 0 && e.gate.check(now, cost).ready
+	return now, !e.closing && !late && e.queue.len == 0 && e.check(now, cost).ready
 }
 
 // causeOf returns the error of an ended context together with its cause.

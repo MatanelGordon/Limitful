@@ -1,0 +1,176 @@
+package limitful
+
+import (
+	"math"
+	"sync"
+	"time"
+)
+
+// coordination connects the engines of one owner to a synchronization scope. The
+// scope may take long to answer and may call back at any time, so nobody calls
+// it under the lock.
+type coordination struct {
+	*domain
+	scope   SynchronizationScope
+	hub     *eventHub
+	engines []*engine
+	first   sync.Once
+	stop    func() // ends the scope's notifications
+
+	// Guarded by the lock.
+	looking bool // a goroutine looks at the scope's health
+	stale   bool // the health may have changed since it did
+
+	phase EventKind // the last announced; only the goroutine that looks uses it
+}
+
+// coordinate makes every start of e need a claim on scope. Each claim is template
+// with its own ID and Cost.
+func (e *engine) coordinate(scope SynchronizationScope, template SynchronizationClaim) *coordination {
+	c := &coordination{domain: e.domain, scope: scope, hub: e.hub, engines: []*engine{e}, phase: Recovered}
+	e.desk = &claimDesk{coordination: c, template: template, most: math.MaxInt}
+	c.stop = scope.Notify(c.changed)
+	return c
+}
+
+// begin reports an outage that is older than the owner's first job.
+func (c *coordination) begin() { c.first.Do(c.look) }
+
+// changed hears that a denied claim may succeed now, or that the scope's health
+// has changed.
+func (c *coordination) changed() {
+	// Deferred, because an observer may call runtime.Goexit.
+	defer c.retry()
+	c.look()
+}
+
+// retry lets every engine ask again about the jobs that were denied.
+func (c *coordination) retry() {
+	var fx effects
+	c.Lock()
+	for _, e := range c.engines {
+		e.desk.heard++
+		e.desk.denied = denial{}
+		e.pump(e.config.clock.Now(), &fx)
+	}
+	c.Unlock()
+	fx.apply()
+}
+
+// look announces a change of the scope's health. One goroutine at a time does
+// it, so that the events keep the order of the changes.
+func (c *coordination) look() {
+	c.Lock()
+	c.stale = true
+	busy := c.looking
+	c.looking = true
+	c.Unlock()
+	if busy {
+		return
+	}
+	gone := true
+	defer func() {
+		if gone { // an observer called runtime.Goexit
+			c.Lock()
+			c.looking = false
+			c.Unlock()
+		}
+	}()
+	for c.mustLook() {
+		now, phase := c.scope.Snapshot(), Recovered
+		switch {
+		case now.Reconciling:
+			phase = Reconciling
+		case now.Degraded:
+			phase = Degraded
+		}
+		if phase != c.phase {
+			c.phase = phase
+			c.hub.emit(Event{Kind: phase, Current: max(now.LimitDivisor, 1)})
+		}
+	}
+	gone = false
+}
+
+// mustLook reports whether the health may have changed again. If not, the next
+// change is for someone else to look at.
+func (c *coordination) mustLook() bool {
+	c.Lock()
+	defer c.Unlock()
+	again := c.stale
+	c.stale = false
+	c.looking = again
+	return again
+}
+
+// failed reports an error of the scope that no caller receives.
+func (c *coordination) failed(j *job, err error) {
+	c.hub.emit(Event{
+		Kind: Failed, JobID: j.id(), TaskName: j.task, Group: j.engine.group, Reason: "synchronization", Err: err,
+	})
+}
+
+// claimDesk is what one engine knows about its claims on a scope. The engine's
+// lock guards it.
+type claimDesk struct {
+	*coordination
+	template SynchronizationClaim
+
+	// asking counts the claims that wait for an answer. After a denial only one
+	// may, and every grant doubles that number. Without this bound, an engine
+	// with many free slots would ask once for each of them whenever a single
+	// shared one becomes free.
+	asking, most int
+	denied       denial
+	heard        uint64 // notifications so far
+}
+
+// denial holds back the jobs that cost at least as much as the denied one. Its
+// zero value holds back none.
+type denial struct {
+	cost  int
+	until time.Time // zero means the next notification
+}
+
+// check says whether a claim for a job of this cost may be sent.
+func (d *claimDesk) check(now time.Time, cost int) eligibility {
+	if d.asking >= d.most {
+		return eligibility{}
+	}
+	if d.denied.cost > 0 && cost >= d.denied.cost && (d.denied.until.IsZero() || now.Before(d.denied.until)) {
+		return eligibility{at: d.denied.until}
+	}
+	return eligibility{ready: true}
+}
+
+// granted lets twice as many claims wait.
+func (d *claimDesk) granted() {
+	if d.most <= math.MaxInt/2 {
+		d.most *= 2
+	}
+}
+
+// deny holds back j and what costs as much, unless a notification that
+// overtook the denial makes it worth asking again at once.
+func (d *claimDesk) deny(j *job, retryAfter time.Duration, now time.Time) {
+	d.most = 1
+	if d.heard != j.permit.heard {
+		return
+	}
+	d.denied = denial{cost: j.cost}
+	if retryAfter > 0 {
+		d.denied.until = now.Add(retryAfter)
+	}
+}
+
+// checkCoordination refuses a scope that cannot give utility what it needs, and
+// options that do not work with one.
+func (c *config) checkCoordination(utility string, needs Capabilities) error {
+	if c.scope == nil {
+		return nil
+	}
+	if c.adaptive != nil {
+		return invalid("WithAdaptive", "does not work with WithSynchronization: the instances would not agree on a limit")
+	}
+	return checkScope(utility, c.scope, needs)
+}
