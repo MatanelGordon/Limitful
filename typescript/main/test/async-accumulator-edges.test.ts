@@ -33,7 +33,7 @@ describe("starting batches", () => {
   });
 
   // WAA-004 with D-046: what does not fit does not wait for a window of its own
-  it("starts an item that did not fit at once if a slot is free", () => {
+  it("starts an item that did not fit at once if a slot is free", async () => {
     const { batches, clock, submit } = setupBatches({
       maxBatchSize: undefined,
       weight: ({ id }) => id,
@@ -42,8 +42,74 @@ describe("starting batches", () => {
     });
     void submit(6);
     void submit(5);
+    await settle();
     expect(batches.calls).toEqual([[6], [5]]);
     expect(clock.pendingTimers).toBe(0);
+  });
+});
+
+/** An accumulator whose first batch has just started. */
+const setupStarted = () => {
+  const compensated: unknown[] = [];
+  const setup = setupBatches({
+    maxBatchSize: 2,
+    compensate: (context) => void compensated.push(context),
+  });
+  const { types } = recordEvents(setup.accumulator);
+  const aborts = [new AbortController(), new AbortController()] as const;
+  const calls = aborts.map(({ signal }, index) =>
+    setup.submit(index + 1, signal),
+  );
+  return { ...setup, aborts, calls, compensated, types };
+};
+
+// A batch takes its slot first, and its function is called a microtask later
+describe("callers that leave between the start of a batch and its function", () => {
+  // AA-035
+  it("spare the function the work if nobody is left", async () => {
+    const { accumulator, aborts, batches, calls, compensated, types } =
+      setupStarted();
+    for (const abort of aborts) abort.abort();
+    for (const call of calls) {
+      expect(await call).toMatchObject({
+        error: { type: "cancelled", stage: "executing" },
+      });
+    }
+    await settle();
+    expect(batches.calls).toEqual([]);
+    expect(compensated).toEqual([]);
+    expect(types().filter((it) => it.startsWith("batch-"))).toEqual([
+      "batch-started",
+      "batch-finished",
+    ]);
+    expect(accumulator.snapshot()).toMatchObject({
+      inFlightBatches: 0,
+      totals: { batches: 0, cancelled: 2 },
+    });
+    // The slot is free again.
+    const next = [3, 4].map((id) => accumulator.submit(item(id)));
+    await batches.finish(0);
+    expect((await Promise.all(next)).every((it) => it.ok)).toBe(true);
+  });
+
+  // AA-018, AA-019
+  it("do not hold up a close", async () => {
+    const { accumulator, batches, calls } = setupStarted();
+    await accumulator.close({ mode: "cancel-pending" }).orThrow();
+    expect(batches.calls).toEqual([]);
+    expect(await calls[0]).toMatchObject({
+      error: { type: "cancelled", stage: "executing", reason: "shutdown" },
+    });
+  });
+
+  // AA-035, AA-037
+  it("change nothing for those who stay", async () => {
+    const { aborts, batches, calls, compensated } = setupStarted();
+    aborts[0].abort();
+    await batches.finish(0);
+    expect(batches.calls).toEqual([[1, 2]]);
+    expect(await calls[1]?.orThrow()).toBe("done 2");
+    expect(compensated).toMatchObject([{ items: [{ jobId: "i1" }] }]);
   });
 });
 
@@ -145,6 +211,7 @@ describe("calling back while work is running", () => {
     const abort = new AbortController();
     void submit(1, abort.signal);
     void submit(2);
+    await settle();
     abort.abort();
     await batches.finishAll();
     expect(flushed).toEqual([true]);

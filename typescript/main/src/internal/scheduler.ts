@@ -68,10 +68,12 @@ export type SchedulerOptions = Readonly<{
 /**
  * The bounded queue and state machine behind every controller.
  *
- * State changes are synchronous and finish before any outside code runs. Tasks
- * and event listeners run afterwards, as effects in commit order. They may call
- * back into the scheduler. So may the group and key selectors of `map` items,
- * which are the one kind of outside code that runs during a change.
+ * State changes are synchronous and finish before any outside code runs. Event
+ * listeners run afterwards, as effects in commit order. So do tasks whose caller
+ * is still in its call. A task that waited follows one microtask later, so a
+ * younger one may overtake it. All of them may call back into the scheduler, and
+ * so may the group and key selectors of `map` items, which are the one kind of
+ * outside code that runs during a change.
  */
 export class Scheduler {
   readonly lanes: readonly Lane[];
