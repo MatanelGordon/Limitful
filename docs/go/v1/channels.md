@@ -28,17 +28,24 @@ type MapResult[I, O any] struct {
 }
 ```
 
-- **Bounded.** At most `workers` calls are submitted at once, and memory is
-  constant however many inputs there are: `workers` goroutines and two
-  unbuffered channels, no result slice. `workers < 1` panics, like
+- **Bounded.** At most `workers` calls are outstanding, and at most `workers`
+  inputs are in memory, however many there are and however slow the loop is:
+  an input is read only when a worker is free, and a worker is free again once
+  the loop has taken its result. `workers < 1` panics, like
   `make(chan T, -1)`, because it is a programming error.
-- **Every input is accounted for.** Each input yields exactly one
-  `MapResult` unless the loop stops early. Calls the context cancels are
-  still reported, as `ErrCancelled` results.
-- **Early exit joins.** Breaking out of the loop (or returning from it) stops
-  feeding, cancels the calls still queued in the controller, waits for
-  running calls to return, and only then lets the `for` statement finish.
-- **Completion order.** Carry an index in `I` when you need input order.
+- **Every input is accounted for.** Each input that is read yields exactly one
+  `MapResult` unless the loop stops early. When the context ends, the
+  remaining inputs are still read and reported as `ErrCancelled`, so a partial
+  run cannot look complete. Break out of the loop if the input has no end.
+- **Early exit cleans up.** Breaking out of the loop (or returning from it)
+  cancels every outstanding call, queued or running. The `for` statement
+  finishes once those calls have returned and the input sequence has stopped.
+  `Map` cannot interrupt a sequence that blocks, so let it watch a context
+  that you cancel before you leave the loop. A function that ignores its context
+  [can outlive its call](controller.md#who-stops-what); the controller's
+  `Close` waits for it.
+- **Completion order.** Calls are not submitted strictly in input order
+  either. Carry an index in `I` when you need it.
 - **Bounded by you, not the gate.** `workers` bounds this loop's
   submissions; other callers share the gate. Keep `workers` at or below the
   controller's concurrency plus `WithMaxQueued` if this loop alone must never
@@ -67,7 +74,7 @@ func Reprice(ctx context.Context, pricing limitful.Controller, skus iter.Seq[str
 			continue
 		}
 		if err := save(r.Input, r.Value); err != nil {
-			return fmt.Errorf("save sku %s: %w", r.Input, err) // Map joins running quotes first
+			return fmt.Errorf("save sku %s: %w", r.Input, err) // Map cancels the other quotes first
 		}
 	}
 	return errors.Join(failed...)
@@ -75,12 +82,12 @@ func Reprice(ctx context.Context, pricing limitful.Controller, skus iter.Seq[str
 ```
 
 How it works, in case you need a variant (ordered results, a different
-result type): a feeder goroutine ranges over `inputs` and sends on an
-unbuffered channel until a `stop` channel closes; `workers` goroutines call
-the wrapped function and send each result unless `stop` closed; a closer
-waits for the workers and closes the results channel; and a deferred step in
-the iterator closes `stop`, cancels the context and drains the results
-channel, which is what makes early exit join. For lazy, one-at-a-time reads
+result type): one goroutine ranges over `inputs`. Before each read it takes
+one of `workers` places, and for each input it starts a goroutine that makes
+the call, sends the result and then gives the place back. Once the input has
+ended and every call has returned, it closes the results channel. A deferred
+step in the iterator cancels the context and drains that channel, which is
+what makes early exit wait. For lazy, one-at-a-time reads
 that stop at the first match, use [`iter.Seq2`](#lazy-reads-with-iterseq2);
 for error-only work with first-error cancellation, use
 [errgroup](integrations.md).
@@ -179,8 +186,7 @@ func prices(ctx context.Context, c limitful.Controller, ids []string, read func(
 ```
 
 Read the entire stream to account for every job. On early exit cancel the
-producer context **and drain** before closing the gate. Running callbacks
-still finish. Memory is proportional to page size, not just producer count.
+producer context **and drain** before closing the gate. Memory is proportional to page size, not just producer count.
 
 ## A pipeline with constant buffering
 
@@ -263,44 +269,68 @@ func affordable(seq iter.Seq2[int, error], budget int) (int, error) {
 ## Completion is a broadcast
 
 `Done()` is closed when shutdown has finished, so any number of goroutines
-can `select` on it. A host with a grace period runs the blocking `Close` in a
-goroutine and waits on `Done()` and its own timer. When the timer wins, a
-`Close(CancelPending)` escalates the drain: the jobs still queued are
-cancelled, running ones finish, and the call returns when they have
-([GO-008](decisions.md#go-008-how-does-shutdown-join)). The reverse never
-happens: a later `Close(Drain)` restores nothing.
+can `select` on it while one of them is blocked in `Close`
+([GO-008](decisions.md#go-008-how-does-shutdown-join)).
+
+### Shut down on a process signal
+
+| Signal | Do |
+| --- | --- |
+| SIGTERM: a deploy or a stop | `Close(Drain)`, with a [grace period](controller.md#shutdown) shorter than the host's own kill timeout |
+| SIGINT: Ctrl+C | `Close(Drain)`; a second press is `Close(CancelPending)` |
+| SIGABRT | Nothing. It cannot be relied on |
+
+`Close` blocks, so the drain gets its own goroutine and the signal loop stays
+free for the second press.
 
 ```go
 package examples
 
 import (
-	"context"
 	"log/slog"
+	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/MatanelGordon/Limitful/go"
 )
 
-// serveUntilSignal drains on SIGTERM and, when the host's grace context
-// expires first, cancels what is still queued and waits for running jobs.
-func serveUntilSignal(grace func() (context.Context, context.CancelFunc), c *limitful.RateController, log *slog.Logger) {
-	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
-	defer stop()
-	<-sig.Done()
+func newGate() (*limitful.RateController, error) {
+	// The host kills the process 30 s after SIGTERM.
+	return limitful.NewRateController(8, limitful.WithGracefulShutdownPeriod(20*time.Second))
+}
+
+// serveUntilSignal returns when the gate has shut down after a signal.
+func serveUntilSignal(c *limitful.RateController, log *slog.Logger) {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	log.Info("draining", "signal", <-signals)
 	go c.Close(limitful.Drain)
-	ctx, cancel := grace()
-	defer cancel()
-	select {
-	case <-c.Done():
-		log.Info("drained")
-	case <-ctx.Done():
-		s := c.Snapshot()
-		log.Warn("grace period over, cancelling the backlog", "in_flight", s.InFlight, "queued", s.Queued)
-		c.Close(limitful.CancelPending)
+	for {
+		select {
+		case <-c.Done():
+			return
+		case s := <-signals:
+			if s != os.Interrupt {
+				continue // the host repeats itself; already draining
+			}
+			signal.Stop(signals) // a third press ends the process
+			log.Warn("cancelling", "in_flight", c.Snapshot().InFlight, "queued", c.Snapshot().Queued)
+			c.Close(limitful.CancelPending)
+			return
+		}
 	}
 }
 ```
+
+**What the second press does.** It cancels the queue at once. The grace period
+belongs to the controller, not to a signal, so running work still has what is
+left of it, counted from the **first** `Close`: a second press after 5 of the 20
+seconds leaves it up to 15 more. If a second press must stop running work
+immediately, do not set the period; start your own timer at the first signal and
+let it call `Close(CancelPending)` too.
 
 Never call `Close` from inside a gated job: it would wait for itself.
 
