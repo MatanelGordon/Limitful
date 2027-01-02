@@ -306,6 +306,15 @@ where
     /// no job cost, so options that set one are refused with
     /// [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions).
     ///
+    /// # Errors
+    ///
+    /// Like [`submit`](Self::submit), and also:
+    ///
+    /// - [`Error::InvalidJobOptions`](crate::Error::InvalidJobOptions): the
+    ///   options set a priority or a cost.
+    /// - [`Error::DeadlineUnreachable`](crate::Error::DeadlineUnreachable): the
+    ///   deadline had passed at submission.
+    ///
     /// # Examples
     ///
     /// ```

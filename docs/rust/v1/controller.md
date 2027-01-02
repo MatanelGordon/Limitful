@@ -115,7 +115,7 @@ submission — it is never silently ignored. `cost` is the sharpest case
 | not set | Spends 1 credit | Accepted |
 | `.cost(1)` | Spends 1 credit | `InvalidJobOptions`: any explicit cost is refused until weighted concurrency is decided, as in TypeScript |
 | `.cost(0)` | `InvalidJobOptions` | `InvalidJobOptions` |
-| `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds `limit` or the quota's capacity, because it could never start | `InvalidJobOptions` |
+| `.cost(n)`, `n > 1` | Spends `n` credits; `InvalidJobOptions` if `n` exceeds the most the strategy can hold (`limit`, or a token bucket's `capacity`) or the quota's capacity, because it could never start | `InvalidJobOptions` |
 
 `StartDeadline::at` takes a `tokio::time::Instant`, the clock every Limitful
 timer reads ([RS-015](./decisions.md#rs-015-how-is-time-injected-and-tested)).
@@ -144,7 +144,7 @@ impl Ledger {
         let post = self
             .db_limit
             .wrap(|entry: Entry| db.insert_entry(entry))
-            .name("post-entry") // appears in every event as `task`
+            .name("post-entry") // the `task_name` of this wrapper's job events
             .deduplicate_by(|entry| entry.idempotency_key.clone()); // a queued duplicate fails with AlreadyQueued
         futures::future::join_all(entries.into_iter().map(|entry| post.call(entry))).await
     }
@@ -503,8 +503,8 @@ Timeouts are per stage and configured on the controller, never as one bare
 A `deadline` is checked twice: at submission, where a controller rejects only
 when it can **prove** the start is too late (`DeadlineUnreachable`), and again
 just before launch, where an expired deadline is a `QueueWait` timeout, also
-for a caller that is still waiting for queue room. A `RateController` never
-rejects on a guess.
+for a caller that is still waiting for queue room. A `RateController` rejects
+at submission only a deadline that has already passed.
 
 ## Errors and outcomes
 
@@ -543,7 +543,7 @@ impl Crm {
 | `DeadlineUnreachable` | The start deadline is provably unreachable | No | `true` | Only with a later deadline |
 | `AlreadyQueued { key }` | `deduplicate_by` found the key queued | No | `true` | No: the queued twin will run |
 | `InvalidJobOptions { reason }` | Bad or unsupported `JobOptions` (for example `cost` on `RateController`) | No | `true` | No: a bug in the call |
-| `UnmatchedGroup { group }` | Grouped controllers: no group and no default | No | `true` | No: a routing bug |
+| `UnmatchedGroup { group }` | `DynamicGroupController`: `configure_group` returned `GroupPolicy::reject()` for the key | No | `true` | No: a routing bug |
 | `InvalidGroupConfiguration { group, reason }` | The group's policy could not build its controller | No | `true` | No: a bug in the group policy |
 | `GroupCapacityReached { .. }` | `DynamicGroupController` at `max_active_groups` | No | `true` | Yes, after idle groups expire |
 | `Closed` | Submitted after `close` (INV-10) | No | `true` | No: this controller is shutting down for good |
@@ -633,9 +633,18 @@ pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Opt
 }
 ```
 
-`estimated_start_at` returns `None` when no honest estimate exists — always
-the case for a `RateController` without history — and never a made-up number
+`estimated_start_at` never returns a made-up number
 ([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
+It returns `None` when:
+
+- the controller refuses the `cost`, the queue is full under
+  `Overflow::Reject`, or the controller is closing or closed;
+- a `RateController` has no free slot, or has jobs queued: a slot frees when
+  work ends, which nobody can compute. With a free slot and an empty queue it
+  answers `Computed` with a zero wait;
+- only `adjust_quota` can raise a quota's balance far enough for the work
+  ahead, as with `Quota::Manual`;
+- the `global_concurrency` ceiling of a dynamic group controller has no room.
 
 `can_start_now` is `false` for options that submission would refuse: a
 `deadline` that has passed, or a token that has fired. `estimated_start_at`
