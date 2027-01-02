@@ -1,0 +1,14 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1f1f29a5f2f7f9c771ce8ff20f460e1e035389982d21b792fdfab51979ba30e9 # shrinks to cfg = ConfigGen { concurrency: 1, groups: [], rate: None, keep_going: false, policies: [], seed: 0, permits: false }, groups = [-1, -1]
+cc 0ee5f77e01015608b6479d15bd3d07d285621117404179091534e8286d9e1a2f # shrinks to cfg = ConfigGen { concurrency: 1, groups: [], rate: None, keep_going: false, policies: [], seed: 0, permits: false }, ops = [Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }]
+cc ca4bff3f9352592a01f6646b24b1cb0ed412aa45d2c80eb40de04d90e42487d2 # shrinks to cfg = ConfigGen { concurrency: 1, groups: [], rate: None, keep_going: false, policies: [], seed: 0, permits: false }, ops = [Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }]
+cc a77ae14b86c8ac7cb856223d4b832b9d509c7febb19444989f51d9b6b462ff64 # shrinks to cfg = ConfigGen { concurrency: 1, groups: [], rate: Some((2, 0)), keep_going: false, policies: [], seed: 0, permits: false }, ops = [Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }]
+cc dddbfd285279236ffdba0f165d7439998f9c2fe99465703627d6d1604abb17c6 # shrinks to cfg = ConfigGen { concurrency: 1, groups: [], rate: None, keep_going: false, policies: [], seed: 0, permits: true }, ops = [Submit { group: 0, policy: 0 }, Limits { concurrency: 0, groups: [] }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }]
+cc d620bdd26ea22a44e4b2d9306bf5bbfd80816f6bf5a963e4dd4b9b0f7f2a356b # shrinks to cfg = ConfigGen { concurrency: 2, groups: [1, 1], rate: None, keep_going: false, policies: [], seed: 0, permits: false }, ops = [Submit { group: 137, policy: 0 }, Submit { group: 128, policy: 0 }]
+cc f85e52068ca203b58366799ee28f8180d3ecc32ae32bab070fac4a8c5a13e02a # shrinks to cfg = ConfigGen { concurrency: 2, groups: [1, 1, 1], rate: None, keep_going: false, policies: [], seed: 0, permits: false }, ops = [Submit { group: 58, policy: 0 }, Submit { group: 202, policy: 0 }]
+cc 402c0f5301d000e8cfcad5851fddcee2fff23a00fab1c3c4c93c20cbb37b69a1 # shrinks to cfg = ConfigGen { concurrency: 2, groups: [1], rate: Some((2, 0)), keep_going: true, policies: [], seed: 0, permits: false }, ops = [Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 19, policy: 0 }, Finish { pick: 0, kind: 0 }, Submit { group: 125, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }, Submit { group: 0, policy: 0 }]
