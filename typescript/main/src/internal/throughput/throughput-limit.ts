@@ -4,7 +4,7 @@ import type { Connection } from "../connection.js";
 import type { Gate } from "../gate.js";
 import type { GateTrial } from "../start-order.js";
 import type { Limit } from "../limit.js";
-import { ThroughputMeter } from "./meter.js";
+import { maxCostOf, ThroughputMeter } from "./meter.js";
 import { SpendRate, type Spent } from "./spend-rate.js";
 
 /** The share of a limit that counts as all of it. Late timers hide the rest. */
@@ -45,7 +45,14 @@ export class ThroughputLimit implements Limit {
     this.adaptive = policy && adaptiveLimit(this.gate, policy);
   }
 
-  readonly maxCost = (): number => this.gate.meter.maxCost;
+  readonly maxCost = (): number =>
+    maxCallCost(this.gate.meter.rule, this.#isShared);
+
+  /** Says why `maxCost` is less than the rule alone would allow. */
+  readonly maxCostReason = (): string | undefined =>
+    this.maxCost() < this.gate.meter.maxCost
+      ? 'With synchronization, nothing adds to a "reset" quota beyond its credits: raise quota.credits, use a "refill" quota or lower the cost.'
+      : undefined;
 
   readonly freshAt = (now: number): number => this.gate.meter.freshAt(now);
 
@@ -62,6 +69,16 @@ export class ThroughputLimit implements Limit {
     return this.#isShared ? withoutPacing(rule) : rule;
   }
 }
+
+/**
+ * The most one call may cost. `adjustQuota()` does not reach a shared balance, so
+ * a call that costs more than a reset gives could never be sure to start.
+ */
+export const maxCallCost = (rule: ThroughputRule, isShared: boolean): number =>
+  Math.min(
+    maxCostOf(rule),
+    isShared && rule.quota?.type === "reset" ? rule.quota.credits : Infinity,
+  );
 
 const withoutPacing = ({
   minimumStartSpacing: _spacing,

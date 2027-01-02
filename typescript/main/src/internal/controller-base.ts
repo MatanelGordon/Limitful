@@ -77,7 +77,13 @@ export function createScheduledController<
     ({ index, options: { group }, room }): Route => ({
       ok: true,
       group,
-      open: () => ({ ok: true, scheduler, lane: index, maxCost: maxCost() }),
+      open: () => ({
+        ok: true,
+        scheduler,
+        lane: index,
+        maxCost: maxCost(),
+        maxCostReason: limit.maxCostReason?.(),
+      }),
       room: () => room,
     }),
   );

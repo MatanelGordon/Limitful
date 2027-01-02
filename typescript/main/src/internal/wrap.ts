@@ -35,6 +35,7 @@ export type Destination = Readonly<{
   lane: number;
   /** The most credits one call may cost, or undefined where cost does not apply. */
   maxCost: number | undefined;
+  maxCostReason?: string | undefined;
 }>;
 
 export type Refusal = Readonly<{ ok: false; error: CallError }>;
@@ -140,8 +141,9 @@ function control<
     const key = keyOf?.read(input as Readonly<Input>);
     const destination = route.open();
     if (!destination.ok) return refuse(destination.error);
-    const { lane, maxCost, scheduler } = destination;
-    const problem = invalidCallOptions(call.options, { maxCost });
+    const { lane, maxCost, maxCostReason, scheduler } = destination;
+    const rules = { maxCost, maxCostReason };
+    const problem = invalidCallOptions(call.options, rules);
     if (problem !== undefined) return invalid(problem);
 
     const base = {

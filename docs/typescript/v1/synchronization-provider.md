@@ -82,7 +82,8 @@ in the process that received the call. There is no common order between processe
   the answer is yes, and times out if it is no or if there is none within two seconds.
 - `adaptive` is refused, because every process would move the limit on its own.
 - On a throughput controller, a `manual` quota is refused. `adjustQuota()` fails
-  with `quota-is-shared`.
+  with `quota-is-shared`. So with a `reset` quota, a call may cost at most
+  `quota.credits`. This holds for the groups of a dynamic group controller too.
 
 ## When the backend is lost
 

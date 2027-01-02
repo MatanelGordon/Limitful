@@ -136,7 +136,9 @@ which also refuses a `manual` quota.
 
 `every` is at least 1 ms. With a `reset` quota, keep the cost of a call at or below
 `credits`. A more expensive call, up to `capacity`, is accepted, but it holds up
-the queue until `adjustQuota()` adds enough.
+the queue until `adjustQuota()` adds enough. With `synchronization`, nothing can
+add to the balance, so such a call is refused with `invalid-call-options`, and an
+`update()` that would leave one queued is refused with `queued-cost-too-high`.
 
 ## Change the limit while it runs
 

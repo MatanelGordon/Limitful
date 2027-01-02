@@ -18,9 +18,11 @@ import {
   readOwnerOptions,
   readQueueOptions,
 } from "./internal/options.js";
-import { maxCostOf } from "./internal/throughput/meter.js";
 import { readThroughputRule } from "./internal/throughput/read-rule.js";
-import { ThroughputLimit } from "./internal/throughput/throughput-limit.js";
+import {
+  maxCallCost,
+  ThroughputLimit,
+} from "./internal/throughput/throughput-limit.js";
 import { requireInteger } from "./internal/validate.js";
 import {
   fail,
@@ -203,7 +205,7 @@ export function createThroughputController(
     } catch (error) {
       return { type: "invalid-update", reason: messageOf(error) };
     }
-    const maxCost = maxCostOf(nextRule);
+    const maxCost = maxCallCost(nextRule, isShared);
     const cost = scheduler.highestPendingCost(0);
     if (cost > maxCost) return { type: "queued-cost-too-high", cost, maxCost };
     scheduler.reconfigure(
