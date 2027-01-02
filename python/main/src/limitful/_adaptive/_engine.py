@@ -1,7 +1,6 @@
 """The clock-free evaluation engine: one per controller that has a policy."""
 
-import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast, get_args
@@ -15,11 +14,21 @@ from .._events import (
 )
 from .._options import require_int
 from .._time import duration_seconds
-from ._values import AdaptiveCapacityPolicy, AdaptiveSample, Keep, Nominal, SetCapacity
+from ._values import (
+    AdaptiveCapacityPolicy,
+    AdaptiveSample,
+    Keep,
+    Nominal,
+    SetCapacity,
+    discard_coroutine,
+    is_async,
+)
 
 # A limit of zero would stall the controller for good.
 _MINIMUM = 1
 _OUTCOMES: frozenset[str] = frozenset(get_args(OutcomeClass))
+# These stop the program, so they are re-raised and never reported.
+_STOPS = (KeyboardInterrupt, SystemExit, GeneratorExit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +68,8 @@ class AdaptiveEngine:
         _require_policy(policy)
         if classify is not None and not callable(classify):
             raise TypeError(f"classify must be a function or None, got {type(classify).__name__}")
+        if is_async(classify):
+            raise TypeError("classify must be a plain function, not an async one")
         nominal = policy.nominal
         if nominal is not None:
             require_int(nominal, "adaptive.nominal", minimum=_MINIMUM)
@@ -72,6 +83,9 @@ class AdaptiveEngine:
         self._state: Any = policy.initial_state()
         self._outcomes: dict[OutcomeClass, int] = {}
         self._closed = False
+        # Whether the policy or a failure left the limit away from nominal. Equal
+        # numbers are not enough: a lowered ceiling can meet a reduced limit.
+        self._moved = False
 
     @property
     def ceiling(self) -> int:
@@ -90,7 +104,7 @@ class AdaptiveEngine:
 
     def check(self) -> tuple[str, ...]:
         """The policy's warnings for the current ceiling."""
-        return tuple(self._policy.check(self._ceiling))
+        return _require_messages(self._policy.check(self._ceiling))
 
     def record(self, outcome: OutcomeClass) -> None:
         """Count one classified outcome for the next sample; `"ignore"` is dropped."""
@@ -109,7 +123,7 @@ class AdaptiveEngine:
             return self._move(self._effective, "recorded")
         try:
             outcome = _require_outcome(self._classify(error))
-        except (Exception, asyncio.CancelledError) as caught:
+        except BaseException as caught:
             self.record("transient-failure")
             return self._fail(caught, "classifier")
         self.record(outcome)
@@ -131,17 +145,22 @@ class AdaptiveEngine:
         try:
             state, proposal = _unpack(self._policy(self._state, sample))
             target, reason = self._resolve(proposal)
-        except (Exception, asyncio.CancelledError) as caught:
+        except BaseException as caught:
+            self._carry_over(outcomes)
             return self._fail(caught, "policy")
         self._state = state
         if self._closed:
             target = min(target, self._effective)
+        if target != self._nominal:
+            self._moved = True
+        elif not isinstance(proposal, Keep):
+            self._moved = False
         return self._move(target, reason)
 
     def set_ceiling(self, ceiling: int) -> Adjustment:
         """Take a new ceiling; a limit the policy had moved is never raised by it."""
         require_int(ceiling, "ceiling", minimum=_MINIMUM)
-        untouched = self._effective == self._nominal and not self._closed
+        untouched = not self._moved and not self._closed
         self._ceiling = ceiling
         self._nominal = self._nominal_under(ceiling)
         target = self._nominal if untouched else min(self._effective, ceiling)
@@ -155,6 +174,11 @@ class AdaptiveEngine:
         """End any overclock for shutdown; later evaluations can only lower the limit."""
         self._closed = True
         return self._move(min(self._effective, self._nominal), "shutdown")
+
+    def _carry_over(self, outcomes: Mapping[OutcomeClass, int]) -> None:
+        """Give a failed evaluation's outcomes back to the next one."""
+        for outcome, count in outcomes.items():
+            self._outcomes[outcome] = self._outcomes.get(outcome, 0) + count
 
     def _nominal_under(self, ceiling: int) -> int:
         return ceiling if self._policy_nominal is None else min(self._policy_nominal, ceiling)
@@ -179,7 +203,17 @@ class AdaptiveEngine:
         return Adjustment(self._nominal, previous, target, reason, error)
 
     def _fail(self, caught: BaseException, what: str) -> Adjustment:
-        """Back to nominal, never upward, keeping the policy's last good state."""
+        """Back to nominal, never upward, keeping the policy's last good state.
+
+        The limit is lowered first; an exception that stops the program is then
+        re-raised.
+        """
+        target = min(self._effective, self._nominal)
+        if target != self._nominal:
+            self._moved = True
+        if isinstance(caught, _STOPS):
+            self._effective = target
+            raise caught
         if isinstance(caught, Exception):
             error = caught
         else:
@@ -187,7 +221,6 @@ class AdaptiveEngine:
             # caller's own bug and must not reach the task that samples.
             error = RuntimeError(f"the adaptive {what} raised {type(caught).__name__}")
             error.__cause__ = caught
-        target = min(self._effective, self._nominal)
         return self._move(target, f"{what}-failed", error)
 
 
@@ -199,6 +232,8 @@ def _require_policy(policy: object) -> None:
         "check": callable(getattr(policy, "check", None)),
         "initial_state": callable(getattr(policy, "initial_state", None)),
     }
+    if is_async(policy):
+        raise TypeError("adaptive must be a plain callable, not an async one")
     # Members first: a bare function is callable and lacks all the others.
     for member in ("nominal", "evaluate_every", "check", "initial_state", "__call__"):
         if not usable[member]:
@@ -210,9 +245,18 @@ def _require_policy(policy: object) -> None:
 
 # What user code returns is checked at run time, whatever its annotations promise.
 def _require_outcome(value: object) -> OutcomeClass:
+    discard_coroutine(value)
     if not isinstance(value, str) or value not in _OUTCOMES:
         raise ValueError(f"classify must return an OutcomeClass, got {value!r:.40}")
     return cast("OutcomeClass", value)
+
+
+def _require_messages(value: object) -> tuple[str, ...]:
+    discard_coroutine(value)
+    # A bare string is a sequence too, and would warn once per character.
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+        raise TypeError(f"check must return a sequence of messages, got {type(value).__name__}")
+    return tuple(cast("Sequence[str]", value))
 
 
 def _require_capacity(value: object) -> int:
@@ -228,6 +272,7 @@ def _require_reason(value: object) -> str:
 
 
 def _unpack(answer: object) -> tuple[Any, object]:
+    discard_coroutine(answer)
     if isinstance(answer, tuple):
         pair = cast("tuple[object, ...]", answer)
         if len(pair) == 2:

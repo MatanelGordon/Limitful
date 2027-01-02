@@ -1,6 +1,7 @@
 """The clock-free engine a controller drives (`limitful._adaptive.AdaptiveEngine`)."""
 
 import asyncio
+import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import FrozenInstanceError
 from typing import Any
@@ -94,7 +95,7 @@ def test_check_asks_the_policy_about_the_current_ceiling() -> None:
     assert engine.check() == ()
 
 
-# AC-022: one immutable, normalized context; a reason code comes back and the
+# AC-022 (engine only): one immutable, normalized context; a reason code comes back and the
 # policy has nothing of the controller's to change.
 def test_the_policy_gets_one_immutable_normalized_sample() -> None:
     seen: list[AdaptiveSample] = []
@@ -177,7 +178,6 @@ def test_ignored_outcomes_reach_no_adaptive_input() -> None:
 
 
 # AC-007 (engine only): with no classifier every failure is a neutral transient one.
-# AC-005 (engine only): a transient failure is neutral.
 def test_without_a_classifier_raw_failures_never_reduce_capacity() -> None:
     seen: list[AdaptiveSample] = []
 
@@ -208,7 +208,6 @@ def test_a_classified_pressure_outcome_reduces_the_effective_limit(outcome: Outc
     assert adjustment.reason == "downstream-pressure"
 
 
-# AC-004 (engine only): caller errors have no capacity effect, however many.
 def test_caller_errors_never_move_the_limit() -> None:
     engine = AdaptiveEngine(
         adaptive_policy(back_off, initial=None), ceiling=8, classify=lambda error: "caller-error"
@@ -328,11 +327,79 @@ def test_a_cancelled_error_from_policy_code_does_not_escape_to_the_sampler() -> 
     assert isinstance(adjustment.error.__cause__, asyncio.CancelledError)
 
 
-def test_a_base_exception_from_the_policy_propagates() -> None:
-    engine = AdaptiveEngine(scripted(KeyboardInterrupt()), ceiling=8)
+class _Unusual(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(), GeneratorExit()])
+def test_a_base_exception_from_the_policy_propagates(stop: BaseException) -> None:
+    engine = AdaptiveEngine(scripted(SetCapacity(8, "up"), stop, nominal=4), ceiling=8)
+    tick(engine, 1.0)
+
+    with pytest.raises(type(stop)) as raised:
+        tick(engine, 2.0)
+
+    assert raised.value is stop
+    assert engine.effective == 4  # the overclock does not outlive the policy
+
+
+def test_any_other_base_exception_from_the_policy_is_reported() -> None:
+    engine = AdaptiveEngine(scripted(SetCapacity(8, "up"), _Unusual(), nominal=4), ceiling=8)
+    tick(engine, 1.0)
+
+    adjustment = engine.evaluate(now=2.0, utilization=1.0, queued=1)
+
+    assert (adjustment.previous, adjustment.current) == (8, 4)
+    assert isinstance(adjustment.error, RuntimeError)
+    assert isinstance(adjustment.error.__cause__, _Unusual)
+
+
+def test_a_keyboard_interrupt_from_the_classifier_lowers_the_limit_and_propagates() -> None:
+    def interrupted(error: Exception) -> OutcomeClass:
+        raise KeyboardInterrupt
+
+    engine = AdaptiveEngine(
+        scripted(SetCapacity(8, "up"), nominal=4), ceiling=8, classify=interrupted
+    )
+    tick(engine, 1.0)
 
     with pytest.raises(KeyboardInterrupt):
-        tick(engine, 1.0)
+        engine.record_failure(RuntimeError())
+
+    assert engine.effective == 4
+
+
+def test_the_outcomes_of_a_failed_evaluation_reach_the_next_one() -> None:
+    seen: list[AdaptiveSample] = []
+    engine = AdaptiveEngine(scripted(RuntimeError("bug"), seen=seen), ceiling=8)
+    engine.record("throttled")
+    engine.record("success")
+    tick(engine, 1.0)
+    engine.record("success")
+
+    tick(engine, 2.0)
+
+    assert dict(seen[1].outcomes) == {"throttled": 1, "success": 2}
+    assert dict(seen[0].outcomes) == {"throttled": 1, "success": 1}
+
+
+async def _async_answer(state: int, sample: AdaptiveSample) -> tuple[int, CapacityProposal]:
+    return state, Keep("never")
+
+
+def test_a_policy_that_returns_a_coroutine_fails_and_leaves_none_unawaited() -> None:
+    made: list[Any] = []
+
+    def sneaky(state: int, sample: AdaptiveSample) -> Any:
+        made.append(_async_answer(state, sample))
+        return made[-1]
+
+    engine = AdaptiveEngine(adaptive_policy(sneaky, initial=0), ceiling=8)
+
+    adjustment = engine.evaluate(now=1.0, utilization=1.0, queued=1)
+
+    assert isinstance(adjustment.error, TypeError)
+    assert inspect.getcoroutinestate(made[0]) == "CORO_CLOSED"
 
 
 @pytest.mark.parametrize(
@@ -397,7 +464,7 @@ def test_the_overclock_expires_with_no_new_signal() -> None:
     assert (adjustment.previous, adjustment.current, adjustment.reason) == (4, 2, "max-duration")
 
 
-# AC-016: a stale or invalid signal returns capacity to nominal at that sample.
+# AC-016 (engine only): a stale signal returns capacity to nominal at that sample.
 def test_a_stale_safety_signal_returns_the_limit_to_nominal_at_once() -> None:
     reading: list[float | None] = [0.0]
     policy = DefaultOverclockPolicy(
@@ -413,9 +480,32 @@ def test_a_stale_safety_signal_returns_the_limit_to_nominal_at_once() -> None:
 
     reading[0] = None
 
-    assert tick(engine, 3.0) == 2
+    adjustment = engine.evaluate(now=3.0, utilization=1.0, queued=5)
+
+    assert (adjustment.previous, adjustment.current) == (4, 2)
+    [failed, changed] = adjustment.events("api", 3.0)
+    assert isinstance(failed, AdaptivePolicyFailed) and "stale" in str(failed.error)
+    assert isinstance(changed, EffectiveLimitChanged)
+    # Still stale, now at nominal: quiet.
+    assert engine.evaluate(now=4.0, utilization=1.0, queued=5).error is None
     reading[0] = 0.0
-    assert tick(engine, 4.0) == 2  # cooling down
+    assert tick(engine, 5.0) == 2  # cooling down
+
+
+def test_an_invalid_safety_reading_is_reported_at_every_sample() -> None:
+    policy = DefaultOverclockPolicy(
+        nominal=2,
+        enter_after=1.0,
+        exit_after=1.0,
+        max_duration=60.0,
+        cooldown=30.0,
+        safety=lambda: 47.0,
+    )
+    engine = AdaptiveEngine(policy, ceiling=4)
+
+    for now in range(1, 20):
+        adjustment = engine.evaluate(now=float(now), utilization=1.0, queued=5)
+        assert isinstance(adjustment.error, ValueError) and adjustment.current == 2
 
 
 # AC-002 (engine only): the shipped preset gives up its overclock when throttled.
@@ -460,12 +550,21 @@ def test_a_raising_safety_signal_ends_the_overclock_and_starts_the_cooldown() ->
 
 # AC-017 (engine only): going idle ends the overclock, so no headroom waits.
 def test_going_idle_ends_an_overclock_and_costs_a_cooldown() -> None:
-    engine = overclocked_engine()
+    engine = overclocked_engine()  # cooldown 30, dwell 3
 
     adjustment = engine.idle()
 
     assert (adjustment.previous, adjustment.current, adjustment.reason) == (4, 2, "idle")
-    assert [tick(engine, float(now)) for now in range(1000, 1029)] == [2] * 29
+    # It ended by t=5, so work that resumes at t=20 still waits until t=35.
+    assert [tick(engine, float(now)) for now in range(20, 38)] == [2] * 18
+    assert tick(engine, 38.0) == 4
+
+
+def test_an_idle_period_longer_than_the_cooldown_has_served_it() -> None:
+    engine = overclocked_engine()
+    engine.idle()
+
+    assert [tick(engine, float(now)) for now in (1000, 1001, 1002, 1003)] == [2, 2, 2, 4]
 
 
 def test_going_idle_keeps_a_reduced_limit() -> None:
@@ -545,6 +644,42 @@ def test_a_policys_own_nominal_value_follows_the_ceiling_up_to_itself() -> None:
     assert engine.set_ceiling(30).current == 10
 
 
+def test_a_reduced_limit_that_meets_a_lowered_ceiling_stays_reduced() -> None:
+    engine = AdaptiveEngine(scripted(SetCapacity(3, "down")), ceiling=8)
+    tick(engine, 1.0)
+
+    assert engine.set_ceiling(3).current == 3
+    assert engine.set_ceiling(8).current == 3
+
+
+def test_a_lower_ceiling_and_back_never_restores_a_reduced_limit() -> None:
+    engine = AdaptiveEngine(scripted(SetCapacity(3, "down")), ceiling=8)
+    tick(engine, 1.0)
+
+    assert engine.set_ceiling(2).current == 2
+    assert engine.set_ceiling(8).current == 2
+
+
+@pytest.mark.parametrize("back", [Nominal("recovered"), SetCapacity(8, "recovered")])
+def test_once_the_policy_returns_to_nominal_the_limit_follows_the_ceiling_again(
+    back: CapacityProposal,
+) -> None:
+    engine = AdaptiveEngine(scripted(SetCapacity(3, "down"), back), ceiling=8)
+    tick(engine, 1.0)
+    tick(engine, 2.0)
+
+    assert engine.set_ceiling(20).current == 20
+
+
+def test_a_limit_a_failure_left_below_nominal_is_not_raised_by_a_ceiling() -> None:
+    engine = AdaptiveEngine(scripted(SetCapacity(3, "down"), RuntimeError("bug")), ceiling=8)
+    tick(engine, 1.0)
+    tick(engine, 2.0)
+
+    assert engine.set_ceiling(3).current == 3
+    assert engine.set_ceiling(20).current == 3
+
+
 @pytest.mark.parametrize("ceiling", [0, -1])
 def test_the_ceiling_must_be_at_least_one(ceiling: int) -> None:
     with pytest.raises(ValueError, match="ceiling"):
@@ -565,7 +700,7 @@ def test_recording_outcomes_never_calls_the_policy() -> None:
     assert seen == []
 
 
-# AC-018 (engine only): every change and every rejected answer has its event.
+# AC-018 (engine only, changes and failures only): each has its event.
 def test_a_change_and_a_failure_become_the_documented_events() -> None:
     engine = AdaptiveEngine(
         scripted(SetCapacity(6, "probe-lower"), Keep("wait"), RuntimeError("bug"), nominal=4),
@@ -609,6 +744,18 @@ def test_a_hand_written_policy_works() -> None:
     assert tick(engine, 1.0) == 3
 
 
+@pytest.mark.parametrize("answer", ["too many", b"x", None, 5, {"a warning"}])
+def test_a_check_that_does_not_return_a_sequence_of_messages_is_refused(answer: Any) -> None:
+    class Odd(_Custom):
+        def check(self, ceiling: int) -> Any:
+            return answer
+
+    engine = AdaptiveEngine(Odd(), ceiling=8)
+
+    with pytest.raises(TypeError, match="check"):
+        engine.check()
+
+
 @pytest.mark.parametrize(
     ("member", "value", "error"),
     [
@@ -637,3 +784,38 @@ def test_something_that_is_not_a_policy_is_refused_at_construction() -> None:
 def test_a_classifier_must_be_callable() -> None:
     with pytest.raises(TypeError, match="classify"):
         AdaptiveEngine(scripted(), ceiling=8, classify="throttled")  # type: ignore[arg-type]  # the bad value under test
+
+
+async def _async_classify(error: Exception) -> OutcomeClass:
+    return "throttled"
+
+
+def test_an_async_classifier_is_refused_at_construction() -> None:
+    with pytest.raises(TypeError, match="classify must be a plain function, not an async one"):
+        AdaptiveEngine(scripted(), ceiling=8, classify=_async_classify)  # type: ignore[arg-type]  # the bad value under test
+
+
+def test_an_async_policy_is_refused_at_construction() -> None:
+    class Async(_Custom):
+        async def __call__(  # type: ignore[override]  # the bad member under test
+            self, state: None, sample: AdaptiveSample, /
+        ) -> tuple[None, CapacityProposal]:
+            return None, Keep("never")
+
+    with pytest.raises(TypeError, match="async"):
+        AdaptiveEngine(Async(), ceiling=8)  # type: ignore[arg-type]  # the bad value under test
+
+
+def test_a_classifier_that_returns_a_coroutine_fails_and_leaves_none_unawaited() -> None:
+    made: list[Any] = []
+
+    def sneaky(error: Exception) -> Any:
+        made.append(_async_classify(error))
+        return made[-1]
+
+    engine = AdaptiveEngine(scripted(), ceiling=8, classify=sneaky)
+
+    adjustment = engine.record_failure(RuntimeError())
+
+    assert isinstance(adjustment.error, ValueError)
+    assert inspect.getcoroutinestate(made[0]) == "CORO_CLOSED"

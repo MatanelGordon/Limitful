@@ -1,5 +1,6 @@
 """The values a policy reads and returns, the policy protocol, and `adaptive_policy`."""
 
+import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -77,6 +78,22 @@ class AdaptiveCapacityPolicy(Protocol[S]):
         ...
 
 
+def is_async(function: object) -> bool:
+    """Whether calling `function` would only make a coroutine."""
+    # The type's `__call__` covers an object whose `__call__` is async.
+    return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(
+        type(function).__call__
+    )
+
+
+def discard_coroutine(value: object) -> bool:
+    """Close a coroutine that user code handed back, so nothing is left unawaited."""
+    if not inspect.iscoroutine(value):
+        return False
+    value.close()
+    return True
+
+
 def nominal_warnings(nominal: int | None, ceiling: int) -> tuple[str, ...]:
     """The warning every shipped policy gives when nominal leaves no room to overclock."""
     if nominal is None or nominal < ceiling:
@@ -118,6 +135,8 @@ def adaptive_policy(
     """Build a policy from a pure function; `nominal=None` starts at the ceiling."""
     if not callable(fn):
         raise TypeError(f"fn must be a (state, sample) function, got {type(fn).__name__}")
+    if is_async(fn):
+        raise TypeError("fn must be a plain function, not an async one")
     if nominal is not None:
         require_int(nominal, "nominal", minimum=1)
     duration_seconds(evaluate_every, "evaluate_every")

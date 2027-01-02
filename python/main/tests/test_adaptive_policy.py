@@ -115,3 +115,12 @@ def test_a_function_policy_is_a_value() -> None:
 
     assert policy == adaptive_policy(keep, initial=None, nominal=3)
     assert replace(SAMPLE) == SAMPLE
+
+
+async def _async_keep(state: None, sample: AdaptiveSample) -> tuple[None, CapacityProposal]:
+    return None, Keep("steady")
+
+
+def test_an_async_function_is_refused_at_construction() -> None:
+    with pytest.raises(TypeError, match="fn must be a plain function, not an async one"):
+        adaptive_policy(_async_keep, initial=None)  # type: ignore[arg-type]  # the bad value under test
