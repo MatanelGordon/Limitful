@@ -1,8 +1,8 @@
 # Test a gate without sleeping
 
 Run application code against the public interface. The examples here are
-behavioral tests; the [DX harness](_dx-harness/README.md)
-only compiles examples against signatures. It cannot establish scheduling behavior.
+tests that you can copy: the [documentation harness](_dx-harness/README.md) runs them
+against the library.
 
 ## Cancel the middle job and prove the space is reusable
 

@@ -68,7 +68,8 @@ event arrives. When every event matters, use
 `WithObserver(func(Event))`: it calls synchronously outside locks, including
 at startup, and never drops. It may run concurrently, so synchronize mutable state.
 An observer's panic is contained and reported to the subscriptions as `Failed`;
-without a subscription nobody hears of it. Neither mechanism promises a global order.
+without a subscription nobody hears of it. In a test, report from an observer
+with `t.Error`, never `t.Fatal`, which would end the goroutine of a job. Neither mechanism promises a global order.
 Neither replaces the caller result except for [deferred retry](retry-decorator.md).
 
 ## Raw fields and slog
@@ -79,7 +80,8 @@ Neither replaces the caller result except for [deferred retry](retry-decorator.m
 applicable. Every submission emits exactly one `ItemComplete`, a refusal
 included, with a nil error for success. Only a nil context or function is
 refused without an event. `RetryFinished` carries `Attempts`.
-`CallCoalesced` reports a call that [joined another's job](controller.md#share-one-job-between-identical-calls).
+`CallCoalesced` reports a call that [joined another's job](controller.md#share-one-job-between-identical-calls);
+it can arrive after that job's `ItemComplete`.
 Worker counts, compensation, capacity and health events are listed on the
 owning pages. `ControllerID` is generated per owner; `TaskName` is the
 [`Named`](controller.md#name-an-operation) operation, empty for unnamed jobs,
@@ -116,6 +118,10 @@ for the gauges `limitful_in_flight`, `limitful_queued`, `limitful_waiting` and
 Every queue owner's snapshot embeds `QueueSnapshot`, so the same constructor serves rate,
 throughput, grouped, dynamic and both accumulators: pass a function that
 reads it. Keep the collector to unregister at shutdown.
+
+If the function panics, the scrape fails, and by default `promhttp` then serves no
+metrics at all. Set `promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError}`
+to keep serving the others.
 
 ```go
 package examples
@@ -178,17 +184,19 @@ func serveMetrics(reg prometheus.Registerer, c *limitful.RateController, serve f
 ## OpenTelemetry: inject providers
 
 The `go/opentelemetry` module accepts caller-owned providers.
-`NewObserver` creates metrics and targeted spans, not a global SDK. The
-adapter's `Observe` consumes events. `Do` below is its context-aware
-admission helper: it records the wait, passes the original trace parent into
-work, and never makes application spans children of a wait span.
+`NewObserver` records into them and never touches the global ones. Its three
+parts are independent:
+
+- `Observe` counts outcomes. Pass it to `WithObserver`.
+- `ObserveQueue` exports the current depth of a queue. Register each queue once.
+- `Do` is the controller's `Do` with a span for the wait. Spans that your function
+  starts are children of your own span, never of the wait.
 
 ```go
 package examples
 
 import (
 	"context"
-	"errors"
 
 	"github.com/MatanelGordon/Limitful/go"
 	lfotel "github.com/MatanelGordon/Limitful/go/opentelemetry"
@@ -196,26 +204,43 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func traceOrder(ctx context.Context, meters metric.MeterProvider, traces trace.TracerProvider, save func(context.Context) error) (err error) {
-	o, err := lfotel.NewObserver(meters, traces, "checkout")
+type orders struct {
+	gate      *limitful.RateController
+	telemetry *lfotel.Observer
+}
+
+func newOrders(meters metric.MeterProvider, traces trace.TracerProvider) (*orders, error) {
+	telemetry, err := lfotel.NewObserver(meters, traces, "orders")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { err = errors.Join(err, o.Close()) }()
-	c, err := limitful.NewRateController(8, limitful.WithMaxQueued(100), limitful.WithObserver(o.Observe))
+	gate, err := limitful.NewRateController(8, limitful.WithMaxQueued(100), limitful.WithObserver(telemetry.Observe))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer c.Close(limitful.Drain)
-	return o.Do(ctx, c, save)
+	queue := func() limitful.QueueSnapshot { return gate.Snapshot().QueueSnapshot }
+	if err := telemetry.ObserveQueue(queue); err != nil {
+		return nil, err
+	}
+	return &orders{gate, telemetry}, nil
+}
+
+func (o *orders) save(ctx context.Context, write func(context.Context) error) error {
+	return o.telemetry.Do(ctx, o.gate, write)
+}
+
+func (o *orders) close() error {
+	o.gate.Close(limitful.Drain)
+	return o.telemetry.Close()
 }
 ```
 
-In a service construct both resources once and share them. The caller supplies
-exporters, sampling and attribute filtering. At shutdown close the
+Create both once per service and share them. You supply exporters, sampling and
+attribute filtering. At shutdown close the
 **controllers, then the observer, then the providers**: each still records what
-the one before it reports. `Observer.Close` flushes the providers for at most
-ten seconds and leaves them running.
+the one before it reports. `Observer.Close` stops recording. It does not flush or
+shut down the providers, which may serve the rest of your application: do that
+yourself, last.
 
 | Name | Kind | Recorded by | Attributes besides `component` |
 | --- | --- | --- | --- |
@@ -223,6 +248,7 @@ ten seconds and leaves them running.
 | `limitful.jobs.rejected` | counter | `Observe` | `reason`, `task_name` |
 | `limitful.job` | histogram, seconds | `Observe` | `task_name` |
 | `limitful.queue_wait` | histogram, seconds | `Do` | none |
+| `limitful.in_flight`, `limitful.queued`, `limitful.waiting`, `limitful.queued_cost` | up-down counters, read at each collection | `ObserveQueue` | none |
 | `limitful.queue_wait` | span | `Do` | `outcome` and `reason`, if the job never started |
 
 `component` is the name given to `NewObserver`. `outcome` is `succeeded`,
@@ -231,6 +257,7 @@ ten seconds and leaves them running.
 `task_name` is absent for unnamed jobs. Job IDs, groups and error texts are
 never attributes.
 
-The module has no gauges and no batch or backoff spans. Read current depth with
-the Prometheus collector, or from `Snapshot()` in a gauge of your own. Removing
-the adapter changes telemetry only. See [GO-010](decisions.md#go-010-how-do-events-reach-go-consumers).
+Every job submitted through `Do` gets a span, also one that starts at once. To drop
+them, give `NewObserver` the tracer provider of `go.opentelemetry.io/otel/trace/noop`,
+or let your sampler refuse the name. Queues that share a `component` add up in one
+series. There are no spans for batches or backoff. Removing the adapter changes telemetry only. See [GO-010](decisions.md#go-010-how-do-events-reach-go-consumers).

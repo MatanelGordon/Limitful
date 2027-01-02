@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/MatanelGordon/Limitful/go"
 	"google.golang.org/grpc"
@@ -115,6 +116,63 @@ func TestClientCancellation(t *testing.T) {
 	if err := check(ctx, c, "slow"); status.Code(err) != codes.Canceled {
 		t.Errorf("got %v", err)
 	}
+}
+
+// A refusal by Limitful gets a code and a fixed text, also when it comes from a
+// gate inside the handler.
+func TestRefusalsHideTheirText(t *testing.T) {
+	refused := func(kind, cause error) error { return &limitful.Error{Kind: kind, JobID: "job-42", Cause: cause} }
+	secret := errors.New("secret")
+	for _, test := range []struct {
+		err  error
+		want codes.Code
+	}{
+		{refused(limitful.ErrQueueFull, nil), codes.ResourceExhausted},
+		{&limitful.TaskError{Err: refused(limitful.ErrWaitingRoomFull, nil)}, codes.ResourceExhausted},
+		{refused(limitful.ErrGroupCapacityReached, nil), codes.ResourceExhausted},
+		{refused(limitful.ErrClosed, nil), codes.Unavailable},
+		{refused(limitful.ErrCancelled, limitful.ErrClosed), codes.Unavailable},
+		{refused(limitful.ErrCancelled, context.DeadlineExceeded), codes.DeadlineExceeded},
+		{refused(limitful.ErrCancelled, context.Canceled), codes.Canceled},
+		// The cause is the handler's own error here, not the reason.
+		{refused(limitful.ErrTimedOut, errors.Join(secret, limitful.ErrClosed)), codes.DeadlineExceeded},
+		{refused(limitful.ErrContractViolation, secret), codes.Internal},
+		{refused(limitful.ErrUnmatchedGroup, nil), codes.Internal},
+	} {
+		got := rpcError(test.err)
+		if status.Code(got) != test.want || strings.Contains(got.Error(), "secret") || strings.Contains(got.Error(), "job-42") {
+			t.Errorf("%v became %v, want %v", test.err, got, test.want)
+		}
+	}
+}
+
+func TestUnaryServerWaitsForItsHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := limitful.NewRateController(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close(limitful.Drain)
+		ctx, disconnect := context.WithCancel(t.Context())
+		release, returned := make(chan struct{}), make(chan error, 1)
+		go func() {
+			_, err := server(c)(ctx, nil, nil, func(context.Context, any) (any, error) {
+				<-release
+				return nil, nil
+			})
+			returned <- err
+		}()
+		synctest.Wait()
+		disconnect()
+		synctest.Wait()
+		if len(returned) != 0 {
+			t.Error("the interceptor returned while its handler was running")
+		}
+		close(release)
+		if err := <-returned; status.Code(err) != codes.Canceled {
+			t.Errorf("got %v", err)
+		}
+	})
 }
 
 func TestStreamHandlerEndsWithTheGate(t *testing.T) {
