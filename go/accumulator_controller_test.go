@@ -348,3 +348,33 @@ func TestCompensationWhenOnlyTheControllerFails(t *testing.T) {
 		}
 	})
 }
+
+// A controller that calls the function twice at the same time gets the one
+// result for both calls, and not before it is there.
+func TestControllerThatCallsTwiceAtOnce(t *testing.T) {
+	down := errors.New("database is down")
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		second := make(chan error, 1)
+		c := controllerFunc(func(ctx context.Context, fn func(context.Context) error) error {
+			go func() {
+				synctest.Wait()
+				second <- fn(ctx)
+			}()
+			return fn(ctx)
+		})
+		a := build(t, d.batch, 1, time.Minute, hooks{}, limitful.WithController(c))
+		receipts := enqueue(t, a, 1)
+		pass(time.Second)
+		if len(second) != 0 {
+			t.Errorf("the second call returned %v while the batch ran", <-second)
+		}
+		d.call(t, 0).answer(nil, down)
+		if err := <-second; err != down {
+			t.Errorf("the second call returned %v", err)
+		}
+		wantFailures(t, down, receipts...)
+		d.wantBatches(t, []int{1})
+		a.Close(limitful.Drain)
+	})
+}

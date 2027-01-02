@@ -124,7 +124,7 @@ func (b *batcher[I, O]) run(x *itemBatch[I, O]) {
 func (b *batcher[I, O]) runAdmitted(work context.Context, x *itemBatch[I, O]) (err error) {
 	var fx batchEffects[I, O]
 	b.mu.Lock()
-	first := !x.began && !x.ended
+	first := !x.began // after the end, no item is left to keep
 	if first {
 		now := b.config.clock.Now()
 		kept := make([]*batchItem[I, O], 0, x.open)

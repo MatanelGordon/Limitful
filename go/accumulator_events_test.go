@@ -327,3 +327,28 @@ func TestContractViolationsExplainThemselves(t *testing.T) {
 		}
 	})
 }
+
+// OB-001: what an observer hears comes before its effect: the full batch before
+// its function is called, and an outcome before any caller of the batch has it.
+func TestEventsComeBeforeTheirEffects(t *testing.T) {
+	forBoth(t, func(t *testing.T, build builder) {
+		var d desk
+		heard := make(chan struct{})
+		a := build(t, d.batch, 2, time.Minute, hooks{}, limitful.WithObserver(func(e limitful.Event) {
+			switch e.Kind {
+			case limitful.MaxBatch:
+				d.wantBatches(t) // once nothing moves any more
+			case limitful.ItemComplete:
+				<-heard
+			}
+		}))
+		defer a.Close(limitful.Drain)
+		receipts := enqueue(t, a, 1, 2)
+		d.call(t, 0).succeed()
+		wantOpen(t, receipts...)
+		heard <- struct{}{}
+		wantOpen(t, receipts...)
+		close(heard)
+		wantValues(t, receipts, 10, 20)
+	})
+}
