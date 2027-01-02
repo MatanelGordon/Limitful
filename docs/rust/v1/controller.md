@@ -637,8 +637,8 @@ pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Opt
 ([D-114](../../decisions.md#d-114-estimatedstartat-is-best-effort-and-may-be-absent)).
 It returns `None` when:
 
-- the options are invalid, the queue is full under `Overflow::Reject`, or the
-  controller is closing or closed;
+- the controller refuses the `cost`, the queue is full under
+  `Overflow::Reject`, or the controller is closing or closed;
 - a `RateController` has no free slot, or has jobs queued: a slot frees when
   work ends, which nobody can compute. With a free slot and an empty queue it
   answers `Computed` with a zero wait;
