@@ -1,0 +1,241 @@
+//! `AsyncAccumulator` with other utilities: an injected controller that gates
+//! each batch, and `Retry` around `submit`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod accumulator_support;
+
+use std::time::Duration;
+
+use accumulator_support::{
+    Acc, Boom, Bound, Events, Log, MS, Probe, all, doubled, hand_over, hold, record,
+    signals::{self, Comps, compensating},
+};
+use futures::poll;
+use limitful::{
+    AccumulatorEvent, AsyncAccumulator, Batch, BatchReason, CancelStage, Error, RateController,
+    RejectReason, Retry, Shutdown, ThroughputController, ThroughputStrategy, TimeoutStage,
+    accumulator::CompensationReason,
+};
+use tokio::time::Instant;
+
+const LONG: Duration = Duration::from_secs(60);
+
+fn timed_out(stage: TimeoutStage) -> Result<u32, Error<Boom>> {
+    Err(Error::TimedOut { stage })
+}
+
+fn cancelled(stage: CancelStage) -> Result<u32, Error<Boom>> {
+    Err(Error::Cancelled { stage })
+}
+
+// AA-021: an injected rate controller gates each batch
+#[tokio::test(start_paused = true)]
+async fn a_rate_controller_gates_each_batch() {
+    signals::a_controller_gates_each_batch(Bound::Size).await;
+}
+
+// AA-021: an injected throughput controller spaces the batches, one credit each
+#[tokio::test(start_paused = true)]
+async fn a_throughput_controller_spaces_the_batches() {
+    let pace =
+        ThroughputController::builder(1, Duration::from_secs(1), ThroughputStrategy::FixedWindow)
+            .build()
+            .unwrap();
+    let starts = Log::default();
+    let origin = Instant::now();
+    let sink = starts.clone();
+    let acc: Acc = AsyncAccumulator::builder(move |batch: Batch<u32>| {
+        sink.push(origin.elapsed());
+        async move { Ok(batch.iter().map(|n| Ok(n * 2)).collect()) }
+    })
+    .max_batch_size(1)
+    .accumulation_interval(LONG)
+    .max_concurrent_batches(2)
+    .controller(pace)
+    .build()
+    .unwrap();
+    assert_eq!(all(hand_over(&acc, [1, 2]).await).await, doubled([1, 2]));
+    assert_eq!(starts.all(), [Duration::ZERO, Duration::from_secs(1)]);
+}
+
+// AA-032: a flush closes the batch, and the controller still decides when it runs
+#[tokio::test(start_paused = true)]
+async fn flush_does_not_bypass_the_controller() {
+    let limit = RateController::builder(1).build().unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(10)
+        .accumulation_interval(LONG)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let events = record(&acc);
+    let held = hold(&limit).await;
+    let pending = hand_over(&acc, [1, 2]).await;
+    let mut flushed = Box::pin(acc.flush());
+    assert!(poll!(flushed.as_mut()).is_pending());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(poll!(flushed.as_mut()).is_pending());
+    assert_eq!(probe.seen.all().len(), 0);
+    held.finish(()).await;
+    flushed.await;
+    assert_eq!(all(pending).await, doubled([1, 2]));
+    assert_eq!(events.started(), [(2, BatchReason::Flush)]);
+}
+
+// AA-019, D-180: cancel-pending does not wait for a controller that still holds a batch back
+#[tokio::test(start_paused = true)]
+async fn cancel_pending_does_not_wait_for_the_controller() {
+    let limit = RateController::builder(1).build().unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(2)
+        .accumulation_interval(LONG)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let pending = hand_over(&acc, [1, 2, 3]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        limit.snapshot().queued,
+        1,
+        "the batch waits for the controller"
+    );
+
+    acc.close(Shutdown::CancelPending);
+    let outcomes = all(pending).await;
+    assert!(
+        outcomes
+            .iter()
+            .all(|each| *each == cancelled(CancelStage::Queued))
+    );
+    acc.closed().await;
+    assert_eq!(
+        limit.snapshot().queued,
+        0,
+        "the accumulator took its job back"
+    );
+    assert_eq!(probe.seen.all().len(), 0);
+    held.finish(()).await;
+}
+
+// D-180: a controller that refuses the batch fails that batch's items with its refusal
+#[tokio::test(start_paused = true)]
+async fn a_refusing_controller_fails_the_batch_items() {
+    let closed = RateController::builder(1).build().unwrap();
+    closed.close(Shutdown::Drain);
+    let full = RateController::builder(1).max_queued(0).build().unwrap();
+    let held = hold(&full).await;
+    for (limit, refusal, reason) in [
+        (closed, Error::Closed, RejectReason::Closed),
+        (full, Error::QueueFull, RejectReason::QueueFull),
+    ] {
+        let probe = Probe::open();
+        let acc = probe
+            .builder()
+            .max_batch_size(2)
+            .accumulation_interval(LONG)
+            .controller(limit)
+            .build()
+            .unwrap();
+        let events = record(&acc);
+        let outcomes = all(hand_over(&acc, [1, 2]).await).await;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|each| each.as_ref() == Err(&refusal)));
+        assert!(probe.seen.all().is_empty(), "the batch function never ran");
+        let rejected = |event: &AccumulatorEvent| matches!(event, AccumulatorEvent::ItemRejected { reason: why, .. } if *why == reason);
+        assert_eq!(events.all().iter().filter(|each| rejected(each)).count(), 2);
+        assert_eq!(acc.snapshot().in_flight_batches, 0);
+        acc.close(Shutdown::Drain);
+        acc.closed().await;
+    }
+    held.finish(()).await;
+}
+
+// D-187, D-248: a controller that stops a running batch answers every caller of that batch
+#[tokio::test(start_paused = true)]
+async fn a_controller_that_stops_a_running_batch_answers_every_caller() {
+    let stopped = |limit: RateController, stop: fn(&RateController)| async move {
+        let probe = Probe::gated();
+        let comps = Comps::default();
+        let acc = compensating(probe.builder().max_batch_size(2), &comps)
+            .accumulation_interval(LONG)
+            .controller(limit.clone())
+            .build()
+            .unwrap();
+        let events = record(&acc);
+        let pending = hand_over(&acc, [1, 2]).await;
+        probe.entered().await;
+        stop(&limit);
+        let outcomes = all(pending).await;
+        assert!(
+            probe.returned.all().is_empty(),
+            "the function did not return"
+        );
+        assert_eq!(probe.meter.current(), 0, "its future is gone");
+        let failed = events
+            .all()
+            .into_iter()
+            .any(|event| matches!(event, AccumulatorEvent::BatchFinished { ok, .. } if !ok));
+        assert!(failed);
+        assert_eq!(events.terminal(), 2);
+        acc.close(Shutdown::Drain);
+        acc.closed().await;
+        assert_eq!(acc.snapshot().in_flight_batches, 0);
+        (outcomes, comps.all())
+    };
+    let limit = RateController::builder(1).build().unwrap();
+    let (outcomes, comps) = stopped(limit, |limit| limit.close(Shutdown::CancelPending)).await;
+    assert_eq!(
+        outcomes,
+        [
+            cancelled(CancelStage::Executing),
+            cancelled(CancelStage::Executing)
+        ]
+    );
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].0, CompensationReason::InstanceCancelled);
+    let inputs: Vec<_> = comps[0]
+        .1
+        .iter()
+        .map(|each| (each.1, each.2.as_str()))
+        .collect();
+    assert_eq!(inputs, [(1, "no result"), (2, "no result")]);
+
+    let limit = RateController::builder(1)
+        .execution_timeout(50 * MS)
+        .build()
+        .unwrap();
+    let (outcomes, comps) = stopped(limit, |_| {}).await;
+    assert_eq!(
+        outcomes,
+        [
+            timed_out(TimeoutStage::Execution),
+            timed_out(TimeoutStage::Execution)
+        ]
+    );
+    assert_eq!(comps[0].0, CompensationReason::BatchTimedOut);
+}
+
+// D-250: retrying `submit` hands the item over again, so each attempt joins a new batch
+#[tokio::test(start_paused = true)]
+async fn a_retried_submit_joins_a_new_batch() {
+    let calls = Log::default();
+    let sink = calls.clone();
+    let acc: Acc = AsyncAccumulator::builder(move |batch: Batch<u32>| {
+        sink.push(batch.to_vec());
+        let flaky = sink.all().len() == 1;
+        let answer = move |n: &u32| if flaky { Err(Boom("flaky")) } else { Ok(n * 2) };
+        async move { Ok(batch.iter().map(answer).collect()) }
+    })
+    .max_batch_size(1)
+    .accumulation_interval(MS)
+    .build()
+    .unwrap();
+    let retry = Retry::with_delay(10 * MS);
+    assert_eq!(retry.run(|| acc.submit(5)).await, Ok(10));
+    assert_eq!(calls.all(), [vec![5], vec![5]]);
+}

@@ -20,6 +20,11 @@ pub enum ThroughputStrategy {
     /// the controller's creation. Up to twice the limit can start around a boundary.
     FixedWindow,
     /// At most `limit` credits in **any** span of one period.
+    ///
+    /// Up to 4,096 distinct start moments per period are remembered exactly. A
+    /// busier window remembers each further start up to `per / 4096` late, so a
+    /// later job may wait that much longer than the exact rule asks. No job ever
+    /// starts early.
     SlidingWindow,
     /// Credits arrive steadily at `limit` per period and are stored up to
     /// `capacity`, which is the largest burst.
@@ -57,6 +62,12 @@ pub enum Pacing {
     #[default]
     Burst,
     /// A job of cost `c` keeps the next one away for `c × per / limit`.
+    ///
+    /// The gap counts from the moment the job really started, and it ends when
+    /// the clock's timer fires, which tokio rounds up to a whole millisecond. So
+    /// a gap that is not a whole number of milliseconds becomes the next one, and
+    /// no more than one job starts per millisecond: 600 per second runs at 500,
+    /// and nothing runs faster than 1,000. Use `Burst` for higher rates.
     Smooth,
 }
 
@@ -192,7 +203,7 @@ pub struct ThroughputUpdate {
     expected_generation: Option<u64>,
     max_queued: Option<usize>,
     pacing: Option<Pacing>,
-    minimum_start_spacing: Option<Duration>,
+    minimum_start_spacing: Option<Setting<Duration>>,
     quota: Option<QuotaChange>,
 }
 
@@ -239,10 +250,20 @@ impl ThroughputUpdate {
         self
     }
 
-    /// Changes the minimum start spacing. Zero removes it.
+    /// Changes the minimum start spacing. Zero is an error, as on the builder:
+    /// [`without_minimum_start_spacing`](Self::without_minimum_start_spacing)
+    /// removes it.
     #[must_use]
     pub fn minimum_start_spacing(mut self, spacing: Duration) -> Self {
-        self.minimum_start_spacing = Some(spacing);
+        self.minimum_start_spacing = Some(Setting::To(spacing));
+        self
+    }
+
+    /// Removes the minimum start spacing. The next start still keeps the old
+    /// distance from the last one.
+    #[must_use]
+    pub fn without_minimum_start_spacing(mut self) -> Self {
+        self.minimum_start_spacing = Some(Setting::Remove);
         self
     }
 
@@ -263,12 +284,13 @@ impl ThroughputUpdate {
     }
 }
 
-/// What an update does to the quota.
+/// What an update does to a setting that may be absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QuotaChange {
-    To(Quota),
+pub(crate) enum Setting<T> {
+    To(T),
     Remove,
 }
+pub(crate) type QuotaChange = Setting<Quota>;
 
 /// Why [`update`](ThroughputController::update) changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,7 +412,9 @@ macro_rules! credit_methods {
         }
 
         /// The shortest time between two starts, whatever they cost. Not set by
-        /// default.
+        /// default. Like [`Pacing::Smooth`]($crate::Pacing::Smooth), the gap
+        /// ends when the clock's timer fires, which tokio rounds up to a whole
+        /// millisecond.
         pub fn minimum_start_spacing(mut self, spacing: ::std::time::Duration) -> Self {
             self.credits.minimum_start_spacing = Some(spacing);
             self
@@ -404,6 +428,8 @@ macro_rules! credit_methods {
     };
 }
 
+pub(crate) use credit_methods;
+
 /// Limits how many credits' worth of work **starts** per period.
 ///
 /// A job spends its cost (`1` unless [`JobOptions::cost`] says otherwise) the
@@ -411,6 +437,13 @@ macro_rules! credit_methods {
 /// inside a [`RateController`](crate::RateController) to bound that too.
 ///
 /// A job that is too expensive right now holds back the cheaper ones behind it.
+///
+/// A start is counted at the moment the controller grants it. The work of
+/// [`run`](Self::run) begins when its future is next polled, so a caller that
+/// does not poll for a while (a `buffer_unordered` stream whose consumer is busy
+/// between items) lets jobs that were granted one by one begin together. When
+/// the limit must hold at the moment the work begins, use
+/// [`spawn`](Self::spawn), or drive the stream from a task of its own.
 ///
 /// Clones are handles to the same controller. It needs a tokio runtime with time
 /// enabled.
@@ -457,14 +490,23 @@ impl ThroughputController {
     ///
     /// No job starts earlier than both the old and the new rules allow. A fixed
     /// window finishes first. A sliding window enforces the old limit too for one
-    /// more old period. A token bucket keeps its credits. A change of strategy
-    /// waits for the end of the fixed window, or else for one old period, and
-    /// counts the starts the old strategy still remembers.
+    /// more old period, and a longer period assumes that the limits so far were
+    /// used in full where the old window has forgotten its starts. A token bucket
+    /// keeps its credits. A change of strategy waits for the end of the fixed
+    /// window, or else until every sliding limit still enforced has run out, and
+    /// counts the starts the old strategy still remembers. Sending the same
+    /// change again does not put that moment off.
+    ///
+    /// The generation counts accepted updates, so it goes up at once. The
+    /// snapshot's `limit`, `per` and `strategy` are the rule in force, which is
+    /// the old one until a staged change lands.
     ///
     /// # Errors
     ///
-    /// Every error leaves the configuration as it was. An update that would make a
-    /// queued job too expensive to ever start is [`UpdateError::Invalid`].
+    /// Every error leaves the configuration as it was. [`UpdateError::Invalid`]
+    /// names the option at fault. That includes an update after which a queued
+    /// job could no longer start by waiting: it costs more than the new limit,
+    /// bucket or quota ever holds, or more than a [`Quota::Reset`] resets to.
     ///
     /// # Cancel safety
     ///
@@ -474,6 +516,9 @@ impl ThroughputController {
     #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn update(&self, update: ThroughputUpdate) -> Result<u64, UpdateError> {
         check_rule(update.rule)?;
+        if let Some(Setting::To(spacing)) = update.minimum_start_spacing {
+            positive("minimum_start_spacing", Some(spacing))?;
+        }
         if let Some(QuotaChange::To(quota)) = update.quota {
             quota.check()?;
         }
@@ -498,11 +543,12 @@ impl ThroughputController {
                 quota: update.quota,
             };
             next.update(&change, parts.now);
-            if let Some(cost) = parts.largest_queued.filter(|&cost| cost > next.max_cost()) {
-                return Err(UpdateError::Invalid {
-                    option: "limit",
-                    reason: format!("a queued job costs {cost} and could never start"),
-                });
+            let stranded = parts.largest_queued.and_then(|cost| credits.strands(&next, cost));
+            if let Some((cost, option, most)) = stranded {
+                let reason = format!(
+                    "a queued job costs {cost} and could no longer start by waiting: at most {most} credits would ever be available at once"
+                );
+                return Err(UpdateError::Invalid { option, reason });
             }
             let to_generation = next.generation;
             *credits = next;
@@ -725,7 +771,8 @@ impl fmt::Debug for ThroughputBuilder {
 pub struct ThroughputSnapshot {
     /// The lifecycle state.
     pub state: ControllerState,
-    /// Credits per period. After an update, the value in force now.
+    /// Credits per period. After an update, the value in force now: a staged
+    /// change shows when it lands.
     pub limit: u32,
     /// The period.
     pub per: Duration,
@@ -744,7 +791,8 @@ pub struct ThroughputSnapshot {
     pub queued: usize,
     /// Callers waiting for room in the queue.
     pub waiting_for_queue: usize,
-    /// Goes up by one with every update. The first is `1`.
+    /// Goes up by one with every accepted update, at once, also when the new rule
+    /// is staged for later. The first is `1`.
     pub generation: u64,
     /// Counts since creation.
     pub totals: Totals,

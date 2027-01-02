@@ -338,16 +338,19 @@ impl SettingsService {
   that caller its cancelled outcome. When the last caller leaves, the job is
   cancelled: removed if queued, its work future dropped if running
   ([D-248](../../decisions.md#d-248-running-work-gets-a-graceful-shutdown-period-before-it-is-stopped)).
-- **Nothing is cached.** Once the outcome is delivered, the next call with the
-  key starts a new job. A panic in the job is raised again in every attached
-  caller.
+- **Nothing is cached.** Once the work has ended, the next call with the key
+  starts a new job, even a call made by a listener that hears `JobFinished`. A
+  panic in the job is raised again in every attached caller.
 - **Each caller keeps its own `deadline`, `id` and `cancellation`**, the first
   caller included ([D-252](../../decisions.md#d-252-a-caller-joining-a-shared-job-keeps-its-own-start-deadline-id-and-cancellation)).
   A caller whose deadline passes before the job starts leaves with
   `TimedOut { stage: QueueWait }`, or `DeadlineUnreachable` when that is
   provable at submission. The job stays for the others; when the last caller
   leaves, the job is cancelled. A job that has already started meets every
-  joining caller's deadline.
+  joining caller's deadline, even one that is already past.
+- **A token that has already fired** gives `Cancelled { stage: PreAdmission }`
+  and one `JobFinished` event under the caller's id, as for a plain call. The
+  caller never attaches.
 - **`priority` and `cost` are rejected** with `Error::InvalidJobOptions`: one
   job cannot have two of either.
 - **Deduplication or coalescing, not both.** `deduplicate_by` returns a wrapper
@@ -414,6 +417,7 @@ work has ended. An `execution_timeout` stops work the same way
 
 | Stage | `JobOptions::cancellation(token)` with `run` | Same token with `spawn`, or `JobHandle::cancel()` | Dropping the `run` future |
 | --- | --- | --- | --- |
+| Not submitted yet (the token fired before the first poll of `run`, or before `spawn` was called) | `Cancelled { stage: PreAdmission }`, never enters | Same | Nothing was submitted |
 | Waiting for queue room | `Cancelled { stage: PreAdmission }`, never enters | Same | Removed, never enters |
 | Queued | Removed, never runs; `Cancelled { stage: Queued }` | Same | Removed, never runs |
 | Executing | Work future dropped; `Cancelled { stage: Executing }` at once; slot released | Same | Work future dropped; slot released |
@@ -533,7 +537,7 @@ impl Crm {
 | `TimedOut { stage: PreAdmission }` | Waited for queue room too long | No | `false` | Yes, after backoff |
 | `TimedOut { stage: QueueWait }` | Queued too long, or the deadline passed before launch | No | `false` | Yes, after backoff |
 | `TimedOut { stage: Execution }` | Ran past `execution_timeout`; no longer polled | **Yes** — outcome unknown | `false` | Only if the work is idempotent |
-| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch, or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
+| `Cancelled { stage: PreAdmission \| Queued }` | Your token fired before launch: `PreAdmission` if the job had not entered the queue (the token had already fired at submission, or the caller was waiting for room), `Queued` if it had. Or shutdown cancelled the queued job (shutdown gives `Queued` only: callers still waiting for room get `Closed`) | No | `false` | No: cancellation is terminal (INV-5) |
 | `Cancelled { stage: Executing }` | Your token fired, `JobHandle::cancel()` was called, or shutdown stopped it while it ran; the work future was dropped | **Yes** — outcome unknown | `false` | No: cancellation is terminal |
 | `BatchFailed { batch_id, error }` | Accumulators only: the whole batch failed; every caller in it gets the same `Arc<E>` | Yes (the batch ran) | `false` | Your call: classify the shared error |
 | `ContractViolation { reason }` | Accumulators only: the batch returned the wrong number of results, or unmatched keys | Yes (the batch ran) | `false` | No: a bug in the batch function |
