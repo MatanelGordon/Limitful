@@ -41,6 +41,13 @@ export class FakeRedis {
     return this.#clock.now() + this.serverOffset;
   }
 
+  /** Loses all data, like `FLUSHALL` or a restart without persistence. */
+  flushAll(): void {
+    this.sets.clear();
+    this.#rates.clear();
+    this.#starts.clear();
+  }
+
   /** Names of the scripts that were called, in order. */
   get names(): string[] {
     return this.calls.map(({ script }) => script.name);
