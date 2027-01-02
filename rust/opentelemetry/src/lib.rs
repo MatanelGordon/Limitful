@@ -21,7 +21,7 @@
 //! let limit = RateController::builder(16)
 //!     .on_event(metrics.listener()) // counters and histograms
 //!     .build()?;
-//! metrics.observe_rate(&limit).detach(); // gauges, read on collection
+//! metrics.observe_rate(&limit).detach(); // gauges, read on collection until `limit` has closed
 //! # Ok(())
 //! # }
 //! ```
@@ -64,6 +64,11 @@
 //!
 //! A view of yours on the SDK's meter provider replaces them.
 //!
+//! The gauges of one set report the sum over the controllers that it observes,
+//! and the three values of one collection come from one reading of them. An
+//! observation holds its controller until it is dropped or the controller has
+//! closed: see [`observe_rate`](ControllerMetrics::observe_rate).
+//!
 //! A value of `outcome` or `reason` newer than this crate is reported as `other`.
 //! A job that was cancelled or timed out before it started is counted in
 //! `limitful.jobs.finished` and adds nothing to `limitful.job`.
@@ -77,6 +82,7 @@ mod labels;
 
 use std::{collections::HashSet, sync::Arc};
 
+use gauges::Observed;
 use limitful::{ControllerEvent, RateController, Subscription};
 use opentelemetry::{
     KeyValue,
@@ -110,11 +116,25 @@ const SECONDS_BOUNDARIES: [f64; 18] = [
 /// clone and every [`listener`](Self::listener) records into the same
 /// instruments.
 ///
-/// One set can serve several controllers. Give each controller its own set, with
-/// its own [`attributes`](Self::attributes), to tell them apart.
+/// One set can serve several controllers: their counters and histograms add up,
+/// and each gauge reports the sum over the controllers that the set
+/// [observes](Self::observe_rate). Give each controller its own set, with its own
+/// [`attributes`](Self::attributes), to tell them apart.
+///
+/// Sets made by separate calls to [`new`](Self::new) with equal attributes are
+/// not added up: the SDK keeps one value for each gauge and attributes, so it
+/// exports the gauges of only one of them. Clone one set instead.
 #[derive(Clone, Debug)]
 pub struct ControllerMetrics {
     meter: Meter,
+    recorder: Recorder,
+    observed: Arc<Observed>,
+}
+
+/// What a listener holds: the instruments fed by events, and what they record.
+/// It holds no controller, so a controller may own its listener.
+#[derive(Clone, Debug)]
+struct Recorder {
     started: Counter<u64>,
     finished: Counter<u64>,
     rejected: Counter<u64>,
@@ -143,18 +163,22 @@ impl ControllerMetrics {
                 .with_boundaries(SECONDS_BOUNDARIES.to_vec())
                 .build()
         };
+        let attributes: Arc<[KeyValue]> = Arc::from([]);
         Self {
             meter: meter.clone(),
-            started: counter("limitful.jobs.started", "Jobs admitted and started"),
-            finished: counter("limitful.jobs.finished", "Jobs that reached their outcome"),
-            rejected: counter("limitful.jobs.rejected", "Jobs refused at admission"),
-            queue_wait: histogram(
-                "limitful.queue_wait",
-                "Time from a job's submission to its start",
-            ),
-            job: histogram("limitful.job", "Running time of work that started"),
-            attributes: Arc::from([]),
-            task_names: Arc::default(),
+            recorder: Recorder {
+                started: counter("limitful.jobs.started", "Jobs admitted and started"),
+                finished: counter("limitful.jobs.finished", "Jobs that reached their outcome"),
+                rejected: counter("limitful.jobs.rejected", "Jobs refused at admission"),
+                queue_wait: histogram(
+                    "limitful.queue_wait",
+                    "Time from a job's submission to its start",
+                ),
+                job: histogram("limitful.job", "Running time of work that started"),
+                attributes: Arc::clone(&attributes),
+                task_names: Arc::default(),
+            },
+            observed: Arc::new(Observed::new(attributes)),
         }
     }
 
@@ -163,9 +187,15 @@ impl ControllerMetrics {
     /// `component = "payments"`.
     ///
     /// Keep them bounded: never a job id, a tenant or another open-ended value.
+    ///
+    /// The result is a set of its own for the gauges: controllers
+    /// [observed](Self::observe_rate) through it are added up with each other,
+    /// and not with those observed before this call.
     #[must_use]
     pub fn attributes(mut self, attributes: impl IntoIterator<Item = KeyValue>) -> Self {
-        self.attributes = attributes.into_iter().collect();
+        let attributes: Arc<[KeyValue]> = attributes.into_iter().collect();
+        self.recorder.attributes = Arc::clone(&attributes);
+        self.observed = Arc::new(Observed::new(attributes));
         self
     }
 
@@ -177,7 +207,7 @@ impl ControllerMetrics {
     /// attribute.
     #[must_use]
     pub fn allow_task_names<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
-        self.task_names = Arc::new(names.into_iter().map(Arc::from).collect());
+        self.recorder.task_names = Arc::new(names.into_iter().map(Arc::from).collect());
         self
     }
 
@@ -188,25 +218,43 @@ impl ControllerMetrics {
     /// instruments, the attributes and the allow-list as they are now; later
     /// changes to this set do not reach it.
     pub fn listener(&self) -> impl Fn(&ControllerEvent) + Send + Sync + 'static + use<> {
-        let metrics = self.clone();
-        move |event| metrics.record(event)
+        let recorder = self.recorder.clone();
+        move |event| recorder.record(event)
     }
 
-    /// Registers the gauges `limitful.in_flight`, `limitful.queued` and
+    /// Adds `limit` to the gauges `limitful.in_flight`, `limitful.queued` and
     /// `limitful.effective_concurrency`, which read `limit.snapshot()` each time
     /// the SDK collects. They carry this set's [`attributes`](Self::attributes).
     ///
-    /// Dropping the returned [`Subscription`] stops them; call
-    /// [`detach`](Subscription::detach) to keep them for the controller's
-    /// lifetime. They also stop once the controller has closed.
+    /// Each gauge reports the sum over every controller that this set and its
+    /// clones observe. The three values of one collection come from one reading
+    /// of the controllers. Only when two readers collect at the same moment can
+    /// one of them get values of two readings.
     ///
-    /// Until they stop, the gauges hold a handle to the controller, which keeps it
-    /// alive. OpenTelemetry cannot remove a callback, so a stopped gauge stays
-    /// registered with the SDK and reports nothing.
+    /// # How long a controller is observed
+    ///
+    /// The returned [`Subscription`] owns the observation: dropping it takes the
+    /// controller out of the gauges.
+    ///
+    /// The observation holds a handle to the controller, and a handle keeps a
+    /// controller alive. So dropping your own handles does not end a controller
+    /// that is observed. [`detach`](Subscription::detach) keeps the observation
+    /// until the controller has closed: the first collection after that takes it
+    /// out of the gauges and lets go of it. A detached observation of a
+    /// controller that is never closed is never released, so for a controller
+    /// that you end by dropping it, keep the `Subscription` and drop it too.
+    ///
+    /// OpenTelemetry cannot remove a callback. The three gauges are registered
+    /// once for the set, at its first observation, and stay registered for as
+    /// long as the SDK lives; while the set observes no controller they report
+    /// nothing. Without an SDK nothing collects, and an observation holds
+    /// nothing.
     pub fn observe_rate(&self, limit: &RateController) -> Subscription {
-        gauges::observe(&self.meter, limit.clone(), &self.attributes)
+        self.observed.observe(&self.meter, limit.clone())
     }
+}
 
+impl Recorder {
     fn record(&self, event: &ControllerEvent) {
         match event {
             ControllerEvent::JobStarted {

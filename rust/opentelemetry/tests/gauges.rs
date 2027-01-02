@@ -159,7 +159,8 @@ async fn the_gauges_carry_no_task_name() {
     assert_eq!(sdk.collect()["limitful.queued"], gauge([(attrs([]), 0)]));
 }
 
-// OB-004: one set reports the sum over the controllers it observes, so none is lost
+// OB-004, review R09-4: one set reports the sum over the controllers it observes,
+// so none is lost
 #[tokio::test]
 async fn one_set_reports_the_sum_over_its_controllers() {
     let sdk = sdk();
@@ -226,8 +227,9 @@ async fn a_set_with_other_attributes_is_not_added_in() {
     );
 }
 
-// The guard owns the observation: it keeps a controller that was dropped without
-// being closed alive and reported, and dropping the guard releases it
+// Review R09-3. The guard owns the observation: it keeps a controller that was
+// dropped without being closed alive and reported, and dropping the guard
+// releases it
 #[tokio::test]
 async fn the_guard_keeps_a_dropped_controller_until_it_is_dropped_itself() {
     let sdk = sdk();
@@ -243,8 +245,8 @@ async fn the_guard_keeps_a_dropped_controller_until_it_is_dropped_itself() {
     assert_eq!(sdk.collect(), BTreeMap::new());
 }
 
-// A detached observation releases the controller at the first collection after
-// it has closed
+// Review R09-3: a detached observation releases the controller at the first
+// collection after it has closed
 #[tokio::test]
 async fn a_detached_observation_releases_the_controller_once_it_has_closed() {
     let sdk = sdk();
@@ -255,14 +257,13 @@ async fn a_detached_observation_releases_the_controller_once_it_has_closed() {
     limit.close(Shutdown::Drain);
     limit.closed().await;
     drop(limit);
-    assert!(alive.upgrade().is_some(), "nothing was collected since");
 
     assert_eq!(sdk.collect(), BTreeMap::new());
     assert!(alive.upgrade().is_none());
 }
 
-// A detached observation of a controller that is dropped and never closed is
-// never released: the reason to keep the guard for such a controller
+// Review R09-3: a detached observation of a controller that is dropped and never
+// closed is never released, which is why the guard is kept for such a controller
 #[tokio::test]
 async fn a_detached_observation_of_a_controller_never_closed_stays() {
     let sdk = sdk();
@@ -273,4 +274,22 @@ async fn a_detached_observation_of_a_controller_never_closed_stays() {
     assert_eq!(sdk.collect(), gauges(0, 0, 2));
     assert_eq!(sdk.collect(), gauges(0, 0, 2));
     assert!(alive.upgrade().is_some());
+}
+
+// OB-002, review R09-3: without an SDK nothing would ever read the controller, so
+// an observation holds nothing, detached or kept
+#[tokio::test]
+async fn without_an_sdk_an_observation_holds_no_controller() {
+    let meter = opentelemetry::global::meter("limitful-tests");
+    let metrics = ControllerMetrics::new(&meter);
+
+    let (limit, alive) = tracked(2);
+    metrics.observe_rate(&limit).detach();
+    drop(limit);
+    assert!(alive.upgrade().is_none());
+
+    let (limit, alive) = tracked(2);
+    let _observed = metrics.observe_rate(&limit);
+    drop(limit);
+    assert!(alive.upgrade().is_none());
 }

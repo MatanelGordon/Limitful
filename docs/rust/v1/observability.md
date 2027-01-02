@@ -266,7 +266,7 @@ naming conventions are an [open item](../../subsystems/observability.md#open-ite
 | `limitful_telemetry::metrics::record_rate_snapshot(component, snapshot)` | `(component: &str, snapshot: &RateSnapshot)` | Sets the gauges once; call it on your own schedule |
 | `ControllerMetrics::new(meter)` | `(meter: &opentelemetry::metrics::Meter) -> ControllerMetrics`, then `.attributes(..)`, `.allow_task_names(..)` | Creates the instruments once |
 | `ControllerMetrics::listener()` | `(&self) -> impl Fn(&ControllerEvent) + Send + Sync + 'static` | Records counters and histograms; captures the meter, attributes, and allow-list |
-| `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Registers observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` unregisters them |
+| `ControllerMetrics::observe_rate(limit)` | `(&self, limit: &RateController) -> Subscription` | Adds the controller to observable gauges that read `limit.snapshot()` when the SDK collects; dropping the `Subscription` takes it out again |
 
 Pass any listener to `subscribe` (returns a `Subscription`) or `on_event`.
 
@@ -284,12 +284,27 @@ pub fn instrument(limit: &RateController) {
         .allow_task_names(["charge", "refund"]); // only these wrapper names become attribute values
 
     limit.subscribe(metrics.listener()).detach(); // counters and histograms
-    metrics.observe_rate(limit).detach(); // observable gauges read snapshot() on collection
+    // Observable gauges read snapshot() on collection. Detached, they hold `limit` until it has closed.
+    metrics.observe_rate(limit).detach();
 }
 ```
 
 You configure the OpenTelemetry SDK and exporter; the adapter only records.
 Removing it changes no queue, timer, cancellation, or retry behavior.
+
+- **One set, several controllers.** Counters and histograms add up, and each
+  gauge reports the sum over the controllers the set observes, read once per
+  collection. To tell controllers apart, give each its own set with its own
+  `attributes`. Sets made by separate `ControllerMetrics::new` calls with equal
+  attributes are not added up: clone one set instead.
+- **An observation holds its controller.** `observe_rate` keeps a handle, and a
+  handle keeps a controller alive, so dropping your own handles does not end a
+  controller that is observed. Dropping the `Subscription` ends the
+  observation. A detached observation ends at the first collection after the
+  controller has closed; for a controller that you end by dropping it instead
+  of closing it, keep the `Subscription` and drop it too.
+- **Histograms** record seconds, with bucket boundaries from a millisecond to
+  ten minutes; a view on your meter provider replaces them.
 
 ## Forward events to an async consumer
 

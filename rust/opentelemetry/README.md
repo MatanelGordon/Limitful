@@ -31,7 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_queued(1_000)
         .on_event(metrics.listener()) // counters and histograms
         .build()?;
-    metrics.observe_rate(&limit).detach(); // gauges read snapshot() on collection
+    // Gauges read snapshot() on collection. Detached, they hold `limit` until it has closed.
+    metrics.observe_rate(&limit).detach();
 
     let answer = limit.run(async { Ok::<_, std::io::Error>(42) }).await?;
     assert_eq!(answer, 42);
@@ -55,6 +56,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Every measurement also carries the attributes you give to `attributes(..)`.
 `task_name` is recorded only for the names you allow. Job ids and group keys
 never become attributes.
+
+One set can serve several controllers: the counters and histograms add up, and
+each gauge reports the sum over the controllers the set observes. To tell
+controllers apart, give each its own set with its own attributes.
+
+`observe_rate` holds a handle to the controller, and a handle keeps a controller
+alive. Dropping the returned `Subscription` ends the observation. A detached
+observation ends once the controller has closed; for a controller that you end
+by dropping it instead of closing it, keep the `Subscription` and drop it too.
 
 The two histograms record seconds and ask the SDK for these bucket boundaries,
 in seconds, from a millisecond to ten minutes:
