@@ -122,7 +122,7 @@ async fn cancel_pending_does_not_wait_for_the_controller() {
     held.finish(()).await;
 }
 
-// D-180: a controller that refuses the batch fails that batch's items with its refusal
+// R08-10, D-180: a controller that refuses the batch fails that batch's items with its refusal, also when it is only busy (`QueueFull`); the page says so, and the owner has to confirm it
 #[tokio::test(start_paused = true)]
 async fn a_refusing_controller_fails_the_batch_items() {
     let closed = RateController::builder(1).build().unwrap();
@@ -153,6 +153,30 @@ async fn a_refusing_controller_fails_the_batch_items() {
         acc.closed().await;
     }
     held.finish(()).await;
+}
+
+// R08-10, AA-021: one batch asks the controller at a time, so the batches of one accumulator that are due together do not fill the controller's queue and refuse each other
+#[tokio::test(start_paused = true)]
+async fn batches_that_are_due_together_do_not_refuse_each_other() {
+    let limit = RateController::builder(1).max_queued(1).build().unwrap();
+    let probe = Probe::open();
+    let acc = probe
+        .builder()
+        .max_batch_size(1)
+        .accumulation_interval(LONG)
+        .max_concurrent_batches(3)
+        .controller(limit.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let pending = hand_over(&acc, [1, 2, 3]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let waiting = limit.snapshot();
+    assert_eq!((waiting.in_flight, waiting.queued), (1, 1));
+    assert_eq!(acc.snapshot().queued, 3, "no item has left the queue");
+    held.finish(()).await;
+    assert_eq!(all(pending).await, doubled([1, 2, 3]));
+    assert_eq!(probe.seen.all(), [vec![1], vec![2], vec![3]]);
 }
 
 // D-187, D-248: a controller that stops a running batch answers every caller of that batch

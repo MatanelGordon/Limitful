@@ -154,7 +154,7 @@ pub fn readiness(limit: &RateController) -> bool {
 | `ThroughputSnapshot` | `state`, `limit`, `per`, `strategy`, `credits_available`, `quota_balance: Option<u32>`, `next_eligible_in: Option<Duration>`, `in_flight`, `queued`, `waiting_for_queue`, `generation`, `totals`, `listener_panics` |
 | `DynamicSnapshot` | `state`, `active_groups`, `rate_groups`, `throughput_groups`, `high_water_mark`, `evictions`, `refusals`, `exposure`, `listener_panics` — never a list of keys |
 | `GroupSnapshot` | `concurrency: Option<usize>` (`None` for a throughput group or a key with no group), `in_flight`, `queued`, `waiting_for_queue`, `listener_panics` (of the whole controller) |
-| `AccumulatorSnapshot` | `queued`, `queued_weight: Option<u64>`, `current_batch_size`, `current_batch_weight: Option<u32>` (both weights are `None` without `weigh_by`), `in_flight_batches`, `listener_panics` |
+| `AccumulatorSnapshot` | `waiting` (callers waiting for queue room), `queued`, `queued_weight: Option<u64>`, `current_batch_size`, `current_batch_weight: Option<u32>` (both weights are `None` without `weigh_by`), `in_flight_batches`, `listener_panics` |
 | `ProbeSnapshot<T>` (after v1) | `value`, `last_successful_at`, `last_attempt_at`, `last_failure`, `is_fresh`, `generation` |
 
 ## tracing

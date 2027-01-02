@@ -20,7 +20,7 @@ use crate::{BoxFuture, Clock};
 /// blocked or gone, and a job that is not polled needs no timer: the engine
 /// applies what is overdue whenever it changes.
 #[derive(Default)]
-pub(super) struct Alarm(Option<Set>);
+pub(crate) struct Alarm(Option<Set>);
 
 struct Set {
     at: Instant,
@@ -37,7 +37,7 @@ impl Alarm {
     /// when it does.
     ///
     /// Call it with no lock held: the clock is the caller's code.
-    pub(super) fn poll(
+    pub(crate) fn poll(
         &mut self,
         due: Option<Instant>,
         clock: &dyn Clock,
@@ -69,7 +69,7 @@ impl Alarm {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.0 = None;
     }
 }
