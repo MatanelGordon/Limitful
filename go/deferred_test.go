@@ -44,7 +44,7 @@ func newDeferred(t *testing.T, options ...limitful.DeferredRetryOption) (*limitf
 	return q, r
 }
 
-func enqueue(t *testing.T, q *limitful.DeferredRetryQueue, fn func(context.Context) error) {
+func submitDeferred(t *testing.T, q *limitful.DeferredRetryQueue, fn func(context.Context) error) {
 	t.Helper()
 	if err := q.Submit(t.Context(), fn); err != nil {
 		t.Fatalf("not accepted: %v", err)
@@ -59,7 +59,7 @@ func TestDeferredRetryReportsSuccess(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithDelay(time.Minute))
 		sub := q.Subscribe(4)
 		start, calls := time.Now(), 0
-		enqueue(t, q, func(context.Context) error {
+		submitDeferred(t, q, func(context.Context) error {
 			if calls++; calls < 3 {
 				return errRetryOffline
 			}
@@ -98,7 +98,7 @@ func TestDeferredRetryReportsSuccess(t *testing.T) {
 func TestDeferredRetryReportsFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithAttempts(2))
-		enqueue(t, q, alwaysOffline)
+		submitDeferred(t, q, alwaysOffline)
 		q.Close(limitful.Drain)
 		events := got.all()
 		if len(events) != 1 || events[0].Attempts != 2 {
@@ -115,8 +115,8 @@ func TestDeferredRetryBoundsUnfinishedJobs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithMaxQueued(2), limitful.WithDelay(time.Hour), limitful.WithAttempts(2))
 		release := make(chan struct{})
-		enqueue(t, q, alwaysOffline)
-		enqueue(t, q, func(context.Context) error { <-release; return nil })
+		submitDeferred(t, q, alwaysOffline)
+		submitDeferred(t, q, func(context.Context) error { <-release; return nil })
 		synctest.Wait() // one job is waiting, the other is running
 		refused := func(context.Context) error { t.Error("a refused job ran"); return nil }
 		if err := q.Submit(t.Context(), refused); !errors.Is(err, limitful.ErrQueueFull) {
@@ -124,7 +124,7 @@ func TestDeferredRetryBoundsUnfinishedJobs(t *testing.T) {
 		}
 		close(release)
 		synctest.Wait()
-		enqueue(t, q, func(context.Context) error { return nil })
+		submitDeferred(t, q, func(context.Context) error { return nil })
 		q.Close(limitful.Drain)
 		if n := len(got.all()); n != 3 {
 			t.Errorf("%d receipts for 3 accepted jobs", n)
@@ -150,7 +150,7 @@ func TestATerminalCallbackCanSubmitAFollowUp(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		enqueue(t, q, alwaysOffline)
+		submitDeferred(t, q, alwaysOffline)
 		synctest.Wait()
 		q.Close(limitful.Drain)
 		if !followed {
@@ -221,10 +221,10 @@ func TestCancelPendingEndsWaitingAndRunningJobs(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithDelay(time.Hour))
 		start := time.Now()
 		for range 3 {
-			enqueue(t, q, alwaysOffline)
+			submitDeferred(t, q, alwaysOffline)
 		}
-		enqueue(t, q, func(ctx context.Context) error { <-ctx.Done(); return context.Cause(ctx) })
-		enqueue(t, q, func(ctx context.Context) error { <-ctx.Done(); return nil })
+		submitDeferred(t, q, func(ctx context.Context) error { <-ctx.Done(); return context.Cause(ctx) })
+		submitDeferred(t, q, func(ctx context.Context) error { <-ctx.Done(); return nil })
 		synctest.Wait()
 		q.Close(limitful.CancelPending)
 
@@ -258,7 +258,7 @@ func TestCancelPendingEscalatesADrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithDelay(time.Hour))
 		start := time.Now()
-		enqueue(t, q, alwaysOffline)
+		submitDeferred(t, q, alwaysOffline)
 		go q.Close(limitful.Drain)
 		synctest.Wait()
 		err := q.Submit(t.Context(), alwaysOffline)
@@ -283,7 +283,7 @@ func TestNoRetryAfterCancelPending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithDelay(time.Hour))
 		release := make(chan struct{})
-		enqueue(t, q, func(context.Context) error { <-release; return errRetryOffline })
+		submitDeferred(t, q, func(context.Context) error { <-release; return errRetryOffline })
 		synctest.Wait()
 		go q.Close(limitful.CancelPending)
 		synctest.Wait()
@@ -306,7 +306,7 @@ func TestCancelPendingWhileDecidingToRetry(t *testing.T) {
 			<-decide
 			return true
 		}))
-		enqueue(t, q, alwaysOffline)
+		submitDeferred(t, q, alwaysOffline)
 		<-deciding
 		go q.Close(limitful.CancelPending)
 		synctest.Wait()
@@ -328,7 +328,7 @@ func TestOneTimerServesTheEarliestRetry(t *testing.T) {
 		q, got := newDeferred(t, limitful.WithClock(clock), limitful.WithAttempts(2),
 			limitful.WithBackoff(func(a limitful.Attempt) time.Duration { return delays[a.Err.Error()] }))
 		for _, name := range []string{"late", "early", "middle"} {
-			enqueue(t, q, func(context.Context) error {
+			submitDeferred(t, q, func(context.Context) error {
 				mu.Lock()
 				defer mu.Unlock()
 				if !clock.Now().Equal(start) {
@@ -358,7 +358,7 @@ func TestOneTimerServesTheEarliestRetry(t *testing.T) {
 func TestADeferredRetryWithoutDelayNeedsNoTimer(t *testing.T) {
 	clock := limitfultest.NewManualClock(time.Unix(0, 0))
 	q, got := newDeferred(t, limitful.WithDelay(0), limitful.WithClock(clock))
-	enqueue(t, q, alwaysOffline)
+	submitDeferred(t, q, alwaysOffline)
 	q.Close(limitful.Drain)
 	if events := got.all(); len(events) != 1 || events[0].Attempts != 3 {
 		t.Errorf("got %+v", events)
@@ -372,7 +372,7 @@ func TestDeferredRetrySettlesAJobThatNeverReturns(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			q, got := newDeferred(t, limitful.WithDelay(0))
-			enqueue(t, q, fn)
+			submitDeferred(t, q, fn)
 			q.Close(limitful.Drain)
 			events := got.all()
 			if len(events) != 1 || events[0].Attempts != 1 {
@@ -391,7 +391,7 @@ func TestAPanickingTerminalCallbackIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	sub := q.Subscribe(4)
-	enqueue(t, q, func(context.Context) error { return nil })
+	submitDeferred(t, q, func(context.Context) error { return nil })
 	q.Close(limitful.Drain)
 	if n := len(sub.Events); n != 2 {
 		t.Fatalf("%d events, want 2", n)
@@ -410,7 +410,7 @@ func TestATerminalCallbackThatEndsItsGoroutineDoesNotBlockClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enqueue(t, q, func(context.Context) error { return nil })
+	submitDeferred(t, q, func(context.Context) error { return nil })
 	q.Close(limitful.Drain)
 }
 

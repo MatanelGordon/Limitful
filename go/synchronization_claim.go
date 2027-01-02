@@ -40,10 +40,10 @@ func (c SynchronizationClaim) Validate() error {
 
 // maxCost returns the credits a rate can have available at once.
 func (c SynchronizationClaim) maxCost() int {
-	if c.Strategy == FixedWindow() || c.Strategy == SlidingWindow() {
-		return c.Limit
+	if c.Strategy.Kind() == TokenBucketKind {
+		return c.Strategy.Capacity()
 	}
-	return c.Strategy.capacity
+	return c.Limit
 }
 
 // What each utility needs from a scope besides membership and health, which
