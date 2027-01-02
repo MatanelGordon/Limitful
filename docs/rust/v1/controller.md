@@ -684,7 +684,8 @@ pub fn retry_after(pace: &ThroughputController, client_timeout: Duration) -> Opt
 It returns `None` when:
 
 - the controller refuses the `cost`, the queue is full under
-  `Overflow::Reject`, or the controller is closing or closed;
+  `Overflow::Reject`, the queue and the waiting room are both full under
+  `Overflow::Wait`, or the controller is closing or closed;
 - a `RateController` has no free slot, or has jobs queued: a slot frees when
   work ends, which nobody can compute. With a free slot and an empty queue it
   answers `Computed` with a zero wait;

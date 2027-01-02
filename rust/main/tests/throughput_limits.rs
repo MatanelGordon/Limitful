@@ -4,17 +4,12 @@
 
 mod common;
 
-use std::{
-    convert::Infallible,
-    future::pending,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{convert::Infallible, future::pending, time::Duration};
 
-use common::{Log, MS, must_not_run, ok};
+use common::{LateClock as StepClock, Log, MS, must_not_run, ok, settle};
 use futures::{FutureExt, StreamExt};
 use limitful::{
-    BoxFuture, CancelStage, Clock, Error, JobHandle, JobOptions, Overflow, Pacing, Quota,
+    CancelStage, Clock, ConfigError, Error, JobHandle, JobOptions, Overflow, Pacing, Quota,
     QuotaAdjustment, Shutdown, Start, StartDeadline, ThroughputBuilder, ThroughputController,
     ThroughputStrategy, ThroughputUpdate, TimeoutStage, UpdateError,
 };
@@ -30,38 +25,6 @@ fn per_second(limit: u32, strategy: ThroughputStrategy) -> ThroughputBuilder {
 
 fn cost(cost: u32) -> JobOptions {
     JobOptions::new().cost(cost)
-}
-
-/// A clock that a test moves without waking anybody: the engine's timer sleeps
-/// through it, so a job starts when somebody submits, or not at all.
-#[derive(Clone)]
-struct StepClock(Arc<Mutex<Instant>>);
-
-impl StepClock {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(Instant::now())))
-    }
-
-    fn jump(&self, by: Duration) {
-        *self.0.lock().unwrap() += by;
-    }
-}
-
-impl Clock for StepClock {
-    fn now(&self) -> Instant {
-        *self.0.lock().unwrap()
-    }
-
-    fn sleep_until(&self, _: Instant) -> BoxFuture<'static, ()> {
-        Box::pin(pending())
-    }
-}
-
-/// Lets every task that is ready run.
-async fn settle() {
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-    }
 }
 
 /// Starts as many jobs as the limit allows right now, up to `most`.
@@ -208,6 +171,69 @@ async fn a_late_timer_keeps_smooth_starts_apart() {
     drop(jobs);
 }
 
+// TC-010 is blocked; Rust's documented choice, for the strategies and the spacing
+// that the two tests above leave out: time that passed unnoticed allows no more
+// than the moment of the wake-up holds, and the next start still waits its turn
+#[tokio::test]
+async fn a_late_timer_never_adds_a_burst() {
+    let bucket = ThroughputStrategy::token_bucket(3, Start::Empty);
+    let spaced = per_second(100, FIXED).minimum_start_spacing(MS * 250);
+    // (limits, starts at 0 s, starts once 10.3 s went unnoticed, the wait for more, how many)
+    for (limits, at_once, late, wait, then) in [
+        (per_second(2, SLIDING), 2, 2, SECOND, 2),
+        (per_second(2, bucket), 0, 3, MS * 500, 1),
+        (spaced, 1, 1, MS * 250, 1),
+    ] {
+        let clock = StepClock::new();
+        let zero = clock.now();
+        let pace = limits.clock(clock.clone()).build().unwrap();
+        let began = Log::default();
+        let mut jobs: Vec<_> = (0..9).map(|_| timed(&pace, &clock, &began, zero)).collect();
+        settle().await;
+        assert_eq!(began.all(), vec![Duration::ZERO; at_once]);
+        let gap = SECOND * 10 + MS * 300;
+        clock.jump(gap);
+        settle().await;
+        assert_eq!(
+            began.all().len(),
+            at_once,
+            "nothing starts before a wake-up"
+        );
+        // Any commit notices the time: each new job stands for the late timer.
+        jobs.push(timed(&pace, &clock, &began, zero));
+        settle().await;
+        assert_eq!(began.all()[at_once..], vec![gap; late]);
+        clock.jump(wait.saturating_sub(MS));
+        jobs.push(timed(&pace, &clock, &began, zero));
+        settle().await;
+        assert_eq!(began.all().len(), at_once + late, "too early for the next");
+        clock.jump(MS);
+        jobs.push(timed(&pace, &clock, &began, zero));
+        settle().await;
+        assert_eq!(began.all()[at_once + late..], vec![gap + wait; then]);
+        drop(jobs);
+    }
+}
+
+// TC-009 is blocked; Rust's documented choice: a smooth gap ends when the clock's
+// timer fires, and tokio's fires on whole milliseconds. So 600 a second runs at
+// 500, and nothing runs faster than 1,000 a second
+#[tokio::test(start_paused = true)]
+async fn smooth_pacing_is_rounded_up_to_the_timer() {
+    for (limit, jobs, took) in [(600, 601, MS * 1200), (10_000, 1_000, MS * 999)] {
+        let pace = per_second(limit, FIXED)
+            .pacing(Pacing::Smooth)
+            .build()
+            .unwrap();
+        let zero = Instant::now();
+        let all: Vec<_> = (0..jobs).map(|_| pace.spawn(ok())).collect();
+        for job in all {
+            job.await.unwrap();
+        }
+        assert_eq!(zero.elapsed(), took, "{jobs} jobs at {limit} a second");
+    }
+}
+
 // TC-017 is blocked; Rust's documented staging: a strategy switch lands at the old
 // strategy's boundary, also when the same update is sent again before it
 #[tokio::test]
@@ -229,9 +255,14 @@ async fn a_repeated_strategy_switch_still_lands() {
         clock.jump(SECOND * 30);
     }
     assert_eq!(rule(), (1, bucket));
-    // The new bucket began empty at 60 s and holds one credit a minute later.
+    // The new bucket began empty at 60 s and holds one credit a minute later,
+    // also when the same update keeps coming.
     assert_eq!(start_now(&pace, 5), 0);
-    clock.jump(SECOND * 60);
+    for _ in 0..2 {
+        let update = ThroughputUpdate::new(1, SECOND * 60, bucket);
+        pace.update(update).await.unwrap();
+        clock.jump(SECOND * 30);
+    }
     assert_eq!(start_now(&pace, 5), 1);
 }
 
@@ -358,6 +389,47 @@ async fn a_longer_period_after_a_switch_assumes_a_full_window() {
     );
 }
 
+// TC-017 is blocked: a sliding window that takes over from fixed windows counts
+// the windows it did not see as full, so its first period holds no more than
+// its limit
+#[tokio::test]
+async fn a_switch_to_a_longer_sliding_window_counts_earlier_fixed_windows() {
+    let clock = StepClock::new();
+    let pace = per_second(10, FIXED).clock(clock.clone()).build().unwrap();
+    for _ in 0..3 {
+        assert_eq!(start_now(&pace, 20), 10); // at 0 s, 1 s and 2 s
+        clock.jump(SECOND);
+    }
+    let sliding = ThroughputUpdate::new(15, SECOND * 10, SLIDING);
+    pace.update(sliding).await.unwrap(); // at 3 s, a boundary: it lands at 4 s
+    clock.jump(SECOND);
+    assert_eq!(start_now(&pace, 20), 0, "30 starts are 4 s old at most");
+    clock.jump(MS * 8999);
+    assert_eq!(start_now(&pace, 20), 0);
+    clock.jump(MS);
+    assert_eq!(start_now(&pace, 20), 15, "10 s after the last fixed window");
+}
+
+// TC-017 is blocked: a sliding window that takes over from a token bucket assumes
+// the most the bucket can have let start in the part of its period it did not see
+#[tokio::test]
+async fn a_switch_to_a_longer_sliding_window_counts_what_a_bucket_let_start() {
+    let clock = StepClock::new();
+    let bucket = ThroughputStrategy::token_bucket(5, Start::Full);
+    let pace = per_second(5, bucket).clock(clock.clone()).build().unwrap();
+    assert_eq!(start_now(&pace, 20), 5);
+    clock.jump(SECOND);
+    assert_eq!(start_now(&pace, 20), 5);
+    let sliding = ThroughputUpdate::new(8, SECOND * 10, SLIDING);
+    pace.update(sliding).await.unwrap(); // at 1 s: it lands at 2 s
+    clock.jump(SECOND);
+    assert_eq!(start_now(&pace, 20), 0, "10 starts are 2 s old at most");
+    clock.jump(MS * 8999);
+    assert_eq!(start_now(&pace, 20), 0);
+    clock.jump(MS);
+    assert_eq!(start_now(&pace, 20), 8, "10 s after the update");
+}
+
 // TC-018 is blocked; Rust's documented choice: an update that leaves a queued job
 // waiting for an adjustment it did not need before is refused
 #[tokio::test(start_paused = true)]
@@ -406,8 +478,8 @@ async fn a_job_that_waits_for_an_adjustment_allows_updates() {
     queued.await.unwrap();
 }
 
-// TC-018 is blocked; Rust's documented choice: a smaller quota clamps the balance
-// and evicts no queued job
+// TC-018 is blocked; Rust's documented choice: a smaller quota clamps the balance,
+// stops no job that has started and evicts no queued job
 #[tokio::test(start_paused = true)]
 async fn a_smaller_quota_evicts_no_queued_job() {
     let refill = |capacity, credits| Quota::Refill {
@@ -418,7 +490,7 @@ async fn a_smaller_quota_evicts_no_queued_job() {
     };
     let pace = per_second(100, FIXED).quota(refill(10, 1)).build().unwrap();
     let zero = Instant::now();
-    pace.run_with(cost(8), ok()).await.unwrap();
+    let running = pace.spawn_with(cost(8), pending::<Result<(), Infallible>>());
     let queued = pace.spawn_with(cost(3), ok());
     let smaller = ThroughputUpdate::new(100, SECOND, FIXED).quota(refill(4, 3));
     pace.update(smaller).await.unwrap();
@@ -426,10 +498,14 @@ async fn a_smaller_quota_evicts_no_queued_job() {
     assert_eq!((now.quota_balance, now.queued), (Some(2), 1));
     queued.await.unwrap();
     assert_eq!(zero.elapsed(), SECOND);
-    assert_eq!(pace.snapshot().quota_balance, Some(1));
+    let now = pace.snapshot();
+    assert_eq!(now.quota_balance, Some(1));
+    assert_eq!(now.in_flight, 1, "the job that cost 8 still runs");
+    assert!(running.now_or_never().is_none());
 }
 
-// The refusal names the option that stands in a queued job's way
+// TC-018 is blocked; Rust's documented choice: the refusal names the option that
+// stands in a queued job's way
 #[tokio::test(start_paused = true)]
 async fn a_refused_update_names_the_option_in_the_way() {
     let bucket = |capacity| ThroughputStrategy::token_bucket(capacity, Start::Empty);
@@ -600,4 +676,23 @@ async fn an_estimate_counts_the_quota_and_the_queue() {
     ahead.await.unwrap();
     job.await.unwrap();
     assert_eq!(zero.elapsed(), SECOND * 3);
+}
+
+// RC-015 for a throughput period: the longest one is what the message says
+#[tokio::test(start_paused = true)]
+async fn the_longest_period_is_the_one_the_message_names() {
+    let longest = Duration::from_nanos(u64::MAX);
+    let pace = ThroughputController::builder(1, longest, FIXED).build();
+    let pace = pace.expect("every period that nanoseconds can count in 64 bits");
+    pace.run(ok()).await.unwrap();
+    assert_eq!(pace.snapshot().credits_available, 0);
+
+    let too_long = longest + Duration::from_nanos(1);
+    match ThroughputController::builder(1, too_long, FIXED).build() {
+        Err(ConfigError::Invalid { option, reason }) => {
+            assert_eq!(option, "per");
+            assert!(reason.contains("about 584 years"), "{reason}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
 }

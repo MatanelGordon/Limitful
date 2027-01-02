@@ -5,15 +5,16 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::{
-    Effects, Engine, Gate, Job, Place, Readiness, Request, State, Ticket, next_seq, ticket::Phase,
+    Effects, Engine, Gate, Job, Place, Readiness, Request, State, Ticket, forecast::NEWCOMER,
+    next_seq, ticket::Phase,
 };
 use crate::{
     CancelCause, CancelStage, ControllerEvent, ControllerState, Error, JobId, JobOutcome, Overflow,
     TimeoutStage, error::Refusal,
 };
 
-/// Stands for a job that is not submitted yet.
-const NEWCOMER: u64 = u64::MAX;
+/// The most jobs started under one hold of the lock. The rest follows at once.
+const MAX_STARTS: usize = 256;
 
 impl Engine {
     /// Starts, queues, parks or refuses a new job.
@@ -121,6 +122,8 @@ impl Engine {
         if state.registered == Some(seq) {
             self.settle_registration(state, effects, None);
         }
+        // Nobody waits for the moment this job looked at.
+        self.pump(state, effects);
         let (id, name) = (ticket.job_id.clone(), ticket.task_name.clone());
         Err(self.reject(state, id, name, refusal))
     }
@@ -160,10 +163,9 @@ impl Engine {
         if let Some(start_by) = start_by {
             let priority = options.priority.unwrap_or(0);
             let now = state.now;
-            let too_late = start_by < now
-                || state
-                    .start_behind_queue(cost, priority, now)
-                    .is_some_and(|start| start > start_by);
+            let newcomer = (cost, priority);
+            let start = state.start_of(&self.settings, NEWCOMER, newcomer, now, Some(start_by));
+            let too_late = start_by < now || start.is_some_and(|start| start > start_by);
             if too_late {
                 return Err(Error::DeadlineUnreachable);
             }
@@ -183,7 +185,9 @@ impl Engine {
         }
         let until = grace_over.unwrap_or(state.now);
         while let Some(&(at, seq)) = state.expiries.first() {
-            if at > until {
+            // A start that waits for the next batch still wins over its deadline.
+            let starts_wait = grace_over.is_none() && effects.more;
+            if at > until || starts_wait {
                 break;
             }
             self.expire(state, effects, seq);
@@ -216,27 +220,45 @@ impl Engine {
         loop {
             let next = state.queue.head().or_else(|| state.waiting.first());
             if let Some(seq) = next {
-                if self.drop_if_stale(state, effects, seq) || self.try_start(state, effects, seq) {
+                if self.drop_if_stale(state, effects, seq) {
+                    continue;
+                }
+                if effects.starts >= MAX_STARTS {
+                    effects.more = true;
+                    return;
+                }
+                if self.try_start(state, effects, seq) {
+                    // Room goes to the callers outside at once, so that their
+                    // priority counts for the very next start.
+                    while self.let_one_in(state, effects) {}
                     continue;
                 }
             } else {
                 self.settle_registration(state, effects, None);
             }
-            if state.queue.len() >= state.max_queued {
+            // A newcomer may outrank the head, so look again.
+            if !self.let_one_in(state, effects) {
                 return;
             }
-            let Some(seq) = state.waiting.first() else {
-                return;
-            };
-            // A caller that was cancelled or waited too long never enters, even
-            // when room appears before its own task or the timer notices.
-            if self.drop_if_stale(state, effects, seq) {
-                continue;
-            }
+        }
+    }
+
+    /// Moves the first caller outside into the queue, if there is room. Returns
+    /// whether anything changed.
+    fn let_one_in(&self, state: &mut State, effects: &mut Effects) -> bool {
+        if state.queue.len() >= state.max_queued {
+            return false;
+        }
+        let Some(seq) = state.waiting.first() else {
+            return false;
+        };
+        // A caller that was cancelled or waited too long never enters, even
+        // when room appears before its own task or the timer notices.
+        if !self.drop_if_stale(state, effects, seq) {
             state.waiting.remove(seq);
-            // The newcomer may outrank the head, so look again.
             self.enqueue(state, effects, seq);
         }
+        true
     }
 
     /// Removes a job that must not start any more but was not yet removed.
@@ -317,6 +339,7 @@ impl Engine {
             state.waiting.remove(seq);
         }
         state.in_flight += 1;
+        effects.starts += 1;
         let now = state.now;
         let expiry = self
             .settings
@@ -545,50 +568,6 @@ impl Engine {
 }
 
 impl State {
-    /// When a new job would start behind everything accepted so far, if only
-    /// time decides that.
-    pub(super) fn start_behind_queue(
-        &self,
-        cost: u32,
-        priority: i32,
-        now: Instant,
-    ) -> Option<Instant> {
-        self.start_of(NEWCOMER, cost, priority, now)
-    }
-
-    /// When the job `target` would start, if only time decides that. The cost and
-    /// the priority are those of a newcomer.
-    pub(super) fn start_of(
-        &self,
-        target: u64,
-        cost: u32,
-        priority: i32,
-        now: Instant,
-    ) -> Option<Instant> {
-        let Gate::Credits(credits) = &self.gate else {
-            return None;
-        };
-        let rank = |seq: u64| self.jobs.get(&seq).map_or(priority, |job| job.priority);
-        let mut queue = self.queue.clone();
-        let mut outside = self.waiting.iter().chain([NEWCOMER]);
-        let order = std::iter::from_fn(|| {
-            // With no queue at all, callers start straight from outside.
-            while queue.len() < self.max_queued.max(1) {
-                let Some(seq) = outside.next() else { break };
-                queue.push(seq, rank(seq));
-            }
-            queue.pop()
-        });
-        let mut costs = Vec::with_capacity(self.queue.len() + self.waiting.len() + 1);
-        for seq in order {
-            costs.push(self.jobs.get(&seq).map_or(cost, |job| job.cost));
-            if seq == target {
-                break;
-            }
-        }
-        credits.start_of_last(costs, now)
-    }
-
     /// Notes when the job's current stage runs out of time. The job's own
     /// future waits for that moment: it is woken if it has to wait for another.
     pub(super) fn set_expiry(&mut self, effects: &mut Effects, seq: u64, expiry: Option<Instant>) {
@@ -659,7 +638,7 @@ impl State {
 }
 
 impl Job {
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         self.cancellation
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)

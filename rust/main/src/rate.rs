@@ -10,7 +10,7 @@ use crate::{
         admission_methods,
         sealed::{Sealed, Token},
     },
-    engine::{Admission, Engine, Gate, Sampler},
+    engine::{Admission, Engine, Gate, GateReading, Sampler},
     events::{Hub, Listener},
 };
 
@@ -131,12 +131,12 @@ impl RateController {
     /// ```
     #[must_use]
     pub fn snapshot(&self) -> RateSnapshot {
-        // One lock for all of it, so the values are of one moment.
-        let (reading, concurrency, effective_concurrency) =
-            self.engine.read_with(|reading, gate, _| match gate {
-                Gate::Slots { limit, effective } => (reading, *limit, *effective),
-                Gate::Credits(_) => unreachable!("a rate controller is built with a slot gate"),
-            });
+        let reading = self.engine.read();
+        let (concurrency, effective_concurrency) = match reading.gate {
+            GateReading::Slots { limit, effective } => (limit, effective),
+            // The builder always makes a slot gate.
+            GateReading::Credits { .. } => (usize::MAX, usize::MAX),
+        };
         RateSnapshot {
             state: reading.state,
             concurrency,

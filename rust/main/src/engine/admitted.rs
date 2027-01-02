@@ -166,7 +166,8 @@ impl Watch {
         let now = self.engine.clock.now();
         let state = self.engine.lock();
         let now = now.max(state.now);
-        let start = state.start_of(self.ticket.seq, 1, 0, now);
+        let settings = &self.engine.settings;
+        let start = state.start_of(settings, self.ticket.seq, (1, 0), now, Some(start_by));
         start_by >= now && start.is_none_or(|start| start <= start_by)
     }
 }
