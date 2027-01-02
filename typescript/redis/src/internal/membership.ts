@@ -21,8 +21,8 @@ import { HEARTBEAT, LEAVE } from "./scripts/membership.js";
 /** A synchronizer that uses this membership. */
 export interface Participant {
   /**
-   * Brings Redis in line with what this process holds. Runs with every
-   * heartbeat, and before a recovery is complete. Rejects if Redis fails.
+   * Brings Redis in line with what this process holds. Runs after a heartbeat,
+   * one run at a time, and before a recovery is complete. Rejects if Redis fails.
    */
   synchronize(): Promise<void>;
   /** The health has changed. */
@@ -45,7 +45,11 @@ const RETRY_LOST_AFTER = 1_000;
  * The health of Redis as this process sees it, and its place among its peers.
  *
  * `healthy` becomes `degraded` with the first failed call of anyone. The way
- * back is one heartbeat in which every participant reconciles its state.
+ * back is one heartbeat after which every participant reconciles its state.
+ *
+ * Heartbeats do not wait for that reconciliation, which takes longer the more
+ * there is to tell. One that takes nearly as long as a lease lasts means
+ * `degraded` too.
  */
 export class Membership implements RedisHealthcheck {
   readonly connection: Connection;
@@ -59,11 +63,17 @@ export class Membership implements RedisHealthcheck {
   #instances: number | undefined;
   /** Rises with every change of health, so that late failures are told apart. */
   #generation = 0;
+  /** The heartbeat on its way. */
   #beat: Promise<void> | undefined;
+  /** The reconciliation of all participants under way, and when it began. */
+  #pass: Readonly<{ done: Promise<void>; startedAt: number }> | undefined;
+  /** A heartbeat came during a pass, so the next one follows at once. */
+  #isPassDue = false;
+  #failedBeats = 0;
   #timer: ClockTimer | undefined;
   /** The first heartbeat, until it is answered. */
   #joining: Promise<void> | undefined;
-  /** The heartbeat that is bringing Redis up to date after an outage. */
+  /** The pass that is bringing Redis up to date after an outage. */
   #recovering: Promise<void> | undefined;
   #isStarted = false;
   #hasJoined = false;
@@ -146,7 +156,11 @@ export class Membership implements RedisHealthcheck {
   ): Promise<boolean> {
     if (!this.#isStarted && this.#closed === undefined) {
       this.#isStarted = true;
-      this.#joining = this.#startBeat();
+      this.#joining = this.#startBeat()
+        .then(() => this.#pass?.done)
+        .finally(() => {
+          this.#joining = undefined;
+        });
     }
     const { clock, timeout } = this.connection;
     for (let work = pending(); work !== undefined; work = pending()) {
@@ -167,8 +181,6 @@ export class Membership implements RedisHealthcheck {
   #startBeat(): Promise<void> {
     const beat = this.#runBeat().finally(() => {
       this.#beat = undefined;
-      this.#joining = undefined;
-      this.#recovering = undefined;
       this.#schedule();
     });
     this.#beat = beat;
@@ -193,13 +205,55 @@ export class Membership implements RedisHealthcheck {
         generation = this.#generation;
       }
       this.#hasJoined = true;
-      const isRecovering = this.#health === "degraded";
       this.#count(count);
       this.#announceEvicted(reply.slice(2));
-      // Nothing new starts until Redis knows what is running.
-      if (isRecovering) this.#recovering = this.#beat;
+      // Sent before a recovery was complete: that pass has just told everything.
+      if (generation !== this.#generation && this.#health === "healthy") return;
+      if (this.#pass === undefined) {
+        this.#startPass();
+      } else if (this.#health === "healthy") {
+        this.#isPassDue = true;
+        if (this.#isTooSlow(this.#pass.startedAt)) {
+          this.lost(this.#tooSlow(), generation);
+        }
+      }
+    } catch (cause) {
+      this.#failedBeats++;
+      this.lost(cause, generation);
+    }
+  }
+
+  /** There is never more than one pass at a time. */
+  #startPass(): void {
+    this.#isPassDue = false;
+    const isRecovering = this.#health === "degraded";
+    const startedAt = this.connection.clock.now();
+    const done = this.#runPass(isRecovering, startedAt).finally(() => {
+      this.#pass = undefined;
+      this.#recovering = undefined;
+      const isDue = this.#isPassDue && this.#health === "healthy";
+      if (isDue && this.#closed === undefined) this.#startPass();
+      // The way back is tried sooner than the next healthy heartbeat.
+      const isOver = isRecovering || this.#health === "degraded";
+      if (isOver && this.#beat === undefined) this.#schedule();
+    });
+    this.#pass = { done, startedAt };
+    // Nothing new starts until Redis knows what is running.
+    if (isRecovering) this.#recovering = done;
+  }
+
+  async #runPass(isRecovering: boolean, startedAt: number): Promise<void> {
+    const generation = this.#generation;
+    const failedBeats = this.#failedBeats;
+    try {
       await this.#synchronize();
-      if (!isRecovering || this.#closed !== undefined) return;
+      if (this.#closed !== undefined) return;
+      // Leases may have run out meanwhile, so this is no recovery either.
+      if (this.#isTooSlow(startedAt)) {
+        this.lost(this.#tooSlow(), generation);
+        return;
+      }
+      if (!isRecovering || failedBeats !== this.#failedBeats) return;
       // Other processes may not be back yet. So a lower count than before the
       // outage waits for the next heartbeat.
       this.#changeHealth("healthy");
@@ -207,6 +261,18 @@ export class Membership implements RedisHealthcheck {
     } catch (cause) {
       this.lost(cause, generation);
     }
+  }
+
+  /** Leases last `staleAfter`. One heartbeat of it is kept as a margin. */
+  #isTooSlow(startedAt: number): boolean {
+    const took = this.connection.clock.now() - startedAt;
+    return took >= this.staleAfter - this.heartbeatEvery;
+  }
+
+  #tooSlow(): Error {
+    return new Error(
+      `Extending the leases of this process takes more than staleAfter (${this.staleAfter} ms) less heartbeatEvery, so others may be granted what it still runs. Redis is too slow for this many busy groups and scopes: raise staleAfter.`,
+    );
   }
 
   async #synchronize(): Promise<void> {
@@ -249,8 +315,9 @@ export class Membership implements RedisHealthcheck {
   #schedule(): void {
     this.#timer?.cancel();
     if (this.#closed !== undefined) return;
+    // While a pass runs, Redis answers, so there is no hurry.
     const delay =
-      this.#health === "healthy"
+      this.#health === "healthy" || this.#pass !== undefined
         ? this.heartbeatEvery
         : Math.min(this.heartbeatEvery, RETRY_LOST_AFTER);
     this.#timer = this.connection.clock.setTimer(
@@ -264,6 +331,7 @@ export class Membership implements RedisHealthcheck {
     this.#timer?.cancel();
     // A heartbeat that arrives after the goodbye would join again.
     await this.#beat;
+    await this.#pass?.done;
     this.#timer?.cancel();
     for (const participant of Array.from(this.#participants)) {
       participant.healthChanged();
