@@ -87,8 +87,10 @@ class DynamicGroupController(ControllerResource):
     """A limit per group for keys found at run time, such as tenants, hosts or users.
 
     A group is configured on its first job and dropped once it has been idle for
-    `idle_time_to_live`. A group with queued or running work is never dropped;
-    at `max_active_groups` the newcomer is refused. Do not await `aclose` from
+    `idle_time_to_live`; a throughput group also stays until its limits have
+    recovered, so a returning key gets no fresh allowance early. A group with
+    queued or running work is never dropped; at `max_active_groups` the newcomer
+    is refused. Do not await `aclose` from
     inside one of its own jobs.
     """
 
@@ -367,11 +369,16 @@ class DynamicGroupController(ControllerResource):
         self._ledger.settle(child)
 
     def _arm_expiry(self) -> None:
-        # Groups expire in the order they became idle, so an armed timer is never later
-        # than the next expiry. It may be early; it then arms the next one. After a full
-        # slice that time is already past, and the timer fires again on the next turn.
-        if self._expiry is None and (at := self._table.next_expiry()) is not None:
-            self._expiry = self._dispatcher.timers.call_at(at, self._expire)
+        # An armed timer may be early; it then arms the next one. It is replaced when
+        # a group that is kept for less time expires before it. After a full slice the
+        # next time is already past, and the timer fires again on the next turn.
+        if (at := self._table.next_expiry()) is None:
+            return
+        if self._expiry is not None:
+            if self._expiry.when <= at:
+                return
+            self._expiry.cancel()
+        self._expiry = self._dispatcher.timers.call_at(at, self._expire)
 
     def _expire(self) -> None:
         self._expiry = None

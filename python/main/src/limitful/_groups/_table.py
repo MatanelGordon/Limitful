@@ -11,7 +11,9 @@ often credentials: no message the table writes contains one.
 """
 
 import asyncio
+import heapq
 import inspect
+import itertools
 import sys
 from collections import OrderedDict
 from collections.abc import Callable
@@ -35,12 +37,15 @@ from .._events import (
 from .._options import require_int
 from .._time import duration_seconds
 from ._config import GroupConfig
+from ._recovery import recovery_seconds
 
 # The clocks and the timers count a deadline this close as reached.
 _NOISE = 1e-9
 # Unlisted groups looked at again per refusal or expiry, so that a missed
 # `observe` is found without ever walking all of them.
 _RECHECK = 8
+# Outdated expiry records kept before the heap is rebuilt.
+_SLACK = 32
 
 
 class GroupChild(Protocol):
@@ -89,6 +94,8 @@ class DynamicSnapshot:
 class _Entry(Generic[C]):
     child: C
     config: GroupConfig
+    keep: float  # how long it must stay idle before it may be evicted
+    order: int = 0  # which expiry record is current
     holds: int = 0  # submissions in progress; a held group is never evicted
     idle_since: float = 0.0  # meaningful only while the key is listed as idle
 
@@ -124,9 +131,14 @@ class GroupTable(Generic[C]):
         self._sweep_limit = sys.maxsize if sweep_limit is None else sweep_limit
         # Every live group is in `_entries` and in exactly one of the next two.
         self._entries: dict[str, _Entry[C]] = {}
-        # Idle and unheld, longest idle first: expiry never walks live groups,
-        # so a flood of new keys at the limit costs the same as one.
-        self._idle: OrderedDict[str, _Entry[C]] = OrderedDict()
+        # Idle and unheld. Expiry never walks live groups, so a flood of new
+        # keys at the limit costs the same as one.
+        self._idle: dict[str, _Entry[C]] = {}
+        # A heap of (expiry, order, key, entry), one current record per idle
+        # group. Groups are kept for different times, so idle order is not
+        # expiry order. A record of a group used since is skipped when met.
+        self._expiries: list[tuple[float, int, str, _Entry[C]]] = []
+        self._orders = itertools.count()
         # The rest, in the order `_recheck` looks at them again.
         self._unlisted: OrderedDict[str, _Entry[C]] = OrderedDict()
         self._latest_idle = float("-inf")
@@ -193,9 +205,28 @@ class GroupTable(Generic[C]):
             self._unlist(key, entry)
         elif key not in self._idle:
             del self._unlisted[key]
-            # Clamped so the order of the idle list is always the order of expiry.
+            # Clamped so that idle times never go backwards.
             self._latest_idle = entry.idle_since = max(now, self._latest_idle)
             self._idle[key] = entry
+            self._schedule(key, entry)
+
+    def _schedule(self, key: str, entry: "_Entry[C]") -> None:
+        entry.order = next(self._orders)
+        record = (entry.idle_since + entry.keep, entry.order, key, entry)
+        heapq.heappush(self._expiries, record)
+        if len(self._expiries) > 2 * len(self._idle) + _SLACK:
+            self._expiries = [r for r in self._expiries if self._current(r)]
+            heapq.heapify(self._expiries)
+
+    def _current(self, record: "tuple[float, int, str, _Entry[C]]") -> bool:
+        _, order, key, entry = record
+        return entry.order == order and self._idle.get(key) is entry
+
+    def _first(self) -> "tuple[float, int, str, _Entry[C]] | None":
+        """The idle group that expires first."""
+        while self._expiries and not self._current(self._expiries[0]):
+            heapq.heappop(self._expiries)
+        return self._expiries[0] if self._expiries else None
 
     def _unlist(self, key: str, entry: "_Entry[C]") -> None:
         if self._idle.pop(key, None) is not None:
@@ -264,7 +295,8 @@ class GroupTable(Generic[C]):
         if self._closed:
             self._close_child(child)
             raise ControllerClosedError(source=self._source)
-        return _Entry(child, config)
+        # A group still recovering is not evictable, whatever the time to live.
+        return _Entry(child, config, max(self._ttl, recovery_seconds(config)))
 
     def _unresolved(self, key: str) -> GroupResolutionError:
         return GroupResolutionError(
@@ -292,12 +324,14 @@ class GroupTable(Generic[C]):
 
     def next_expiry(self) -> float | None:
         """When `expire` may next have something to do, or `None` for never."""
-        if self._closed or not self._idle:
+        if self._closed or (first := self._first()) is None:
             return None
-        return next(iter(self._idle.values())).idle_since + self._ttl
+        return first[0]
 
     def expire(self, now: float) -> list[str]:
-        """Evict every group idle for the whole time to live; return their keys.
+        """Evict every group idle for as long as it is kept; return their keys.
+
+        That is the time to live, or a throughput group's recovery time if longer.
 
         A child that fails to close is still evicted; the failure goes to the
         loop's exception handler.
@@ -313,13 +347,14 @@ class GroupTable(Generic[C]):
 
     def _sweep(self, now: float) -> list[str]:
         evicted: list[str] = []
-        while self._idle and len(evicted) < self._sweep_limit:
-            key, entry = next(iter(self._idle.items()))
-            if not self._due(entry.idle_since + self._ttl, now):  # what `next_expiry` returns
+        while len(evicted) < self._sweep_limit and (first := self._first()) is not None:
+            expiry, _, key, entry = first
+            if not self._due(expiry, now):  # what `next_expiry` returns
                 break
             if not entry.child.idle:
                 self._unlist(key, entry)  # it went busy unannounced; never evict live work
                 continue
+            heapq.heappop(self._expiries)
             del self._idle[key]
             del self._entries[key]
             self._count(entry.config, -1)
@@ -435,6 +470,7 @@ class GroupTable(Generic[C]):
     def _close_all(self, failures: list[Exception]) -> None:
         # Not `next(iter(...))` per group: that walks over every slot already
         # emptied, which is quadratic.
+        self._expiries.clear()
         for key in list(self._entries):
             entry = self._entries.pop(key, None)
             if entry is None:

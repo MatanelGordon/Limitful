@@ -51,7 +51,8 @@ is 40,000 calls in flight.
   child; simultaneous first calls share one child. Later calls reuse it. A name
   that was evicted and returns is configured again.
 - A group is **idle** when its child has nothing queued and nothing running. It
-  becomes **evictable** only once it has been idle for `idle_time_to_live`.
+  becomes **evictable** only once it has been idle for `idle_time_to_live`, or
+  longer for a throughput group that has not recovered by then (see below).
   Whether that time counts from the last submission or from the moment the
   child became empty is `Undecided` ([open item](../../utilities/dynamic-group-controller-draft.md#open-items));
   the two differ only for long-running work. A group with live work is never
@@ -63,10 +64,23 @@ is 40,000 calls in flight.
   ([D-123](../../decisions.md#d-123-at-capacity-refusal-is-distinct-from-queue-overflow)).
   Which evictable groups go first when several qualify is `Undecided`.
 - Eviction disposes the child **and its state**. For a throughput child that
-  includes credits spent in the current window and any quota balance: a
-  returning name starts fresh. If that matters, choose an `idle_time_to_live`
-  at least as long as the child's `per` (and quota period). Every eviction is
-  announced as `GroupEvicted`, so churn never resets a window unnoticed.
+  includes credits spent and any quota balance: a returning name starts fresh.
+  So that this never lets a name exceed its limit, a throughput group is kept
+  idle for `idle_time_to_live` or for the time its limits take to recover from
+  empty, whichever is longer. You do not have to size the TTL for it:
+
+  | Limit | Time to recover |
+  | --- | --- |
+  | `FixedWindow`, `SlidingWindow` | `per` |
+  | `TokenBucket` | `capacity * per / limit` |
+  | `minimum_start_spacing` | the spacing |
+  | `RefillQuota` | `ceil(capacity / credits) * every` |
+  | `ResetQuota` | `every` |
+
+  The longest of these applies. Until it has passed, the group still counts
+  toward `max_active_groups` and is not evicted to make room, so long periods or
+  large capacities need a larger limit. Every eviction is announced as
+  `GroupEvicted`.
 - Each child owns its own queue, timeouts, and cancellation; the owner adds no
   stage of its own. `global_concurrency` caps the total across children with the
   grouped controller's longest-waiting-first rule.
@@ -286,7 +300,7 @@ asyncio.run(main())
 | Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `configure_group` | `Callable[[str], GroupConfig]` | **required** | Pure, cheap, synchronous; runs once per child creation |
-| `idle_time_to_live` | `float \| timedelta` | **required**; no "never" value | Idle time before a group may be evicted |
+| `idle_time_to_live` | `float \| timedelta` | **required**; no "never" value | Idle time before a group may be evicted; a throughput group is kept longer if its limits need longer to recover |
 | `max_active_groups` | `int` | **required**, finite | Cap on live children |
 | `global_concurrency` | `int \| None` | `None` — strongly recommended; whether it becomes mandatory is an [open item](../../utilities/dynamic-group-controller-draft.md#open-items) | Ceiling across all children |
 | `graceful_shutdown_period` | `float \| timedelta \| None` | `None` | On shutdown, how long running jobs get before they are cancelled; their callers hear at once and `aclose` waits for the jobs to end; must be positive ([controller.md](./controller.md#lifecycle)) |
@@ -317,7 +331,8 @@ to scan the keywords to learn what `limit` means
 | `per` (positional or keyword) | Not accepted | **Required**: the period, seconds or `timedelta` |
 | `max_queued` | **Required**, no default ([D-246](../../decisions.md#d-246-a-dynamic-groups-child-states-its-own-queue-bound)) | **Required**, no default (D-246) |
 | `strategy` | Not accepted | **Required**: `FixedWindow()`, `SlidingWindow()`, or `TokenBucket(...)` |
-| `minimum_start_spacing`, `smooth`, `quota` | Not accepted | Optional, as on `ThroughputController` |
+| `minimum_start_spacing`, `smooth` | Not accepted | Optional, as on `ThroughputController` |
+| `quota` | Not accepted | Optional `RefillQuota` or `ResetQuota`. `ManualQuota` raises `ValueError`: a dynamic group has no `adjust_quota` to top it up, so its jobs would queue for ever and `aclose` would not finish |
 | `overflow`, `pre_admission_timeout`, `queue_wait_timeout`, `execution_timeout` | As on `RateController` | As on `ThroughputController` |
 | `adaptive`, `classify` | Optional; `classify` feeds this child's adaptive samples | Same |
 | `synchronization` | This group's scope; needs the rate capabilities | This group's scope; needs the throughput capabilities |
@@ -537,8 +552,9 @@ global ceiling.
 
 ## Testing
 
-Capacity is decided by the TTL, not by "idle": check both sides of the
-boundary, with a throughput child whose window still has spent credits.
+Capacity is decided by how long a group is kept, not by "idle": a throughput
+group whose window outlasts the TTL is kept until the window has recovered.
+Check both sides of that boundary.
 
 ```python
 import asyncio
@@ -584,7 +600,7 @@ async def test_only_groups_idle_for_the_full_ttl_make_room() -> None:
             # (last submission and becoming empty coincide here).
             await tenants.run(call, "metered", group="metered", cost=2)
             try:
-                await clock.advance(59.999)  # idle, but not for the full TTL
+                await clock.advance(299.999)  # past the TTL; the window is not over
                 with pytest.raises(GroupCapacityReachedError):
                     await tenants.run(call, "newcomer", group="newcomer")
 
@@ -596,7 +612,7 @@ async def test_only_groups_idle_for_the_full_ttl_make_room() -> None:
 
     assert calls == ["metered", "newcomer"]
     assert [event.group for event in events.of_type(GroupCapacityReached)] == ["newcomer"]
-    # The spent window was discarded with the child, and that was announced.
+    # The child was discarded once its window was over, and that was announced.
     assert [event.group for event in events.of_type(GroupEvicted)] == ["metered"]
     snapshot = tenants.snapshot()
     assert (snapshot.evictions, snapshot.refusals) == (1, 1)
