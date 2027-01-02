@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ._events import ResourceState
+from ._options import Strategy
+from ._throughput._quota import QuotaSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,3 +57,21 @@ class RateControllerSnapshot(ControllerSnapshot):
 
     concurrency: int
     effective_concurrency: int
+
+
+@dataclass(frozen=True, slots=True)
+class ThroughputControllerSnapshot(ControllerSnapshot):
+    """A `ThroughputController` at one moment.
+
+    `limit` is the configured rate and `effective_limit` the one in force.
+    `available_credits` belongs to the pace; `quota` is a separate balance.
+    """
+
+    limit: int
+    per: float
+    effective_limit: int
+    strategy: Strategy
+    available_credits: int
+    next_eligible_in: float | None
+    quota: QuotaSnapshot | None
+    generation: int

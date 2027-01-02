@@ -88,8 +88,9 @@ from ._retry import (
     exponential_backoff,
     retry,
 )
-from ._snapshots import RateControllerSnapshot, ScopeStatus
+from ._snapshots import RateControllerSnapshot, ScopeStatus, ThroughputControllerSnapshot
 from ._throughput import QuotaSnapshot
+from ._throughput._controller import ThroughputController
 from ._time import Clock
 
 try:
@@ -170,6 +171,8 @@ __all__ = [
     "SynchronizationDegraded",
     "SynchronizationRecovered",
     "TaskFailedError",
+    "ThroughputController",
+    "ThroughputControllerSnapshot",
     "TimedOutError",
     "TokenBucket",
     "UnboundedWait",
