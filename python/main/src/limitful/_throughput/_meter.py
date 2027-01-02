@@ -1,0 +1,273 @@
+"""The one gate a throughput controller uses: strategy, pacing and quota together.
+
+One gate, not three, so that an estimate follows all limits at once: a start
+delayed by one of them delays the others' schedule too.
+"""
+
+from dataclasses import dataclass
+from datetime import timedelta
+
+from .._options import FixedWindow, Quota, SlidingWindow, Strategy, TokenBucket, require_int
+from .._time import duration_seconds, optional_seconds
+from ._base import At, Plan, Ticket, TimeGate, seconds, settle, stamp
+from ._bucket import TokenBucketGate
+from ._pacing import PacingGate
+from ._quota import QuotaGate, QuotaSnapshot, require_quota
+from ._windows import FixedWindowGate, SlidingWindowGate
+
+_Pace = FixedWindowGate | SlidingWindowGate | TokenBucketGate
+
+
+def _require_strategy(strategy: object) -> Strategy:
+    if not isinstance(strategy, Strategy):
+        hint = ""
+        if isinstance(strategy, type) and issubclass(strategy, Strategy):
+            hint = f"; pass an instance, {strategy.__name__}(...)"
+        raise TypeError(
+            "strategy must be FixedWindow(), SlidingWindow() or TokenBucket(capacity=...), "
+            f"and there is no default, got {strategy!r}{hint}"
+        )
+    return strategy
+
+
+def _require_flag(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _pace(strategy: Strategy, limit: int, per: float, now: float) -> _Pace:
+    if isinstance(strategy, FixedWindow):
+        return FixedWindowGate(limit, per, now=now)
+    if isinstance(strategy, SlidingWindow):
+        return SlidingWindowGate(limit, per)
+    return TokenBucketGate(
+        limit,
+        per,
+        capacity=strategy.capacity,
+        initial_tokens=strategy.initial_tokens,
+        now=now,
+    )
+
+
+def _pace_ceiling(strategy: Strategy, limit: int) -> int:
+    return strategy.capacity if isinstance(strategy, TokenBucket) else limit
+
+
+@dataclass(frozen=True, slots=True)
+class ThroughputReading:
+    """What a controller's snapshot takes from its time limits."""
+
+    limit: int
+    per: float
+    strategy: Strategy
+    available_credits: int
+    next_eligible_in: float | None
+    quota: QuotaSnapshot | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Tickets:
+    parts: tuple[Ticket, ...]
+
+    def undo(self) -> None:
+        for ticket in self.parts:
+            ticket.undo()
+
+    def seal(self) -> None:
+        for ticket in self.parts:
+            ticket.seal()
+
+
+@dataclass(frozen=True, slots=True)
+class _Joint:
+    parts: tuple[Plan, ...]
+
+    def ready_at(self, cost: int, now: int) -> int | None:
+        latest = now
+        for part in self.parts:
+            ready = part.ready_at(cost, now)
+            if ready is None:
+                return None
+            latest = max(latest, ready)
+        return latest
+
+    def spend(self, cost: int, at: At) -> Ticket:
+        return _Tickets(tuple(part.spend(cost, at) for part in self.parts))
+
+
+class ThroughputGate(TimeGate):
+    """Every time limit of one throughput controller. Build it with `build_gate`."""
+
+    def __init__(
+        self,
+        *,
+        strategy: Strategy,
+        pace: _Pace,
+        pacing: PacingGate | None,
+        quota: QuotaGate | None,
+    ) -> None:
+        super().__init__()
+        self._strategy = strategy
+        self._pace = pace
+        self._pacing = pacing
+        self._quota = quota
+
+    @property
+    def limit(self) -> int:
+        """The configured credits per period."""
+        return self._pace.limit
+
+    @property
+    def per(self) -> float:
+        """The configured period in seconds."""
+        return self._pace.per
+
+    @property
+    def strategy(self) -> Strategy:
+        """The configured strategy."""
+        return self._strategy
+
+    @property
+    def max_cost(self) -> int:
+        """The largest cost that can ever start."""
+        pace = self._pace.max_cost
+        return pace if self._quota is None else min(pace, self._quota.max_cost)
+
+    def refusal(self, cost: int) -> str | None:
+        """Why `cost` can never start, for the error a submission raises; else `None`."""
+        if self._quota is not None and cost > self._quota.max_cost == self.max_cost:
+            ceiling = f"the quota capacity {self.max_cost}"
+        elif cost > self.max_cost:
+            if isinstance(self._strategy, TokenBucket):
+                ceiling = f"TokenBucket(capacity={self.max_cost})"
+            else:
+                ceiling = f"limit={self.max_cost} credits per {self.per:g} s"
+        else:
+            return None
+        return f"cost {cost} can never start: it exceeds {ceiling}"
+
+    def _parts(self) -> tuple[TimeGate, ...]:
+        return tuple(part for part in (self._pace, self._pacing, self._quota) if part)
+
+    def plan(self) -> Plan:
+        """Copies of every limit."""
+        return _Joint(tuple(part.plan() for part in self._parts()))
+
+    def ready_at(self, cost: int, now: int) -> int | None:
+        """The latest of what the limits say."""
+        return _Joint(self._parts()).ready_at(cost, now)
+
+    def spend(self, cost: int, at: At) -> Ticket:
+        """Charge every limit."""
+        return _Joint(self._parts()).spend(cost, at)
+
+    def available_credits(self, now: float) -> int:
+        """Credits the pace has left at `now`; the quota is a separate balance."""
+        return self._pace.available(now)
+
+    def next_eligible_in(self, now: float, cost: int = 1) -> float | None:
+        """Seconds until a job of `cost` could start, `0.0` now, `None` if unknown."""
+        present = At.of(stamp(now))
+        start = settle(self, cost, present)  # only asks, so it needs no copy
+        return None if start is None else seconds(start.stamp - present.stamp)
+
+    def quota_snapshot(self, now: float) -> QuotaSnapshot | None:
+        """The stored allowance, or `None` without a quota."""
+        return None if self._quota is None else self._quota.snapshot(now)
+
+    def reading(self, now: float) -> ThroughputReading:
+        """The values for a controller snapshot."""
+        return ThroughputReading(
+            limit=self.limit,
+            per=self.per,
+            strategy=self.strategy,
+            available_credits=self.available_credits(now),
+            next_eligible_in=self.next_eligible_in(now),
+            quota=self.quota_snapshot(now),
+        )
+
+    def adjust_quota(self, delta: int, *, now: float) -> int:
+        """Change the quota balance and return it. `ValueError` without a quota."""
+        if self._quota is None:
+            raise ValueError("adjust_quota needs a controller built with quota=")
+        return self._quota.adjust(delta, now=now)
+
+    def update(
+        self,
+        now: float,
+        *,
+        limit: int | None = None,
+        per: float | timedelta | None = None,
+        strategy: Strategy | None = None,
+        largest_queued_cost: int = 0,
+    ) -> None:
+        """Change the pace. Everything is validated before anything changes.
+
+        A fixed window changes at its next boundary; the others change at once
+        and keep what was already spent. No change creates credit. Pass the
+        largest queued cost so that a change cannot strand a queued job.
+        """
+        if limit is None and per is None and strategy is None:
+            return
+        new_limit = self.limit if limit is None else require_int(limit, "limit", minimum=1)
+        new_per = self.per if per is None else duration_seconds(per, "per")
+        new_strategy = self._strategy if strategy is None else _require_strategy(strategy)
+        if largest_queued_cost > _pace_ceiling(new_strategy, new_limit):
+            raise ValueError(
+                f"a queued job of cost {largest_queued_cost} could never start after this update"
+            )
+        pace = self._pace
+        if type(new_strategy) is not type(self._strategy):
+            self._pace = self._replacement(now, new_strategy, new_limit, new_per)
+        elif isinstance(pace, TokenBucketGate) and isinstance(new_strategy, TokenBucket):
+            pace.update(now, limit=new_limit, per=new_per, capacity=new_strategy.capacity)
+        else:
+            pace.update(now, limit=new_limit, per=new_per)
+        self._strategy = new_strategy
+        if self._pacing is not None:
+            self._pacing.retune(new_limit, new_per)
+
+    def _replacement(self, now: float, strategy: Strategy, limit: int, per: float) -> _Pace:
+        """A new strategy that can start no more than the old one could right now."""
+        available = self.available_credits(now)
+        pace = _pace(strategy, limit, per, now)
+        if isinstance(pace, TokenBucketGate):
+            pace.charge(now, max(0, pace.available(now) - available))
+        elif isinstance(pace, FixedWindowGate):
+            if spent := max(0, limit - available):
+                pace.spend(spent, At.of(stamp(now)))
+        else:
+            pace.charge(now, max(0, limit - available))
+        return pace
+
+
+def build_gate(
+    limit: int,
+    per: float | timedelta,
+    *,
+    strategy: Strategy,
+    now: float,
+    minimum_start_spacing: float | timedelta | None = None,
+    smooth: bool = False,
+    quota: Quota | None = None,
+) -> ThroughputGate:
+    """Validate a throughput configuration and build its gate.
+
+    `now` is the controller's activation time: fixed windows, quota boundaries
+    and a bucket's refill count from it.
+    """
+    require_int(limit, "limit", minimum=1)
+    period = duration_seconds(per, "per")
+    checked = _require_strategy(strategy)
+    spacing = optional_seconds(minimum_start_spacing, "minimum_start_spacing")
+    smooth = _require_flag(smooth, "smooth")
+    pacing = None
+    if smooth or spacing is not None:
+        pacing = PacingGate(spacing=spacing, smooth=(limit, period) if smooth else None)
+    return ThroughputGate(
+        strategy=checked,
+        pace=_pace(checked, limit, period, now),
+        pacing=pacing,
+        quota=None if quota is None else QuotaGate(require_quota(quota), now=now),
+    )

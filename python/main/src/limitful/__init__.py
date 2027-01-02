@@ -69,6 +69,7 @@ from ._options import (
 )
 from ._outcomes import Err, Ok, capture
 from ._protocols import Controller
+from ._throughput import QuotaSnapshot
 from ._time import Clock
 
 try:
@@ -118,6 +119,7 @@ __all__ = [
     "ProbeFailed",
     "ProbeRefreshed",
     "QueueFullError",
+    "QuotaSnapshot",
     "RateJobOptions",
     "RefillQuota",
     "Reject",
