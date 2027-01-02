@@ -104,9 +104,10 @@ export class Coalescer {
         },
         onSettle: (outcome) => {
           this.#forget(call.key, shared);
+          // First, because removing a timer may read the clock, which may throw.
+          for (const caller of callers) caller.settle(outcome);
           for (const caller of callers) {
             this.#detach(shared, caller, scheduler);
-            caller.settle(outcome);
           }
         },
       }),

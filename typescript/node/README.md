@@ -43,7 +43,8 @@ Close your own things in `cleanup`. It runs when all work has ended, and the
 process waits for it.
 
 ```ts
-closeOnSignals([emails, [emailLimit, paymentLimit], redisLimits, redisHealth], {
+// The accumulator `emails` uses `emailLimit`. Nothing uses `paymentLimit`.
+closeOnSignals([[emails, paymentLimit], emailLimit, redisLimits, redisHealth], {
   gracePeriod: seconds(15),
   onError: (error) => log.error(error),
   cleanup: async () => {
@@ -56,19 +57,21 @@ closeOnSignals([emails, [emailLimit, paymentLimit], redisLimits, redisHealth], {
 
 - **Call it once, with everything.** The process ends after one call is done, so
   a second call throws.
-- **List first what uses the others**, so that each can finish its work through
-  the next. They close one after the other, in this order:
-  1. Accumulators and retry queues
-  2. The controllers they use
+- **List each thing after everything that uses it.** They close one after the
+  other, so each can finish its work through the next:
+  1. What nothing else uses: accumulators, retry queues, and controllers that you
+     only call yourself
+  2. The controllers that the accumulators and retry queues use
   3. Synchronization providers
   4. The Redis healthcheck, always last
-- **Put controllers that do not need each other in an inner list**, as above.
-  They close at the same time. In a plain list, the second one takes new calls
-  until the first one has closed, and has less time left to finish its own.
+- **Put things of the same step in an inner list**, as above. They close at the
+  same time. In a plain list, the second one takes new calls until the first one
+  has closed, and has less time left to finish its own.
 - **Not every mistake in the order is noticed.** A provider before something that
   uses it throws, and so does one in the same inner list. But if a controller comes
-  before its accumulator, the last batches fail with `controller-closed`. And a
-  healthcheck that closes too early leaves the providers without it.
+  before its accumulator, or shares an inner list with it, the last batches fail
+  with `controller-closed`. And if a healthcheck closes before the work is done,
+  all processes together can exceed the shared limit for a while.
 - **While a controller closes, it refuses new calls** with `controller-closed`. A
   server can answer those requests with status 503. `server.close` in `cleanup`
   waits until the last answers are sent.
@@ -95,7 +98,11 @@ sum below the time your platform gives a process to stop:
 | Kubernetes | 30 s  | `seconds(15)` | 10 s, as it is   |
 | Docker     | 10 s  | `seconds(5)`  | `seconds(3)`     |
 
-After Ctrl+C there is no such limit until you press it again.
+After Ctrl+C there is no such limit until you press it again. Some platforms stop
+a process with the same signal, SIGINT, and kill it soon after. Make them send
+SIGTERM instead: on Fly.io with `kill_signal = "SIGTERM"` in `fly.toml`, and in
+PM2 with the environment variable `PM2_KILL_SIGNAL=SIGTERM`. Without other settings,
+Fly.io then waits 5 seconds and PM2 1.6.
 
 ### Leave out `gracefulShutdownPeriod`
 

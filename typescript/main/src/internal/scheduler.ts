@@ -567,7 +567,7 @@ export class Scheduler {
     this.#order.forgetHorizon();
     if (job.stage === "claiming") lane.claiming--;
     if (job.request.key !== undefined) lane.keys.delete(job.request.key.unique);
-    this.timers.remove(job.timer);
+    this.#effects.attempt(() => this.timers.remove(job.timer));
     job.timer = undefined;
   }
 
@@ -598,11 +598,14 @@ export class Scheduler {
 
   #settleClaim(job: Job, lane: Lane, permission: Permission): void {
     // The answer may be late: a job that expired or was aborted must not start.
-    this.timers.runDue();
+    this.#effects.attempt(() => this.timers.runDue());
     if (!job.settled && job.isAborted) this.#cancel(job, "caller");
     if (permission.type === "denied") {
       const { retry } = permission;
-      const { now } = this;
+      let now = job.reservedAt;
+      this.#effects.attempt(() => {
+        now = this.now;
+      });
       this.#rollBack(job, lane);
       lane.block(
         job.cost,

@@ -151,8 +151,8 @@ export function createShutdown(settings: Settings): Shutdown {
       if (firstSignal === undefined) {
         firstSignal = signal;
         state = "draining";
-        // Node would end with status 0 when no timer, socket or file is left that
-        // could still finish the drain.
+        // Node would end with status 0 when nothing holds the process any more.
+        // During the grace period, its timer does.
         process.once("beforeExit", cancel);
         void run(signal);
       } else if (signal === "SIGINT" && (isCancelled || state === "ending")) {
@@ -160,10 +160,7 @@ export function createShutdown(settings: Settings): Shutdown {
       }
       if (state !== "draining") return;
       if (signal === "SIGTERM") {
-        // In the background, so that it does not hold back `beforeExit`.
-        graceTimer ??= clock.setTimer(cancel, gracePeriod, {
-          background: true,
-        });
+        graceTimer ??= clock.setTimer(cancel, gracePeriod);
       } else if (presses === 2) {
         cancel();
       }

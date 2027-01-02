@@ -26,6 +26,21 @@ export class Effects {
     }
   }
 
+  /**
+   * Runs a part of a state change that reads the clock. If the clock throws,
+   * the change goes on, so that nothing it holds is lost. The error is thrown
+   * with the effects.
+   */
+  attempt(part: () => void): void {
+    try {
+      part();
+    } catch (error) {
+      this.push(() => {
+        throw error;
+      });
+    }
+  }
+
   /** Runs all effects, also after one that throws, which only a broken clock makes it do. */
   flush(): void {
     if (this.#flushing || this.#changes > 0) return;

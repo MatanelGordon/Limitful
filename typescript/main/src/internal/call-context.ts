@@ -11,7 +11,7 @@ type Work = () => void;
 type Enter = (work: Work) => void;
 
 /** Keeps what a broken clock throws out of promises. It is an uncaught exception, as in a timer. */
-const perform = (work: Work): void => {
+export const perform = (work: Work): void => {
   try {
     work();
   } catch (error) {
