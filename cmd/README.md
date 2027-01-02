@@ -69,15 +69,18 @@ limitful each --from urls.txt --rate 10/s -- curl -fsS {}
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-j, --concurrency <n>` | `4` | Hard ceiling on commands running at once (`[rate-controller] concurrency`) |
+| `-j, -P, --concurrency <n>` | `4` | Hard ceiling on commands running at once (`[rate-controller] concurrency`) |
 | `--rate <n>/<s\|m>` | off | Also cap how many *start* per second or minute |
 | `--retry-id <id>` | none | Attach the `[[retry]]` entry with this id |
 | `--sync-id <id>` | none | Attach the `[[sync]]` entry with this id |
 | `--attempts <n>` | `1` | Retry quick-override; see [`[[retry]]`](#retry) (also `--delay`, `--backoff`, `--max-delay`, `--retry-on`) |
 | `--timeout <dur>` | off | Kill a command that runs longer (`30s`, `2m`) |
 | `--keep-going` | off | Do not stop launching after the first failure (`keep-going`) |
-| `--from <file>` | stdin | Read inputs, one per line, from a file |
-| `--sep <text>` | none | Split each input into fields at this text, for `{1}`, `{2}`, … (`,` `\t` `:`) |
+| `-a, --from <file>` | stdin | Read inputs from a file |
+| `-0, --null` | off | Inputs are separated by a NUL byte (for `find -print0`) |
+| `-d, --delimiter <text>` | newline | Inputs are separated by this text (`\n`, `\t`, `\0` and `,` work) |
+| `--words` | off | Split inputs like xargs's default mode: on whitespace, with quotes and backslashes |
+| `--sep <text\|words>` | none | Split each input into fields, for `{1}`, `{2}`, … `words` uses xargs quoting rules |
 | `-p, --param <name>=<value>` | none | Set a [parameter](#passing-parameters) for this run (repeatable) |
 | `--dry-run` | off | Print the commands that would run, and run nothing |
 
@@ -194,7 +197,7 @@ cat ids.txt | limitful batch --max 50 --window 2s -- ./import {files}
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--watch <glob>` | off | Inputs are changed files matching the glob (repeatable). Without it, inputs are stdin lines |
-| `--window <dur>` | `200ms` | Quiet time after the last input; when it passes, the batch runs |
+| `--window <dur\|off>` | `200ms` | Quiet time after the last input; when it passes, the batch runs. `off` means only `--max` and end of input start a batch, like `xargs -n` |
 | `--max <n>` | `1000` | Run as soon as this many distinct inputs are waiting |
 
 `batch` also accepts `--timeout`, `--retry-id`, `--sync-id` and the [retry flags](#retry).
@@ -215,6 +218,35 @@ That is the whole surface. It is intentionally stupid:
 - Shares nothing between PCs by default. With `sync-id`, at most one PC runs a batch at a time (see `[async-accumulator]`).
 - No `--keep-going`, `--stream`, or ignore lists. A retried batch re-runs the
   same batch; inputs that arrive meanwhile wait for the next one.
+
+### Coming from xargs
+
+Input reading follows xargs, so the same habits work:
+
+| xargs | limitful | Note |
+| --- | --- | --- |
+| `xargs -0` | `-0, --null` | Exact: items end at a NUL byte. No quote handling |
+| `xargs -d ','` | `-d ','` | Exact: items end at this text. No quote handling |
+| `xargs` (default) | `--words` | Split on any whitespace; `'single'`, `"double"` quotes and `\` escape whitespace. Handy, and the reason xargs breaks on odd file names |
+| `xargs -a file` | `-a, --from file` | |
+| `xargs -P n` | `-P n` (same as `-j`) | |
+| `xargs -I {}` | `{}` | Always on; `{}` is the input |
+| `xargs -n N` | `limitful batch --max N --window off` | N inputs per command, see [batch](#limitful-batch) |
+| `xargs -t` | `--dry-run` | Prints the commands but runs nothing |
+| `xargs -r` | built in | No input means no command runs and the exit code is `0` |
+
+Unlike xargs, the default is **one input per line**, not per word, so a line
+with spaces in it is one input. Use `--words` for xargs's behavior, and `-0`
+when your input has newlines in names.
+
+Fields inside one input work the same way: `--sep ,` splits at each comma with no
+quoting, and **`--sep words`** uses xargs's quoting rules, so
+`"Smith, John" 42` becomes two fields, `Smith, John` and `42`.
+
+Not supported: `-L` (lines per command), `-s`/`-x` (command-line size limits),
+`-E` (end-of-input marker), `-p` (ask before running), and `-o`. The
+command-line size is never limited by this tool; the operating system's limit
+applies, which is why `batch --max` exists.
 
 ## Shell-neutral by design
 
@@ -795,5 +827,5 @@ Anything here can be added later without breaking the v1 surface.
 | 8 | Should `LIMITFUL_SYNC_LAN_URL` alone (no `[[sync]]` entry) be enough to create that sync, so a machine opts in just by setting the variable? | Yes, but `key` is still required |
 | 9 | `sync-id` on `[async-accumulator]` means "one PC runs a batch at a time". Is that the behavior wanted, and does the library spec define it enough? | Yes; needs a line in the library spec |
 | 10 | Should a group also set its own `command` and `timeout`? Groups already have `params` and `args`, which cover most of it | Not in v1 |
-| 11 | `--sep` splits by exact text. Do we also need CSV quoting (`"a,b",c`)? | No; use a different separator |
+| 11 | xargs has no fields and no CSV rules. We support xargs quoting (`--words`, `--sep words`) but not CSV quoting (`"a,b",c`). Is that enough? | Yes |
 | 12 | Should this live under `typescript/` with the npm workspaces, or stay a top-level `cmd/`? | Top-level `cmd/`, joined to the npm workspace |
