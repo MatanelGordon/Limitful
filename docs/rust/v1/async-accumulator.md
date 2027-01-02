@@ -92,9 +92,11 @@ impl Db {
   when the batch becomes due (the runtime of the caller whose poll ended the
   window, or of the batch that just finished), or else on the runtime of its
   first item.
-  - A runtime that shuts down loses nothing that is only queued. A batch task
-    that has not called the batch function yet moves to the runtime of another
-    caller of that batch.
+  - An item that is only queued is not lost when its runtime shuts down: its
+    batch runs on the runtime of another caller, and a batch task that has not
+    called the batch function yet moves there too. Only when a batch is due
+    and no runtime of any of its callers is left do those callers get
+    `Cancelled { stage: Queued }`.
   - A batch whose function was running when its runtime shut down cannot be
     resumed: its callers get `Cancelled { stage: Executing }`, and with
     `compensate` configured a `CompensationFailed` event says the compensation

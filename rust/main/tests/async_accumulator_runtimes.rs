@@ -13,7 +13,8 @@ use accumulator_support::{
 };
 use futures::poll;
 use limitful::{
-    AccumulatorEvent, CancelStage, Error, Shutdown, TimeoutStage, accumulator::CompensationError,
+    AccumulatorEvent, CancelStage, Error, RateController, Shutdown, TimeoutStage,
+    accumulator::CompensationError,
 };
 use tokio::{sync::Semaphore, time::Instant};
 
@@ -190,6 +191,63 @@ fn a_dead_runtime_at_the_head_does_not_take_the_batch_with_it() {
             assert_eq!(kept, Ok(4));
         });
         assert_eq!(probe.seen.all(), [vec![2, 3]]);
+    });
+}
+
+// R08-2, RS-009: a batch task that has not called the batch function does not end with its runtime: it starts again on the runtime of another caller of the batch, with and without a controller
+#[test]
+fn a_batch_that_has_not_started_moves_to_a_live_runtime() {
+    for gated in [false, true] {
+        limited(10, move || {
+            let probe = Probe::open();
+            let builder = probe
+                .builder()
+                .max_batch_size(2)
+                .accumulation_interval(20 * MS);
+            let builder = if gated {
+                builder.controller(RateController::builder(1).build().unwrap())
+            } else {
+                builder
+            };
+            let acc = builder.build().unwrap();
+            let (gone, live) = (runtime(true), runtime(true));
+            let mut kept = live.block_on(hand_over(&acc, [1]));
+            // Item 2 fills the batch. Its task starts on this runtime, which
+            // goes away before it has run anything.
+            let mut lost = gone.block_on(hand_over(&acc, [2]));
+            drop(gone);
+            live.block_on(async {
+                let outcome = within(kept.remove(0), "the caller on the live runtime").await;
+                assert_eq!(outcome, Ok(2), "gated: {gated}");
+                let outcome = within(lost.remove(0), "the caller of the lost runtime").await;
+                assert_eq!(outcome, Ok(4), "gated: {gated}");
+            });
+            assert_eq!(probe.seen.all(), [vec![1, 2]]);
+        });
+    }
+}
+
+// R08-2, RS-009: a batch that becomes due outside any caller's poll, and whose first item was handed over on a runtime that is gone, starts on the runtime of the next caller in it
+#[test]
+fn a_batch_starts_on_the_runtime_of_a_caller_that_is_left() {
+    limited(10, || {
+        let probe = Probe::open();
+        let acc = probe
+            .builder()
+            .max_batch_size(3)
+            .accumulation_interval(Duration::from_secs(600))
+            .build()
+            .unwrap();
+        let (gone, live) = (runtime(true), runtime(true));
+        let mut orphan = gone.block_on(hand_over(&acc, [1]));
+        let mut kept = live.block_on(hand_over(&acc, [2]));
+        drop(gone);
+        live.block_on(async {
+            within(acc.flush(), "the flush").await;
+            assert_eq!(kept.remove(0).await, Ok(4));
+            assert_eq!(orphan.remove(0).await, Ok(2));
+        });
+        assert_eq!(probe.seen.all(), [vec![1, 2]]);
     });
 }
 

@@ -136,12 +136,14 @@ where
         Stage::Ready(claim) => Some(claim.batch),
         _ => None,
     };
-    let mut next = 0;
-    let mut runtime = first;
-    if runtime.is_none() {
-        runtime = inner.elsewhere(batch, next);
-        next += 1;
-    }
+    // The callers whose runtimes were tried, by the number of the last one.
+    let mut tried = None;
+    let mut elsewhere = (0..).map_while(|position| {
+        let (seq, handle) = inner.elsewhere(batch, position)?;
+        tried = Some(seq);
+        Some(handle)
+    });
+    let mut runtime = first.or_else(|| elsewhere.next());
     while let Some(handle) = runtime {
         let task = Task {
             inner: Arc::clone(inner),
@@ -160,15 +162,21 @@ where
         if settled != Err(LOST) {
             return None;
         }
-        runtime = inner.elsewhere(batch, next);
-        next += 1;
+        runtime = elsewhere.next();
     }
-    Some(stranded(inner, id, stage))
+    drop(elsewhere);
+    Some(stranded(inner, id, stage, tried))
 }
 
 /// No runtime is left on which the task could start: every caller of its batch
-/// was on one that has shut down. They are told, and nothing of it runs.
-fn stranded<I, T, E>(inner: &Arc<Inner<I, T, E>>, id: u64, stage: &Mutex<Stage<I>>) -> Effects<I>
+/// was on one that has shut down. They are told, and nothing of it runs. For
+/// a batch that is not formed yet, those are the queued items up to `tried`.
+fn stranded<I, T, E>(
+    inner: &Arc<Inner<I, T, E>>,
+    id: u64,
+    stage: &Mutex<Stage<I>>,
+    tried: Option<u64>,
+) -> Effects<I>
 where
     I: Send + 'static,
     T: Send + 'static,
@@ -185,7 +193,9 @@ where
             Some(state.abandon(limits, claim.batch, &outcome, effects))
         } else {
             state.release(limits, id);
-            state.refuse_batch(limits, &unplaced, effects);
+            if let Some(upto) = tried {
+                state.refuse_upto(upto, &unplaced, effects);
+            }
             None
         }
     });

@@ -300,21 +300,24 @@ where
     }
 
     /// Where else the task of batch `batch` can start: the runtime of its
-    /// member at `position`.
-    pub(super) fn member_runtime(&self, batch: u64, position: usize) -> Option<Handle> {
+    /// member at `position`, with that item's number.
+    pub(super) fn member_runtime(&self, batch: u64, position: usize) -> Option<(u64, Handle)> {
         let members = &self.running.get(&batch)?.members;
-        members.get(position).map(|member| member.runtime.clone())
+        let member = members.get(position)?;
+        Some((member.seq, member.runtime.clone()))
     }
 
     /// Where else a task that asks the controller can start: the runtime of the
-    /// queued item at `position` of the batch it would form.
-    pub(super) fn queued_runtime(&self, position: usize) -> Option<Handle> {
-        let mut planned = self.queue.values().take(self.open.planned().count);
-        planned.nth(position).map(|entry| entry.runtime.clone())
+    /// queued item at `position` of the batch it would form, with that item's
+    /// number.
+    pub(super) fn queued_runtime(&self, position: usize) -> Option<(u64, Handle)> {
+        let mut planned = self.queue.iter().take(self.open.planned().count);
+        let (seq, entry) = planned.nth(position)?;
+        Some((*seq, entry.runtime.clone()))
     }
 
     /// Fails the batch at the head of the queue with `refusal`: the controller
-    /// refused to run it, or no runtime is left that could.
+    /// refused to run it.
     pub(super) fn refuse_batch(
         &mut self,
         limits: &Limits,
@@ -326,6 +329,16 @@ where
         };
         for (_, entry) in self.take_head(planned.count) {
             self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
+        }
+    }
+
+    /// Fails the queued items up to number `upto` with `refusal`: their batch
+    /// is due, and each of them was handed over on a runtime that is gone.
+    pub(super) fn refuse_upto(&mut self, upto: u64, refusal: &Refusal, effects: &mut Effects<I>) {
+        while let Some(seq) = self.queue.keys().next().copied().filter(|seq| *seq <= upto) {
+            if let Some(entry) = self.take_queued(seq) {
+                self.answer(entry, refusal.clone(), CancelCause::Shutdown, effects);
+            }
         }
     }
 

@@ -291,8 +291,8 @@ where
 
     /// Another runtime on which the task of a batch can start: that of the
     /// batch's item at `position`, or of the queued item there when the batch
-    /// is not formed yet.
-    pub(super) fn elsewhere(&self, batch: Option<u64>, position: usize) -> Option<Handle> {
+    /// is not formed yet. With the number of that item.
+    pub(super) fn elsewhere(&self, batch: Option<u64>, position: usize) -> Option<(u64, Handle)> {
         let state = self.lock();
         match batch {
             Some(batch) => state.member_runtime(batch, position),

@@ -220,7 +220,10 @@ impl<I> Deref for Batch<I> {
 ///   its batching slot until the runtime is driven again. The timeouts of the
 ///   callers on other runtimes still answer them.
 ///
-/// Nothing that is only queued is lost with a runtime.
+/// An item that is only queued is not lost when its runtime shuts down: its
+/// batch runs on the runtime of another caller. Only when a batch is due and
+/// no runtime of any of its callers is left are those callers answered, with
+/// `Cancelled { stage: Queued }`.
 pub struct AsyncAccumulator<I, T, E>(Arc<Inner<I, T, E>>);
 
 impl<I, T, E> AsyncAccumulator<I, T, E>
