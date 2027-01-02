@@ -11,8 +11,8 @@ from limitful import (
     DynamicGroupController,
     GroupConfig,
     InvalidJobOptionsError,
-    ManualQuota,
     RateControllerSnapshot,
+    RefillQuota,
     SlidingWindow,
     ThroughputControllerSnapshot,
 )
@@ -22,7 +22,9 @@ from limitful.testing import EventRecorder, ManualClock, settle
 def _configure(key: str) -> GroupConfig:
     if key.startswith("rate"):
         return GroupConfig.rate(1, max_queued=8)
-    quota = ManualQuota(capacity=5, initial_credits=0) if key.startswith("quota") else None
+    quota = None
+    if key.startswith("quota"):  # no credit for an hour
+        quota = RefillQuota(capacity=5, initial_credits=0, credits=1, every=3600.0)
     return GroupConfig.throughput(2, 1.0, strategy=SlidingWindow(), max_queued=8, quota=quota)
 
 

@@ -13,6 +13,7 @@ from limitful import (
     GroupConfig,
     ManualQuota,
     Reject,
+    ResetQuota,
     SlidingWindow,
     TokenBucket,
     UnboundedWait,
@@ -119,7 +120,7 @@ def test_a_rate_config_has_no_period_and_limit_is_its_ceiling() -> None:
 
 
 def test_a_throughput_config_keeps_its_period_and_strategy() -> None:
-    quota = ManualQuota(capacity=10, initial_credits=10)
+    quota = ResetQuota(capacity=10, credits=10, every=60.0)
     config = GroupConfig.throughput(
         60,
         per=timedelta(minutes=1),

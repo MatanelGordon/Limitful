@@ -367,3 +367,11 @@ def test_a_submission_callback_may_not_return_something_to_await() -> None:
 
     with pytest.raises(TypeError, match="synchronous"):
         _ = harness.table.submit("a", 0.0, lambda child: Pending())
+
+
+def test_a_busy_and_idle_group_does_not_pile_up_expiry_records() -> None:
+    harness = Harness()
+    for n in range(1_000):
+        harness.touch("a", float(n))
+    assert len(harness.table._expiries) < 100
+    assert harness.table.next_expiry() == 999.0 + TTL
