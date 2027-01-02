@@ -3,14 +3,14 @@
 
 mod common;
 
-use std::{pin::pin, time::Duration};
+use std::{pin::pin, task::Poll, time::Duration};
 
 use common::{
     Held, LateClock, Log, MS, forever, hold, must_not_run, ok, record, runtime, settle, was_queued,
 };
 use futures::{future::join_all, poll};
 use limitful::{
-    CancelStage, CancellationToken, Error, JobOptions, ManualClock, Overflow, RateBuilder,
+    CancelStage, CancellationToken, Clock, Error, JobOptions, ManualClock, Overflow, RateBuilder,
     RateController, Shutdown, StartDeadline, TimeoutStage,
 };
 
@@ -28,8 +28,8 @@ fn cancelled<T, E>(stage: CancelStage) -> Result<T, Error<E>> {
     Err(Error::Cancelled { stage })
 }
 
-// QA-001, QA-002, QA-003, QA-010: a queue takes jobs up to its bound, and by
-// default refuses the next one at once
+// QA-001, QA-002, QA-003, QA-010, QA-011: a queue takes jobs up to its bound,
+// and by default refuses the next one at once; the refusal evicts nobody
 #[tokio::test]
 async fn a_full_queue_refuses_by_default() {
     let limit = one_slot().max_queued(2).build().unwrap();
@@ -83,6 +83,39 @@ async fn waiting_callers_are_bounded_and_get_in() {
         let empty = limit.snapshot();
         assert_eq!((empty.queued, empty.waiting_for_queue), (0, 0));
     }
+}
+
+// QA-004: room made when a refused submission removed its cancelled twin goes to
+// the caller that waits for it
+#[tokio::test]
+async fn room_made_by_a_refused_submission_is_used() {
+    let clock = LateClock::new();
+    let limit = one_slot()
+        .max_queued(2)
+        .overflow(Overflow::UnboundedWait)
+        .pre_admission_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let held = hold(&limit).await;
+    let charge = limit.wrap(|_: u32| ok()).deduplicate_by(u32::to_string);
+    let mut ahead = pin!(limit.run(ok()));
+    assert!(poll!(ahead.as_mut()).is_pending());
+    let token = CancellationToken::new();
+    let mut twin = pin!(charge.call_with(7, JobOptions::new().cancellation(token.clone())));
+    assert!(poll!(twin.as_mut()).is_pending());
+    let mut waiter = pin!(limit.run(ok()));
+    assert!(poll!(waiter.as_mut()).is_pending());
+    token.cancel();
+    let past = StartDeadline::at(clock.now() - SECOND);
+    let refused = charge.call_with(7, JobOptions::new().deadline(past)).await;
+    assert_eq!(refused, Err(Error::DeadlineUnreachable));
+    let now = limit.snapshot();
+    assert_eq!((now.queued, now.waiting_for_queue), (2, 0));
+    clock.jump(SECOND + MS); // longer than a caller may wait for room
+    held.finish(()).await;
+    ahead.await.unwrap();
+    assert_eq!(poll!(waiter.as_mut()), Poll::Ready(Ok(())));
 }
 
 // QA-020: unbounded waiting takes any number of callers, and the snapshot shows them
@@ -184,6 +217,7 @@ async fn an_expired_queue_wait_removes_the_job() {
         .clock(clock.clone())
         .build()
         .unwrap();
+    let events = record(&limit);
     let held = hold(&limit).await;
     let ran = Log::default();
     let mut queued = pin!(limit.run(async {
@@ -195,18 +229,74 @@ async fn an_expired_queue_wait_removes_the_job() {
     assert!(poll!(queued.as_mut()).is_pending());
     assert_eq!(limit.snapshot().queued, 1);
     clock.advance(MS).await;
-    assert_eq!(
-        limit.snapshot().queued,
-        0,
-        "removed without waiting for its caller"
-    );
-    assert_eq!(queued.await, timed_out(TimeoutStage::QueueWait));
+    // The caller's own timer has fired: its next poll has the engine decide.
+    let outcome = poll!(queued.as_mut());
+    assert_eq!(outcome, Poll::Ready(timed_out(TimeoutStage::QueueWait)));
+    assert_eq!(limit.snapshot().queued, 0, "removed, not only given up on");
     held.finish(()).await;
     limit.run(ok()).await.unwrap();
     assert_eq!(ran.all().len(), 0);
+    // Three jobs, and each of them ended exactly once.
+    let mut ended: Vec<String> = events.outcomes().into_iter().map(|job| job.0).collect();
+    assert_eq!(ended.len(), 3);
+    ended.sort();
+    ended.dedup();
+    assert_eq!(ended.len(), 3);
 }
 
-// QA-009, QA-011: a cancelled queued job never runs; older jobs are untouched
+// QA-015: each stage has its own limit, timed from the moment the stage begins.
+// A caller that gets into the queue is timed by the queue-wait limit from then
+// on, also when that ends before its limit on waiting for room would have
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_enters_the_queue_is_timed_from_then() {
+    let limit = one_slot()
+        .max_queued(1)
+        .overflow(Overflow::Wait { max_waiting: 4 })
+        .pre_admission_timeout(SECOND * 60)
+        .queue_wait_timeout(SECOND * 2)
+        .build()
+        .unwrap();
+    let begun = tokio::time::Instant::now();
+    let held = hold(&limit).await;
+    let queued = limit.spawn(must_not_run());
+    let waiting = limit.spawn(must_not_run());
+    tokio::time::sleep(SECOND).await;
+    let sizes = limit.snapshot();
+    assert_eq!((sizes.queued, sizes.waiting_for_queue), (1, 1));
+    queued.cancel(); // and its place goes to the caller outside
+    let sizes = limit.snapshot();
+    assert_eq!((sizes.queued, sizes.waiting_for_queue), (1, 0));
+    assert_eq!(waiting.await, timed_out(TimeoutStage::QueueWait));
+    assert_eq!(begun.elapsed(), SECOND * 3, "two seconds in the queue");
+    held.finish(()).await;
+}
+
+// QA-008, INV-7: a caller that is too busy to poll does not keep its expired job
+// alive. The job never starts, and it is taken out and announced at the next
+// change of the controller, whoever makes that change
+#[tokio::test]
+async fn an_expired_job_of_a_busy_caller_never_starts() {
+    let clock = ManualClock::new();
+    let limit = one_slot()
+        .queue_wait_timeout(SECOND)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let events = record(&limit);
+    let held = hold(&limit).await;
+    let mut queued = pin!(limit.run_with(JobOptions::new().id("late"), must_not_run()));
+    assert!(poll!(queued.as_mut()).is_pending());
+    clock.advance(SECOND * 5).await; // and `queued` is not polled
+    held.finish(()).await; // the slot is free: the expired job must not take it
+    let now = limit.snapshot();
+    assert_eq!((now.in_flight, now.queued), (0, 0));
+    let stage = TimeoutStage::QueueWait;
+    let outcome = ("late".to_owned(), limitful::JobOutcome::TimedOut { stage });
+    assert!(events.outcomes().contains(&outcome));
+    assert_eq!(queued.await, timed_out(stage));
+}
+
+// QA-009: a cancelled queued job never runs; older jobs are untouched
 #[tokio::test]
 async fn a_cancelled_queued_job_never_runs() {
     let limit = one_slot().max_queued(2).build().unwrap();

@@ -161,12 +161,13 @@ async fn an_expired_queue_wait_removes_the_job() {
     assert!(poll!(queued.as_mut()).is_pending());
     assert_eq!(sizes(&acme), (1, 1, 0));
     clock.advance(MS).await;
+    // The caller's own timer has fired: its next poll has the engine decide.
+    let outcome = poll!(queued.as_mut());
     assert_eq!(
-        sizes(&acme),
-        (1, 0, 0),
-        "removed without waiting for its caller"
+        outcome,
+        std::task::Poll::Ready(timed_out(TimeoutStage::QueueWait))
     );
-    assert_eq!(queued.await, timed_out(TimeoutStage::QueueWait));
+    assert_eq!(sizes(&acme), (1, 0, 0), "removed, not only given up on");
     held.finish(()).await;
     acme.run(ok()).await.unwrap();
     let late: Vec<_> = events
