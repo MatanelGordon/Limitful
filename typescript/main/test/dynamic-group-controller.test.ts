@@ -357,6 +357,24 @@ describe("idle groups", () => {
     expect(controller.snapshot().activeGroups).toBe(1);
   });
 
+  it("counts from the end of work that came right after other work", async () => {
+    const { clock, controller, finishAll, run, task } = setup();
+    // The slot is free, but the queue has not been looked at again.
+    const stop = controller.subscribe((event) => {
+      if (event.type !== "slot-released") return;
+      stop();
+      void run(call(2));
+    });
+    void run(call(1));
+    await finishAll();
+    expect(task.started).toEqual([1, 2]);
+    // Between two looks at the group, so that only its idle time decides.
+    await clock.advance(4.5 * TTL);
+    await finishAll();
+    await clock.advance(TTL - 1);
+    expect(controller.snapshot().activeGroups).toBe(1);
+  });
+
   it("evicts a group whose only calls were refused or cancelled", async () => {
     const { clock, controller, run, task } = setup();
     const abort = new AbortController();

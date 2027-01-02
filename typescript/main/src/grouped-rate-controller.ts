@@ -106,7 +106,10 @@ export function createGroupedRateController<
   type Group = keyof Groups & string;
   const { groupBy, groups, unmatched = { type: "reject" } } = options;
   requireFunction("groupBy", groupBy);
-  const scope = readScope("GroupedRateController", options.synchronization);
+  const scope = readScope(
+    { name: "GroupedRateController", limit: "grouped" },
+    options.synchronization,
+  );
   requireNoAdaptive("", options);
   const globalConcurrency =
     options.globalConcurrency === undefined
@@ -140,19 +143,22 @@ export function createGroupedRateController<
       ...unreachableLimit(lane.group, limits[index] ?? 0, globalConcurrency),
     ]),
     lanes,
-    gate: createGroupGate(limits, globalConcurrency),
-    claims: scope && {
-      scope,
-      heldWhileRunning: true,
-      describe: (identity, _job, lane) => ({
-        type: "grouped-concurrency",
-        identity,
-        group: names[lane] as string,
-        limit: limits[lane] as number,
-        ...(globalConcurrency === undefined
-          ? {}
-          : { globalLimit: globalConcurrency }),
-      }),
+    limit: {
+      gate: createGroupGate(limits, globalConcurrency),
+      claims: scope && {
+        scope,
+        heldWhileRunning: true,
+        describe: (identity, _job, lane) => ({
+          type: "grouped-concurrency",
+          identity,
+          group: names[lane] as string,
+          limit: limits[lane] as number,
+          ...(globalConcurrency === undefined
+            ? {}
+            : { globalLimit: globalConcurrency }),
+        }),
+      },
+      announces: "slots",
     },
     router: {
       route: (input, jobId) => {
@@ -169,7 +175,6 @@ export function createGroupedRateController<
       },
       laneOf: (call) => laneByName.get((call as GroupAdmission<Group>).group),
     },
-    announces: "slots",
   });
 
   return Object.freeze({

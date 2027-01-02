@@ -11,18 +11,17 @@ import type {
 } from "./controller.js";
 import type { Duration } from "./duration.js";
 import { libraryError } from "./errors.js";
+import { readConnection } from "./internal/connection.js";
 import { createScheduledController } from "./internal/controller-base.js";
-import type { Gate } from "./internal/gate.js";
 import {
   queueWarnings,
   readOwnerOptions,
   readQueueOptions,
 } from "./internal/options.js";
-import { maxCostOf, ThroughputMeter } from "./internal/throughput/meter.js";
+import { maxCostOf } from "./internal/throughput/meter.js";
 import { readThroughputRule } from "./internal/throughput/read-rule.js";
-import { SpendRate } from "./internal/throughput/spend-rate.js";
-import { readScope } from "./internal/synchronization/read-scope.js";
-import { refuseSharedAdaptive, requireInteger } from "./internal/validate.js";
+import { ThroughputLimit } from "./internal/throughput/throughput-limit.js";
+import { requireInteger } from "./internal/validate.js";
 import {
   fail,
   type LimitfulPromise,
@@ -150,12 +149,6 @@ export interface ThroughputController extends Controller<
   ): LimitfulPromise<void, QuotaAdjustmentError>;
 }
 
-/** Starts committed before other work on the event loop gets a turn. */
-export const DISPATCH_BATCH = 256;
-
-/** The share of a limit that counts as all of it. Late timers hide the rest. */
-const NEARLY_ALL = 0.95;
-
 /**
  * Creates a controller that starts at most `limit` credits of work per `per`
  * and queues the rest. A call costs one credit unless it sets `cost`.
@@ -166,58 +159,25 @@ const NEARLY_ALL = 0.95;
 export function createThroughputController(
   options: ThroughputControllerOptions,
 ): ThroughputController {
-  refuseSharedAdaptive(options);
-  const scope = readScope("ThroughputController", options.synchronization);
-  const readRule = (from: ThroughputRule): ThroughputRule => {
-    const next = readThroughputRule(from);
-    return scope === undefined ? next : requireShareable(next);
-  };
-  /** The scope paces the starts of all controllers. Doing it here as well would only add gaps. */
-  const localRule = (from: ThroughputRule): ThroughputRule =>
-    scope === undefined ? from : withoutPacing(from);
-  let rule = readRule(options);
+  const firstRule = readThroughputRule(options);
+  const connection = readConnection(options, firstRule.limit, {
+    name: "ThroughputController",
+    limit: "throughput",
+  });
+  const isShared = connection.scope !== undefined;
+  if (isShared) requireShareable(firstRule);
   const lane = readQueueOptions(options);
   const owner = readOwnerOptions(options);
   const { clock } = owner;
-  const gate = new ThroughputGate(
-    new ThroughputMeter(localRule(rule), clock.now()),
-  );
-  let generation = 1;
-  const spendRate = new SpendRate();
+  const limit = new ThroughputLimit(firstRule, connection, clock.now());
+  const { gate } = limit;
   const { adaptation, controller, scheduler } =
     createScheduledController<ThroughputEvent>({
       idPrefix: "throughput",
       owner,
       warnings: queueWarnings(lane),
       lanes: [lane],
-      gate,
-      claims: scope && {
-        scope,
-        heldWhileRunning: false,
-        describe: (identity, { cost }) => ({
-          type: "throughput",
-          identity,
-          cost,
-          rule,
-          epoch: generation,
-        }),
-      },
-      maxCost: () => gate.meter.maxCost,
-      announces: "credits",
-      dispatchBatch: DISPATCH_BATCH,
-      adaptive: options.adaptive && {
-        policy: options.adaptive,
-        ceiling: rule.limit,
-        setCapacity: (capacity, now) => gate.meter.setLimit(capacity, now),
-        onResume: (now) => spendRate.restart(gate.spentCredits, now),
-        used: (now) =>
-          spendRate.measure(gate.spentCredits, gate.meter.rule.per, now),
-        holdsBack: (cost, used, now) =>
-          gate.meter.isLimiting(cost, now) ||
-          // A large batch of starts may still be under way.
-          (gate.meter.eligibleAt(cost, now) <= now &&
-            used >= gate.meter.limit * NEARLY_ALL),
-      },
+      limit,
     });
 
   // A drain may need either method to be able to finish.
@@ -226,13 +186,16 @@ export function createThroughputController(
   const update = (next: ThroughputUpdate): UpdateError | undefined => {
     if (isClosed()) return { type: "controller-closed" };
     const { expectedGeneration: expected } = next;
-    if (expected !== undefined && expected !== generation) {
-      return { type: "generation-mismatch", expected, actual: generation };
+    const { generation: previousGeneration } = limit;
+    if (expected !== undefined && expected !== previousGeneration) {
+      const actual = previousGeneration;
+      return { type: "generation-mismatch", expected, actual };
     }
     let nextRule: ThroughputRule;
     let maxQueued: number | undefined;
     try {
-      nextRule = readRule(next);
+      nextRule = readThroughputRule(next);
+      if (isShared) requireShareable(nextRule);
       maxQueued =
         next.maxQueued === undefined
           ? undefined
@@ -243,20 +206,17 @@ export function createThroughputController(
     const maxCost = maxCostOf(nextRule);
     const cost = scheduler.highestPendingCost(0);
     if (cost > maxCost) return { type: "queued-cost-too-high", cost, maxCost };
-    const previousGeneration = generation;
     scheduler.reconfigure(
       () => {
-        generation++;
-        rule = nextRule;
-        adaptation?.setCeiling(rule.limit);
-        gate.meter = gate.meter.replaceRule(
-          localRule(rule),
-          clock.now(),
-          adaptation?.effective,
-        );
+        adaptation?.setCeiling(nextRule.limit);
+        limit.replaceRule(nextRule, clock.now(), adaptation?.effective);
         if (maxQueued !== undefined) scheduler.setMaxQueued(0, maxQueued);
       },
-      () => ({ type: "configuration-updated", generation, previousGeneration }),
+      () => ({
+        type: "configuration-updated",
+        generation: limit.generation,
+        previousGeneration,
+      }),
     );
     return undefined;
   };
@@ -268,7 +228,7 @@ export function createThroughputController(
     if (isClosed()) return { type: "controller-closed" };
     const { quota } = gate.meter;
     if (quota === undefined) return { type: "no-quota" };
-    if (scope !== undefined) return { type: "quota-is-shared" };
+    if (isShared) return { type: "quota-is-shared" };
     const reason = invalidAdjustment(type, credits);
     if (reason !== undefined) return { type: "invalid-adjustment", reason };
     const previousBalance = quota.balance(clock.now());
@@ -298,16 +258,16 @@ export function createThroughputController(
     snapshot: () => {
       const now = clock.now();
       const { meter } = gate;
-      const { limit, per, strategy } = meter.rule;
+      const { per, strategy } = meter.rule;
       const at = meter.eligibleAt(1, now);
       return Object.freeze({
         ...scheduler.snapshot(),
-        limit,
+        limit: meter.rule.limit,
         effectiveLimit: meter.limit,
         ...(adaptation && { adaptive: adaptation.snapshot() }),
         per,
         strategy,
-        generation,
+        generation: limit.generation,
         availableCredits: meter.available(now),
         spentCredits: gate.spentCredits,
         ...(meter.quota === undefined
@@ -326,20 +286,13 @@ export function createThroughputController(
 }
 
 /** Refuses a quota that nothing could ever fill up again. */
-function requireShareable(rule: ThroughputRule): ThroughputRule {
+function requireShareable(rule: ThroughputRule): void {
   if (rule.quota?.type === "manual") {
     throw new TypeError(
       'quota.type "manual" cannot be used with synchronization, because adjustQuota() does not reach the shared balance yet. Use "refill" or "reset".',
     );
   }
-  return rule;
 }
-
-const withoutPacing = ({
-  minimumStartSpacing: _spacing,
-  smooth: _smooth,
-  ...rule
-}: ThroughputRule): ThroughputRule => rule;
 
 const settle = <E extends Readonly<{ type: string }>>(
   error: E | undefined,
@@ -361,40 +314,4 @@ function invalidAdjustment(
   return Number.isSafeInteger(credits) && (credits as number) >= 0
     ? undefined
     : `credits must be a whole number of at least 0. Received ${String(credits)}.`;
-}
-
-/** Spends credits at the start of a job and never gives them back when it ends. */
-export class ThroughputGate implements Gate {
-  meter: ThroughputMeter;
-  spentCredits = 0;
-
-  constructor(meter: ThroughputMeter) {
-    this.meter = meter;
-  }
-
-  eligibleAt(_lane: number, cost: number, now: number): number {
-    return this.meter.eligibleAt(cost, now);
-  }
-
-  reserve(_lane: number, cost: number, now: number): void {
-    this.meter.spend(cost, now);
-  }
-
-  confirm(_lane: number, cost: number, reservedAt: number): void {
-    this.meter.confirm(cost, reservedAt);
-    this.spentCredits += cost;
-  }
-
-  rollback(_lane: number, cost: number, reservedAt: number): void {
-    this.meter.refund(cost, reservedAt);
-  }
-
-  release(): void {}
-
-  trial(now: number, atCeiling = false): ThroughputMeter {
-    const copy = this.meter.clone(now);
-    const { limit } = copy.rule;
-    if (atCeiling && copy.limit < limit) copy.setLimit(limit, now);
-    return copy;
-  }
 }
