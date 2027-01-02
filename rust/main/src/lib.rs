@@ -20,6 +20,7 @@
 //! # }
 //! ```
 
+pub mod accumulator;
 mod builder;
 mod clock;
 mod controller;
@@ -33,8 +34,13 @@ mod run;
 mod shared;
 mod spawn;
 pub mod throughput;
+mod typestate;
 mod wrap;
 
+pub use accumulator::{
+    AccumulatorBuilder, AccumulatorEvent, AccumulatorSnapshot, AsyncAccumulator, Batch,
+    BatchReason, Correlation, OverMaxPolicy,
+};
 pub use clock::{BoxFuture, Clock, ManualClock, TokioClock};
 pub use controller::Controller;
 pub use engine::SampleContext;
@@ -56,4 +62,5 @@ pub use throughput::{
     ThroughputController, ThroughputSnapshot, ThroughputStrategy, ThroughputUpdate, UpdateError,
 };
 pub use tokio_util::sync::CancellationToken;
+pub use typestate::{Set, Unset};
 pub use wrap::{Controlled, Deduplicating, Plain};
