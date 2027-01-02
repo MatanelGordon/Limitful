@@ -5,7 +5,12 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from .._errors import ContractViolationError, JobCancelledError, TimedOutError
+from .._errors import (
+    ContractViolationError,
+    JobCancelledError,
+    LimitfulError,
+    TimedOutError,
+)
 from .._events import JobOutcome
 from ._correlate import Mismatch, ResultShapeError, correlate, job_cancelled
 from ._outcome_copy import outcome_copy
@@ -36,6 +41,11 @@ def _outcome_of(delivery: Delivery) -> JobOutcome:
     return "failed"
 
 
+def _for_one_caller(error: BaseException) -> BaseException:
+    """A controller's Limitful outcome is copied; any other exception is its own."""
+    return outcome_copy(error) if isinstance(error, LimitfulError) else error
+
+
 def _settlement(
     item: Item[I], delivery: Delivery, reason: AbandonReason | None = None
 ) -> Settlement[I]:
@@ -57,7 +67,7 @@ def refuse(batch: Batch[I], *, source: str) -> list[Settlement[I]]:
         elif isinstance(error, asyncio.CancelledError):
             outcome = JobCancelledError("queued", source=source, job_id=item.job_id)
         else:
-            outcome = outcome_copy(error)
+            outcome = _for_one_caller(error)
         settlements.append(_settlement(item, failure(outcome)))
     return settlements
 
@@ -123,7 +133,7 @@ def _overridden(
     if isinstance(override, asyncio.CancelledError):
         error = job_cancelled(override, source, item.job_id)
     else:
-        error = outcome_copy(override)
+        error = _for_one_caller(override)
     return _settlement(item, failure(error), _reason(batch, override))
 
 
