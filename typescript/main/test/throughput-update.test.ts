@@ -294,6 +294,29 @@ describe("an update with a longer period or another strategy", () => {
   });
 });
 
+describe("two updates inside one fixed window", () => {
+  it("count its starts against a lower limit", async () => {
+    const { clock, controller, submit, times } = setup({
+      limit: 10,
+      strategy: FIXED,
+    });
+    await clock.advance(950);
+    submit(5);
+    // The window of 100 that holds these starts began at 900.
+    for (const limit of [20, 6]) {
+      await controller
+        .update({ limit, per: milliseconds(100), strategy: FIXED })
+        .orThrow();
+    }
+    expect(controller.snapshot().availableCredits).toBe(1);
+    submit(10);
+    await clock.advance(100);
+    expect(times().filter((at) => at < 1_000)).toHaveLength(6);
+    // Nothing of it is left in the next window.
+    expect(times().filter((at) => at >= 1_000)).toHaveLength(6);
+  });
+});
+
 describe("an update of the pacing", () => {
   const strategy = { type: "token-bucket", capacity: 10 } as const;
   const SLOW = { limit: 1, per: seconds(3_600), smooth: true, strategy };

@@ -255,14 +255,16 @@ class FixedWindow implements StrategyMeter {
   /** Moves to the window that holds `now`. Skipped windows leave nothing behind. */
   #roll(now: number): void {
     if (now < this.#start + this.#per) return;
-    this.#past = merge(this.history());
     // Rounding can leave one more boundary behind `now` after a large step.
     while (now >= this.#start + this.#per) {
       const windows = Math.floor((now - this.#start) / this.#per);
       this.#start += Math.max(1, windows) * this.#per;
-      this.#spent = 0;
-      this.#held = 0;
     }
+    this.#held = 0;
+    // After a change to a shorter period, the last starts can be in this window.
+    if (this.#lastSpendAt >= this.#start) return;
+    this.#past = merge(this.history());
+    this.#spent = 0;
   }
 }
 
