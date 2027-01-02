@@ -264,3 +264,21 @@ fn a_dropped_runtime_cancels_a_waiting_job_before_admission() {
     assert_eq!(stays.block_on(second), Err(Error::Cancelled { stage }));
     drop(first);
 }
+
+// JO-034: the job runs as a task, so the slot of running work that its last
+// caller left is free once that task runs again, not when the call is dropped
+#[test]
+fn an_abandoned_running_job_frees_its_slot_when_its_task_runs() {
+    let runtime = runtime(false);
+    let limit = one_slot();
+    let load = share(&limit, stuck());
+    let mut call = Box::pin(load.call(1));
+    runtime.block_on(async {
+        assert!(poll!(call.as_mut()).is_pending());
+        settle().await;
+    });
+    drop(call);
+    assert_eq!(limit.snapshot().in_flight, 1, "nobody has run the task");
+    runtime.block_on(settle());
+    assert_eq!(limit.snapshot().in_flight, 0);
+}

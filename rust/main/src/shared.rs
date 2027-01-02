@@ -506,9 +506,15 @@ fn repeat_panic(message: Option<&str>) -> ! {
 /// One caller's view of a shared job.
 ///
 /// Dropping it detaches this caller only. When the last caller is gone, the job is
-/// cancelled: removed at once if it has not started, its work dropped if it is
-/// running. A job never starts once every caller has left, has a fired token or
-/// has a deadline that passed, whether or not any of them was polled since.
+/// cancelled: removed at once if it has not started. A job never starts once
+/// every caller has left, has a fired token or has a deadline that passed,
+/// whether or not any of them was polled since.
+///
+/// Running work is not dropped by the caller that leaves last. It lives in a task
+/// on the runtime of the call that started the job, and only that task can drop
+/// it: the work is dropped, and its slot freed, when that runtime next runs the
+/// task. So keep that runtime running, and expect a call made right after the
+/// drop to find the slot still taken.
 ///
 /// If the runtime that runs the job shuts down, the callers that remain get
 /// [`Error::Cancelled`] with the stage the job was in.
