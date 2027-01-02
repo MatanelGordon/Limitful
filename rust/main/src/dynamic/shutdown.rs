@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, atomic::Ordering},
 };
 
@@ -24,9 +25,14 @@ struct Finished<K> {
 
 impl<K: DynamicKey> Owner<K> {
     /// Begins shutdown in every group and returns at once.
+    ///
+    /// A panic of the caller's code in one group (its clock) does not keep the
+    /// others from being told: it goes on to the caller afterwards. A repeat
+    /// while the shutdown runs tells every group again, which changes nothing
+    /// in a group that heard it.
     pub(super) fn close(&self, mode: Shutdown) {
         let now = self.config.clock.now();
-        let (engines, finished) = {
+        let (engines, mode, finished) = {
             let mut guard = self.creation();
             let creation = &mut *guard;
             let phase = self.live().phase;
@@ -40,7 +46,14 @@ impl<K: DynamicKey> Owner<K> {
                 (ControllerState::Draining, Shutdown::CancelPending) => {
                     (ControllerState::Cancelling, false)
                 }
+                (ControllerState::Draining | ControllerState::Cancelling, _) => (phase, false),
                 _ => return,
+            };
+            // What the groups are told is what the controller now does: a
+            // repeated `Drain` never softens a cancellation.
+            let mode = match target {
+                ControllerState::Cancelling => Shutdown::CancelPending,
+                _ => Shutdown::Drain,
             };
             // No group is added from here on: that needs the lock held here,
             // and finds the new phase.
@@ -59,7 +72,9 @@ impl<K: DynamicKey> Owner<K> {
                     engine.settle();
                 }
             }
-            self.enter(target, now);
+            if target != phase {
+                self.enter(target, now);
+            }
             let nothing_to_wait_for = first && engines.is_empty();
             if first && !nothing_to_wait_for {
                 creation.closing = engines.len();
@@ -69,13 +84,20 @@ impl<K: DynamicKey> Owner<K> {
                 creation.keep = self.me.upgrade();
             }
             let finished = nothing_to_wait_for.then(|| self.finish(creation, now));
-            (engines, finished)
+            (engines, mode, finished)
         };
         // Each child tells `child_closed` when it is done, perhaps during this call.
+        let mut panicked = None;
         for engine in engines {
-            engine.close(mode);
+            let told = catch_unwind(AssertUnwindSafe(|| engine.close(mode)));
+            if let Err(panic) = told {
+                panicked.get_or_insert(panic);
+            }
         }
         self.end(finished);
+        if let Some(panic) = panicked {
+            resume_unwind(panic);
+        }
     }
 
     /// A child finished its shutdown. The last one closes the controller.
